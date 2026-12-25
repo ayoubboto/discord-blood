@@ -35,6 +35,26 @@ pub struct CommandChanges {
     pub written: u64 = 0,
 }
 
+/// A malformed remote option tree is not a schema change. Validate before planning any POST.
+priv fn valid_remote_options(node: std.json.Value,depth: u64) -> bool {
+    let .Some(options) = json_field(node,"options") else {return true}
+    let .List {items} = options else {return false}
+    if items.len() > 25 || (depth >= 3 && items.len() > 0) {return false}
+    for i in 0..items.len() {
+        let option = items.get(i).clone()
+        if json_str(option,"name").len() == 0 || strict_decimal(json_number(option,"type")) == 0 {return false}
+        if json_str(option,"description").len() == 0 {return false}
+        for key in ["required","autocomplete"] {
+            if json_field(option,key) is .Some(flag) {if !flag.is_bool() {return false}}
+        }
+        for key in ["choices","channel_types"] {
+            if json_field(option,key) is .Some(list) {if !list.is_array() {return false}}
+        }
+        if !valid_remote_options(option,depth+1) {return false}
+    }
+    true
+}
+
 /// Read before writing. Dry runs issue exactly one GET. Never delete unrelated guild commands.
 pub fn Client.sync_guild(bot: Client,mut api: Rest,app: str,guild: str,apply: bool) -> Result<CommandChanges,str> needs {http.Client,std.sys.Clock} {
     if !valid_id(app) || !valid_id(guild) { return .Err("invalid application or guild id") }
@@ -50,7 +70,7 @@ pub fn Client.sync_guild(bot: Client,mut api: Rest,app: str,guild: str,apply: bo
     let pending: Vec<str> = []
     for j in 0..current.len() {
         let item = current.get(j).clone()
-        if json_str(item,"name").len() == 0 || strict_decimal(json_number(item,"type")) == 0 {return .Err("malformed remote command")}
+        if json_str(item,"name").len() == 0 || strict_decimal(json_number(item,"type")) == 0 || !valid_remote_options(item,0) {return .Err("malformed remote command")}
     }
     for i in 0..specs.len() {
         let spec = specs.get(i).clone()

@@ -2,17 +2,18 @@
 
 ## 0.8.0 preview candidate · Windows x86-64 (review verification)
 
-Blood 0.0.22, Windows x64, branch `review/0.8.0`. Check passed, zero lint findings, 183 native
-tests passed with zero failed, skipped or refused (150 from 0.7.0, 21 from the 0.8.0 candidate and
-12 review regression tests). Both development builds succeeded.
+Blood 0.0.22, Windows x64, branch `review/0.8.0`. Check passed, zero lint findings, 186 native
+tests passed with zero failed, skipped or refused (150 from 0.7.0, 21 from the 0.8.0 candidate,
+12 review regression tests and 3 independent-review regression tests). Both development builds
+succeeded.
 
 | Command | Result |
 | --- | --- |
 | `blood check apps/bdiscord apps/hello` | `ok: check` |
 | `blood lint apps/bdiscord apps/hello` | `ok: 0 lint findings` |
-| `blood test --engine native apps/bdiscord apps/hello` | `picked=183 executed=183 passed=183 failed=0 skipped=0 refused=0` |
+| `blood test --engine native apps/bdiscord apps/hello` | `picked=186 executed=186 passed=186 failed=0 skipped=0 refused=0` |
 | `blood build --dev apps/bdiscord -o bdiscord` | ok (`bdiscord.exe` 4935680 B) |
-| `blood build --dev apps/hello -o showcase` | ok (`showcase.exe` 4227584 B) |
+| `blood build --dev apps/hello -o showcase` | ok (`showcase.exe` 4232192 B) |
 | `./bdiscord.exe --help` | usage text, exit 0 |
 | `./showcase.exe --demo` | valid Components V2 JSON (`flags` 32768), exit 0 |
 | `./showcase.exe --workshop-schema` | one command `notice` with `default_member_permissions` `8192` and a required `message` option (type 3, `max_length` 1500) |
@@ -26,13 +27,25 @@ tests passed with zero failed, skipped or refused (150 from 0.7.0, 21 from the 0
 | `./showcase.exe --workshop` and `--workshop-register` without credentials | exit 2 |
 | `./showcase.exe --smoke` without credentials | exit 2 |
 
-Defect found during review and fixed: `Schedule.tick` used `due_ms == std.u64.MAX` as the removal
-marker for a fired one-shot reminder and then dropped every reminder carrying that value. A
-reminder configured with a deadline of `u64.MAX` was therefore deleted as soon as any other
-reminder fired. The tick now records the finished indices in a list and rebuilds the schedule
-without them, so a configured deadline is never used as a sentinel.
+Defects found during review and fixed:
 
-Review regression tests (12): far-future reminder survives another reminder firing; the default
+- `Schedule.tick` used `due_ms == std.u64.MAX` as the removal marker for a fired one-shot reminder
+  and then dropped every reminder carrying that value. A reminder configured with a deadline of
+  `u64.MAX` was therefore deleted as soon as any other reminder fired. The tick now records the
+  finished indices in a list and rebuilds the schedule without them, so a configured deadline is
+  never used as a sentinel.
+- `Client.sync_guild` treated a remote command whose `options` value was malformed (a string
+  instead of an array, or a malformed nested option) as a schema difference and wrote an update.
+  `valid_remote_options` now validates the remote option tree (array shape, at most 25 options,
+  nesting depth, non-empty name and description, numeric type, boolean `required`/`autocomplete`,
+  array `choices`/`channel_types`) before planning any write and returns `malformed remote
+  command` without issuing a POST. This is structural validation, not a full Discord schema
+  validator.
+- The sequential HTTP test provider kept its last default reply when the queue emptied, so an
+  unexpected extra request silently returned the previous reply. `SeqHttpClient` now installs a
+  transport error for unscripted requests in `open` and `execute_all` (test fixture only).
+
+Review regression tests (15): far-future reminder survives another reminder firing; the default
 dispatch table bounds at 4,096 active keys and recovers at expiry; a backwards timestamp cannot
 bypass an active cooldown; slash and component routes may share a key; parent command permission
 denies autocomplete until granted; the gateway queue denies a module command before the handler
@@ -41,7 +54,9 @@ only the remaining differences; sequential sync writes stop at the first failed 
 confirmed write, no third POST and a re-plan that lists only the remaining commands; a transport
 failure after a confirmed write stops sync and reports it; a stable button route answers again
 after the client is recreated; channel cooldown is shared by the channel and isolated across
-channels and guilds.
+channels and guilds; malformed remote options cause no write; an exhausted sequential reply queue
+answers with a transport error instead of replaying success; a malformed nested remote option
+blocks every pending write.
 
 Sequential HTTP responses for the sync tests come from a project-local, test-only provider in the
 test batch (`apps/bdiscord/seq_http_tests.blood`: the `SeqHttpCtrl` queue plus `SeqHttpClient`, a
@@ -51,6 +66,16 @@ files are not part of a production build: `blood build` ignores them while `bloo
 
 Not verified on this host: authenticated Discord operations, live guild writes, reconnect/RESUME
 and multi-sharding (no credentials used).
+
+## 0.8.0 preview candidate · Linux x86-64 (independent review)
+
+Blood 0.0.22 and Clang 19. The reviewed source at `d41a1e4` passed 183 native tests on that host;
+after the two fixes it passed 186. Check and lint passed. The original Linux applications built
+and the revised showcase built. The native public probe failed at DNS resolution on that host. A
+separate HTTPS client verified a scoped bot identity, guild and category, created one
+demo-derived embed, read it back, edited it and verified the edit. No authenticated native
+Gateway session, command registration, moderation action, live scheduler, button interaction or
+reconnect test took place.
 
 ## 0.8.0 preview candidate · Linux x86-64
 

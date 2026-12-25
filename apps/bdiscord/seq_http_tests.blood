@@ -81,7 +81,10 @@ priv layer SeqHttpClient: http.Client needs { http.Client, http.ClientStubCtrl, 
     fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
         let next_opt: Option<http.StubReply> = SeqHttpCtrl.next()
         match next_opt {
-            .None => (),
+            .None => {
+                http.ClientStubCtrl.clear_routes()
+                http.ClientStubCtrl.set_default_reply(.Some(seq_transport("unexpected request after end of fixture")))
+            },
             .Some(reply) => {
                 http.ClientStubCtrl.clear_routes()
                 http.ClientStubCtrl.set_default_reply(Option.Some(reply))
@@ -104,7 +107,10 @@ priv layer SeqHttpClient: http.Client needs { http.Client, http.ClientStubCtrl, 
         for req in reqs {
             let next_opt: Option<http.StubReply> = SeqHttpCtrl.next()
             match next_opt {
-                .None => (),
+                .None => {
+                http.ClientStubCtrl.clear_routes()
+                http.ClientStubCtrl.set_default_reply(.Some(seq_transport("unexpected request after end of fixture")))
+            },
                 .Some(reply) => {
                     http.ClientStubCtrl.clear_routes()
                     http.ClientStubCtrl.set_default_reply(Option.Some(reply))
