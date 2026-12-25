@@ -2,13 +2,26 @@
 
 # Discord Blood
 
-**0.7.0 · Made with ♥ by Ayouboto**
-[API guide](docs/API.md) · [Migration](docs/MIGRATION.md) · [Test results](docs/TESTING.md) · [Release notes](docs/release-notes-0.7.0.md)
+**0.8.0 preview candidate · Made with ♥ by Ayouboto**
+[API guide](docs/API.md) · [Migration](docs/MIGRATION.md) · [Test results](docs/TESTING.md) · [New in 0.8](docs/WORKSHOP.md)
 
 
 Build a Discord bot in Blood. Start with [the sample bot](apps/hello/main.blood), then read the [client and CLI guide](apps/bdiscord/README.md). The [Architecture](docs/ARCHITECTURE.md) covers what changed and what still needs testing.
 
-## Try 0.7.0
+## Try 0.8.0 without a token
+
+Publish a team notice, acknowledge it and try a second post during the channel cooldown. The [community workshop](docs/WORKSHOP.md) explains each response and links to the [complete Blood example](apps/hello/workshop.blood).
+
+```
+blood build --dev apps/hello -o showcase
+./showcase --workshop-demo
+./showcase --workshop-schema
+./showcase --schedule-demo
+```
+
+The source candidate adds command modules, removable observers, permission guards, rate-limited commands, private errors, linked embeds, scheduled reminders and a guild sync preview. The original showcase remains available. Linux native verification is recorded in [Testing](docs/TESTING.md). The Windows binaries and live observations below belong to 0.7.0.
+
+## Previous release 0.7.0
 
 [Developer guide](docs/index.md) · [Grouped command example](apps/hello/main.blood) · [Network tests](apps/bdiscord/network_tests.blood)
 

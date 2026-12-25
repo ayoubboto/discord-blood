@@ -140,7 +140,7 @@ priv fn enqueue(bot: Client, token: str, t: str, d: std.json.Value, app: str, ur
     }
     let .Some(e) = stream.ingest(t,d,bot.prefix,now / 1_000_000) else { return }
     if interaction { seen.add(e.id,now / 1_000_000) }
-    let custom = bot.dispatch(e)
+    let custom = bot.dispatch_at(mut stream.dispatch_state,e,now / 1_000_000)
     if !interaction {
         let msg = match custom {
             .Some(r) => r,

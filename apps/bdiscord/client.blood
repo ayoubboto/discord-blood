@@ -55,6 +55,10 @@ pub fn announce(channel: str, text: str) -> Reply {
 
 /// One route per (kind, key). Handlers are named Blood functions.
 pub struct Route {
+    pub owner: str = "",
+    pub cooldown: Cooldown = Cooldown {},
+    pub guards: Vec<Guard> = [],
+    pub checked: Option<fn(Event) -> Result<Reply,str>> = .None,
     pub kind: str,
     pub key: str,
     pub handle: fn(Event) -> Reply,
@@ -65,6 +69,9 @@ pub struct Route {
 }
 
 pub struct Client {
+    pub schedule: Schedule = Schedule {},
+    pub failure_handler: Option<fn(CommandFailure) -> str> = .None,
+    pub next_subscription: u64 = 1,
     pub observers: Vec<Observer> = [],
     pub collectors: Vec<Collector> = [],
     pub shard_id: u64 = 0,
@@ -89,24 +96,8 @@ pub fn Client.on_command(mut bot: Client, name: str, description: str, argument:
 }
 
 pub fn Client.dispatch(bot: Client, e: Event) -> Option<Reply> {
-    if e.kind == "autocomplete" {
-        for route in bot.routes.view_of() {
-            if route.kind == "slash" && route.key == e.name && !has_permission(e.permissions,route.permission) { return .Some(suggestions([])) }
-        }
-    }
-    for route in bot.routes.view_of() {
-        if route.kind == e.kind && route.key == e.name {
-            if !has_permission(e.permissions, route.permission) { return .Some(ephemeral("Missing permission.")) }
-            let observed = bot.notify(e)
-            let run = route.handle
-            let result = run(observed).clone()
-            if e.kind == "autocomplete" && result.kind != 8 { return .Some(suggestions([])) }
-            return .Some(result)
-        }
-    }
-    let _ = bot.notify(e)
-    if e.kind == "autocomplete" { return .Some(suggestions([])) }
-    .None
+    let state = DispatchState {capacity:0}
+    bot.dispatch_at(mut state,e,0)
 }
 
 pub fn valid_key(s: str) -> bool {
@@ -250,7 +241,7 @@ pub fn event_from(t: str, d: std.json.Value, prefix: str) -> Option<Event> {
     }
     .Some(e)
 }
-priv fn Client.notify(bot: Client, e: Event) -> Event {
+pub fn Client.notify(bot: Client, e: Event) -> Event {
     let observed = e.clone()
     for watcher in bot.observers.view_of() {
         if watcher.kind == e.kind && watcher.key == e.name {

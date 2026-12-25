@@ -497,6 +497,7 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
     let out: str = std.text.with_capacity(1024u64)
     let deadline: u64 = std.sys.Clock.now() + seconds * 1_000_000_000u64
     let stream = StreamState { collectors: bot.collectors.clone() }
+    let reminders = bot.schedule.clone()
     let seen = InteractionSeen { cap: 512 }
     // Protocol state lives in GatewaySession (session.blood); this loop only does I/O.
     let machine = GatewaySession.new(bot.shard_id, bot.shard_count, bot.intents)
@@ -532,6 +533,7 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
             },
         }
         machine.begin(std.sys.Clock.now())
+        let online = false
         // Only an intentional graceful shutdown closes with 1000; every other exit aborts the
         // socket so the session stays resumable (Discord invalidates sessions closed 1000/1001).
         let disc = ""
@@ -553,6 +555,7 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
                 }
                 if hb_err is .Some(m) { out.push("heartbeat failed: $m\n"); disc = "transport"; break }
             }
+            if online && bot.shard_id == 0 && reminders.items.len() > 0 { let _ = reminders.tick(now,jobs) }
             let dl: u64 = std.sys.Clock.now() + 500_000_000u64
             let ev: Result<Option<http.WsEvent>, str> = try {
                 .Ok(conn.next_event(dl)?)
@@ -592,10 +595,12 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
                         out.push("${machine.reason}\n")
                     } else if step == "dispatch" {
                         if machine.dispatch_t == "READY" {
+                            online = true
                             // Initial READY keeps configured collectors; a replacement session cancels them.
                             if stream.session_ready() { stream.cancel_all() }
                             out.push("${machine.reason}\n")
                         } else if machine.dispatch_t == "RESUMED" {
+                            online = true
                             out.push("${machine.reason}\n")
                         }
                         let .Some(d) = json_field(root, "d") else { continue }

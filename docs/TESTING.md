@@ -1,5 +1,13 @@
 # Testing
 
+## 0.8.0 preview candidate · Linux x86-64
+
+Blood 0.0.22, Clang 19. Check passed, zero lint findings, 171 native tests passed including the original 150. Both development builds succeeded. CLI help and the JSON output from --demo, --workshop-schema, --workshop-demo and --schedule-demo were checked. Shard plans 4 2 2, 4 2 4 and 2 1 1 produced two, four and one row respectively. Without credentials --sync-plan, --sync-changes, --workshop, --workshop-register and --smoke exited with code 2.
+
+The new tests cover module collisions, observer removal, permissions, autocomplete denial, error redaction, actor and channel isolation, capacity recovery, exact expiry, worker delivery deduplication, scheduling under queue pressure and stubbed sync requests. HTTP stubs exercise reads and writes locally.
+
+The public probe stopped at DNS resolution on this host. Windows, authenticated interactions, actual guild writes, reconnect and RESUME remain unverified for this candidate. The earlier results below apply only to their named versions.
+
 ## 0.7.0 · Windows x86-64 (release verification)
 
 Blood 0.0.22, Windows x64, branch `review/0.7.0`.

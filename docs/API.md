@@ -1,4 +1,25 @@
-# API reference (0.7.0)
+# API reference (0.8.0 preview candidate)
+
+## Modules and runtime state
+
+See the [workshop](WORKSHOP.md) for complete usage, registration modes and limits.
+
+| Call | Behavior |
+| --- | --- |
+| `CommandModule.new(name)` | Create a named set of statically compiled handlers. |
+| `module.guard(predicate)` | Add an ordered Event → bool guard to the whole module. |
+| `module.command(spec, cooldown, handler)` | Attach a SlashBuilder to an Event → Result<Reply,str> handler. Check the result. |
+| `module.component(kind,key,handler)` | Add a button, select, modal or autocomplete route. |
+| `client.mount(module)` | Validate route collisions and the full command list before committing. |
+| `client.unmount(name)` | Remove the routes owned by a configured module. |
+| `client.subscribe(kind,key,observer)` | Return a handle for removing an observer with `unsubscribe`. |
+| `client.on_failure(handler)` | Map a CommandFailure to safe display text. |
+| `client.dispatch_at(mut state,event,now_ms)` | Dispatch with explicit local cooldown state. |
+| `client.sync_guild(mut api,app,guild,apply)` | Return CommandChanges with create/update lists and unchanged/written counts. False previews changes. |
+| `client.schedule.add(reminder)` | Configure a timed message. Remove by name with `cancel`. |
+| `embed.author(name,link)` and `embed.url(link)` | Set an author, optional author link and clickable title. |
+
+## Earlier APIs
 
 [Example modes and permissions](index.md) · [Migration](MIGRATION.md)
 

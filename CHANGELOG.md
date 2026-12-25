@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.0 preview candidate — Developer experience
+
+- Mount command modules atomically, guard related handlers and detach observers by handle.
+- Apply scoped cooldowns and turn command errors into safe private replies.
+- Add linked embed titles and authors, a stable button route and a community notice example.
+- Preview guild command changes and optionally upsert differences without pruning unrelated commands.
+- Schedule bounded, mention-safe reminders on shard zero.
+- Add 21 native tests and [offline examples](docs/WORKSHOP.md).
+
 ## 0.7.0 — Gateway & SDK Evolution
 
 - Add grouped slash commands, scoped component collectors and startup upserts.

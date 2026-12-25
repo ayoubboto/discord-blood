@@ -1,6 +1,16 @@
 # Discord Blood SDK
 
-**0.7.0** · [Start here](../README.md) · [API](API.md) · [Upgrade](MIGRATION.md) · [Internals](ARCHITECTURE.md) · [Tests](TESTING.md)
+**0.8.0 preview candidate** · [Start here](../README.md) · [API](API.md) · [Upgrade](MIGRATION.md) · [Internals](ARCHITECTURE.md) · [Tests](TESTING.md)
+
+## Choose a starting point
+
+| Goal | Guide |
+| --- | --- |
+| Try a complete bot without credentials | [Community notice board](WORKSHOP.md) |
+| Read the implementation | [Workshop source](../apps/hello/workshop.blood) |
+| Add commands and handlers | [Client package](../apps/bdiscord/README.md) |
+| Upgrade an existing application | [Migration](MIGRATION.md) |
+| Review the previous release | [0.7.0 notes](release-notes-0.7.0.md) |
 
 ## Run your first example
 

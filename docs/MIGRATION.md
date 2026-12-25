@@ -1,4 +1,10 @@
-# 0.6.1 to 0.7.0 preview
+# Migrating to 0.8.0
+
+Existing command, slash, on, listen and dispatch calls continue to work for legacy routes. Rebuild both applications from source. New fields have defaults. Exhaustive struct destructuring may need a rest pattern. Modules are opt-in. Keep one DispatchState per offline session when testing throttled commands. The Gateway worker supplies that state automatically.
+
+The original showcase registration is separate from the workshop. The new --sync-plan mode reads Discord metadata and --sync-changes writes only changed or missing managed commands. The original --sync retains its full upsert behavior. No new intents are required for the workshop. Review the [workshop guide](WORKSHOP.md) before making any live changes.
+
+## 0.6.1 to 0.7.0 preview
 
 Gateway protocol state now lives in `GatewaySession`; `listen_loop` is I/O only and no public call
 changed shape. `max_concurrency` 0 is normalized to one bucket everywhere (parse, plan, gate,

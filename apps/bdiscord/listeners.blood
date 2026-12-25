@@ -50,6 +50,7 @@ pub fn Event.selected_user(e: Event) -> Option<UserRef> {
 }
 
 pub struct Observer {
+    pub subscription: u64 = 0,
     pub kind: str,
     pub key: str,
     pub handle: fn(Event) -> str,
@@ -60,3 +61,21 @@ pub fn Client.listen(mut bot: Client, kind: str, key: str, handler: fn(Event) ->
     bot.observers.push(Observer { kind: kind.clone(), key: key.clone(), handle: handler })
 }
 
+
+/// Return a client-local handle. Legacy anonymous listeners are never removed by id.
+pub fn Client.subscribe(mut bot: Client,kind: str,key: str,handler: fn(Event) -> str) -> u64 {
+    if kind.len() == 0 || bot.next_subscription == std.u64.MAX { return 0 }
+    let id = bot.next_subscription
+    bot.next_subscription += 1
+    bot.observers.push(Observer {subscription:id,kind:kind.clone(),key:key.clone(),handle:handler})
+    id
+}
+
+pub fn Client.unsubscribe(mut bot: Client,id: u64) -> bool {
+    if id == 0 { return false }
+    let kept: Vec<Observer> = []
+    for i in 0..bot.observers.len() { if bot.observers[i].subscription != id { kept.push(bot.observers[i].clone()) } }
+    if kept.len() == bot.observers.len() { return false }
+    bot.observers = kept
+    true
+}
