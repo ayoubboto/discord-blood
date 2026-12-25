@@ -61,3 +61,9 @@ The second review pass adds `RunReport.established` and `RunReport.completion` (
 `outcome_report(RunSignals { .. }, completion, fatal_code, transcript)` or
 `RunReport.cancelled()` rather than a bare `RunReport { .. }` literal, and combine worker join
 results with `merge_worker_failure(outcome, WorkerStatus { .. })`.
+
+The final stabilization pass adds `exit_disconnect(cause)` (exit cause -> disconnect reason; the
+socket loop now records a cause per exit and maps it once before the close decision). No signature
+in this pass changed: `RateBook.absorb`, `run_completion`, `outcome_report`,
+`merge_worker_failure` and `Client.run_report` keep their shapes, and `RateBook.deadlines` keeps
+`ttl_ms: 0` (its expiry is the stored deadline value, which `absorb` now prunes and counts).

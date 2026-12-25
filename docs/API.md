@@ -234,3 +234,23 @@ Known limitations:
   `now_ms` (`now_ms >= expires_ms`) are dropped, never renewed; elapsed deadlines
   (`deadline <= now_ms`) and an elapsed global deadline are skipped; a full local route or
   deadline cache keeps its active entries instead of evicting them for snapshot entries.
+
+## 0.7.0 final stabilization pass
+
+- Disconnect classification: `exit_disconnect(cause)` maps a loop exit cause to a disconnect
+  reason. Only the empty cause (the loop reached its time budget with no failure) and `"graceful"`
+  are graceful; `heartbeat_send_failed`, `identify_budget`, `transport`, `timeout`,
+  `missed_ack`, `server_reconnect`, `invalid_session` and `fatal` map to non-graceful reasons so
+  the loop aborts the socket (`WsConn.abort`, peer sees 1006). `listen_loop` records an exit cause
+  on every break (including a failed outgoing heartbeat frame and an exhausted IDENTIFY budget)
+  and maps it once at the close decision; only intentional completion closes with 1000.
+- IDENTIFY cooldown exhaustion: when the 5.1 s IDENTIFY cooldown does not fit before the run
+  deadline (`identify_after >= deadline`), the loop sets `transport_exhausted` before breaking:
+  an established session is `RUN_TRANSPORT_EXHAUSTED`, a run that never established a session is
+  `RUN_STARTUP_FAILED`, and an intentional completion is `RUN_COMPLETED`.
+- Local rate-limit deadline expiration: `RateBook.deadlines` uses `ttl_ms: 0`, so a deadline's
+  expiry is its value, not `expires_ms`. `RateBook.absorb` prunes elapsed local deadlines
+  (`prune_deadlines`) and counts active deadlines by value (`live_deadlines`) before its capacity
+  checks: expired local deadlines free capacity, mixed active/expired caches preserve every
+  active cooldown, an expired direct-route cooldown no longer blocks a valid incoming route
+  mapping, and active cooldowns are never shortened or evicted.

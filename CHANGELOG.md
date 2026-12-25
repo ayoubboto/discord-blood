@@ -33,6 +33,13 @@
   delivery worker fails to join. `RateBook.absorb` rejects expired route mappings at the exact TTL
   boundary, skips elapsed deadlines and never evicts active cooldowns from a full cache. 146
   native tests on Windows x86-64.
+- Final stabilization fixes: `exit_disconnect(cause)` gives every abnormal socket exit a
+  disconnect reason (heartbeat send failure and IDENTIFY budget exhaustion abort the socket
+  instead of closing 1000); the IDENTIFY cooldown running past the deadline sets
+  `transport_exhausted` so an established session is classified correctly; `RateBook.absorb`
+  prunes elapsed local deadlines (value-based expiry, `ttl_ms: 0`) and counts active deadlines by
+  value before capacity checks, so expired cooldowns free capacity and stop blocking valid route
+  mappings while active ones are preserved. 150 native tests on Windows x86-64.
 - Verified on Windows x86-64 (Blood 0.0.22): check passed, 0 lint findings, 111 native tests passed, both builds, `--help`, JSON `--demo`, `--plan 4 2 2` (2 rows), `--plan 4 2 4` (4 rows) and `--probe` HTTP 200.
 - Fix: `StartGate.new` treats `max_concurrency` 0 as one bucket (it previously built zero slots, so no shard could acquire an IDENTIFY permit).
 

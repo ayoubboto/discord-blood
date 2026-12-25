@@ -240,3 +240,37 @@ test "worker failure preserves fatal classification and diagnostics" {
     let empty = merge_worker_failure(RunReport { invalid: true }, WorkerStatus { acks_failed: true })
     assert empty.invalid && empty.transcript.contains("callbacks worker failed") && !empty.retryable()
 }
+
+test "every abnormal socket exit aborts and only graceful completion closes normally" {
+    assert exit_disconnect("") == GW_DISCONNECT_GRACEFUL && closes_normally(exit_disconnect(""))
+    assert exit_disconnect("graceful") == GW_DISCONNECT_GRACEFUL && closes_normally(exit_disconnect("graceful"))
+    assert exit_disconnect("heartbeat_send_failed") == GW_DISCONNECT_TRANSPORT && !closes_normally(exit_disconnect("heartbeat_send_failed"))
+    assert exit_disconnect("identify_budget") == GW_DISCONNECT_TRANSPORT && !closes_normally(exit_disconnect("identify_budget"))
+    assert exit_disconnect("transport") == GW_DISCONNECT_TRANSPORT && !closes_normally(exit_disconnect("transport"))
+    assert exit_disconnect("timeout") == GW_DISCONNECT_TRANSPORT && !closes_normally(exit_disconnect("timeout"))
+    assert exit_disconnect("missed_ack") == GW_DISCONNECT_MISSED_ACK && !closes_normally(exit_disconnect("missed_ack"))
+    assert exit_disconnect("server_reconnect") == GW_DISCONNECT_RECONNECT && !closes_normally(exit_disconnect("server_reconnect"))
+    assert exit_disconnect("invalid_session") == GW_DISCONNECT_INVALID_SESSION && !closes_normally(exit_disconnect("invalid_session"))
+    assert exit_disconnect("fatal") == GW_DISCONNECT_FATAL && !closes_normally(exit_disconnect("fatal"))
+    let graceful = 0u64
+    let aborts = 0u64
+    for cause in ["heartbeat_send_failed", "identify_budget", "transport", "timeout", "connect_failed", "missed_ack", "server_reconnect", "invalid_session", "fatal"] {
+        if closes_normally(exit_disconnect(cause)) { graceful += 1u64 } else { aborts += 1u64 }
+    }
+    assert graceful == 0u64 && aborts == 9u64
+}
+
+test "identify cooldown exhaustion classifies startup established exhaustion and completion" {
+    // Startup failure: never established, the identify cooldown ran past the deadline.
+    let startup_sig = RunSignals { transport_exhausted: true }
+    let startup = outcome_report(startup_sig, run_completion(startup_sig), 0u16, "")
+    assert startup.completion == RUN_STARTUP_FAILED && !startup.ok && !startup.established && startup.retryable()
+    // Established session that could not reconnect within the runtime budget.
+    let exhausted_sig = RunSignals { established: true, transport_exhausted: true }
+    let exhausted = outcome_report(exhausted_sig, run_completion(exhausted_sig), 0u16, "")
+    assert exhausted.completion == RUN_TRANSPORT_EXHAUSTED && !exhausted.ok && exhausted.established && exhausted.retryable()
+    // Intentional completion: the time budget elapsed with a usable session.
+    let done_sig = RunSignals { established: true }
+    let done = outcome_report(done_sig, run_completion(done_sig), 0u16, "")
+    assert done.completion == RUN_COMPLETED && done.ok && done.established && !done.retryable()
+}

@@ -149,3 +149,63 @@ test "absorb skips elapsed deadlines and cannot evict active cooldowns from a fu
     assert guarded.routes.get("GET/channels/9/messages", 1_000) is .None
     assert guarded.wait_ms("GET","/channels/9/messages",1_000) == 4_000
 }
+
+test "expired local deadlines free capacity and stop blocking route mappings" {
+    // A cache holding 256 expired local deadlines recovers capacity for a valid incoming cooldown.
+    let full = RateBook {}
+    for i in 0..256u64 {
+        full.deadlines.put("bucket/${i}", "500", 0)
+    }
+    assert full.deadlines.entries.len() == 256u64
+    let snap = RateBook {}
+    snap.deadlines.put("bucket/valid", "9000", 0)
+    full.absorb(snap, 1_000)
+    assert full.deadlines.get("bucket/valid", 1_000) is .Some("9000")
+    assert full.deadlines.entries.len() == 1u64
+    // Mixed active and expired local deadlines: expired pruned, active preserved, valid accepted.
+    let mixed = RateBook {}
+    for i in 0..200u64 {
+        mixed.deadlines.put("old/${i}", "500", 0)
+    }
+    for i in 0..56u64 {
+        mixed.deadlines.put("keep/${i}", "${5_000u64 + i}", 0)
+    }
+    assert mixed.deadlines.entries.len() == 256u64
+    let snap2 = RateBook {}
+    snap2.deadlines.put("bucket/valid", "9000", 0)
+    mixed.absorb(snap2, 1_000)
+    assert mixed.deadlines.entries.len() == 57u64
+    assert mixed.deadlines.get("bucket/valid", 1_000) is .Some("9000")
+    assert mixed.deadlines.get("keep/0", 1_000) is .Some("5000")
+    assert mixed.deadlines.get("keep/55", 1_000) is .Some("5055")
+    assert mixed.deadlines.get("old/0", 1_000) is .None
+}
+
+test "expired direct-route cooldowns stop blocking mappings and active ones are preserved" {
+    // An expired direct-route cooldown no longer blocks a valid incoming route mapping.
+    let stale_guard = RateBook {}
+    stale_guard.deadlines.put("GET/channels/9/messages", "500", 0)
+    let snap3 = RateBook {}
+    snap3.routes.put("GET/channels/9/messages", "channels/9#fresh", 500)
+    stale_guard.absorb(snap3, 1_000)
+    assert stale_guard.routes.get("GET/channels/9/messages", 1_000) is .Some("channels/9#fresh")
+    assert stale_guard.deadlines.get("GET/channels/9/messages", 1_000) is .None
+    // A genuinely active direct-route cooldown still blocks the mapping and keeps its wait.
+    let active_guard = RateBook {}
+    active_guard.deadlines.put("GET/channels/9/messages", "5000", 0)
+    let snap4 = RateBook {}
+    snap4.routes.put("GET/channels/9/messages", "channels/9#fresh", 500)
+    active_guard.absorb(snap4, 1_000)
+    assert active_guard.routes.get("GET/channels/9/messages", 1_000) is .None
+    assert active_guard.wait_ms("GET","/channels/9/messages",1_000) == 4_000
+    // Active cooldowns are preserved: a shorter incoming deadline is ignored, a later one wins.
+    let keep = RateBook {}
+    keep.deadlines.put("bucket/a", "9000", 0)
+    keep.deadlines.put("bucket/b", "2000", 0)
+    let snap5 = RateBook {}
+    snap5.deadlines.put("bucket/a", "8000", 0)
+    snap5.deadlines.put("bucket/b", "3000", 0)
+    keep.absorb(snap5, 1_000)
+    assert keep.deadlines.get("bucket/a", 1_000) is .Some("9000")
+    assert keep.deadlines.get("bucket/b", 1_000) is .Some("3000")
+}

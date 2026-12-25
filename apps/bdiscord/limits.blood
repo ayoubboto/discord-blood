@@ -76,6 +76,28 @@ priv fn live_entries(c: Cache, now_ms: u64) -> u64 {
     n
 }
 
+/// Number of deadline entries whose value is still in the future at `now_ms`. Deadlines are
+/// stored with `ttl_ms: 0`, so their expiry is the value itself, not `expires_ms`.
+priv fn live_deadlines(c: Cache, now_ms: u64) -> u64 {
+    let n: u64 = 0u64
+    for e in c.entries.view_of() {
+        if strict_decimal(e.value) > now_ms { n += 1u64 }
+    }
+    n
+}
+
+/// Drops deadline entries whose time has already elapsed at `now_ms`, so elapsed local cooldowns
+/// neither count toward capacity nor block incoming route mappings.
+priv fn prune_deadlines(mut book: RateBook, now_ms: u64) {
+    let next: Vec<CacheEntry> = Vec.with_capacity(book.deadlines.entries.len())
+    for e in book.deadlines.entries.view_of() {
+        if strict_decimal(e.value) > now_ms {
+            next.push(CacheEntry { key: e.key.clone(), value: e.value.clone(), expires_ms: e.expires_ms })
+        }
+    }
+    book.deadlines.entries = next
+}
+
 /// Merges another book's cooldown state into this one: route-bucket mappings are copied (the
 /// latest observation wins), each bucket keeps the later deadline and the global 429 deadline is
 /// the later one. Coordination is by snapshot merge: read [[Rest.book]] from each retained client
@@ -86,6 +108,9 @@ pub fn RateBook.absorb(mut a: RateBook, b: RateBook, now_ms: u64) {
     // later value. Route assignments are only filled in where this book has none that is still
     // live, so a newer local bucket assignment survives an older snapshot; filled-in route
     // mappings are stamped at `now_ms` so they live for the normal route lifetime.
+    // Deadlines store their expiry in the value (`ttl_ms: 0`): elapsed local cooldowns are
+    // pruned first so they free capacity and stop blocking valid incoming route mappings.
+    prune_deadlines(mut a, now_ms)
     if b.global_until > now_ms && b.global_until > a.global_until { a.global_until = b.global_until }
     for e in b.routes.entries.view_of() {
         // An expired incoming mapping is dropped, never renewed: it must not come back to life
@@ -106,7 +131,7 @@ pub fn RateBook.absorb(mut a: RateBook, b: RateBook, now_ms: u64) {
         if until <= now_ms { continue }
         let have = strict_decimal(a.deadlines.get(e.key, now_ms) ?? "0")
         if until > have {
-            if a.deadlines.get(e.key, now_ms) is .None && (a.deadlines.cap == 0u64 || live_entries(a.deadlines, now_ms) >= a.deadlines.cap) { continue }
+            if a.deadlines.get(e.key, now_ms) is .None && (a.deadlines.cap == 0u64 || live_deadlines(a.deadlines, now_ms) >= a.deadlines.cap) { continue }
             a.deadlines.put(e.key, e.value, now_ms)
         }
     }

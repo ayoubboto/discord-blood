@@ -27,6 +27,33 @@ Review fixes covered by new tests (9):
   when no local direct deadline would be shadowed; `Rest.adopt` merges instead of replacing and
   needs the clock.
 
+## 0.7.0 preview candidate · Windows x86-64 (final stabilization pass)
+
+Blood 0.0.22, Windows x64. `blood check` passed, `blood lint` reported 0 findings, `blood test
+--engine native` executed 150 tests: 150 passed, zero failed, skipped or refused (146 from the
+earlier passes plus 4 regression tests). Both development builds succeeded; `--help`, JSON
+`--demo`, `--plan 4 2 2` (2 rows), `--plan 4 2 4` (4 rows) and `--probe` HTTP 200 ran.
+
+Final stabilization fixes covered by new tests (4):
+
+- Disconnect classification: `exit_disconnect(cause)` maps a loop exit cause to a disconnect
+  reason. Only the empty cause (the loop reached its time budget with no failure) is graceful;
+  `heartbeat_send_failed`, `identify_budget`, `transport`, `timeout`, `missed_ack`,
+  `server_reconnect`, `invalid_session` and `fatal` all abort the socket. Every break in
+  `listen_loop` now records a cause before the close decision (the server-requested heartbeat
+  send failure and the IDENTIFY budget exhaustion previously left it empty and closed 1000).
+- IDENTIFY cooldown exhaustion: when `identify_after >= deadline` the loop sets
+  `transport_exhausted` before breaking, so an established session classifies as
+  `transport_exhausted`, a run that never established stays `startup_failed`, and intentional
+  completion remains `completed` (tested separately).
+- Local deadline expiration: `RateBook.deadlines` uses `ttl_ms: 0`, so the expiry is the entry
+  value. `absorb` prunes elapsed local deadlines (`prune_deadlines`) and counts active deadlines
+  by value (`live_deadlines`) before capacity checks: 256 expired local deadlines free capacity
+  for a valid incoming cooldown, mixed active/expired caches keep every active cooldown and drop
+  the expired ones, an expired direct-route cooldown no longer blocks a valid incoming route
+  mapping, and genuinely active cooldowns are preserved (later incoming deadline wins, shorter is
+  ignored).
+
 ## 0.7.0 preview candidate · Windows x86-64 (second review pass)
 
 Blood 0.0.22, Windows x64. `blood check` passed, `blood lint` reported 0 findings, `blood test

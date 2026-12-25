@@ -507,7 +507,9 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
         cap_log(mut out)
         let clock = std.sys.Clock.now()
         if machine.session_id.len() == 0 && clock < identify_after {
-            if identify_after >= deadline { break }
+            // The IDENTIFY cooldown does not fit before the deadline: an established session that
+            // cannot reconnect within the runtime budget is transport exhaustion.
+            if identify_after >= deadline { transport_exhausted = true; break }
             std.time.sleep(std.time.millis(((identify_after - clock) / 1_000_000 + 1).to_i64()))
         }
         let url: str = gateway_url_with_query(machine.resume_base)
@@ -532,15 +534,15 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
         machine.begin(std.sys.Clock.now())
         // Only an intentional graceful shutdown closes with 1000; every other exit aborts the
         // socket so the session stays resumable (Discord invalidates sessions closed 1000/1001).
-        let disc = GW_DISCONNECT_GRACEFUL
+        let disc = ""
         while !machine.stopping && std.sys.Clock.now() < deadline {
             cap_log(mut out)
             let now: u64 = std.sys.Clock.now()
             // Idle sweep: expired collectors release their retained data even without new events.
             let _ = stream.sweep(now / 1_000_000u64)
             let due = machine.due(now)
-            if due == "timeout" { out.push("Gateway HELLO timed out\n"); disc = GW_DISCONNECT_TRANSPORT; break }
-            if due == "lost" { out.push("heartbeat not acknowledged - reconnecting\n"); disc = GW_DISCONNECT_MISSED_ACK; break }
+            if due == "timeout" { out.push("Gateway HELLO timed out\n"); disc = "transport"; break }
+            if due == "lost" { out.push("heartbeat not acknowledged - reconnecting\n"); disc = "missed_ack"; break }
             if due == "beat" {
                 let hb: str = machine.beat(now)
                 let hb_err: Option<str> = try {
@@ -549,7 +551,7 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
                 } catch {
                     e => Option.Some("${e}")
                 }
-                if hb_err is .Some(m) { out.push("heartbeat failed: $m\n"); disc = GW_DISCONNECT_TRANSPORT; break }
+                if hb_err is .Some(m) { out.push("heartbeat failed: $m\n"); disc = "transport"; break }
             }
             let dl: u64 = std.sys.Clock.now() + 500_000_000u64
             let ev: Result<Option<http.WsEvent>, str> = try {
@@ -564,6 +566,7 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
                     if step == "identify" {
                         if !acquire_identify(gate,bot.shard_id,deadline) {
                             out.push("session budget or time exhausted\n")
+                            disc = "identify_budget"
                             machine.stopping = true
                             break
                         }
@@ -575,7 +578,7 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
                         } catch {
                             e => Option.Some("${e}")
                         }
-                        if err is .Some(m) { out.push("identify failed: $m\n"); disc = GW_DISCONNECT_TRANSPORT; break }
+                        if err is .Some(m) { out.push("identify failed: $m\n"); disc = "transport"; break }
                         out.push("${machine.reason} (intents ${bot.intents})\n")
                     } else if step == "resume" {
                         let frame = machine.hello(token, std.sys.Clock.now())
@@ -585,7 +588,7 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
                         } catch {
                             e => Option.Some("${e}")
                         }
-                        if err is .Some(m) { out.push("resume failed: $m\n"); disc = GW_DISCONNECT_TRANSPORT; break }
+                        if err is .Some(m) { out.push("resume failed: $m\n"); disc = "transport"; break }
                         out.push("${machine.reason}\n")
                     } else if step == "dispatch" {
                         if machine.dispatch_t == "READY" {
@@ -604,7 +607,7 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
                         } catch {
                             e => Option.Some("${e}")
                         }
-                        if err is .Some(m) { out.push("heartbeat send failed: $m\n"); break }
+                        if err is .Some(m) { out.push("heartbeat send failed: $m\n"); disc = "heartbeat_send_failed"; break }
                     } else if step == "reconnect" {
                         out.push("${machine.reason}\n")
                         disc = machine.close_reason
@@ -623,18 +626,19 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
                 .Ok(Option.Some(_)) => (),
                 .Ok(Option.None) => {
                     out.push("gateway closed\n")
-                    disc = GW_DISCONNECT_TRANSPORT
+                    disc = "transport"
                     break
                 },
                 .Err(m) => {
                     if m.contains("timed out") { continue }
                     out.push("gateway error: $m\n")
-                    disc = GW_DISCONNECT_TRANSPORT
+                    disc = "transport"
                     break
                 },
             }
         }
-        if closes_normally(disc) { conn.close(http.WsClose.normal(), 5_000u64) } else { http.WsConn.abort(conn) }
+        let reason = exit_disconnect(disc)
+        if closes_normally(reason) { conn.close(http.WsClose.normal(), 5_000u64) } else { http.WsConn.abort(conn) }
         if !machine.stopping && std.sys.Clock.now() < deadline {
             out.push("gateway reconnecting within ${machine.backoff_ms} ms\n")
             cap_log(mut out)

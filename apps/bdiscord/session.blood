@@ -18,6 +18,20 @@ pub const GW_DISCONNECT_FATAL: str = "fatal"
 /// permits it. A fatal Gateway close needs no Close frame either.
 pub fn closes_normally(reason: str) -> bool { reason == GW_DISCONNECT_GRACEFUL }
 
+/// Disconnect reason the socket loop records for an exit cause. Only the empty cause (the loop
+/// ran to its time budget with no failure) is a graceful completion. Every failure — a failed
+/// frame send (heartbeat, IDENTIFY or RESUME), HELLO timeout, missed heartbeat ACK, server
+/// reconnect, invalid session, transport error or fatal close — maps to a reason that aborts
+/// the socket instead of closing with 1000.
+pub fn exit_disconnect(cause: str) -> str {
+    if cause == "" || cause == "graceful" { return GW_DISCONNECT_GRACEFUL }
+    if cause == "missed_ack" { return GW_DISCONNECT_MISSED_ACK }
+    if cause == "server_reconnect" { return GW_DISCONNECT_RECONNECT }
+    if cause == "invalid_session" { return GW_DISCONNECT_INVALID_SESSION }
+    if cause == "fatal" { return GW_DISCONNECT_FATAL }
+    GW_DISCONNECT_TRANSPORT
+}
+
 /// Run completion outcomes recorded in [[RunReport.completion]]. A run is `ok` only when it is
 /// [[RUN_COMPLETED]]: its time budget elapsed while a usable Gateway session (READY or RESUMED)
 /// was established and no terminal failure or exhaustion ended it early.
