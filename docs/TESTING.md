@@ -2,15 +2,15 @@
 
 ## 0.8.0 preview candidate · Windows x86-64 (review verification)
 
-Blood 0.0.22, Windows x64, branch `review/0.8.0`. Check passed, zero lint findings, 179 native
+Blood 0.0.22, Windows x64, branch `review/0.8.0`. Check passed, zero lint findings, 183 native
 tests passed with zero failed, skipped or refused (150 from 0.7.0, 21 from the 0.8.0 candidate and
-8 review regression tests). Both development builds succeeded.
+12 review regression tests). Both development builds succeeded.
 
 | Command | Result |
 | --- | --- |
 | `blood check apps/bdiscord apps/hello` | `ok: check` |
 | `blood lint apps/bdiscord apps/hello` | `ok: 0 lint findings` |
-| `blood test --engine native apps/bdiscord apps/hello` | `picked=179 executed=179 passed=179 failed=0 skipped=0 refused=0` |
+| `blood test --engine native apps/bdiscord apps/hello` | `picked=183 executed=183 passed=183 failed=0 skipped=0 refused=0` |
 | `blood build --dev apps/bdiscord -o bdiscord` | ok (`bdiscord.exe` 4935680 B) |
 | `blood build --dev apps/hello -o showcase` | ok (`showcase.exe` 4227584 B) |
 | `./bdiscord.exe --help` | usage text, exit 0 |
@@ -32,18 +32,23 @@ reminder configured with a deadline of `u64.MAX` was therefore deleted as soon a
 reminder fired. The tick now records the finished indices in a list and rebuilds the schedule
 without them, so a configured deadline is never used as a sentinel.
 
-Review regression tests (8): far-future reminder survives another reminder firing; the default
+Review regression tests (12): far-future reminder survives another reminder firing; the default
 dispatch table bounds at 4,096 active keys and recovers at expiry; a backwards timestamp cannot
 bypass an active cooldown; slash and component routes may share a key; parent command permission
 denies autocomplete until granted; the gateway queue denies a module command before the handler
 and replies privately once; sync detects reordered options; a re-plan after a failed apply lists
-only the remaining differences.
+only the remaining differences; sequential sync writes stop at the first failed POST with one
+confirmed write, no third POST and a re-plan that lists only the remaining commands; a transport
+failure after a confirmed write stops sync and reports it; a stable button route answers again
+after the client is recreated; channel cooldown is shared by the channel and isolated across
+channels and guilds.
+
+Sequential HTTP responses for the sync tests come from a project-local, test-only provider
+(`apps/bdiscord/seq_http.blood`: the `SeqHttpCtrl` queue plus `SeqHttpClient`, a one-hop
+`http.Client` layer over `http.Client.Stub`). The vendored `pkg/http` is unchanged.
 
 Not verified on this host: authenticated Discord operations, live guild writes, reconnect/RESUME
-and multi-sharding (no credentials used). The vendored HTTP stub returns the first matching route
-and never consumes it, so a successful write followed by a failed write inside one `sync_guild`
-call cannot be expressed; the confirmed-write error path is covered by a first-write HTTP 403 and
-the second plan by re-planning after a failed apply.
+and multi-sharding (no credentials used).
 
 ## 0.8.0 preview candidate · Linux x86-64
 

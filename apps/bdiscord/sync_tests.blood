@@ -113,3 +113,50 @@ test "sync replan after a failed apply lists only the remaining differences" {
         assert second.create.len() == 1 && second.create[0] == "two" && second.unchanged == 1 && second.update.len() == 0
     }
 }
+test "sync applies sequential writes, stops at the first failure and re-plans" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg),std.sys.Clock.Fixed,SeqHttpCtlMem,SeqHttpClient } {
+        let api = Rest.new("fixture")
+        let bot = Client {}
+        bot.command("keep","Keep",sync_reply)
+        bot.command("two","Two",sync_reply)
+        bot.command("three","Three",sync_reply)
+        bot.command("four","Four",sync_reply)
+        SeqHttpCtrl.push(seq_reply(200,r#"[{"name":"keep","description":"Keep","type":1}]"#))
+        SeqHttpCtrl.push(seq_reply(201,"{}"))
+        SeqHttpCtrl.push(seq_reply(403,"{}"))
+        let .Err(reason) = bot.sync_guild(mut api,"1","2",true) else {assert false;return}
+        assert reason.contains("403") && reason.contains("1 confirmed writes")
+        assert http.ClientStubCtrl.request_count() == 3 && SeqHttpCtrl.remaining() == 0
+        let sent = http.ClientStubCtrl.requests()
+        let third_sent = false
+        for i in 0..sent.len() {
+            if sent[i].body is .Json { data } { if data.contains("four") { third_sent = true } }
+        }
+        assert !third_sent
+        SeqHttpCtrl.push(seq_reply(200,r#"[{"name":"keep","description":"Keep","type":1},{"name":"two","description":"Two","type":1}]"#))
+        let .Ok(plan) = bot.sync_guild(mut api,"1","2",false) else {assert false;return}
+        assert plan.unchanged == 2 && plan.update.len() == 0 && plan.written == 0
+        assert plan.create.len() == 2 && plan.create[0] == "three" && plan.create[1] == "four"
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}
+
+test "sync stops on a transport failure after a confirmed write" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg),std.sys.Clock.Fixed,SeqHttpCtlMem,SeqHttpClient } {
+        let api = Rest.new("fixture")
+        let bot = Client {}
+        bot.command("one","One",sync_reply)
+        bot.command("two","Two",sync_reply)
+        SeqHttpCtrl.push(seq_reply(200,"[]"))
+        SeqHttpCtrl.push(seq_reply(201,"{}"))
+        SeqHttpCtrl.push(seq_transport("reset"))
+        let .Err(reason) = bot.sync_guild(mut api,"1","2",true) else {assert false;return}
+        assert reason.contains("interrupted") && reason.contains("1 confirmed writes")
+        assert http.ClientStubCtrl.request_count() == 3 && SeqHttpCtrl.remaining() == 0
+        SeqHttpCtrl.push(seq_reply(200,r#"[{"name":"one","description":"One","type":1}]"#))
+        let .Ok(plan) = bot.sync_guild(mut api,"1","2",false) else {assert false;return}
+        assert plan.unchanged == 1 && plan.create.len() == 1 && plan.create[0] == "two" && plan.written == 0
+    }
+}

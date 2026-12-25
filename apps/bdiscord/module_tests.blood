@@ -270,3 +270,32 @@ test "gateway queue denies a module command before the handler and replies priva
         assert pending[0].body.contains("\"flags\":64")
     }
 }
+test "stable button route answers again after the client is recreated" {
+    let first = Client {}
+    let m = CommandModule.new("team")
+    m.component("button","notice:read:v1",test_button)
+    assert first.mount(m).is_ok()
+    let .Some(one) = first.dispatch(Event {kind:"button",name:"notice:read:v1"}) else {assert false;return}
+    assert one.data.contains("handled")
+    let second = Client {}
+    let m2 = CommandModule.new("team")
+    m2.component("button","notice:read:v1",test_button)
+    assert second.mount(m2).is_ok()
+    let .Some(two) = second.dispatch(Event {kind:"button",name:"notice:read:v1"}) else {assert false;return}
+    assert two.data.contains("handled")
+}
+
+test "channel cooldown is shared by the channel and isolated across channels and guilds" {
+    let bot = limited("channel")
+    bot.on_failure(test_render)
+    let s = DispatchState.new()
+    let e = Event {kind:"slash",name:"post",user_id:"2",channel:"10",guild:"7"}
+    assert attempt(bot,mut s,e,0).contains("posted")
+    e.user_id = "3"
+    assert attempt(bot,mut s,e,1).contains("cooldown/499")
+    e.channel = "11"
+    assert attempt(bot,mut s,e,2).contains("posted")
+    e.guild = "8"
+    e.channel = "10"
+    assert attempt(bot,mut s,e,3).contains("posted")
+}
