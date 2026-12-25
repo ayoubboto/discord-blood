@@ -2,18 +2,18 @@
 
 ## 0.8.0 preview candidate · Windows x86-64 (review verification)
 
-Blood 0.0.22, Windows x64, branch `review/0.8.0`. Check passed, zero lint findings, 186 native
+Blood 0.0.22, Windows x64, branch `review/0.8.0`. Check passed, zero lint findings, 194 native
 tests passed with zero failed, skipped or refused (150 from 0.7.0, 21 from the 0.8.0 candidate,
-12 review regression tests and 3 independent-review regression tests). Both development builds
-succeeded.
+12 review regression tests, 3 independent-review regression tests and 8 reply-validation
+regression tests). Both development builds succeeded.
 
 | Command | Result |
 | --- | --- |
 | `blood check apps/bdiscord apps/hello` | `ok: check` |
 | `blood lint apps/bdiscord apps/hello` | `ok: 0 lint findings` |
-| `blood test --engine native apps/bdiscord apps/hello` | `picked=186 executed=186 passed=186 failed=0 skipped=0 refused=0` |
-| `blood build --dev apps/bdiscord -o bdiscord` | ok (`bdiscord.exe` 4935680 B) |
-| `blood build --dev apps/hello -o showcase` | ok (`showcase.exe` 4232192 B) |
+| `blood test --engine native apps/bdiscord apps/hello` | `picked=194 executed=194 passed=194 failed=0 skipped=0 refused=0` |
+| `blood build --dev apps/bdiscord -o bdiscord` | ok (`bdiscord.exe` 4938240 B) |
+| `blood build --dev apps/hello -o showcase` | ok (`showcase.exe` 4234752 B) |
 | `./bdiscord.exe --help` | usage text, exit 0 |
 | `./showcase.exe --demo` | valid Components V2 JSON (`flags` 32768), exit 0 |
 | `./showcase.exe --workshop-schema` | one command `notice` with `default_member_permissions` `8192` and a required `message` option (type 3, `max_length` 1500) |
@@ -44,8 +44,16 @@ Defects found during review and fixed:
 - The sequential HTTP test provider kept its last default reply when the queue emptied, so an
   unexpected extra request silently returned the previous reply. `SeqHttpClient` now installs a
   transport error for unscripted requests in `open` and `execute_all` (test fixture only).
+- An interaction handler returning an empty `Reply {}` reached the empty-data early return in
+  `enqueue`: the interaction got no acknowledgement while the cooldown slot had already been
+  written. `dispatch_at` now validates interaction replies before committing a cooldown slot
+  (`reply_valid_for`): a callback type that requires data (4, 7, 9) with empty data, an unknown
+  callback type or kind 8 outside autocomplete returns one safe ephemeral fallback through the
+  failure hook (`handler`/`empty_reply`) and consumes no cooldown. Deferred callback types 5 and 6
+  keep working without a `data` field; intentional silent non-interaction handlers still send
+  nothing; autocomplete still always answers with choices.
 
-Review regression tests (15): far-future reminder survives another reminder firing; the default
+Review regression tests (23): far-future reminder survives another reminder firing; the default
 dispatch table bounds at 4,096 active keys and recovers at expiry; a backwards timestamp cannot
 bypass an active cooldown; slash and component routes may share a key; parent command permission
 denies autocomplete until granted; the gateway queue denies a module command before the handler
@@ -56,7 +64,10 @@ failure after a confirmed write stops sync and reports it; a stable button route
 after the client is recreated; channel cooldown is shared by the channel and isolated across
 channels and guilds; malformed remote options cause no write; an exhausted sequential reply queue
 answers with a transport error instead of replaying success; a malformed nested remote option
-blocks every pending write.
+blocks every pending write; empty interaction replies get one safe ephemeral fallback without
+consuming a cooldown; deferred callbacks 5 and 6 may omit data; silent non-interaction handlers
+stay silent; autocomplete keeps its choices requirement; an invalid reply is acknowledged once
+across duplicate deliveries.
 
 Sequential HTTP responses for the sync tests come from a project-local, test-only provider in the
 test batch (`apps/bdiscord/seq_http_tests.blood`: the `SeqHttpCtrl` queue plus `SeqHttpClient`, a

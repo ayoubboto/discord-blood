@@ -1,0 +1,164 @@
+namespace bdiscord;
+
+priv fn rp_post(e: Event) -> Result<Reply,str> {
+    if e.text == "empty" { return .Ok(Reply {}) }
+    if e.text == "bad" { return .Err("private diagnostics") }
+    .Ok(reply("posted"))
+}
+priv fn rp_defer5(e: Event) -> Result<Reply,str> { .Ok(Reply { kind: 5 }) }
+priv fn rp_defer6(e: Event) -> Result<Reply,str> { .Ok(Reply { kind: 6 }) }
+priv fn rp_modal_empty(e: Event) -> Result<Reply,str> { .Ok(Reply { kind: 9 }) }
+priv fn rp_quiet(e: Event) -> Reply { Reply {} }
+priv fn rp_auto_bad(e: Event) -> Reply { Reply {} }
+priv fn rp_auto_empty(e: Event) -> Reply { Reply { kind: 8 } }
+priv fn rp_button_empty(e: Event) -> Reply { Reply {} }
+priv fn rp_render(f: CommandFailure) -> str { "${f.kind}/${f.detail}/${f.retry_ms}" }
+priv fn rp_button(e: Event) -> Reply { ephemeral("handled") }
+
+priv fn rp_client(handler: fn(Event) -> Result<Reply,str>) -> Client {
+    let m = CommandModule.new("team")
+    let bot = Client {}
+    let _ = m.command(SlashBuilder.new("post","Publish"),Cooldown {ms:500,scope:"user"},handler)
+    let _ = bot.mount(m)
+    bot
+}
+
+test "empty interaction reply gets one safe ephemeral fallback and consumes no cooldown" {
+    let bot = rp_client(rp_post)
+    let s = DispatchState.new()
+    let e = Event {kind:"slash",name:"post",user_id:"2",guild:"7",text:"empty"}
+    let .Some(bad) = bot.dispatch_at(mut s,e,0) else {assert false;return}
+    assert bad.kind == 4 && bad.data.contains("\"flags\":64") && bad.data.contains("unavailable")
+    assert !bad.data.contains("posted") && !bad.data.contains("private diagnostics")
+    e.text = "ok"
+    let .Some(ok) = bot.dispatch_at(mut s,e,1) else {assert false;return}
+    assert ok.data.contains("posted")
+    let .Some(wait) = bot.dispatch_at(mut s,e,2) else {assert false;return}
+    assert wait.data.contains("\"flags\":64") && !wait.data.contains("posted")
+    e.text = "empty"
+    let .Some(bad2) = bot.dispatch_at(mut s,e,501) else {assert false;return}
+    assert bad2.data.contains("\"flags\":64")
+    e.text = "ok"
+    let .Some(ok2) = bot.dispatch_at(mut s,e,502) else {assert false;return}
+    assert ok2.data.contains("posted")
+}
+
+test "empty interaction reply uses the failure hook without leaking details" {
+    let bot = rp_client(rp_post)
+    bot.on_failure(rp_render)
+    let s = DispatchState.new()
+    let e = Event {kind:"slash",name:"post",user_id:"2",guild:"7",text:"empty"}
+    let .Some(bad) = bot.dispatch_at(mut s,e,0) else {assert false;return}
+    assert bad.data.contains("handler/empty_reply/0") && bad.data.contains("\"flags\":64")
+    let b2 = Client {}
+    let m2 = CommandModule.new("team")
+    m2.component("button","press",rp_button_empty)
+    assert b2.mount(m2).is_ok()
+    b2.on_failure(rp_render)
+    let .Some(b) = b2.dispatch(Event {kind:"button",name:"press",user_id:"2",guild:"7"}) else {assert false;return}
+    assert b.data.contains("handler/empty_reply/0") && b.data.contains("\"flags\":64")
+}
+
+test "modal and unknown callback kinds with omitted data fall back" {
+    let bot = rp_client(rp_modal_empty)
+    let s = DispatchState.new()
+    let e = Event {kind:"slash",name:"post",user_id:"2",guild:"7"}
+    let .Some(r) = bot.dispatch_at(mut s,e,0) else {assert false;return}
+    assert r.data.contains("\"flags\":64") && r.data.contains("unavailable")
+}
+
+test "deferred interaction callbacks may omit data and keep their callback type" {
+    let a = rp_client(rp_defer5)
+    let b = rp_client(rp_defer6)
+    let s = DispatchState.new()
+    let e = Event {kind:"slash",name:"post",user_id:"2",guild:"7"}
+    let .Some(r5) = a.dispatch_at(mut s,e,0) else {assert false;return}
+    assert r5.kind == 5 && r5.data.len() == 0
+    let s2 = DispatchState.new()
+    let .Some(r6) = b.dispatch_at(mut s2,e,0) else {assert false;return}
+    assert r6.kind == 6 && r6.data.len() == 0
+}
+
+test "deferred interaction acknowledgement is queued without a data field" {
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact,[("BDISCORD_CATEGORY_ID","")])?
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.sys.Env.Fixed(move env), std.sys.SystemStdio } {
+        let bot = Client {}
+        let m = CommandModule.new("team")
+        assert m.command(SlashBuilder.new("defer","Defer"),Cooldown {},rp_defer5).is_ok()
+        assert bot.mount(m).is_ok()
+        let urgent = std.sync.Channel.new<Delivery>(4)
+        let jobs = std.sync.Channel.new<Delivery>(4)
+        let seen = InteractionSeen {}
+        let stream = StreamState {}
+        let .Ok(d) = decode_json("{\"id\":\"5\",\"type\":2,\"data\":{\"name\":\"defer\"},\"token\":\"t\",\"member\":{\"user\":{\"id\":\"6\"}}}") else {assert false;return}
+        enqueue(bot,"fixture","INTERACTION_CREATE",d,"9",urgent,jobs,mut seen,mut stream)
+        let pending = std.sync.Channel.into_vec(move urgent)
+        let _ = std.sync.Channel.into_vec(move jobs)
+        assert pending.len() == 1 && pending[0].body == "{\"type\":5}"
+    }
+}
+
+test "intentional silent non-interaction handler sends nothing" {
+    let bot = Client {}
+    bot.on("prefix","quiet",rp_quiet)
+    let .Some(r) = bot.dispatch(Event {kind:"prefix",name:"quiet",channel:"2"}) else {assert false;return}
+    assert r.data.len() == 0
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact,[("BDISCORD_CATEGORY_ID","")])?
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.sys.Env.Fixed(move env), std.sys.SystemStdio } {
+        let urgent = std.sync.Channel.new<Delivery>(4)
+        let jobs = std.sync.Channel.new<Delivery>(4)
+        let seen = InteractionSeen {}
+        let stream = StreamState {}
+        let .Ok(d) = decode_json("{\"id\":\"9\",\"channel_id\":\"2\",\"content\":\"!quiet\",\"author\":{\"id\":\"3\"}}") else {assert false;return}
+        enqueue(bot,"fixture","MESSAGE_CREATE",d,"9",urgent,jobs,mut seen,mut stream)
+        let _ = std.sync.Channel.into_vec(move urgent)
+        let sent = std.sync.Channel.into_vec(move jobs)
+        assert sent.len() == 0
+    }
+}
+
+test "autocomplete keeps its choices requirement for wrong or empty replies" {
+    let bot = Client {}
+    let m = CommandModule.new("team")
+    let spec = SlashBuilder.new("post","Publish")
+    spec.suggest_text("topic","Topic",true)
+    assert m.command(spec,Cooldown {},rp_post).is_ok()
+    m.component("autocomplete","post",rp_auto_bad)
+    assert bot.mount(m).is_ok()
+    let .Some(bad) = bot.dispatch(Event {kind:"autocomplete",name:"post"}) else {assert false;return}
+    assert bad.kind == 8 && bad.data.contains("choices") && bad.data.contains("[]")
+    let bot2 = Client {}
+    let m2 = CommandModule.new("team")
+    let spec2 = SlashBuilder.new("post","Publish")
+    spec2.suggest_text("topic","Topic",true)
+    assert m2.command(spec2,Cooldown {},rp_post).is_ok()
+    m2.component("autocomplete","post",rp_auto_empty)
+    assert bot2.mount(m2).is_ok()
+    let .Some(empty) = bot2.dispatch(Event {kind:"autocomplete",name:"post"}) else {assert false;return}
+    assert empty.kind == 8 && empty.data.contains("choices")
+}
+
+test "invalid interaction reply is acknowledged exactly once across duplicate deliveries" {
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact,[("BDISCORD_CATEGORY_ID","")])?
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.sys.Env.Fixed(move env), std.sys.SystemStdio } {
+        let bot = Client {}
+        let m = CommandModule.new("team")
+        assert m.command(SlashBuilder.new("post","Publish"),Cooldown {ms:500,scope:"user"},rp_post).is_ok()
+        assert bot.mount(m).is_ok()
+        let urgent = std.sync.Channel.new<Delivery>(4)
+        let jobs = std.sync.Channel.new<Delivery>(4)
+        let seen = InteractionSeen {}
+        let stream = StreamState {}
+        let .Ok(d) = decode_json("{\"id\":\"7\",\"type\":2,\"data\":{\"name\":\"post\",\"options\":[{\"name\":\"x\",\"type\":3,\"value\":\"empty\"}]},\"token\":\"t\",\"member\":{\"user\":{\"id\":\"6\"}}}") else {assert false;return}
+        enqueue(bot,"fixture","INTERACTION_CREATE",d,"9",urgent,jobs,mut seen,mut stream)
+        enqueue(bot,"fixture","INTERACTION_CREATE",d,"9",urgent,jobs,mut seen,mut stream)
+        let pending = std.sync.Channel.into_vec(move urgent)
+        let _ = std.sync.Channel.into_vec(move jobs)
+        assert pending.len() == 1
+        assert pending[0].body.contains("\"flags\":64") && pending[0].body.contains("unavailable")
+        assert !pending[0].body.contains("posted")
+    }
+}

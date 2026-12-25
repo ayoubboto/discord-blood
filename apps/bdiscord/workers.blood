@@ -160,8 +160,11 @@ priv fn enqueue(bot: Client, token: str, t: str, d: std.json.Value, app: str, ur
     if secret.len() == 0 { return }
     let task = Delivery { path: "/interactions/${e.id}/${secret}/callback", expires: now + 2_800_000_000u64 }
     if custom is .Some(r) {
-        if r.data.len() == 0 { return }
-        task.body = "{\"type\":${r.kind},\"data\":${r.data}}"
+        if r.data.len() == 0 {
+            if reply_allows_no_data(r.kind) { task.body = "{\"type\":${r.kind}}" } else { return }
+        } else {
+            task.body = "{\"type\":${r.kind},\"data\":${r.data}}"
+        }
     } else if bot.builtins && e.kind == "slash" {
         let call = SlashCall { name: e.name.clone(), option: e.text.clone(), channel: e.channel.clone(),
             guild: e.guild.clone(), user: e.user.clone(), user_id: e.user_id.clone(), permissions: e.permissions }

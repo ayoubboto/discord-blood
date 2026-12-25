@@ -127,6 +127,26 @@ priv fn permitted(r: Route,e: Event) -> bool {
     true
 }
 
+/// Interaction callback types whose `data` field may be omitted (deferred acknowledgements).
+priv fn reply_allows_no_data(kind: u64) -> bool { kind == 5u64 || kind == 6u64 }
+
+/// Interaction callback types that carry message or modal data (data is required).
+priv fn reply_needs_data(kind: u64) -> bool { kind == 4u64 || kind == 7u64 || kind == 9u64 }
+
+/// Whether `r` is a usable reply for `e`. Non-interaction events may stay silent (empty data);
+/// an interaction must answer with a valid callback type, and data is required unless the
+/// callback type is a deferred acknowledgement. Autocomplete always answers with choices.
+priv fn reply_valid_for(e: Event,r: Reply) -> bool {
+    if e.kind == "autocomplete" { return r.kind == 8u64 && r.data.len() > 0 }
+    if e.kind == "slash" || e.kind == "button" || e.kind == "select" || e.kind == "modal" {
+        if r.kind == 8u64 { return false }
+        if reply_allows_no_data(r.kind) { return true }
+        if reply_needs_data(r.kind) { return r.data.len() > 0 }
+        return false
+    }
+    true
+}
+
 /// Order is permission, guards, cooldown, observers, responder. Only success consumes a slot.
 pub fn Client.dispatch_at(bot: Client,mut state: DispatchState,e: Event,now_ms: u64) -> Option<Reply> {
     if e.kind == "autocomplete" {
@@ -167,7 +187,10 @@ pub fn Client.dispatch_at(bot: Client,mut state: DispatchState,e: Event,now_ms: 
             let run = r.handle
             run(observed).clone()
         }
-        if e.kind == "autocomplete" && result.kind != 8 { return .Some(suggestions([])) }
+        if e.kind == "autocomplete" && (result.kind != 8 || result.data.len() == 0) { return .Some(suggestions([])) }
+        // Validate the reply before committing a cooldown slot: an unusable interaction reply
+        // gets one safe ephemeral fallback and must not consume the cooldown.
+        if !reply_valid_for(e,result) { return rejected(bot,e,"handler","empty_reply",0) }
         if duration > 0 {
             let slot = CacheEntry {key:key,expires_ms:now_ms+duration}
             if free < state.entries.len() {state.entries[free] = slot} else {state.entries.push(slot)}
