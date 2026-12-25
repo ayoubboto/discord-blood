@@ -1,0 +1,59 @@
+namespace bdiscord;
+
+/// A user reference carries only the Discord snowflake.
+pub struct UserRef { pub id: str }
+
+/// A guild reference carries only the Discord snowflake.
+@derive(std.Eq, std.Show)
+pub struct GuildRef { pub id: str }
+
+/// A channel reference carries only the Discord snowflake.
+@derive(std.Eq, std.Show)
+pub struct ChannelRef { pub id: str }
+
+/// A message reference carries only the Discord snowflake.
+@derive(std.Eq, std.Show)
+pub struct MessageRef { pub id: str }
+
+/// The guild the event came from, or `.None` when the id is missing or not a snowflake.
+pub fn Event.guild_ref(e: Event) -> Option<GuildRef> {
+    if !valid_id(e.guild) { return .None }
+    .Some(GuildRef { id: e.guild.clone() })
+}
+
+/// The channel the event came from, or `.None` when the id is missing or not a snowflake.
+pub fn Event.channel_ref(e: Event) -> Option<ChannelRef> {
+    if !valid_id(e.channel) { return .None }
+    .Some(ChannelRef { id: e.channel.clone() })
+}
+
+/// The message the event is about, or `.None` when the id is missing or not a snowflake.
+pub fn Event.message_ref(e: Event) -> Option<MessageRef> {
+    if !valid_id(e.id) { return .None }
+    .Some(MessageRef { id: e.id.clone() })
+}
+
+pub fn Event.actor(e: Event) -> Option<UserRef> {
+    if !valid_id(e.user_id) { return .None }
+    .Some(UserRef { id: e.user_id.clone() })
+}
+
+/// For a user-select menu, read the selection separately from the actor.
+pub fn Event.selected_user(e: Event) -> Option<UserRef> {
+    if e.kind != "select" || e.values.len() != 1 { return .None }
+    let id = e.values[0].clone()
+    if !valid_id(id) { return .None }
+    .Some(UserRef { id: id })
+}
+
+pub struct Observer {
+    pub kind: str,
+    pub key: str,
+    pub handle: fn(Event) -> str,
+}
+
+/// Observers contribute ordered context strings without issuing a response.
+pub fn Client.listen(mut bot: Client, kind: str, key: str, handler: fn(Event) -> str) {
+    bot.observers.push(Observer { kind: kind.clone(), key: key.clone(), handle: handler })
+}
+

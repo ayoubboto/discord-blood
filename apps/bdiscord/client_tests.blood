@@ -128,7 +128,7 @@ test "REST client registration and single purge use exact HTTP routes" {
         let bot = Client {}
         bot.command("echo","echo",echo_test)
         let api = Rest.new("stub")
-        assert bot.register(api,"1","2") == .Ok(1u64)
+        assert bot.register(mut api,"1","2") == .Ok(1u64)
         assert purge_channel("stub","2",0).is_err()
         assert purge_channel("stub","2",1) == .Ok("purged 1, skipped 0")
         assert http.ClientStubCtrl.request_count() == 3
@@ -179,5 +179,81 @@ test "REST posts and edits return status and reject malformed IDs before HTTP" {
         assert api.delete_message("2","bad").is_err()
         assert api.send("2",Card { content: "private", private_reply: true }).is_err()
         assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "purge registration bounds count and thread includes its permission" {
+    let body = slash_commands_json()
+    assert body.contains(r#""type":4,"name":"count""#)
+    assert body.contains(r#""min_value":1,"max_value":100"#)
+    assert body.contains(r#""default_member_permissions":"34359738368""#)
+    let s = SlashBuilder.new("range","Choose a number")
+    s.integer_option("n","Number",true,10,1)
+    assert s.build().is_err()
+}
+
+test "cached reads reuse the same client until a write" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/api/v10/channels/2/messages",200,"[]")
+        http.ClientStubCtrl.on_post("/api/v10/channels/2/messages",200,"{}")
+        let api = Rest.new("test")
+        assert api.get_cached("/channels/2/messages",1).is_ok()
+        assert api.get_cached("/channels/2/messages",2).is_ok()
+        assert http.ClientStubCtrl.request_count() == 1
+        assert api.send("2",Card { content:"hello" }).is_ok()
+        assert api.get_cached("/channels/2/messages",3).is_ok()
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "user select parses actor and selected ID from wire payload" {
+    let .Ok(d) = decode_json(r#"{"type":3,"user":{"id":"111"},"data":{"component_type":5,"custom_id":"who","values":["222"]}}"#) else { assert false; return }
+    let .Some(e) = event_from("INTERACTION_CREATE",d,"!") else { assert false; return }
+    let .Some(a) = e.actor() else { assert false; return }
+    let .Some(s) = e.selected_user() else { assert false; return }
+    assert a.id == "111" && s.id == "222"
+}
+
+test "required options must come before optional ones" {
+    let ok = SlashBuilder.new("order","Order check")
+    ok.text_option("needed","Required first",true,50)
+    ok.bool_option("flag","Optional after",false)
+    assert ok.build().is_ok()
+    let bad = SlashBuilder.new("order2","Order check")
+    bad.bool_option("flag","Optional first",false)
+    bad.text_option("needed","Required after optional",true,50)
+    assert bad.build().is_err()
+    let bot = Client {}
+    assert bot.slash(bad, echo_test).is_err()
+    assert bot.routes.len() == 0
+}
+
+test "multiple and malformed selections are rejected by selected_user" {
+    let .Ok(d) = decode_json(r#"{"type":3,"user":{"id":"111"},"data":{"component_type":5,"custom_id":"who","values":["222","333"]}}"#) else { assert false; return }
+    let .Some(e) = event_from("INTERACTION_CREATE",d,"!") else { assert false; return }
+    assert e.selected_user() is .None
+    if e.actor() is .Some(a) { assert a.id == "111" } else { assert false }
+    let .Ok(d2) = decode_json(r#"{"type":3,"user":{"id":"111"},"data":{"component_type":5,"custom_id":"who","values":["nope"]}}"#) else { assert false; return }
+    let .Some(e2) = event_from("INTERACTION_CREATE",d2,"!") else { assert false; return }
+    assert e2.selected_user() is .None
+    let .Ok(d3) = decode_json(r#"{"type":3,"user":{"id":"111"},"data":{"component_type":5,"custom_id":"who","values":[]}}"#) else { assert false; return }
+    let .Some(e3) = event_from("INTERACTION_CREATE",d3,"!") else { assert false; return }
+    assert e3.selected_user() is .None
+}
+
+test "rest cache is per instance and expires with its ttl" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/api/v10/channels/2/messages",200,"[]")
+        let one = Rest.new("a")
+        let two = Rest.new("b")
+        assert one.get_cached("/channels/2/messages",1).is_ok()
+        assert one.get_cached("/channels/2/messages",2).is_ok()
+        assert http.ClientStubCtrl.request_count() == 1
+        assert two.get_cached("/channels/2/messages",3).is_ok()
+        assert http.ClientStubCtrl.request_count() == 2
+        assert one.get_cached("/channels/2/messages",70_000).is_ok()
+        assert http.ClientStubCtrl.request_count() == 3
     }
 }

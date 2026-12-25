@@ -2,7 +2,7 @@
 /// and a gateway WebSocket loop that identifies, heartbeats and answers messages.
 namespace bdiscord;
 
-pub const VERSION_TRIPLE: str = "0.2.0"
+pub const VERSION_TRIPLE: str = "0.4.0"
 priv const BDISCORD_VERSION: str = "bdiscord ${VERSION_TRIPLE}"
 
 /// `bdiscord`: control a Discord bot from the command line.
@@ -452,7 +452,7 @@ pub fn exec_words(words: Vec<str>) -> u8 needs {
             }
         },
         Cmd.Send { channel, text } => {
-            match Rest.new(token).send(channel, Card { content: text }) {
+            let api = Rest.new(token); match api.send(channel, Card { content: text }) {
                 .Ok(reply) => if reply.status != 200u16 {
                     std.sys.Stdio.eprintln("bdiscord: HTTP ${reply.status}: ${sanitize_terminal(reply.body)}")
                     1u8
@@ -502,7 +502,7 @@ pub fn exec_words(words: Vec<str>) -> u8 needs {
             }
         },
         Cmd.Edit { channel, message, text } => {
-            match Rest.new(token).edit(channel,message,text) {
+            let api = Rest.new(token); match api.edit(channel,message,text) {
                 .Ok(reply) => if reply.status != 200u16 {
                     std.sys.Stdio.eprintln("bdiscord: HTTP ${reply.status}: ${sanitize_terminal(reply.body)}")
                     1u8
@@ -526,7 +526,7 @@ pub fn exec_words(words: Vec<str>) -> u8 needs {
             }
         },
         Cmd.Delete { channel, message } => {
-            match Rest.new(token).delete_message(channel,message) {
+            let api = Rest.new(token); match api.delete_message(channel,message) {
                 .Ok(reply) => if reply.status != 204u16 && reply.status != 200u16 {
                     std.sys.Stdio.eprintln("bdiscord: HTTP ${reply.status}: ${sanitize_terminal(reply.body)}")
                     1u8

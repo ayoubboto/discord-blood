@@ -8,12 +8,13 @@ pub struct Rest {
 
 pub fn Rest.new(token: str) -> Rest { Rest { token: token.clone(), cache: Cache.new(128u64, 60_000u64) } }
 
-pub fn Rest.request(api: Rest, method: str, path: str, body: str) -> Result<RestReply,str> needs { http.Client, std.sys.Clock } {
+pub fn Rest.request(mut api: Rest, method: str, path: str, body: str) -> Result<RestReply,str> needs { http.Client, std.sys.Clock } {
     if api.token.len() == 0 { return .Err("missing bot token") }
+    if method != "GET" && method != "HEAD" { api.clear_cache() }
     rest_call(RestRequest { method: method.clone(), path: path.clone(), token: api.token.clone(), body: body.clone() })
 }
 
-pub fn Rest.send(api: Rest, channel: str, card: Card) -> Result<RestReply,str> needs { http.Client, std.sys.Clock } {
+pub fn Rest.send(mut api: Rest, channel: str, card: Card) -> Result<RestReply,str> needs { http.Client, std.sys.Clock } {
     if !valid_id(channel) || card.private_reply { return .Err("invalid channel or ephemeral message") }
     match card.build() {
         .Ok(body) => api.request("POST","/channels/${channel}/messages",body),
@@ -21,23 +22,23 @@ pub fn Rest.send(api: Rest, channel: str, card: Card) -> Result<RestReply,str> n
     }
 }
 
-pub fn Rest.edit(api: Rest, channel: str, id: str, text: str) -> Result<RestReply,str> needs { http.Client, std.sys.Clock } {
+pub fn Rest.edit(mut api: Rest, channel: str, id: str, text: str) -> Result<RestReply,str> needs { http.Client, std.sys.Clock } {
     if !valid_id(channel) || !valid_id(id) || text.len() > 2000 || text.len() == 0 { return .Err("invalid edit") }
     api.request("PATCH","/channels/${channel}/messages/${id}",message_data_text(text))
 }
 
-pub fn Rest.delete_message(api: Rest, channel: str, id: str) -> Result<RestReply,str> needs { http.Client, std.sys.Clock } {
+pub fn Rest.delete_message(mut api: Rest, channel: str, id: str) -> Result<RestReply,str> needs { http.Client, std.sys.Clock } {
     if !valid_id(channel) || !valid_id(id) { return .Err("invalid message target") }
     api.request("DELETE","/channels/${channel}/messages/${id}","")
 }
 
-pub fn Rest.react(api: Rest, channel: str, id: str, emoji: str) -> Result<RestReply,str> needs { http.Client, std.sys.Clock } {
+pub fn Rest.react(mut api: Rest, channel: str, id: str, emoji: str) -> Result<RestReply,str> needs { http.Client, std.sys.Clock } {
     if !valid_id(channel) || !valid_id(id) || emoji.len() == 0 { return .Err("invalid reaction target") }
     api.request("PUT","/channels/${channel}/messages/${id}/reactions/${percent_encode(emoji)}/@me","")
 }
 
 /// Explicit, non-pruning guild registration. Upsert only managed commands.
-pub fn Client.register(bot: Client, api: Rest, app: str, guild: str) -> Result<u64,str> needs { http.Client,std.sys.Clock } {
+pub fn Client.register(bot: Client, mut api: Rest, app: str, guild: str) -> Result<u64,str> needs { http.Client,std.sys.Clock } {
     if !valid_id(app) || !valid_id(guild) { return .Err("invalid application or guild id") }
     let specs = match bot.commands() {
         .Ok(body) => body,
@@ -74,7 +75,8 @@ pub fn Client.start(bot: Client, seconds: u64, register: bool) -> u8 needs {
             std.sys.Stdio.eprintln("Set DISCORD_GUILD_ID")
             return 2
         }
-        match bot.register(Rest.new(token),app,guild) {
+        let api = Rest.new(token)
+        match bot.register(mut api,app,guild) {
             .Ok(n) => { print_out("Registered $n guild commands"); 0u8 },
             .Err(m) => { std.sys.Stdio.eprintln(m); 1u8 },
         }
@@ -99,4 +101,9 @@ pub fn Rest.get_cached(mut api: Rest, path: str, now_ms: u64) -> Result<RestRepl
         },
         .Err(m) => .Err(m),
     }
+}
+
+/// Invalidate snapshots on this instance. Writes invalidate before transport.
+pub fn Rest.clear_cache(mut api: Rest) {
+    api.cache.entries = []
 }

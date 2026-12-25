@@ -1,3 +1,5 @@
+> Historical review of an earlier version. See TESTING.md, MIGRATION.md and PUBLIC-API.md for the current candidate.
+
 # Engineering review · Discord Blood 0.2.0 preview
 
 ## Scope

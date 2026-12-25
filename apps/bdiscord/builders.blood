@@ -476,6 +476,15 @@ priv fn option_start(mut s: SlashBuilder, kind: u64, name: str, description: str
             return .None
         }
     }
+    if required {
+        for prev in s.options.view_of() {
+            if prev.contains("\"required\":false") {
+                s.invalid = true
+                s.reason = "required option must come before optional options"
+                return .None
+            }
+        }
+    }
     let req: str = if required { "true" } else { "false" }
     let o: str = std.text.with_capacity(160u64)
     o.push("{\"type\":${kind},\"name\":${json_string(name)},\"description\":${json_string(description)},\"required\":${req}")
@@ -559,5 +568,18 @@ pub fn PanelBuilder.reply(p: PanelBuilder) -> Reply {
     match p.build() {
         .Ok(json) => Reply { data: json },
         .Err(reason) => ephemeral(reason),
+    }
+}
+
+/// A nonnegative integer option with inclusive bounds.
+pub fn SlashBuilder.integer_option(mut s: SlashBuilder, name: str, description: str, required: bool, low: u64, high: u64) {
+    if low > high || high > 9_007_199_254_740_991u64 {
+        s.invalid = true
+        s.reason = "invalid integer bounds"
+        return
+    }
+    if option_start(mut s, 4u64, name, description, required) is .Some(o) {
+        o.push(",\"min_value\":${low},\"max_value\":${high}}")
+        s.options.push(o)
     }
 }

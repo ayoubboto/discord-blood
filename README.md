@@ -2,7 +2,9 @@
 
 # Discord Blood
 
-**0.3.0 preview · Made with ♥ by Ayouboto**
+**0.4.0 preview · Made with ♥ by Ayouboto**
+New in this preview — [Public API quickstart](PUBLIC-API.md) · [Migration](MIGRATION.md) · [DeepSeek handoff](DEEPSEEK.md) · [Verification](TESTING.md)
+
 
 Build a Discord bot in Blood. Start with [the sample bot](apps/hello/main.blood), then read the [client and CLI guide](apps/bdiscord/README.md). The [engineering review](REVIEW.md) covers what changed and what still needs testing.
 
@@ -34,7 +36,7 @@ Blood's TLS implementation is unaudited. Use an isolated development application
 
 1. Create an application in the [Discord Developer Portal](https://discord.com/developers/applications). Install it to a private test guild with the bot and applications.commands scopes. Start with View Channel, Send Messages and Embed Links.
 2. Supply DISCORD_BOT_TOKEN through the process environment. Supply DISCORD_APPLICATION_ID and DISCORD_GUILD_ID for registration only. Keep credentials out of source, screenshots and shell history. No .env loader is required or included.
-3. Run `./showcase --register` once to upsert the example's three commands. It leaves other command names alone. Register again after changing metadata. Modified names may leave previous commands in the guild.
+3. Run `./showcase --register` once to upsert the example’s nine commands. It leaves other command names alone. Register again after changing metadata. Modified names may leave previous commands in the guild.
 4. Run `./showcase` to listen for up to 24 hours. Try /ping, /preview and /panel. Click Feedback and submit some text. The reply is private. Try the language selector and My ID. All responses in this example use interactions, so message content is unnecessary.
 5. For a custom bot, change the handler functions and routes in apps/hello/main.blood. Rebuild only that application. Use separate Discord applications when testing the CLI and example concurrently.
 

@@ -1,3 +1,16 @@
+# Migrating from 0.3.0 to 0.4.0 preview
+
+## 0.4.0 maintenance pass (additive)
+
+- `SlashBuilder` now rejects a required option after an optional one. Reorder options (required first) or `.build()` returns an error.
+- New typed accessors `Event.guild_ref()`, `Event.channel_ref()`, `Event.message_ref()` (listeners.blood). Existing `Event.guild`, `Event.channel`, `Event.id` strings are unchanged.
+- No existing function signature changed.
+
+
+Keep a named REST instance with `let api = bdiscord.Rest.new(token)`. REST requests and writes now take a mutable receiver. Replace `client.register(api, app, guild)` with `client.register(mut api, app, guild)`. Update wrappers to accept mutable REST clients. Cached snapshots clear before writes even when a request fails. Gateway changes and writes from other instances require manual invalidation or TTL expiry.
+
+Keep existing command and button handlers. Use `client.slash` for new typed commands. Register changed schemas again in a test guild, especially the CLI purge count and thread permissions. The CLI bulk overwrite replaces existing guild commands.
+
 # Migrating from 0.2.0 to 0.3.0
 
 Nothing from 0.2.0 was removed.

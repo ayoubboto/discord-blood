@@ -1,4 +1,13 @@
-# API reference (0.3.0)
+# API reference (0.4.0)
+
+See [Public API quickstart](PUBLIC-API.md) for the typed command example.
+
+- `Client.slash(spec, handler) -> Result<(),str>` accepts a SlashBuilder and binds its responder.
+- `Client.listen(kind, key, observer)` runs matching synchronous observers before a permitted responder. The observer returns a string to append to Event.notes, or an empty string to skip.
+- `Event.actor()` and `Event.selected_user()` return `Option<UserRef>`. Read the snowflake through `.id`. Use the second helper only for single user selectors.
+- `Event.guild_ref()`, `Event.channel_ref()`, `Event.message_ref()` return `Option<GuildRef>`, `Option<ChannelRef>`, `Option<MessageRef>`; invalid or missing ids give `.None`.
+- `SlashBuilder` enforces required-before-optional option order; `.build()` returns an error otherwise.
+- `SlashBuilder.integer_option(name, description, required, low, high)` uses inclusive nonnegative bounds. Boolean and attachment options are also available.
 
 ## Client (`client.blood`)
 - `Client {}` — `intents`, `prefix` ("!"), `routes`, `builtins`
@@ -15,8 +24,8 @@
 - `SlashBuilder.new(name, description)` → `.permission(bit)`, `.text_option(name, description, required, max_length)`, `.build()`
 
 ## REST (`api.blood`, `discord.blood`)
-- `Rest.new(token)`, `.request(method, path, body)`, `.send(channel, Card)`, `.edit(channel, id, text)`, `.delete_message(channel, id)`, `.react(channel, id, emoji)`, `.get_cached(path, now_ms)`
-- `Client.register(Rest, app_id, guild_id)`, `Client.start(seconds, register)`
+- `Rest.new(token)`, `.request(method, path, body)`, `.send(channel, Card)`, `.edit(channel, id, text)`, `.delete_message(channel, id)`, `.react(channel, id, emoji)`, `.get_cached(path, now_ms), .clear_cache()`
+- `Client.register(mut api, app_id, guild_id)`, `Client.start(seconds, register)`
 - `rest_call(RestRequest)` (429 retry, bounded), `rest_call_nowait`, `rate_limit_of`, `retry_after_ms`, `seconds_to_ms`, `backoff_ms`, `jitter_offset`
 
 ## Cache (`cache.blood`)

@@ -17,9 +17,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install the Blood toolchain
         run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-x86_64.tar.gz -o "$RUNNER_TEMP/blood.tgz"
+          echo "f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b  $RUNNER_TEMP/blood.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/blood-sdk"
+          tar -xzf "$RUNNER_TEMP/blood.tgz" -C "$RUNNER_TEMP/blood-sdk"
+          echo "$RUNNER_TEMP/blood-sdk" >> "$GITHUB_PATH"
       - name: Install a native linker toolchain
         run: sudo apt-get update && sudo apt-get install -y clang lld
       - name: Check

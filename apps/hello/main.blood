@@ -80,13 +80,19 @@ priv fn bot() -> bdiscord.Client {
     client.command("ping", "Check if the bot is online", ping)
     client.command("classic", "Show the classic card (v0.2.0 API)", classic)
     client.command("legacy", "Show the single-input modal (v0.2.0 API)", legacy_modal)
-    client.on_command("preview", "Preview private text", "text", 0, confirm)
+    let preview = bdiscord.SlashBuilder.new("preview","Preview private text")
+    preview.text_option("text","Text to preview",true,1900)
+    preview.bool_option("show_id","Include your user ID",false)
+    if client.slash(preview,preview_text).is_err() { return bdiscord.Client {} }
     client.on("button","me",identify)
+    client.listen("button","verify",verification_scope)
+    client.on("button","verify",verify_click)
     client.on("button","feedback",feedback)
     client.on("select","language",picked)
-    client.on("select","who",identify)
+    client.on("select","who",selected_member)
     client.on("modal","review",confirm)
     client.on("modal","legacy",confirm)
+    client.on("prefix","quote",quote)
     client
 }
 
@@ -98,14 +104,15 @@ pub fn main() -> u8 {
         http.ClientFetch(http.ClientFetchConfig.default()), std.tasks.Tasks = std.tasks.PoolTasks,
     } {
         let args = std.os.args()
+        let client = bot()
+        if client.routes.len() == 0 { std.sys.Stdio.eprintln("Invalid command schema"); return 1 }
         if args.len() == 1 && args[0] == "--demo" {
-            let client = bot()
             let .Some(result) = client.dispatch(bdiscord.Event { kind: "slash", name: "panel" }) else { return 1 }
             let _ = try { std.sys.Stdio.write_out_or_broken_pipe("${result.data}\n")? } catch { std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("Demo output failed (${kind})"); return 1 } }
             return 0
         }
         if args.len() > 1 || (args.len() == 1 && args[0] != "--register") { return 2 }
-        bot().start(86_400,args.len() == 1)
+        client.start(86_400,args.len() == 1)
     }
 }
 
@@ -114,4 +121,94 @@ test "example opens a feedback modal" {
     let .Some(r) = result else { assert false; return }
     assert r.kind == 9
     assert r.data.contains("review")
+}
+
+priv fn verification_scope(e: bdiscord.Event) -> str {
+    if e.guild.len() > 0 { "Server demo" } else { "Private demo" }
+}
+
+priv fn verify_click(e: bdiscord.Event) -> bdiscord.Reply {
+    let .Some(actor) = e.actor() else { return bdiscord.ephemeral("Missing user ID.") }
+    let scope = e.notes.get(0) ?? "Demo"
+    let where = if e.guild_ref() is .Some(g) { "guild ${g.id}" } else if e.channel_ref() is .Some(c) { "channel ${c.id}" } else { "no guild" }
+    bdiscord.ephemeral("${scope}. Button confirmed for ${actor.id} in ${where}. No roles changed.")
+}
+
+/// Prefix command using the typed message and channel refs.
+priv fn quote(e: bdiscord.Event) -> bdiscord.Reply {
+    let .Some(msg) = e.message_ref() else { return bdiscord.ephemeral("Missing message ID.") }
+    let scope = if e.channel_ref() is .Some(ch) { "in channel ${ch.id}" } else { "with no channel" }
+    bdiscord.reply("Quoted ${msg.id} ${scope}")
+}
+
+test "typed refs report guild, channel and message ids and reject invalid ones" {
+    let .Some(r) = bot().dispatch(bdiscord.Event { kind:"button", name:"verify", user_id:"111", guild:"123", channel:"456" }) else { assert false; return }
+    assert r.data.contains("guild 123")
+    let .Some(q) = bot().dispatch(bdiscord.Event { kind:"prefix", name:"quote", id:"789", channel:"456" }) else { assert false; return }
+    assert q.data.contains("Quoted 789") && q.data.contains("in channel 456")
+    let .Some(bad) = bot().dispatch(bdiscord.Event { kind:"prefix", name:"quote", id:"not-a-snowflake", channel:"0" }) else { assert false; return }
+    assert bad.data.contains("Missing message ID")
+    let .Some(noc) = bot().dispatch(bdiscord.Event { kind:"prefix", name:"quote", id:"789", channel:"0" }) else { assert false; return }
+    assert noc.data.contains("with no channel")
+    let e = bdiscord.Event { guild:"0", channel:"01", id:"" }
+    assert e.guild_ref() is .None && e.channel_ref() is .None && e.message_ref() is .None
+}
+
+priv fn selected_member(e: bdiscord.Event) -> bdiscord.Reply {
+    let .Some(member) = e.selected_user() else { return bdiscord.ephemeral("Choose one valid member.") }
+    bdiscord.ephemeral("Selected member ID is ${member.id}")
+}
+
+test "verify acknowledges privately without granting a role" {
+    let .Some(r) = bot().dispatch(bdiscord.Event { kind:"button", name:"verify", user_id:"111" }) else { assert false; return }
+    assert r.kind == 4 && r.data.contains("Private demo") && r.data.contains("111") && r.data.contains("\"flags\":64")
+}
+
+test "who reports selected member separately from the clicking user" {
+    let .Some(r) = bot().dispatch(bdiscord.Event { kind:"select", name:"who", user_id:"111", values:["222"] }) else { assert false; return }
+    assert r.data.contains("222") && !r.data.contains("111")
+    let .Some(m) = bot().dispatch(bdiscord.Event { kind:"button", name:"me", user_id:"111" }) else { assert false; return }
+    assert m.data.contains("111")
+}
+
+test "empty selection never falls back to the actor" {
+    let .Some(r) = bot().dispatch(bdiscord.Event { kind:"select", name:"who", user_id:"111" }) else { assert false; return }
+    assert r.data.contains("Choose") && !r.data.contains("111")
+}
+
+priv fn quantity(e: bdiscord.Event) -> bdiscord.Reply {
+    bdiscord.ephemeral("Count ${e.option("count")} • private ${e.option("private")}")
+}
+
+test "public slash API keeps typed schema and permission through dispatch" {
+    let client = bdiscord.Client {}
+    let spec = bdiscord.SlashBuilder.new("quantity","Check quantity")
+    spec.integer_option("count","How many",true,1,100)
+    spec.bool_option("private","Private flag",false)
+    spec.permission(8192)
+    assert client.slash(spec,quantity).is_ok()
+    assert client.slash(spec,quantity).is_err()
+    let .Ok(payload) = client.commands() else { assert false; return }
+    assert payload.contains("\"max_value\":100") && payload.contains("\"type\":5")
+    let .Ok(d) = bdiscord.decode_json(r#"{"type":2,"member":{"permissions":"8192"},"data":{"name":"quantity","options":[{"name":"count","value":7},{"name":"private","value":false}]}}"#) else { assert false; return }
+    let .Some(e) = bdiscord.event_from("INTERACTION_CREATE",d,"!") else { assert false; return }
+    let .Some(r) = client.dispatch(e) else { assert false; return }
+    assert r.data.contains("Count 7") && r.data.contains("false")
+    let .Some(no) = client.dispatch(bdiscord.Event {kind:"slash",name:"quantity"}) else { assert false; return }
+    assert no.data.contains("Missing permission")
+}
+
+priv fn preview_text(e: bdiscord.Event) -> bdiscord.Reply {
+    if e.option("show_id") == "true" {
+        return bdiscord.ephemeral("Preview for ${e.user_id} • ${e.option("text")}")
+    }
+    confirm(e)
+}
+
+test "preview registers optional boolean and keeps reply private" {
+    let client = bot()
+    let .Ok(body) = client.commands() else { assert false; return }
+    assert body.contains("show_id")
+    let .Some(r) = client.dispatch(bdiscord.Event {kind:"slash",name:"preview",user_id:"111",keys:["text","show_id"],values:["hi","true"]}) else { assert false; return }
+    assert r.data.contains("111") && r.data.contains("hi") && r.data.contains("\"flags\":64")
 }

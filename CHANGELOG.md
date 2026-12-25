@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.0 preview maintenance pass
+
+- SlashBuilder rejects a required option placed after an optional one (Discord orders required options first); `Client.slash` therefore refuses it too.
+- Added typed references: `Event.guild_ref()`, `Event.channel_ref()`, `Event.message_ref()` returning `Option<GuildRef|ChannelRef|MessageRef>` with `valid_id` snowflake checks (invalid ids give `.None`).
+- Example: `/verify` reports the guild or channel ref, new prefix command `!quote` uses `MessageRef` + `ChannelRef`.
+- Tests: 55 native (was 51) - option ordering, multiple/malformed/empty user selections through wire JSON, typed refs, per-instance cache and TTL expiry.
+- See MAINTENANCE.md for the verification record.
+
+
+## 0.4.0 preview (local candidate)
+
+- Added typed slash registration with permission checks, bounded nonnegative integer options, boolean parsing, observers and user references.
+- Fixed Verify, member selection, thread permissions, purge count and version metadata.
+- REST writes clear the client cache. See MIGRATION.md for mutable receivers.
+- Pinned the Linux CI archive to Blood 0.0.22 with SHA-256 verification.
+
 ## 0.3.0 (unreleased candidate)
 
 ### Added

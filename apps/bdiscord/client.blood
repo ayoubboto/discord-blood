@@ -13,6 +13,7 @@ pub struct Event {
     pub permissions: u64 = 0,
     pub values: Vec<str> = [],
     pub keys: Vec<str> = [],
+    pub notes: Vec<str> = [],
 }
 
 pub fn Event.option(e: Event, key: str) -> str {
@@ -51,9 +52,11 @@ pub struct Route {
     pub description: str = "",
     pub permission: u64 = 0,
     pub argument: str = "",
+    pub schema: str = "",
 }
 
 pub struct Client {
+    pub observers: Vec<Observer> = [],
     pub intents: u64 = 1,
     pub prefix: str = "!",
     pub routes: Vec<Route> = [],
@@ -77,10 +80,12 @@ pub fn Client.dispatch(bot: Client, e: Event) -> Option<Reply> {
     for route in bot.routes.view_of() {
         if route.kind == e.kind && route.key == e.name {
             if !has_permission(e.permissions, route.permission) { return .Some(ephemeral("Missing permission.")) }
+            let observed = bot.notify(e)
             let run = route.handle
-            return .Some(run(e).clone())
+            return .Some(run(observed).clone())
         }
     }
+    let _ = bot.notify(e)
     .None
 }
 
@@ -108,6 +113,7 @@ pub fn Client.commands(bot: Client) -> Result<str, str> {
         if names.len() >= 100 { return .Err("too many slash commands") }
         if names.len() > 0 { body.push(",") }
         names.push(key.clone())
+        if route.schema.len() > 0 { body.push(route.schema); continue }
         body.push("{\"type\":1,\"name\":${json_string(key)},\"description\":${json_string(route.description)}")
         if route.permission != 0 { body.push(",\"default_member_permissions\":\"${route.permission}\"") }
         if route.argument.len() > 0 {
@@ -134,7 +140,7 @@ priv fn read_fields(mut e: Event, data: std.json.Value, field: str) {
                     if name.len() > 0 || id.len() > 0 {
                         e.keys.push(if name.len() > 0 { name } else { id })
                         let s = json_str(item, "value")
-                        e.values.push(if s.len() > 0 { s } else { json_number(item, "value") })
+                        e.values.push(if s.len() > 0 { s } else { option_scalar(item) })
                     }
                     if field == "components" {
                         if json_field(item, "component") is .Some(input) {
@@ -210,4 +216,52 @@ pub fn event_from(t: str, d: std.json.Value, prefix: str) -> Option<Event> {
         e.user = json_str(u,"username")
     }
     .Some(e)
+}
+priv fn Client.notify(bot: Client, e: Event) -> Event {
+    let observed = e.clone()
+    for watcher in bot.observers.view_of() {
+        if watcher.kind == e.kind && watcher.key == e.name {
+            let run = watcher.handle
+            let note = run(observed)
+            if note.len() > 0 { observed.notes.push(note.clone()) }
+        }
+    }
+    observed
+}
+
+priv fn observe_test(e: Event) -> str { "first" }
+priv fn later_test(e: Event) -> str { if e.notes.len() == 1 { "second" } else { "unexpected" } }
+priv fn respond_test(e: Event) -> Reply { reply(e.notes.get(1) ?? "missing") }
+
+test "two observers share one response and ignore unrelated keys" {
+    let bot = Client {}
+    bot.listen("button","ping",observe_test)
+    bot.listen("button","other",observe_test)
+    bot.listen("button","ping",later_test)
+    bot.on("button","ping",respond_test)
+    let e = Event { kind:"button", name:"ping" }
+    assert bot.notify(e).notes.len() == 2
+    let .Some(r) = bot.dispatch(e) else { assert false; return }
+    assert r.data.contains("second")
+}
+
+priv fn option_scalar(item: std.json.Value) -> str {
+    if json_field(item,"value") is .Some(v) {
+        if v is .Bool { value } { return if value { "true" } else { "false" } }
+    }
+    json_number(item,"value")
+}
+
+/// Register a typed schema and its responder together. No mutation on failure.
+pub fn Client.slash(mut bot: Client, spec: SlashBuilder, handler: fn(Event) -> Reply) -> Result<(),str> {
+    let schema = match spec.build() {
+        .Ok(data) => data,
+        .Err(reason) => return .Err(reason),
+    }
+    for route in bot.routes.view_of() {
+        if route.kind == "slash" && route.key == spec.name { return .Err("duplicate slash command") }
+    }
+    bot.routes.push(Route { kind:"slash", key:spec.name.clone(), description:spec.description.clone(),
+        permission:spec.permission, schema:schema.clone(), handle:handler })
+    .Ok(())
 }
