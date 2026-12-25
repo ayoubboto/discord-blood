@@ -97,6 +97,10 @@ priv fn bot() -> bdiscord.Client {
     let find = bdiscord.SlashBuilder.new("find","Find an example")
     find.suggest_text("topic","Pick a topic",true)
     guide.sub(find)
+    let sdk = bdiscord.SlashBuilder.new("sdk","SDK information")
+    sdk.sub(bdiscord.SlashBuilder.new("version","Show the installed SDK version"))
+    sdk.sub(bdiscord.SlashBuilder.new("features","Show supported features"))
+    guide.group(sdk)
     guide.sub(bdiscord.SlashBuilder.new("context","Show cached names or IDs"))
     if client.slash(guide,lookup).is_err() { return bdiscord.Client {} }
     client.on("autocomplete","guide",topics)
@@ -120,7 +124,7 @@ priv fn shard_plan(count_s: str, conc_s: str, remaining_s: str) -> u8 needs { st
 
 pub fn main() -> u8 {
     provide {
-        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio,
+        std.os.Libc, std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.SystemStdio,
         std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live,
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig.default()), std.tasks.Tasks = std.tasks.PoolTasks,
@@ -130,7 +134,34 @@ pub fn main() -> u8 {
         if args.len() == 1 && args[0] == "--testinglive" { return live(true) }
         if args.len() == 1 && args[0] == "--probe" { return probe() }
         if args.len() == 4 && args[0] == "--plan" { return shard_plan(args[1], args[2], args[3]) }
+        if args.len() == 2 && (args[0] == "--upload-demo" || args[0] == "--audit-count") {
+            let .Some(token) = bdiscord.bot_token() else { return 2 }
+            let api = bdiscord.Rest.new(token)
+            if args[0] == "--audit-count" {
+                let .Ok(res) = api.audit(args[1],25,"") else { return 1 }
+                if res.status != 200 { return 1 }
+                let .Ok(body) = bdiscord.decode_json(res.body) else { return 1 }
+                let .Some(rows) = bdiscord.json_field(body,"audit_log_entries") else { return 1 }
+                let .List {items} = rows else { return 1 }
+                std.sys.Stdio.eprintln("Audit entries in first page: ${items.len()}")
+                return 0
+            }
+            let .Ok(sent) = api.upload(args[1],"sdk.txt",b"Discord Blood upload demo") else { return 1 }
+            return if sent.status == 200 { 0u8 } else { 1u8 }
+        }
         let client = bot()
+        if args.len() == 1 && args[0] == "--sync" {
+            client.intents = 1
+            let code = client.start(0,true)
+            if code != 0 { return code }
+            return client.start(86_400,false)
+        }
+        if args.len() == 1 && args[0] == "--auto-shards" {
+            return match auto_shards(86_400) {
+                .Ok(_) => 0u8,
+                .Err(m) => { std.sys.Stdio.eprintln(m); 1u8 },
+            }
+        }
         if args.len() == 3 && args[0] == "--shard" {
             let index = bdiscord.strict_decimal(args[1])
             let count = bdiscord.strict_decimal(args[2])
@@ -251,6 +282,8 @@ test "preview registers optional boolean and keeps reply private" {
 }
 
 priv fn lookup(e: bdiscord.Event) -> bdiscord.Reply {
+    if e.subcommand == "sdk version" { return bdiscord.ephemeral("Discord Blood ${bdiscord.VERSION_TRIPLE}") }
+    if e.subcommand == "sdk features" { return bdiscord.ephemeral("Commands, autocomplete, buttons, modals, message history and sharding") }
     if e.subcommand == "context" {
         let server = if e.guild_name.len() > 0 { e.guild_name.clone() } else { e.guild.clone() }
         let channel = if e.channel_name.len() > 0 { e.channel_name.clone() } else { e.channel.clone() }
@@ -288,4 +321,84 @@ test "nested autocomplete uses focused option and callback eight" {
     assert r.kind == 8 && r.data.contains("verify") && !r.data.contains("quote")
     let .Ok(spec) = client.commands() else { assert false; return }
     assert spec.contains("\"autocomplete\":true")
+}
+
+/// Fetch Discord's recommendation before starting any sessions. No command registration.
+priv fn auto_shards(seconds: u64) -> Result<u64,str> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks
+} {
+    let .Some(token) = bdiscord.bot_token() else { return .Err("Set DISCORD_BOT_TOKEN") }
+    if bot().commands().is_err() || seconds == 0 || seconds > 315_360_000 { return .Err("invalid command or duration") }
+    let api = bdiscord.Rest.new(token)
+    let .Ok(r) = api.request("GET","/gateway/bot","") else { return .Err("gateway discovery unavailable") }
+    if r.status != 200 { return .Err("gateway discovery HTTP ${r.status}") }
+    let config = match bdiscord.Discovery.parse(r.body) {
+        .Ok(v) => v,
+        .Err(reason) => return .Err(reason),
+    }
+    if std.tasks.Tasks.carrier_limit() < 3 * config.count + 1 { return .Err("insufficient worker slots for shard count") }
+    let gate = std.sync.Channel.new<bdiscord.StartGate>(1)
+    let _ = gate.send(bdiscord.StartGate.new(config.limit))
+    let successful = scope {
+        let tasks: Vec<std.tasks.Task<bool,std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<bool,std.tasks.NoError>>()
+        for i in 0..config.count {
+            let delay = (i / config.limit.max_concurrency) * 5100u64
+            let task: std.tasks.Task<bool,std.tasks.NoError> = fork {
+                let shard = bot()
+                shard.intents = 1
+                shard.shard_id = i
+                shard.shard_count = config.count
+                let ready = if delay == 0 { true } else {
+                    try { std.tasks.sleep(std.time.millis(delay.to_i64()))?; true } catch { std.tasks.Cancelled {} => false }
+                }
+                // A cancelled start delay is reported as a cancelled launch, never retried.
+                let report: bdiscord.RunReport = if ready { shard.run_report(token,seconds,gate) } else { bdiscord.RunReport.cancelled() }
+                let done = report.ok
+                let attempts: u64 = 0u64
+                if !done {
+                    // A fatal Gateway close (4004, 4010-4014) is never retried automatically; a
+                    // cancelled launch or invalid configuration is not retried either.
+                    if report.fatal {
+                        std.sys.Stdio.eprintln("Fatal Gateway close ${report.fatal_code}: not retrying shard ${i}")
+                    } else if report.retryable() {
+                        std.sys.Stdio.eprintln("Gateway shard ${i} stopped with an error (${report.completion})")
+                    }
+                }
+                while !done && report.retryable() {
+                    attempts += 1u64
+                    if attempts >= bdiscord.MAX_SHARD_ATTEMPTS { break }
+                    // Capture the budget generation before asking Discord, so a stale discovery
+                    // response cannot restore permits consumed while it was in flight.
+                    let .Some(gen) = bdiscord.gate_generation(gate) else { break }
+                    let api2 = bdiscord.Rest.new(token)
+                    let .Ok(r2) = api2.request("GET","/gateway/bot","") else { break }
+                    if r2.status != 200 || !bdiscord.refresh_gate(gate, config.count, r2.body, gen) { break }
+                    if !bdiscord.gate_should_retry(gate, report, ready, attempts) { break }
+                    report = shard.run_report(token,seconds,gate)
+                    if report.ok { done = true }
+                }
+                done
+            }
+            tasks.push_linear(move task)
+        }
+        let ok = true
+        Vec.drain_with<std.tasks.Task<bool,std.tasks.NoError>>(move tasks, |move task: std.tasks.Task<bool,std.tasks.NoError>| {
+            if !(std.tasks.Task.join<bool,std.tasks.NoError>(move task).ok() ?? false) { ok = false }
+        })
+        ok
+    }
+    let _ = std.sync.Channel.into_vec(move gate)
+    if successful { .Ok(config.count) } else { .Err("one or more shards failed") }
+}
+
+test "guide grouped command schema and real event dispatch agree" {
+    let client = bot()
+    let .Ok(schema) = client.commands() else {assert false;return}
+    assert schema.contains("\"type\":2,\"name\":\"sdk\"")
+    let .Ok(raw) = bdiscord.decode_json(r#"{"id":"8","type":2,"data":{"name":"guide","options":[{"type":2,"name":"sdk","options":[{"type":1,"name":"version"}]}]}}"#) else {assert false;return}
+    let .Some(e) = bdiscord.event_from("INTERACTION_CREATE",raw,"!") else {assert false;return}
+    assert e.subcommand == "sdk version"
+    let .Some(r) = client.dispatch(e) else {assert false;return}
+    assert r.data.contains(bdiscord.VERSION_TRIPLE)
 }

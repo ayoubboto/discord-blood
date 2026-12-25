@@ -1,0 +1,134 @@
+namespace bdiscord;
+
+/// One process coordinates the IDENTIFY budget. RESUME consumes no permit.
+pub struct StartGate {
+    pub remaining: u64,
+    pub slots: Vec<u64> = [],
+    /// Budget generation: bumped by every reservation and every accepted refresh. A discovery
+    /// response is applied only when the generation captured before its request is unchanged,
+    /// so a stale response can never restore permits consumed while it was in flight.
+    pub generation: u64 = 0,
+}
+
+pub fn StartGate.new(limit: SessionStartLimit) -> StartGate {
+    let g = StartGate { remaining: limit.remaining }
+    let width = if limit.max_concurrency == 0 { 1u64 } else if limit.max_concurrency > 64 { 64u64 } else { limit.max_concurrency }
+    for i in 0..width { g.slots.push(0u64) }
+    g
+}
+
+/// Reserve a bucket using an absolute millisecond clock. Never guess a reset.
+pub fn StartGate.reserve(mut g: StartGate,index: u64,now: u64) -> Option<u64> {
+    if g.slots.len() == 0 || g.remaining == 0 { return .None }
+    let bucket = index % g.slots.len()
+    let at = if g.slots[bucket] > now { g.slots[bucket] } else { now }
+    if at > std.u64.MAX - 5100 { return .None }
+    g.slots[bucket] = at + 5100
+    g.remaining -= 1
+    g.generation += 1u64
+    .Some(at)
+}
+
+pub fn acquire_identify(gate: std.sync.Channel<StartGate>,index: u64,deadline: u64) -> bool needs { std.sys.Clock } {
+    // Reserve only when the bucket is due. A delayed worker must not spend a
+    // stale permit alongside a newer one. Never hold the channel while sleeping.
+    while std.sys.Clock.now() < deadline {
+        let state = try { gate.recv()? } catch { std.sync.ChannelClosed {} => return false }
+        let now = std.sys.Clock.now() / 1_000_000
+        if state.slots.len() == 0 || state.remaining == 0 || now >= deadline / 1_000_000 {
+            let _ = gate.send(move state)
+            return false
+        }
+        let due = state.slots[index % state.slots.len()]
+        if due <= now {
+            let granted = state.reserve(index,now)
+            if gate.send(move state).is_err() { return false }
+            return granted is .Some(_) && std.sys.Clock.now() < deadline
+        }
+        if gate.send(move state).is_err() || due >= deadline / 1_000_000 { return false }
+        std.time.sleep(std.time.millis((due - now).to_i64()))
+    }
+    false
+}
+
+@derive(Copy)
+pub struct Discovery { pub count: u64, pub limit: SessionStartLimit }
+
+/// Attempts allowed per shard in one launcher run: the first launch plus one recovery attempt.
+pub const MAX_SHARD_ATTEMPTS: u64 = 2u64
+
+/// Reads shard count and session budget without requiring enough sessions for every shard.
+priv fn discovery_read(body: str) -> Result<Discovery,str> {
+    let .Ok(d) = decode_json(body) else { return .Err("invalid gateway discovery") }
+    let count = strict_decimal(json_number(d,"shards"))
+    let limit = SessionStartLimit.parse(d)
+    if count == 0 || count > 64 || limit.max_concurrency > 64 { return .Err("unsupported shard count or concurrency") }
+    .Ok(Discovery {count:count,limit:limit})
+}
+
+pub fn Discovery.parse(body: str) -> Result<Discovery,str> {
+    let d = match discovery_read(body) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if d.limit.remaining < d.count { return .Err("insufficient session starts, refresh after ${d.limit.reset_after_ms} ms") }
+    .Ok(d)
+}
+
+/// Safely refreshes the remaining session budget from a fresh discovery payload. Accepts only a
+/// payload for the same shard count and concurrency width; invalid or mismatched payloads leave
+/// the gate untouched. Slot cooldowns are preserved and a budget below the shard count is allowed
+/// (a retry needs one session, not a full launch).
+pub fn StartGate.refresh(mut g: StartGate, shard_count: u64, body: str, expected_generation: u64) -> bool {
+    if shard_count == 0 || g.slots.len() == 0 || expected_generation != g.generation { return false }
+    let d = match discovery_read(body) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if d.count != shard_count || d.limit.max_concurrency != g.slots.len() { return false }
+    g.remaining = d.limit.remaining
+    g.generation += 1u64
+    true
+}
+
+/// Whether a shard that already made `attempts` attempts may be launched again: at most
+/// [[MAX_SHARD_ATTEMPTS]] attempts and only while the shared budget has a session left.
+pub fn StartGate.may_retry(g: StartGate, attempts: u64) -> bool {
+    attempts < MAX_SHARD_ATTEMPTS && g.remaining > 0
+}
+
+/// Applies a fresh discovery payload to a shared gate channel, returning the gate unchanged when
+/// it does not match. False when the channel is closed or the refresh is refused.
+pub fn refresh_gate(gate: std.sync.Channel<StartGate>, shard_count: u64, body: str, expected_generation: u64) -> bool {
+    let state = try { gate.recv()? } catch { std.sync.ChannelClosed {} => return false }
+    let ok = state.refresh(shard_count, body, expected_generation)
+    if gate.send(move state).is_err() { return false }
+    ok
+}
+
+/// Reads the shared gate's current budget generation. Capture it before requesting discovery
+/// and pass it to [[refresh_gate]]/[[StartGate.refresh]]. `.None` when the channel is closed.
+pub fn gate_generation(gate: std.sync.Channel<StartGate>) -> Option<u64> {
+    let state = try { gate.recv()? } catch { std.sync.ChannelClosed {} => return .None }
+    let gen = state.generation
+    if gate.send(move state).is_err() { return .None }
+    .Some(gen)
+}
+
+
+/// Whether a launcher should try a shard again: the delayed launch was not cancelled (`ready`),
+/// the run report is retryable (not ok, not a fatal Gateway close, not an invalid local
+/// configuration) and the shared gate allows another attempt after `attempts` attempts.
+pub fn should_retry(report: RunReport, ready: bool, gate: StartGate, attempts: u64) -> bool {
+    ready && report.retryable() && gate.may_retry(attempts)
+}
+
+/// Channel form of [[should_retry]] used by the automatic launcher. A cancelled delayed launch
+/// or a non-retryable report returns false without touching the gate.
+pub fn gate_should_retry(gate: std.sync.Channel<StartGate>, report: RunReport, ready: bool, attempts: u64) -> bool {
+    if !ready || !report.retryable() { return false }
+    let state = try { gate.recv()? } catch { std.sync.ChannelClosed {} => return false }
+    let ok = should_retry(report, ready, state, attempts)
+    if gate.send(move state).is_err() { return false }
+    ok
+}

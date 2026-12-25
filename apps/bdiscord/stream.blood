@@ -7,6 +7,10 @@ pub struct Collector {
     pub author: str,
     pub until_ms: u64,
     pub limit: u64,
+    /// Empty kind collects messages. Components require an exact custom id and source message.
+    pub kind: str = "",
+    pub custom_id: str = "",
+    pub source_message: str = "",
     pub ids: Vec<str> = [],
     pub texts: Vec<str> = [],
     pub cancelled: bool = false,
@@ -25,11 +29,17 @@ pub fn Collector.cancel(mut c: Collector) {
 
 pub fn Collector.accept(mut c: Collector,e: Event,now: u64) -> bool {
     if c.cancelled || c.complete || now >= c.until_ms || c.limit > 100 || c.ids.len() >= c.limit { return false }
-    if e.kind != "MESSAGE_CREATE" && e.kind != "prefix" { return false }
+    if c.kind.len() == 0 {
+        if e.kind != "MESSAGE_CREATE" && e.kind != "prefix" { return false }
+    } else {
+        if c.kind != "button" && c.kind != "select" { return false }
+        if c.kind != e.kind || c.custom_id.len() == 0 || c.custom_id != e.name { return false }
+        if !valid_id(c.source_message) || c.source_message != e.source_message { return false }
+    }
     if !valid_id(e.id) || !valid_id(c.channel) || !valid_id(c.author) || e.channel != c.channel || e.user_id != c.author { return false }
     for id in c.ids.view_of() { if id == e.id { return false } }
     c.ids.push(e.id.clone())
-    c.texts.push(truncate_chars(e.text,2000))
+    c.texts.push(truncate_chars(if c.kind == "button" { e.name.clone() } else { e.text.clone() },2000))
     if c.ids.len() >= c.limit { c.complete = true }
     true
 }
@@ -114,10 +124,11 @@ pub fn StreamState.ingest(mut state: StreamState,t: str,d: std.json.Value,prefix
     let _ = state.sweep(now)
     for i in 0..state.collectors.len() {
         if state.collectors[i].ended(now) { continue }
-        if t != "MESSAGE_CREATE" || state.collectors[i].author != e.user_id || state.collectors[i].channel != e.channel { continue }
+        if (t != "MESSAGE_CREATE" && t != "INTERACTION_CREATE") || state.collectors[i].author != e.user_id || state.collectors[i].channel != e.channel { continue }
         let c = state.collectors[i].clone()
         if c.accept(e,now) {
             e.collected = c.texts.clone()
+            e.collection_complete = c.complete
             state.collectors[i] = c
         }
     }

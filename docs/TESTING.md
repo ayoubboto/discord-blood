@@ -1,5 +1,205 @@
 # Testing
 
+## 0.7.0 · Windows x86-64 (release verification)
+
+Blood 0.0.22, Windows x64, branch `review/0.7.0`.
+
+| Command | Result |
+| --- | --- |
+| `blood check apps/bdiscord apps/hello` | `ok: check` |
+| `blood lint apps/bdiscord apps/hello` | `ok: 0 lint findings` |
+| `blood test --engine native apps/bdiscord apps/hello` | 150 picked, 150 executed, 150 passed, 0 failed, 0 skipped, 0 refused |
+| `blood build --dev apps/bdiscord -o bdiscord` | ok |
+| `blood build --dev apps/hello -o showcase` | ok |
+| `./bdiscord.exe --help` | usage lists the CLI commands |
+| `./showcase.exe --demo` | valid Components V2 JSON (`flags` 32768, one component) |
+| `./showcase.exe --plan 4 2 2` | 2 rows (shards 0-1, bucket 0-1 at 0 ms) |
+| `./showcase.exe --plan 4 2 4` | 4 rows (shards 2-3 at 5000 ms) |
+| `./showcase.exe --plan 2 1 1` | 1 row (shard 0 at 0 ms) |
+| `./showcase.exe --probe` | `Gateway probe HTTP 200` |
+| `./bdiscord.exe whoami` without a token | `bdiscord: DISCORD_BOT_TOKEN is not set` (fails closed) |
+
+### Authenticated live verification - PASS
+
+Run with a dedicated test bot in a dedicated test server (Windows x86-64, Blood 0.0.22, native
+client; token entered through hidden input and kept only in process memory). No commands were
+registered, no messages sent, no uploads, no channel or moderation changes. Bot id, guild id and
+credentials are intentionally not recorded here.
+
+| Live check | Result |
+| --- | --- |
+| Bot authentication (`GET /users/@me`) | PASS |
+| Authenticated identity is a bot user | PASS |
+| Read-only guild access (`GET /users/@me/guilds` lists the test guild) | PASS |
+| Gateway WebSocket connection and HELLO received | PASS |
+| IDENTIFY sent (GUILDS intent only) | PASS |
+| READY received | PASS |
+| Session established (`GatewaySession.established`) | PASS |
+| Two heartbeat acknowledgements in 120 seconds | PASS |
+| Graceful shutdown (normal close at the time budget) | PASS |
+| `RunReport` `completion=completed`, `ok=true`, `fatal=false` | PASS |
+
+The 120 second Gateway run used a minimal Blood-only client: no command handlers, no built-in
+responses, GUILDS intent only (`intents` 1).
+
+Still unverified against Discord: reconnection and RESUME after a disconnect, live multi-sharding,
+`--sync`, `--upload-demo`, `--audit-count`, `--auto-shards`, file uploads and moderation actions.
+Those paths are covered only by the offline state-machine, wire-framing and simulated-HTTP tests
+below.
+
+GitHub Actions did not run for this commit (account billing lock); the same commands pass locally
+as recorded above.
+
+## 0.7.0 · Windows x86-64 (review fixes)
+
+Blood 0.0.22, Windows x64. `blood check` passed, `blood lint` reported 0 findings, `blood test
+--engine native` executed 140 tests with 140 passed and zero failed, skipped or refused (131 from
+the maintenance pass plus 9 review regression tests). Both development builds succeeded; `--help`,
+JSON `--demo`, `--plan 4 2 2` (2 rows), `--plan 4 2 4` (4 rows) and `--probe` HTTP 200 ran.
+
+Review fixes covered by new tests (9):
+
+- Disconnect semantics: `conn.close(normal)` (1000) is used only for an intentional graceful
+  shutdown; missed heartbeat ACK, server-requested reconnect, transport failure, invalid session
+  and fatal close all abort the socket without a Close frame (`WsConn.abort`, peer sees 1006), so
+  Discord keeps the session resumable. `GatewaySession.close_reason` records the reason and
+  `closes_normally(reason)` is the production decision. A 1000/1001 close from the server now
+  invalidates the resumable session like 4007/4009.
+- Fatal shard retry classification: fatal close codes (4004, 4010-4014) set `fatal`/`fatal_code`
+  on `GatewaySession` and `RunReport`; `RunReport.retryable()`, `should_retry` and
+  `gate_should_retry` decide retries from structured flags (never from log text); local
+  configuration errors are `invalid` and not retried.
+- Budget refresh race: `StartGate.generation` is bumped by every reservation and accepted refresh;
+  `refresh(shard_count, body, expected_generation)` refuses stale or out-of-order responses;
+  `gate_generation(gate)` captures the generation before the discovery request.
+- Rate book merge: `RateBook.absorb(a, b, now_ms)` keeps the later global and per-bucket
+  deadlines, never overwrites a live local route mapping, and only fills a missing route mapping
+  when no local direct deadline would be shadowed; `Rest.adopt` merges instead of replacing and
+  needs the clock.
+
+## 0.7.0 · Windows x86-64 (final stabilization pass)
+
+Blood 0.0.22, Windows x64. `blood check` passed, `blood lint` reported 0 findings, `blood test
+--engine native` executed 150 tests: 150 passed, zero failed, skipped or refused (146 from the
+earlier passes plus 4 regression tests). Both development builds succeeded; `--help`, JSON
+`--demo`, `--plan 4 2 2` (2 rows), `--plan 4 2 4` (4 rows) and `--probe` HTTP 200 ran.
+
+Final stabilization fixes covered by new tests (4):
+
+- Disconnect classification: `exit_disconnect(cause)` maps a loop exit cause to a disconnect
+  reason. Only the empty cause (the loop reached its time budget with no failure) is graceful;
+  `heartbeat_send_failed`, `identify_budget`, `transport`, `timeout`, `missed_ack`,
+  `server_reconnect`, `invalid_session` and `fatal` all abort the socket. Every break in
+  `listen_loop` now records a cause before the close decision (the server-requested heartbeat
+  send failure and the IDENTIFY budget exhaustion previously left it empty and closed 1000).
+- IDENTIFY cooldown exhaustion: when `identify_after >= deadline` the loop sets
+  `transport_exhausted` before breaking, so an established session classifies as
+  `transport_exhausted`, a run that never established stays `startup_failed`, and intentional
+  completion remains `completed` (tested separately).
+- Local deadline expiration: `RateBook.deadlines` uses `ttl_ms: 0`, so the expiry is the entry
+  value. `absorb` prunes elapsed local deadlines (`prune_deadlines`) and counts active deadlines
+  by value (`live_deadlines`) before capacity checks: 256 expired local deadlines free capacity
+  for a valid incoming cooldown, mixed active/expired caches keep every active cooldown and drop
+  the expired ones, an expired direct-route cooldown no longer blocks a valid incoming route
+  mapping, and genuinely active cooldowns are preserved (later incoming deadline wins, shorter is
+  ignored).
+
+## 0.7.0 · Windows x86-64 (second review pass)
+
+Blood 0.0.22, Windows x64. `blood check` passed, `blood lint` reported 0 findings, `blood test
+--engine native` executed 146 tests: 146 passed, zero failed, skipped or refused (140 from the
+earlier passes plus 6 regression tests). Both development builds succeeded; `--help`, JSON
+`--demo`, `--plan 4 2 2` (2 rows), `--plan 4 2 4` (4 rows) and `--probe` HTTP 200 ran.
+
+Second review fixes covered by new tests (6):
+
+- Run completion semantics: `GatewaySession.established` is set only when a READY or RESUMED
+  dispatch arrives. `run_completion(RunSignals)` classifies a run as `completed` (the time budget
+  elapsed with an established session), `startup_failed` (never established: repeated dial or
+  HELLO failures, or an IDENTIFY permit never obtained), `transport_exhausted` (established, but
+  reconnect backoff or the IDENTIFY budget ran out before the deadline), `cancelled` or `fatal`.
+  `outcome_report` derives `ok` from the completion, so a run that never reached READY cannot
+  report success. The launcher reports a cancelled start delay as `RunReport.cancelled()`.
+- Worker failure merge: `merge_worker_failure(outcome, WorkerStatus { acks_failed, sends_failed })`
+  preserves `fatal`, `fatal_code`, `invalid`, `established` and `completion` (a completed run
+  becomes `worker_failed`), appends the worker diagnostics to the transcript and keeps `ok` false,
+  so a simultaneous worker failure cannot turn a fatal Gateway failure into a retryable one.
+- Rate book expiration: `RateBook.absorb` drops incoming route mappings that are expired at
+  `now_ms` (exact TTL boundary: live at `expires_ms - 1`, expired at `expires_ms`), skips elapsed
+  deadlines and elapsed global deadlines, and never evicts an active local mapping or cooldown
+  from a full cache.
+
+## 0.7.0 · Windows x86-64 (maintenance pass)
+
+Blood 0.0.22, Windows x64. `blood check` passed, `blood lint` reported 0 findings, `blood test
+--engine native` executed 131 tests with 131 passed and zero failed, skipped or refused (109
+candidate + 2 earlier regression tests + 20 new: 7 Gateway session, 5 shard coordination,
+2 shared rate books, 6 stability). Both development builds succeeded.
+
+| Command | Result |
+| --- | --- |
+| `./bdiscord.exe --help` | usage text, exit 0 |
+| `./showcase.exe --demo` | valid Components V2 JSON, exit 0 |
+| `./showcase.exe --plan 4 2 2` | 2 rows, exit 0 |
+| `./showcase.exe --plan 4 2 4` | 4 rows, exit 0 |
+| `./showcase.exe --probe` | `Gateway probe HTTP 200`, exit 0 |
+
+Changes in this pass:
+
+- `GatewaySession` (session.blood) now holds all Gateway protocol state; `listen_loop` only does
+  WebSocket I/O. Deterministic tests drive HELLO timeout, duplicate/invalid HELLO, IDENTIFY vs
+  RESUME (no permit on resume), missing heartbeat ACK, server-requested heartbeat, sequence and
+  duplicate dispatch rejection, invalid session, close codes 4007/4009/fatal, backoff schedule
+  and per-connection reset.
+- Zero-concurrency is normalized to one bucket in `SessionStartLimit.parse`, consistent with
+  `StartGate.new`, `session_start_plan` and `Discovery.parse`.
+- Safe budget refresh (`StartGate.refresh`, `refresh_gate`) and bounded failed-shard recovery
+  (`StartGate.may_retry`, `gate_may_retry`, `MAX_SHARD_ATTEMPTS = 2`); `--auto-shards` refreshes
+  the budget from a fresh discovery payload before one recovery attempt.
+- Shared rate-limit coordination by snapshot merge: `Rest.book`, `RateBook.absorb`, `Rest.adopt`,
+  `RateBook.global_waiting`. `Rest` keeps its value semantics (a linear `Shared<Mutex<...>>`
+  inside `Rest` would change its copy behaviour).
+- Stability: bounded caches (GET cache cap 128, display-name cache cap 256, eviction of the oldest
+  entry), `StreamState.sweep` releases 200 expired collectors without another event, bounded
+  interaction dedupe window (cap), non-blocking `try_send` saturation for the work queues.
+- Measurements on this host: 200 000 `MESSAGE_CREATE` ingests took ~222 ms more than an empty
+  loop (~1.1 us/event including JSON event extraction, cache lookups and collector matching).
+
+Not verified: no authenticated Gateway session, registration, upload or moderation; the loop's
+WebSocket transport is still exercised only by the wire tests; blocking channel helpers
+(`acquire_identify`, `refresh_gate`, `gate_may_retry`) need VM fibers and are covered only through
+their pure `StartGate` counterparts.
+
+## 0.7.0 · Linux x86-64
+
+Blood 0.0.22 and Clang 19. Check passed, lint reported zero findings, and 109 native tests passed with no skips or refusals. Both development builds succeeded. The CLI help, JSON demo and offline plans for 4 shards with budgets of 2 and 4 succeeded. The automatic launcher rejected a missing token.
+
+The public HTTPS probe stopped at DNS resolution in the build environment. No authenticated sessions were started. The wire test sends an HTTP upgrade and fragmented frames through the native WebSocket parser in memory. It does not run the live socket loop. Windows builds, actual Discord command registration, multi-shard operation, uploads and audit access still require separate verification.
+
+## 0.7.0 · Windows x86-64
+
+Blood 0.0.22, Windows x64. `blood check apps/bdiscord apps/hello` passed, `blood lint` reported zero
+findings, `blood test --engine native apps/bdiscord apps/hello` executed 111 tests with 111 passed and
+zero failed, skipped or refused (109 from the candidate plus 2 regression tests for the fix below).
+Both development builds succeeded (`bdiscord.exe`, `showcase.exe`).
+
+| Command | Result |
+| --- | --- |
+| `./bdiscord.exe --help` | usage text, exit 0 |
+| `./showcase.exe --demo` | valid Components V2 JSON (`flags` 32768, 1 component), exit 0 |
+| `./showcase.exe --plan 4 2 2` | 2 rows: shards 0-1 at 0 ms, exit 0 |
+| `./showcase.exe --plan 4 2 4` | 4 rows: shards 0-1 at 0 ms, shards 2-3 at 5000 ms, exit 0 |
+| `./showcase.exe --probe` | `Gateway probe HTTP 200`, exit 0 (native DNS, TLS with certificate validation, HTTP) |
+
+`--probe` returning HTTP 200 only shows the public Gateway endpoint is reachable; no authenticated
+session was started and no live Discord credentials were used.
+
+Defect found during review and fixed: `StartGate.new` built zero concurrency slots when
+`max_concurrency` was 0, so no shard could ever acquire an IDENTIFY permit (while
+`session_start_plan` and `SessionStartLimit.parse` treat 0 as 1). `StartGate.new` now clamps to at
+least one bucket; `start gate treats zero concurrency as one bucket` and
+`gateway opcodes reject strings and negative numbers` are the two regression tests.
+
 ## 0.6.1 preview candidate · Linux x86-64
 
 Blood 0.0.22 and Clang 19. Type check passed, lint reported zero findings, and all 98 native tests passed with none skipped or refused. Both development builds succeeded. CLI help, the offline Components V2 demo and the 4/2/2 shard plan ran. The previous source passed 89 tests. Nine new tests cover interaction validation, permission context, expiration, cache refresh and retry behavior. Two previous tests now expect cache invalidation on new messages and READY.

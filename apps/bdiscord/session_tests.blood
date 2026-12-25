@@ -1,0 +1,276 @@
+namespace bdiscord;
+
+test "session hello timeout valid hello identify and duplicate hello" {
+    let s = GatewaySession.new(0,1,0)
+    s.begin(0)
+    assert s.due(14_999_999_999u64) == ""
+    assert s.due(15_000_000_000u64) == "timeout"
+    let .Ok(h) = decode_json(r#"{"op":10,"d":{"heartbeat_interval":41250}}"#) else { assert false; return }
+    assert s.on_frame(h, 2_000) == "identify" && s.interval_ns == 41_250_000_000u64
+    let frame = s.hello("tok", 3_000)
+    assert frame.contains("\"op\":2") && frame.contains("\"token\":\"tok\"") && s.identified && !s.awaiting_ack
+    assert s.due(s.next_beat - 1u64) == "" && s.due(s.next_beat) == "beat"
+    assert s.on_frame(h, 4_000) == "reconnect" && s.reason == "Duplicate HELLO"
+    let bad = GatewaySession.new(0,1,0)
+    bad.begin(0)
+    let .Ok(bh) = decode_json(r#"{"op":10,"d":{"heartbeat_interval":0}}"#) else { assert false; return }
+    assert bad.on_frame(bh, 1) == "reconnect" && bad.reason == "Invalid HELLO"
+}
+
+test "session resume does not consume an identify permit" {
+    let s = GatewaySession.new(0,1,0)
+    s.begin(0)
+    s.session_id = "abc"
+    s.got_seq = true
+    s.seq = 7i64
+    let .Ok(h) = decode_json(r#"{"op":10,"d":{"heartbeat_interval":41250}}"#) else { assert false; return }
+    assert s.on_frame(h, 5) == "resume"
+    let frame = s.hello("tok", 6)
+    assert frame.contains("\"op\":6") && frame.contains("\"session_id\":\"abc\"") && frame.contains("\"seq\":7")
+    assert s.identified && !s.awaiting_ack
+}
+
+test "session heartbeat ack loss and server requested heartbeat" {
+    let s = GatewaySession.new(0,1,0)
+    s.begin(0)
+    s.identified = true
+    s.interval_ns = 1_000u64
+    s.next_beat = 1_000u64
+    assert s.due(1_000u64) == "beat"
+    let hb = s.beat(1_000u64)
+    assert hb == "{\"op\":1,\"d\":null}" && s.awaiting_ack && s.next_beat == 2_000u64
+    assert s.due(2_000u64) == "lost"
+    let .Ok(ack) = decode_json(r#"{"op":11}"#) else { assert false; return }
+    assert s.on_frame(ack, 2_500u64) == "ok" && !s.awaiting_ack && s.reason == "heartbeat ack"
+    assert s.due(2_000u64) == "beat"
+    let .Ok(req) = decode_json(r#"{"op":1}"#) else { assert false; return }
+    assert s.on_frame(req, 3_000u64) == "send"
+    assert s.frame == "{\"op\":1,\"d\":null}" && s.awaiting_ack && s.next_beat == 4_000u64
+    s.got_seq = true
+    s.seq = 12i64
+    s.awaiting_ack = false
+    assert s.on_frame(req, 3_500u64) == "send" && s.frame == "{\"op\":1,\"d\":12}" && s.next_beat == 4_500u64
+}
+
+test "session dispatch validates sequence readiness and duplicate delivery" {
+    let s = GatewaySession.new(0,1,0)
+    s.begin(0)
+    let .Ok(early) = decode_json(r#"{"op":0,"s":1,"t":"MESSAGE_CREATE","d":{"channel_id":"3"}}"#) else { assert false; return }
+    assert s.on_frame(early, 1) == "ignore"
+    s.identified = true
+    let .Ok(bad_ready) = decode_json(r#"{"op":0,"s":1,"t":"READY","d":{}}"#) else { assert false; return }
+    assert s.on_frame(bad_ready, 2) == "ignore"
+    let .Ok(ready) = decode_json(r#"{"op":0,"s":1,"t":"READY","d":{"session_id":"sess","resume_gateway_url":"wss://gateway.discord.gg/","application":{"id":"9"},"user":{"username":"b","id":"1"}}}"#) else { assert false; return }
+    assert s.on_frame(ready, 3) == "dispatch"
+    assert s.dispatch_t == "READY" && s.session_id == "sess" && s.resume_base == "wss://gateway.discord.gg" && s.app_id == "9"
+    assert s.got_seq && s.seq == 1i64
+    assert s.on_frame(ready, 4) == "ignore"
+    let .Ok(next) = decode_json(r#"{"op":0,"s":2,"t":"MESSAGE_CREATE","d":{"channel_id":"3"}}"#) else { assert false; return }
+    assert s.on_frame(next, 5) == "dispatch" && s.seq == 2i64 && s.dispatch_t == "MESSAGE_CREATE"
+    let .Ok(padded) = decode_json(r#"{"op":0,"s":"02","t":"MESSAGE_CREATE","d":{}}"#) else { assert false; return }
+    assert s.on_frame(padded, 6) == "ignore"
+    let .Ok(not_obj) = decode_json(r#"{"op":0,"s":3,"t":"MESSAGE_CREATE","d":[]}"#) else { assert false; return }
+    assert s.on_frame(not_obj, 7) == "ignore" && s.seq == 2i64
+}
+
+test "session invalid session and close codes drive fresh or resumable reconnects" {
+    let s = GatewaySession.new(0,1,0)
+    s.begin(0)
+    s.identified = true
+    s.session_id = "sess"
+    s.got_seq = true
+    s.seq = 7i64
+    let .Ok(yes) = decode_json(r#"{"op":9,"d":true}"#) else { assert false; return }
+    assert s.on_frame(yes, 1) == "reconnect" && s.session_id == "sess" && s.got_seq && s.seq == 7i64
+    let .Ok(no) = decode_json(r#"{"op":9,"d":false}"#) else { assert false; return }
+    assert s.on_frame(no, 2) == "reconnect" && s.session_id == "" && !s.got_seq && s.seq == 0i64
+    s.session_id = "sess"
+    s.got_seq = true
+    assert s.on_close(4000u16) == "reconnect" && s.session_id == "sess"
+    assert s.on_close(4007u16) == "reconnect" && s.session_id == ""
+    s.session_id = "sess"
+    assert s.on_close(4009u16) == "reconnect" && s.session_id == "" && !s.got_seq
+    assert s.on_close(4010u16) == "fatal" && s.stopping
+}
+
+test "session op seven reconnect and backoff schedule" {
+    assert next_backoff(1_000u64) == 2_000u64
+    assert next_backoff(2_000u64) == 4_000u64
+    assert next_backoff(4_000u64) == 8_000u64
+    assert next_backoff(8_000u64) == 10_000u64
+    assert next_backoff(10_000u64) == 10_000u64
+    let s = GatewaySession.new(0,1,0)
+    s.begin(0)
+    s.identified = true
+    let .Ok(rec) = decode_json(r#"{"op":7}"#) else { assert false; return }
+    assert s.on_frame(rec, 1) == "reconnect" && s.reason == "gateway reconnect requested"
+    let .Ok(unk) = decode_json(r#"{"op":99}"#) else { assert false; return }
+    assert s.on_frame(unk, 2) == "ignore"
+}
+
+test "session begin resets timers but keeps the resume session" {
+    let s = GatewaySession.new(2,4,33281)
+    s.begin(100)
+    s.identified = true
+    s.session_id = "keep"
+    s.got_seq = true
+    s.seq = 9i64
+    s.awaiting_ack = true
+    s.backoff_ms = 4_000u64
+    s.begin(1_000)
+    assert !s.identified && !s.awaiting_ack && s.interval_ns == 41_250_000_000u64
+    assert s.next_beat == 1_000u64 + 41_250_000_000u64 && s.hello_deadline == 1_000u64 + 15_000_000_000u64
+    assert s.session_id == "keep" && s.got_seq && s.seq == 9i64 && s.backoff_ms == 4_000u64
+}
+
+test "disconnect reasons close normally only on intentional graceful shutdown" {
+    assert closes_normally(GW_DISCONNECT_GRACEFUL)
+    assert !closes_normally(GW_DISCONNECT_MISSED_ACK) && !closes_normally(GW_DISCONNECT_RECONNECT)
+    assert !closes_normally(GW_DISCONNECT_TRANSPORT) && !closes_normally(GW_DISCONNECT_INVALID_SESSION)
+    assert !closes_normally(GW_DISCONNECT_FATAL) && !closes_normally("")
+    let d = GatewaySession.new(0,1,0)
+    d.begin(0)
+    let .Ok(hello) = decode_json(r#"{"op":10,"d":{"heartbeat_interval":41250}}"#) else { assert false; return }
+    assert d.on_frame(hello, 1) == "identify"
+    let _ = d.hello("tok", 2)
+    assert d.on_frame(hello, 3) == "reconnect" && d.close_reason == GW_DISCONNECT_TRANSPORT
+    let x = GatewaySession.new(0,1,0)
+    x.begin(0)
+    x.session_id = "keep"
+    let .Ok(rec) = decode_json(r#"{"op":7}"#) else { assert false; return }
+    assert x.on_frame(rec, 1) == "reconnect" && x.close_reason == GW_DISCONNECT_RECONNECT
+    let .Ok(inv) = decode_json(r#"{"op":9,"d":true}"#) else { assert false; return }
+    assert x.on_frame(inv, 2) == "reconnect" && x.close_reason == GW_DISCONNECT_INVALID_SESSION && x.session_id == "keep"
+    assert x.on_close(1000u16) == "reconnect" && x.session_id == ""
+    x.session_id = "keep"
+    assert x.on_close(1001u16) == "reconnect" && x.session_id == ""
+    assert x.on_close(4000u16) == "reconnect" && x.close_reason == GW_DISCONNECT_TRANSPORT
+}
+
+test "fatal close codes are classified and never marked retryable" {
+    for code in [4004u16, 4010u16, 4011u16, 4012u16, 4013u16, 4014u16] {
+        assert is_fatal_close(code)
+        let s = GatewaySession.new(0,1,0)
+        s.begin(0)
+        assert s.on_close(code) == "fatal" && s.fatal && s.fatal_code == code && s.stopping
+        assert s.close_reason == GW_DISCONNECT_FATAL
+        let rep = RunReport { fatal: true, fatal_code: code }
+        assert !rep.retryable()
+    }
+    for code in [4000u16, 4007u16, 4009u16, 1000u16, 1001u16, 1006u16] {
+        assert !is_fatal_close(code)
+        let s = GatewaySession.new(0,1,0)
+        s.begin(0)
+        assert s.on_close(code) == "reconnect" && !s.fatal && !s.stopping
+        assert s.close_reason == GW_DISCONNECT_TRANSPORT
+    }
+    assert !RunReport { ok: true }.retryable()
+    assert RunReport { transcript: "transport" }.retryable()
+    assert !RunReport { invalid: true, transcript: "invalid token or duration" }.retryable()
+}
+
+test "run completion distinguishes completion startup failure exhaustion cancellation and fatal" {
+    assert run_completion(RunSignals { fatal: true, established: true }) == RUN_FATAL
+    assert run_completion(RunSignals { fatal: true, stopping: true, transport_exhausted: true }) == RUN_FATAL
+    assert run_completion(RunSignals {}) == RUN_STARTUP_FAILED
+    assert run_completion(RunSignals { stopping: true }) == RUN_STARTUP_FAILED
+    assert run_completion(RunSignals { transport_exhausted: true }) == RUN_STARTUP_FAILED
+    assert run_completion(RunSignals { established: true, transport_exhausted: true }) == RUN_TRANSPORT_EXHAUSTED
+    assert run_completion(RunSignals { established: true, stopping: true }) == RUN_TRANSPORT_EXHAUSTED
+    assert run_completion(RunSignals { established: true }) == RUN_COMPLETED
+}
+
+test "a run that never establishes a session cannot report success" {
+    let startup = outcome_report(RunSignals {}, RUN_STARTUP_FAILED, 0u16, "gateway connect failed\n")
+    assert !startup.ok && !startup.established && startup.completion == RUN_STARTUP_FAILED && startup.retryable()
+    let exhausted = outcome_report(RunSignals { established: true }, RUN_TRANSPORT_EXHAUSTED, 0u16, "")
+    assert !exhausted.ok && exhausted.established && exhausted.retryable()
+    let done = outcome_report(RunSignals { established: true }, RUN_COMPLETED, 0u16, "")
+    assert done.ok && done.established && !done.retryable()
+    let fatal = outcome_report(RunSignals { fatal: true }, RUN_FATAL, 4014u16, "")
+    assert !fatal.ok && fatal.fatal && fatal.fatal_code == 4014u16 && !fatal.retryable()
+    let cancelled = RunReport.cancelled()
+    assert !cancelled.ok && cancelled.completion == RUN_CANCELLED && !cancelled.retryable() && cancelled.transcript.len() > 0u64
+    let worker = outcome_report(RunSignals { established: true }, RUN_WORKER_FAILED, 0u16, "")
+    assert !worker.ok && worker.established && worker.retryable()
+}
+
+test "session is established only after READY or RESUMED" {
+    let s = GatewaySession.new(0,1,0)
+    s.begin(0)
+    assert !s.established
+    let .Ok(h) = decode_json(r#"{"op":10,"d":{"heartbeat_interval":41250}}"#) else { assert false; return }
+    assert s.on_frame(h, 1) == "identify" && !s.established
+    let _ = s.hello("tok", 2)
+    let .Ok(ready) = decode_json(r#"{"op":0,"s":1,"t":"READY","d":{"session_id":"sess","resume_gateway_url":"wss://gateway.discord.gg/","application":{"id":"9"},"user":{"username":"b","id":"1"}}}"#) else { assert false; return }
+    assert s.on_frame(ready, 3) == "dispatch" && s.established && s.session_id == "sess"
+    // A reconnect keeps the run's established flag and a RESUMED dispatch is usable too.
+    s.begin(4)
+    assert s.established && s.on_frame(h, 5) == "resume"
+    let _ = s.hello("tok", 6)
+    let .Ok(resumed) = decode_json(r#"{"op":0,"s":2,"t":"RESUMED","d":{}}"#) else { assert false; return }
+    assert s.on_frame(resumed, 7) == "dispatch" && s.established
+    // A fresh session that only saw HELLO never counts as established.
+    let fresh = GatewaySession.new(0,1,0)
+    fresh.begin(0)
+    let _ = fresh.on_frame(h, 1)
+    let _ = fresh.hello("tok", 2)
+    assert !fresh.established
+}
+
+test "worker failure preserves fatal classification and diagnostics" {
+    let base = outcome_report(RunSignals { fatal: true }, RUN_FATAL, 4014u16, "fatal close code 4014 - not reconnecting\n")
+    let both = merge_worker_failure(move base, WorkerStatus { acks_failed: true, sends_failed: true })
+    assert both.fatal && both.fatal_code == 4014u16 && !both.ok && !both.invalid && !both.retryable()
+    assert both.completion == RUN_FATAL && !both.established
+    assert both.transcript.contains("fatal close code 4014") && both.transcript.contains("callbacks and delivery workers failed")
+    let ack_only = merge_worker_failure(outcome_report(RunSignals { fatal: true }, RUN_FATAL, 4004u16, "fatal\n"), WorkerStatus { acks_failed: true })
+    assert ack_only.fatal && ack_only.fatal_code == 4004u16 && !ack_only.retryable() && ack_only.transcript.contains("callbacks worker failed")
+    let send_only = merge_worker_failure(outcome_report(RunSignals { fatal: true }, RUN_FATAL, 4010u16, "fatal\n"), WorkerStatus { sends_failed: true })
+    assert send_only.fatal && send_only.fatal_code == 4010u16 && !send_only.retryable() && send_only.transcript.contains("delivery worker failed")
+    let inv = merge_worker_failure(RunReport { invalid: true, transcript: "invalid shard configuration" }, WorkerStatus { acks_failed: true })
+    assert inv.invalid && !inv.retryable() && inv.transcript.contains("invalid shard configuration")
+    let ok_run = merge_worker_failure(outcome_report(RunSignals { established: true }, RUN_COMPLETED, 0u16, "ready\n"), WorkerStatus { sends_failed: true })
+    assert !ok_run.ok && ok_run.established && ok_run.completion == RUN_WORKER_FAILED && ok_run.retryable()
+    assert ok_run.transcript.contains("ready") && ok_run.transcript.contains("delivery worker failed")
+    let plain = merge_worker_failure(outcome_report(RunSignals {}, RUN_STARTUP_FAILED, 0u16, "x\n"), WorkerStatus {})
+    assert !plain.ok && plain.completion == RUN_STARTUP_FAILED && plain.retryable() && plain.transcript == "x\n"
+    let early = merge_worker_failure(outcome_report(RunSignals { established: true }, RUN_TRANSPORT_EXHAUSTED, 0u16, "t\n"), WorkerStatus { acks_failed: true, sends_failed: true })
+    assert !early.ok && early.completion == RUN_TRANSPORT_EXHAUSTED && early.established && early.retryable()
+    let empty = merge_worker_failure(RunReport { invalid: true }, WorkerStatus { acks_failed: true })
+    assert empty.invalid && empty.transcript.contains("callbacks worker failed") && !empty.retryable()
+}
+
+test "every abnormal socket exit aborts and only graceful completion closes normally" {
+    assert exit_disconnect("") == GW_DISCONNECT_GRACEFUL && closes_normally(exit_disconnect(""))
+    assert exit_disconnect("graceful") == GW_DISCONNECT_GRACEFUL && closes_normally(exit_disconnect("graceful"))
+    assert exit_disconnect("heartbeat_send_failed") == GW_DISCONNECT_TRANSPORT && !closes_normally(exit_disconnect("heartbeat_send_failed"))
+    assert exit_disconnect("identify_budget") == GW_DISCONNECT_TRANSPORT && !closes_normally(exit_disconnect("identify_budget"))
+    assert exit_disconnect("transport") == GW_DISCONNECT_TRANSPORT && !closes_normally(exit_disconnect("transport"))
+    assert exit_disconnect("timeout") == GW_DISCONNECT_TRANSPORT && !closes_normally(exit_disconnect("timeout"))
+    assert exit_disconnect("missed_ack") == GW_DISCONNECT_MISSED_ACK && !closes_normally(exit_disconnect("missed_ack"))
+    assert exit_disconnect("server_reconnect") == GW_DISCONNECT_RECONNECT && !closes_normally(exit_disconnect("server_reconnect"))
+    assert exit_disconnect("invalid_session") == GW_DISCONNECT_INVALID_SESSION && !closes_normally(exit_disconnect("invalid_session"))
+    assert exit_disconnect("fatal") == GW_DISCONNECT_FATAL && !closes_normally(exit_disconnect("fatal"))
+    let graceful = 0u64
+    let aborts = 0u64
+    for cause in ["heartbeat_send_failed", "identify_budget", "transport", "timeout", "connect_failed", "missed_ack", "server_reconnect", "invalid_session", "fatal"] {
+        if closes_normally(exit_disconnect(cause)) { graceful += 1u64 } else { aborts += 1u64 }
+    }
+    assert graceful == 0u64 && aborts == 9u64
+}
+
+test "identify cooldown exhaustion classifies startup established exhaustion and completion" {
+    // Startup failure: never established, the identify cooldown ran past the deadline.
+    let startup_sig = RunSignals { transport_exhausted: true }
+    let startup = outcome_report(startup_sig, run_completion(startup_sig), 0u16, "")
+    assert startup.completion == RUN_STARTUP_FAILED && !startup.ok && !startup.established && startup.retryable()
+    // Established session that could not reconnect within the runtime budget.
+    let exhausted_sig = RunSignals { established: true, transport_exhausted: true }
+    let exhausted = outcome_report(exhausted_sig, run_completion(exhausted_sig), 0u16, "")
+    assert exhausted.completion == RUN_TRANSPORT_EXHAUSTED && !exhausted.ok && exhausted.established && exhausted.retryable()
+    // Intentional completion: the time budget elapsed with a usable session.
+    let done_sig = RunSignals { established: true }
+    let done = outcome_report(done_sig, run_completion(done_sig), 0u16, "")
+    assert done.completion == RUN_COMPLETED && done.ok && done.established && !done.retryable()
+}

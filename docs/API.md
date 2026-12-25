@@ -1,4 +1,16 @@
-# API reference (0.6.1)
+# API reference (0.7.0)
+
+[Example modes and permissions](index.md) · [Migration](MIGRATION.md)
+
+## New SDK calls
+
+- `SlashBuilder.group(child)` takes a builder containing direct subcommands. Match the space-separated path in Event.subcommand. A group cannot contain another group.
+- `Collector` accepts kind "button" or "select" with exact custom_id, source_message, channel and author. Set an absolute monotonic until_ms and limit 1–100. Event.collected contains button IDs or the first value per menu submission. Event.collection_complete marks the final matching event. Overlapping matches expose the last matching collector snapshot. Normal handlers remain responsible for responding.
+- `Rest.upload(channel,name,data)` posts a single binary slice in files[0]. Use a nonempty ASCII basename of up to 128 bytes with letters, digits, dot, dash or underscore. The client caps files at 10 MiB and rejects boundary collisions. Check the HTTP status before assuming delivery.
+- `Rest.audit(guild,limit,before)` returns an uncached raw REST reply. Pass 1–100 and an empty string for the first page or an entry ID for the next.
+- `Rest.apply_event(t,d)` accepts individual Gateway event names and data. Message changes invalidate channel-specific keys and aggregate searches. Other recognized mutations flush the cache. If you only have an epoch, use sync_epoch. Avoid doing both for each event.
+- A retained Rest observes final responses and stores up to 256 route mappings and 256 cooldowns. Shared bucket hashes are scoped by channel or guild. A known wait above 30 seconds returns a local 429 with retry_after_ms. Each client has independent state. Low-level calls and Gateway workers do not share this book.
+- `Discovery.parse`, `StartGate` and `Client.run_managed` support the example launcher. It checks available worker slots and an initial budget for all shards, with a local cap of 64 shards and 64 buckets; `max_concurrency` 0 is treated as one bucket, as in `session_start_plan`. Each IDENTIFY consumes a permit, with 5100 ms reserved per bucket. RESUME uses none. Exhaustion stops the affected shard. Refresh discovery before a new launch. No automatic budget renewal, cross-process coordination, or restart of failed tasks is provided.
 
 
 - `Client.slash(spec, handler) -> Result<(),str>` accepts a SlashBuilder and binds its responder.
@@ -110,7 +122,7 @@ The live check requires View Channel, Send Messages and Read Message History. Ma
 - `Channel.history(mut api, before, limit)` accepts an empty first cursor and a limit of 1–100. Pass the returned page.before to the next call. Stop on an empty cursor. A completely full final page can require one extra empty request.
 - `StreamState.ingest` updates a 256-entry, five-minute local display-name cache. It seeds up to 64 channels per guild creation, applies channel updates and deletions, and clears on READY or guild removal. See Event.guild_name and Event.channel_name. This is independent of the REST cache, which invalidates local writes.
 - `Collector` matches one author in one channel, deduplicates IDs and accepts at most 100 messages before an absolute deadline in milliseconds. Add it to Client.collectors before starting. Set until_ms from the same std.sys.Clock.now() / 1_000_000 clock. Matching events expose Event.collected. Use one collector per author and channel. Lifecycle: collectors registered before startup survive the initial READY; a later READY starts a replacement session (`StreamState.session_ready()` is true from the second READY on) and the gateway calls `StreamState.cancel_all()`; RESUMED keeps them; `StreamState.sweep(now)` releases expired ids and text and is also called by the idle gateway loop, so expiry does not need another event; `Collector.cancel()` cancels explicitly; a collector becomes complete at its limit; shutdown cancels all collectors. The prefix parser removes the command name from captured prefix text.
-- `Client.shard_id` and `Client.shard_count` are checked before connecting. Each process manages one session. Consult Discord Get Gateway Bot for the recommended count and session start limits. Coordinate identify timing externally. No automatic supervisor or shared cache is included.
+- `Client.shard_id` and `Client.shard_count` are checked before connecting. Manual --shard mode manages one session per process. Consult Discord Get Gateway Bot for the recommended count and session start limits. Coordinate identify timing externally. No automatic supervisor or shared cache is included.
 
 ## Integration checklist
 
@@ -138,8 +150,117 @@ Known limitations:
   and moderation actions are covered by offline fixtures and HTTP stubs only.
 - `pkg/http` has no WebSocket test double; the Gateway loop is exercised through its worker
   functions (`enqueue`, `respond`, `work`, `callbacks`, `rest_call_nowait`) rather than a fake socket.
-- Shard session-start coordination is a deterministic planner; each process runs one shard and the
-  operator schedules the processes.
+- The automatic launcher coordinates one process. It reports aggregate success after all workers finish. Live multi-shard operation remains unverified.
 - `Rest.sync_epoch` requires the caller to pass the stream epoch; collectors release their retained
   data on `StreamState.sweep` but keep their entry.
 - `pkg/tls` is unaudited.
+
+## 0.7.0 reliability details
+
+- `GatewaySession` (`apps/bdiscord/session.blood`) holds the Gateway protocol state; the socket
+  loop in `gateway.blood` only does I/O. `begin(now)` resets per-connection timers and keeps the
+  resumable session; `due(now)` returns `"timeout"`, `"lost"`, `"beat"` or `""`; `beat(now)` and
+  `hello(token, now)` return the frame to send; `on_frame(root, now)` returns `"identify"`,
+  `"resume"`, `"dispatch"`, `"send"`, `"reconnect"`, `"ok"` or `"ignore"`; `on_close(code)`
+  returns `"fatal"` or `"reconnect"`; `clear_session()` drops the resumable state;
+  `next_backoff(ms)` doubles 1 s → 2 s → 4 s → 8 s, then holds 10 s. RESUME never needs an
+  IDENTIFY permit.
+- Zero concurrency is one bucket: `SessionStartLimit.parse` maps `max_concurrency` 0 to 1, the same
+  value `StartGate.new` and `session_start_plan` use, and `Discovery.parse` therefore accepts it.
+- Safe budget refresh: `StartGate.refresh(shard_count, body)` updates `remaining` only when a
+  fresh discovery payload matches the shard count and concurrency width (invalid payloads leave
+  the gate untouched; a budget below the shard count is accepted because a retry needs one
+  session). `refresh_gate(gate, shard_count, body)` does this on the shared gate channel.
+  `StartGate.may_retry(attempts)` is true for fewer than `MAX_SHARD_ATTEMPTS` (2) attempts while
+  a session remains; `gate_may_retry` applies it on the channel. `--auto-shards` refreshes the
+  budget and retries a failed shard at most once.
+- Shared rate-limit coordination is by snapshot merge: `Rest.book(api)` copies a client's
+  `RateBook`, `RateBook.absorb(a, b)` keeps the latest route mapping, the later deadline per
+  bucket and the later global 429 deadline, and `Rest.adopt(api, book)` installs it.
+  `RateBook.global_waiting(book, now)` reports an active global 429 deadline. A linear
+  `Shared<Mutex<RateBook>>` inside `Rest` was rejected because it would change `Rest`'s value
+  semantics.
+- Stability bounds: the GET cache holds at most 128 entries (expired entries are dropped on put),
+  the Gateway display-name cache at most 256, the interaction dedupe window at most `cap` ids, and
+  `try_send` on the worker queues reports saturation without blocking. `StreamState.sweep(now)`
+  releases expired collector data without another event.
+
+## 0.7.0 review fixes
+
+- Disconnect semantics: `GW_DISCONNECT_GRACEFUL`, `GW_DISCONNECT_MISSED_ACK`,
+  `GW_DISCONNECT_RECONNECT`, `GW_DISCONNECT_TRANSPORT`, `GW_DISCONNECT_INVALID_SESSION`,
+  `GW_DISCONNECT_FATAL`; `GatewaySession.close_reason` records why the connection ended and
+  `closes_normally(reason)` is true only for a graceful shutdown. The loop sends a normal (1000)
+  Close frame only then; every other exit aborts the socket (`WsConn.abort`, peer sees 1006), so
+  Discord keeps the session resumable. A 1000/1001 close from the server drops the resumable state
+  like 4007/4009.
+- Structured run outcome: `RunReport { ok, fatal, invalid, fatal_code, transcript }` and
+  `RunReport.retryable()` (false for ok, fatal or invalid); `Client.run_report` returns it while
+  `Client.run_managed` keeps its `Result<str, str>` shape. `should_retry(report, ready, gate,
+  attempts)` and `gate_should_retry(...)` are the launcher decision: a fatal close (4004,
+  4010-4014), invalid configuration, a cancelled delayed launch or an exhausted budget is never
+  retried. Classification uses these flags, never the log text.
+- Race-safe budget refresh: `StartGate.generation` is bumped by every reservation and accepted
+  refresh; `StartGate.refresh(shard_count, body, expected_generation)` applies a discovery payload
+  only when the generation captured before the request (`gate_generation(gate)`) is unchanged, so a
+  stale or out-of-order response cannot restore consumed permits. Bucket cooldowns are kept; a
+  reset-window renewal is accepted at the current generation.
+- Rate book merge: `RateBook.absorb(a, b, now_ms)` keeps the later global and per-bucket
+  deadlines, never overwrites a live local route mapping, and fills a missing route mapping only
+  when no local direct cooldown sits under that key (so a merge can never shorten a wait).
+  `Rest.adopt(api, book)` merges the book into the client's own limits and needs `std.sys.Clock`.
+  Coordinated across merged books: global 429 deadline, per-bucket deadlines, missing route-bucket
+  mappings. Independent per client until merged: everything else; merging is a snapshot, not a
+  lock, and gateway worker REST calls (`rest_call_nowait`) keep no book.
+
+## 0.7.0 second review pass
+
+- Run completion: `RunReport` gains `established` (a usable Gateway session — READY or RESUMED —
+  was reached during the run) and `completion` (one of `RUN_COMPLETED`, `RUN_STARTUP_FAILED`,
+  `RUN_TRANSPORT_EXHAUSTED`, `RUN_CANCELLED`, `RUN_FATAL`, `RUN_WORKER_FAILED`). `ok` is true
+  only for `completed`, so a bot that never established a session can never report success.
+  `run_completion(RunSignals { fatal, established, stopping, transport_exhausted })` is the
+  classification: fatal wins; never established is a startup failure; an established run that
+  stopped early (reconnect backoff past the deadline or the IDENTIFY budget running out) is
+  transport exhaustion; otherwise completed. `outcome_report(...)` builds the report with `ok`
+  derived; `RunReport.cancelled()` is the report of a cancelled launch (not retryable).
+  `GatewaySession.established` is set by a READY or RESUMED dispatch and survives reconnects.
+- Worker failure merge: `merge_worker_failure(outcome, WorkerStatus { acks_failed, sends_failed })`
+  returns the outcome unchanged when both workers joined; otherwise it keeps `fatal`,
+  `fatal_code`, `invalid`, `established` and `completion` (a completed run becomes
+  `RUN_WORKER_FAILED`), sets `ok` false and appends the failing workers to the transcript. A
+  simultaneous worker failure therefore never makes a fatal Gateway failure retryable.
+- `RateBook.absorb(a, b, now_ms)` expiration rules: incoming route mappings whose TTL expired at
+  `now_ms` (`now_ms >= expires_ms`) are dropped, never renewed; elapsed deadlines
+  (`deadline <= now_ms`) and an elapsed global deadline are skipped; a full local route or
+  deadline cache keeps its active entries instead of evicting them for snapshot entries.
+
+## 0.7.0 final stabilization pass
+
+- Disconnect classification: `exit_disconnect(cause)` maps a loop exit cause to a disconnect
+  reason. Only the empty cause (the loop reached its time budget with no failure) and `"graceful"`
+  are graceful; `heartbeat_send_failed`, `identify_budget`, `transport`, `timeout`,
+  `missed_ack`, `server_reconnect`, `invalid_session` and `fatal` map to non-graceful reasons so
+  the loop aborts the socket (`WsConn.abort`, peer sees 1006). `listen_loop` records an exit cause
+  on every break (including a failed outgoing heartbeat frame and an exhausted IDENTIFY budget)
+  and maps it once at the close decision; only intentional completion closes with 1000.
+- IDENTIFY cooldown exhaustion: when the 5.1 s IDENTIFY cooldown does not fit before the run
+  deadline (`identify_after >= deadline`), the loop sets `transport_exhausted` before breaking:
+  an established session is `RUN_TRANSPORT_EXHAUSTED`, a run that never established a session is
+  `RUN_STARTUP_FAILED`, and an intentional completion is `RUN_COMPLETED`.
+- Local rate-limit deadline expiration: `RateBook.deadlines` uses `ttl_ms: 0`, so a deadline's
+  expiry is its value, not `expires_ms`. `RateBook.absorb` prunes elapsed local deadlines
+  (`prune_deadlines`) and counts active deadlines by value (`live_deadlines`) before its capacity
+  checks: expired local deadlines free capacity, mixed active/expired caches preserve every
+  active cooldown, an expired direct-route cooldown no longer blocks a valid incoming route
+  mapping, and active cooldowns are never shortened or evicted.
+
+## Live verification (0.7.0)
+
+Verified against Discord with a dedicated test bot and server (Windows x86-64, Blood 0.0.22): bot
+authentication (`GET /users/@me`), read-only guild access (`GET /users/@me/guilds`), Gateway
+WebSocket connection and HELLO, IDENTIFY with the GUILDS intent only, READY, session
+establishment, two heartbeat acknowledgements in 120 seconds, graceful shutdown (normal close at
+the time budget) and `RunReport` `completion=completed`. Still unverified live: reconnection and
+RESUME, live multi-sharding, uploads, moderation, `--sync`, `--upload-demo`, `--audit-count` and
+`--auto-shards`.

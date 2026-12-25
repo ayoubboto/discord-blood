@@ -80,25 +80,47 @@ pub fn Client.run(bot: Client, token: str, seconds: u64) -> Result<str,str> need
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
     std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks
 } {
-    if bot.shard_count == 0 || bot.shard_id >= bot.shard_count { return .Err("invalid shard configuration") }
-    if token.len() == 0 || seconds == 0 || seconds > 315_360_000 { return .Err("invalid token or duration") }
-    if bot.commands() is .Err(reason) { return .Err(reason) }
+    let gate = std.sync.Channel.new<StartGate>(1)
+    let _ = gate.send(StartGate.new(SessionStartLimit {remaining:std.u64.MAX,max_concurrency:1}))
+    let result = bot.run_managed(token,seconds,gate)
+    let _ = std.sync.Channel.into_vec(move gate)
+    result
+}
+
+pub fn Client.run_managed(bot: Client, token: str, seconds: u64,gate: std.sync.Channel<StartGate>) -> Result<str,str> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks
+} {
+    let report = bot.run_report(token, seconds, gate)
+    if report.ok { .Ok(report.transcript) } else { .Err(report.transcript) }
+}
+
+/// Like [[Client.run_managed]], but returns a structured [[RunReport]]: `fatal` and
+/// `fatal_code` flag a fatal Gateway close (4004, 4010-4014: bad token, intents or shard) that a
+/// launcher must never retry automatically. Validation and worker failures are reported as
+/// non-ok with the reason in `transcript`.
+pub fn Client.run_report(bot: Client, token: str, seconds: u64, gate: std.sync.Channel<StartGate>) -> RunReport needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks
+} {
+    if bot.shard_count == 0 || bot.shard_id >= bot.shard_count { return RunReport { invalid: true, transcript: "invalid shard configuration" } }
+    if token.len() == 0 || seconds == 0 || seconds > 315_360_000 { return RunReport { invalid: true, transcript: "invalid token or duration" } }
+    if bot.commands() is .Err(reason) { return RunReport { invalid: true, transcript: reason.clone() } }
     let urgent = std.sync.Channel.new<Delivery>(64)
     let jobs = std.sync.Channel.new<Delivery>(64)
-    let result: Result<str,str> = scope {
+    let report: RunReport = scope {
         let sender = fork { deliveries(token,jobs) }
         let acker = fork { callbacks(token,urgent,jobs) }
-        let outcome = listen_loop(bot,token,seconds,urgent,jobs)
+        let outcome = listen_loop(bot,token,seconds,urgent,jobs,gate)
         urgent.close()
         let acks = std.tasks.Task.join(move acker)
         jobs.close()
         let sends = std.tasks.Task.join(move sender)
-        let status: Result<str,str> = if acks.is_err() || sends.is_err() { .Err("worker failed") } else { outcome }
-        status
+        merge_worker_failure(move outcome, WorkerStatus { acks_failed: acks.is_err(), sends_failed: sends.is_err() })
     }
     let _ = std.sync.Channel.into_vec(move urgent)
     let _ = std.sync.Channel.into_vec(move jobs)
-    result
+    report
 }
 
 pub fn gateway_run(token: str, seconds: u64) -> Result<str, str> needs {

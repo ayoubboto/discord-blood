@@ -1,4 +1,23 @@
-# 0.6.0 to 0.6.1 preview
+# 0.6.1 to 0.7.0 preview
+
+Gateway protocol state now lives in `GatewaySession`; `listen_loop` is I/O only and no public call
+changed shape. `max_concurrency` 0 is normalized to one bucket everywhere (parse, plan, gate,
+discovery). A failed `--auto-shards` shard is refreshed and retried at most once. To share rate
+limits between retained `Rest` clients, merge books with `Rest.book` / `RateBook.absorb` and
+install them with `Rest.adopt`.
+
+This pass changes three 0.7.0 signatures (none were in 0.6.x): `StartGate.refresh` now
+takes the expected generation (read `gate_generation(gate)` or `gate.generation` before requesting
+discovery); `RateBook.absorb` takes `now_ms` (route mappings are stamped at that time); `Rest.adopt`
+merges into the client's book and needs `std.sys.Clock` instead of replacing it. `Client.run_managed`
+keeps its signature; `Client.run_report` returns a structured `RunReport` (fatal/invalid flags) and
+`listen_loop` aborts the socket instead of closing 1000 on recoverable disconnects.
+
+Keep existing single-shard launch commands. Re-register the example once to use the new /guide sdk group. Use --sync only if repeated command upserts on startup are intentional. Registration stops on failure and earlier writes can remain. Avoid running manual shards alongside --auto-shards.
+
+Existing collectors default to messages. For components set kind, custom_id and source_message as well as channel, author, limit and until_ms. A retained Rest may now wait before requests to a limited bucket. Check for HTTP 429 even when transport succeeds. Existing sync_epoch callers can continue unchanged.
+
+## 0.6.0 to 0.6.1 preview
 
 - Supply valid IDs for the guild, member and channel when computing permissions. A channel missing guild_id can occur in nested responses. When the parent guild is known, set the channel guild field from that trusted context. Unknown and conflicting guild contexts return zero permissions or false for hierarchy checks.
 - For wire events, use a User Select for selected_user(). Use values for string, role, channel and mentionable menus. Unnamed interactions and unsupported component types are ignored. A tokenless payload no longer reserves its ID in the live deduplication window.
@@ -35,3 +54,16 @@ Nothing from 0.2.0 was removed.
   (60 s, 128 entries).
 - The example bot (`apps/hello`) gained `/status`, `/verify`, `/who`, `/language`, `/classic`,
   `/legacy`; `/panel` is now a Components V2 container.
+
+The second review pass adds `RunReport.established` and `RunReport.completion` (and the
+`RUN_COMPLETED`, `RUN_STARTUP_FAILED`, `RUN_TRANSPORT_EXHAUSTED`, `RUN_CANCELLED`, `RUN_FATAL`,
+`RUN_WORKER_FAILED` constants); `ok` is true only for `completed`. Build reports with
+`outcome_report(RunSignals { .. }, completion, fatal_code, transcript)` or
+`RunReport.cancelled()` rather than a bare `RunReport { .. }` literal, and combine worker join
+results with `merge_worker_failure(outcome, WorkerStatus { .. })`.
+
+The final stabilization pass adds `exit_disconnect(cause)` (exit cause -> disconnect reason; the
+socket loop now records a cause per exit and maps it once before the close decision). No signature
+in this pass changed: `RateBook.absorb`, `run_completion`, `outcome_report`,
+`merge_worker_failure` and `Client.run_report` keep their shapes, and `RateBook.deadlines` keeps
+`ttl_ms: 0` (its expiry is the stored deadline value, which `absorb` now prunes and counts).

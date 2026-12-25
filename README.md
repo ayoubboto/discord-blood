@@ -2,20 +2,26 @@
 
 # Discord Blood
 
-**0.6.1 preview · Made with ♥ by Ayouboto**
-[API guide](docs/API.md) · [Migration](docs/MIGRATION.md) · [Test results](docs/TESTING.md)
+**0.7.0 · Made with ♥ by Ayouboto**
+[API guide](docs/API.md) · [Migration](docs/MIGRATION.md) · [Test results](docs/TESTING.md) · [Release notes](docs/release-notes-0.7.0.md)
 
 
 Build a Discord bot in Blood. Start with [the sample bot](apps/hello/main.blood), then read the [client and CLI guide](apps/bdiscord/README.md). The [Architecture](docs/ARCHITECTURE.md) covers what changed and what still needs testing.
 
-## What changed in 0.6.1
+## Try 0.7.0
+
+[Developer guide](docs/index.md) · [Grouped command example](apps/hello/main.blood) · [Network tests](apps/bdiscord/network_tests.blood)
+
+Build grouped slash commands and collect button or menu interactions. The sample now offers opt-in shard discovery, startup registration, audit counts and one-file uploads. A retained REST client remembers observed rate limits and can invalidate cached messages by channel. Windows x86-64 verification is recorded in [docs/TESTING.md](docs/TESTING.md) (150 native tests). Authenticated live verification passed with a dedicated test bot: bot authentication, read-only guild access, Gateway HELLO, IDENTIFY, READY, session establishment, two heartbeat acknowledgements in 120 seconds, graceful shutdown and `RunReport` completion=completed. Reconnection, RESUME, live multi-sharding, uploads and moderation remain unverified.
+
+## Previous release 0.6.1
 
 Guild permission helpers now require matching guild IDs. The interaction parser distinguishes numeric string choices from user selections. Applications using `Rest.sync_epoch` also refresh snapshots after new messages and reconnects. Read the [migration notes](docs/MIGRATION.md) before upgrading.
 
 ## Choose a layout
 
-- **Workspace archive** includes workspace.blood, std and pkg source. Extract to a new folder. Run the commands below from the directory containing workspace.blood.
-- **Source archive** contains the two packages under apps. For an existing Blood checkout, copy both folders under its apps directory. Avoid overwriting local changes or keeping two copies of the same namespace. For an exact upstream snapshot, use [Blood commit 6e78ffe](https://github.com/anomalyco/blood/tree/6e78ffe67d85e5f98313ce158257c69db66a1db1). The workspace archive is the tested layout.
+- **This workspace archive** includes workspace.blood, std and pkg source. Extract to a new folder. Run the commands below from the directory containing workspace.blood.
+- **Apps only** — select the two packages under apps from the workspace. For an existing Blood checkout, copy both folders under its apps directory. Avoid overwriting local changes or keeping two copies of the same namespace. For an exact upstream snapshot, use [Blood commit 6e78ffe](https://github.com/anomalyco/blood/tree/6e78ffe67d85e5f98313ce158257c69db66a1db1). The workspace archive is the tested layout.
 
 Both require [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) and a working native linker toolchain. The Linux verification used Clang 19; the Windows x86-64 verification used the MSVC linker through Blood 0.0.22. Blood uses the native toolchain at build time. All application, example and test source is Blood. No external language runtime, embedded credentials, compiled binaries or local stores are included.
 
@@ -32,11 +38,11 @@ blood build --dev apps/bdiscord -o bdiscord
 ./showcase --demo
 ```
 
-On Windows name the outputs showcase.exe and bdiscord.exe and invoke them with .\showcase.exe and .\bdiscord.exe. Windows x86-64 is verified with Blood 0.0.22 for 0.6.1 (98 native tests, check and lint clean, `--demo`, `--probe` and `--plan` run); 0.6.0 passed 89 there. If your editor cannot find a package, open the workspace root instead of a single app directory.
+On Windows name the outputs showcase.exe and bdiscord.exe and invoke them with .\showcase.exe and .\bdiscord.exe. Windows x86-64 is verified with Blood 0.0.22 for 0.7.0 (150 native tests, check and lint clean, `--help`, `--demo`, `--probe` and `--plan` run); 0.6.1 passed 98 there and 0.6.0 passed 89. If your editor cannot find a package, open the workspace root instead of a single app directory.
 
 ### Windows runtime requirements
 
-The prebuilt executables in `discord-blood-0.6.1-windows-x64.zip` link dynamically against the Microsoft C runtime: they import `VCRUNTIME140.dll` and the Universal CRT (`api-ms-win-crt-*`). The Universal CRT ships with Windows 10/11; `VCRUNTIME140.dll` comes from the Microsoft Visual C++ Redistributable for Visual Studio 2015-2022 (x64). Install that redistributable if the executables do not start. Builds produced from source with the Blood 0.0.22 toolchain use the same native linker and have the same requirement.
+The prebuilt executables in `discord-blood-0.7.0-windows-x64.zip` link dynamically against the Microsoft C runtime: they import `VCRUNTIME140.dll` and the Universal CRT (`api-ms-win-crt-*`). The Universal CRT ships with Windows 10/11; `VCRUNTIME140.dll` comes from the Microsoft Visual C++ Redistributable for Visual Studio 2015-2022 (x64). Install that redistributable if the executables do not start. Builds produced from source with the Blood 0.0.22 toolchain use the same native linker and have the same requirement.
 
 ## Test in Discord
 

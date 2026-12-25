@@ -1,0 +1,141 @@
+namespace bdiscord;
+
+/// Per retained client (or merged across clients, see [[RateBook.absorb]]). No query strings,
+/// webhook tokens or arbitrary text are stored.
+@derive(std.Eq, std.Show)
+pub struct RateBook {
+    pub global_until: u64 = 0,
+    pub routes: Cache = Cache { cap:256, ttl_ms:600_000 },
+    pub deadlines: Cache = Cache { cap:256, ttl_ms:0 },
+}
+
+priv fn route_key(method: str,path: str) -> str {
+    let parts = path.split("?")
+    let clean = parts.get(0) ?? ""
+    let pieces = clean.split("/")
+    let key = method.clone()
+    let position: u64 = 0
+    for p in pieces.view_of() {
+        if p.len() == 0 { continue }
+        position += 1
+        if position == 1 && (p == "interactions" || p == "webhooks") { return "${method}/callback" }
+        if p == "reactions" { key.push("/reactions"); break }
+        key.push("/")
+        if valid_id(p) && position > 2 { key.push(":id") } else { key.push(p) }
+    }
+    key
+}
+
+priv fn major_key(path: str) -> str {
+    let fields = path.split("/")
+    if fields.len() < 3 { return "" }
+    if fields[1] != "guilds" && fields[1] != "channels" { return "" }
+    let id = fields[2].split("?")
+    if id.len() == 0 || !valid_id(id[0]) { return "" }
+    "${fields[1]}/${id[0]}"
+}
+
+pub fn RateBook.wait_ms(book: RateBook,method: str,path: str,now: u64) -> u64 {
+    let key = route_key(method,path)
+    let bucket = book.routes.get(key,now) ?? key
+    let deadline = strict_decimal(book.deadlines.get(bucket,now) ?? "0")
+    let until = if deadline > book.global_until { deadline } else { book.global_until }
+    if until > now { until - now } else { 0 }
+}
+
+pub fn RateBook.observe(mut book: RateBook,method: str,path: str,r: RestReply,now: u64) {
+    let key = route_key(method,path)
+    if r.bucket.len() > 0 {
+        book.routes.put(key,"${major_key(path)}#${r.bucket}",now)
+    }
+    let limited = r.status == 429
+    if !limited && r.remaining != 0 { return }
+    let delay = if limited { rate_limit_wait_ms(r) } else { r.reset_after_ms }
+    if delay == 0 { return }
+    let until = if delay > std.u64.MAX - now { std.u64.MAX } else { now + delay }
+    let global_limit = r.global
+    if limited {
+        if decode_json(r.body) is .Ok(d) { global_limit = global_limit || json_bool(d,"global") }
+    }
+    if global_limit {
+        if until > book.global_until { book.global_until = until }
+        return
+    }
+    let bucket = book.routes.get(key,now) ?? key
+    if until > strict_decimal(book.deadlines.get(bucket,now) ?? "0") {
+        book.deadlines.put(bucket,"${until}",now)
+    }
+}
+
+/// Number of entries of `c` that are still live at `now_ms`.
+priv fn live_entries(c: Cache, now_ms: u64) -> u64 {
+    let n: u64 = 0u64
+    for e in c.entries.view_of() {
+        if e.expires_ms == 0u64 || now_ms < e.expires_ms { n += 1u64 }
+    }
+    n
+}
+
+/// Number of deadline entries whose value is still in the future at `now_ms`. Deadlines are
+/// stored with `ttl_ms: 0`, so their expiry is the value itself, not `expires_ms`.
+priv fn live_deadlines(c: Cache, now_ms: u64) -> u64 {
+    let n: u64 = 0u64
+    for e in c.entries.view_of() {
+        if strict_decimal(e.value) > now_ms { n += 1u64 }
+    }
+    n
+}
+
+/// Drops deadline entries whose time has already elapsed at `now_ms`, so elapsed local cooldowns
+/// neither count toward capacity nor block incoming route mappings.
+priv fn prune_deadlines(mut book: RateBook, now_ms: u64) {
+    let next: Vec<CacheEntry> = Vec.with_capacity(book.deadlines.entries.len())
+    for e in book.deadlines.entries.view_of() {
+        if strict_decimal(e.value) > now_ms {
+            next.push(CacheEntry { key: e.key.clone(), value: e.value.clone(), expires_ms: e.expires_ms })
+        }
+    }
+    book.deadlines.entries = next
+}
+
+/// Merges another book's cooldown state into this one: route-bucket mappings are copied (the
+/// latest observation wins), each bucket keeps the later deadline and the global 429 deadline is
+/// the later one. Coordination is by snapshot merge: read [[Rest.book]] from each retained client
+/// or worker, absorb the books into one, then install it with [[Rest.adopt]]. No lock is held
+/// across I/O and no shared pointer is needed, so `Rest` keeps its value semantics.
+pub fn RateBook.absorb(mut a: RateBook, b: RateBook, now_ms: u64) {
+    // A stale snapshot can never shorten a cooldown: global and per-bucket deadlines keep the
+    // later value. Route assignments are only filled in where this book has none that is still
+    // live, so a newer local bucket assignment survives an older snapshot; filled-in route
+    // mappings are stamped at `now_ms` so they live for the normal route lifetime.
+    // Deadlines store their expiry in the value (`ttl_ms: 0`): elapsed local cooldowns are
+    // pruned first so they free capacity and stop blocking valid incoming route mappings.
+    prune_deadlines(mut a, now_ms)
+    if b.global_until > now_ms && b.global_until > a.global_until { a.global_until = b.global_until }
+    for e in b.routes.entries.view_of() {
+        // An expired incoming mapping is dropped, never renewed: it must not come back to life
+        // stamped at `now_ms`.
+        if e.expires_ms != 0u64 && now_ms >= e.expires_ms { continue }
+        // Fill only a missing mapping, and never one that would shadow a local direct cooldown
+        // recorded under the route key itself (makes the merge unable to shorten a wait).
+        if a.routes.get(e.key, now_ms) is .None && a.deadlines.get(e.key, now_ms) is .None {
+            // A full local cache keeps its active entries: an incoming mapping is skipped rather
+            // than evicting one.
+            if a.routes.cap == 0u64 || live_entries(a.routes, now_ms) >= a.routes.cap { continue }
+            a.routes.put(e.key, e.value, now_ms)
+        }
+    }
+    for e in b.deadlines.entries.view_of() {
+        // A deadline that already elapsed is not copied.
+        let until = strict_decimal(e.value)
+        if until <= now_ms { continue }
+        let have = strict_decimal(a.deadlines.get(e.key, now_ms) ?? "0")
+        if until > have {
+            if a.deadlines.get(e.key, now_ms) is .None && (a.deadlines.cap == 0u64 || live_deadlines(a.deadlines, now_ms) >= a.deadlines.cap) { continue }
+            a.deadlines.put(e.key, e.value, now_ms)
+        }
+    }
+}
+
+/// Whether the book still holds a global 429 deadline in the future.
+pub fn RateBook.global_waiting(b: RateBook, now: u64) -> bool { b.global_until > now }

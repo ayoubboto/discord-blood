@@ -51,6 +51,7 @@ pub struct RestReply {
 /// One REST request: the bot token, the HTTP method (GET, POST, PATCH, PUT or DELETE), the API
 /// path (starting with "/") and the JSON body ("" for none).
 pub struct RestRequest {
+    pub multipart: Vec<u8> = [],
     pub token: str = "",
     pub method: str = "GET",
     pub path: str = "",
@@ -123,7 +124,11 @@ priv fn rest_attempt(call: RestRequest) -> Result<RestReply, str> needs { http.C
     let timed: http.ClientRequest = signed.with_timeout(if call.path.starts_with("/interactions/") {
         http.ClientTimeout { connect_ms: 1200, headers_ms: 2000, total_ms: 2400, idle_ms: 1500 }
     } else { rest_timeout() })
-    let req: http.ClientRequest = if call.body.len() > 0u64 { timed.with_json_body(call.body) } else { timed }
+    let req: http.ClientRequest = if call.multipart.len() > 0 {
+        let headed = try { timed.with_header("Content-Type","multipart/form-data; boundary=${UPLOAD_BOUNDARY}")? } catch { _ => return .Err("invalid upload header") }
+        let bytes = call.multipart.clone()
+        headed.with_bytes_body(move bytes)
+    } else if call.body.len() > 0u64 { timed.with_json_body(call.body) } else { timed }
     let sent: Result<http.ClientResponse, str> = try {
         .Ok(http.Client.execute(req)?)
     } catch {

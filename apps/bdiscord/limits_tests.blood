@@ -1,0 +1,211 @@
+namespace bdiscord;
+
+test "merged rate books carry global and per-route cooldowns to another client" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/api/v10/users/@me", 429, r#"{"retry_after":65,"global":true}"#)
+        http.ClientStubCtrl.on_get("/api/v10/channels/4/messages", 200, "[]")
+        let a = Rest.new("fixture")
+        let b = Rest.new("fixture")
+        let .Ok(first) = a.request("GET","/users/@me","") else { assert false; return }
+        assert first.status == 429 && http.ClientStubCtrl.request_count() == 1
+        let merged = a.book()
+        assert merged.global_waiting(0u64)
+        merged.absorb(b.book(), 0u64)
+        b.adopt(merged)
+        let .Ok(second) = b.request("GET","/channels/4/messages","") else { assert false; return }
+        assert second.status == 429 && second.global && second.retry_after_ms == 65000u64
+        assert http.ClientStubCtrl.request_count() == 1
+        let c = Rest.new("fixture")
+        let .Ok(third) = c.request("GET","/channels/4/messages","") else { assert false; return }
+        assert third.status == 200 && http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "rate book bucket reassignment expires deadlines and merges the later values" {
+    let b = RateBook {}
+    b.observe("GET","/channels/2/messages",RestReply {status:200,bucket:"A",remaining:0,reset_after_ms:400},100)
+    assert b.wait_ms("GET","/channels/2/messages",200) == 300
+    assert b.wait_ms("GET","/channels/2/messages",500) == 0
+    b.observe("GET","/channels/2/messages",RestReply {status:200,bucket:"B",remaining:5},200)
+    assert b.wait_ms("GET","/channels/2/messages",250) == 0
+    let x = RateBook {}
+    x.observe("GET","/channels/2/messages",RestReply {status:200,bucket:"A",remaining:0,reset_after_ms:900},100)
+    let y = RateBook {}
+    y.observe("GET","/channels/2/messages",RestReply {status:200,bucket:"A",remaining:0,reset_after_ms:300},100)
+    x.absorb(y, 0u64)
+    assert x.wait_ms("GET","/channels/2/messages",150) == 850
+    assert !x.global_waiting(0u64)
+}
+
+test "absorb never overrides a newer local bucket assignment" {
+    let local = RateBook {}
+    local.observe("GET","/channels/5/messages",RestReply {status:200,bucket:"LOCAL",remaining:0,reset_after_ms:1_000},100)
+    let stale = RateBook {}
+    stale.observe("GET","/channels/5/messages",RestReply {status:200,bucket:"OLD",remaining:0,reset_after_ms:200},100)
+    local.absorb(stale, 100)
+    assert local.wait_ms("GET","/channels/5/messages",200) == 900
+    assert local.wait_ms("GET","/channels/5/messages",1_100) == 0
+}
+
+test "absorb fills a missing route mapping and keeps the later global deadline" {
+    let a = RateBook {}
+    let src = RateBook {}
+    src.observe("GET","/channels/6/messages",RestReply {status:200,bucket:"B",remaining:0,reset_after_ms:500_000},1_000_000)
+    a.absorb(src, 1_000_000)
+    assert a.wait_ms("GET","/channels/6/messages",1_400_000) == 100_000
+    assert a.wait_ms("GET","/channels/6/messages",1_500_000) == 0
+    let g1 = RateBook {}
+    g1.observe("GET","/users/@me",RestReply {status:429,body:r#"{"global":true,"retry_after":2}"#},100)
+    let g2 = RateBook {}
+    g2.observe("GET","/users/@me",RestReply {status:429,body:r#"{"global":true,"retry_after":1}"#},100)
+    g1.absorb(g2, 100)
+    assert g1.global_waiting(2_099) && !g1.global_waiting(2_100)
+    assert g1.wait_ms("GET","/channels/99",200) == 1_900
+}
+
+test "adopt merges without shortening local cooldowns" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/api/v10/channels/7/messages", 429, r#"{"retry_after":40}"#)
+        let api = Rest.new("fixture")
+        let .Ok(first) = api.request("GET","/channels/7/messages","") else { assert false; return }
+        assert first.status == 429 && http.ClientStubCtrl.request_count() == 1
+        let before = api.book()
+        assert before.wait_ms("GET","/channels/7/messages",0) == 40000u64
+        let stale = RateBook {}
+        stale.observe("GET","/channels/7/messages",RestReply {status:200,bucket:"X",remaining:0,reset_after_ms:500},0)
+        api.adopt(stale)
+        let after = api.book()
+        assert after.wait_ms("GET","/channels/7/messages",0) >= before.wait_ms("GET","/channels/7/messages",0)
+        assert after.wait_ms("GET","/channels/7/messages",0) > 0u64
+    }
+}
+
+test "absorb rejects expired route mappings at the exact ttl boundary" {
+    let src = RateBook {}
+    src.observe("GET","/channels/6/messages",RestReply {status:200,bucket:"B",remaining:0,reset_after_ms:700_000},0)
+    let key = "GET/channels/6/messages"
+    assert src.routes.get(key, 599_999) is .Some("channels/6#B")
+    assert src.routes.get(key, 600_000) is .None
+    let live = RateBook {}
+    live.absorb(src, 599_999)
+    assert live.routes.get(key, 599_999) is .Some("channels/6#B")
+    assert live.wait_ms("GET","/channels/6/messages",599_999) == 100_001
+    let boundary = RateBook {}
+    boundary.absorb(src, 600_000)
+    assert boundary.routes.get(key, 600_000) is .None
+    assert boundary.wait_ms("GET","/channels/6/messages",600_000) == 0
+    let old = RateBook {}
+    old.absorb(src, 5_000_000)
+    assert old.routes.get(key, 5_000_000) is .None
+    assert old.deadlines.get("channels/6#B", 5_000_000) is .None
+    assert old.wait_ms("GET","/channels/6/messages",5_000_000) == 0 && old.global_until == 0u64
+}
+
+test "absorb skips elapsed deadlines and cannot evict active cooldowns from a full cache" {
+    let src = RateBook {}
+    src.deadlines.put("channels/1#B", "500", 0)
+    src.observe("GET","/channels/2/messages",RestReply {status:200,bucket:"Z",remaining:0,reset_after_ms:100},0)
+    let a = RateBook {}
+    a.absorb(src, 1_000)
+    assert a.deadlines.get("channels/1#B", 1_000) is .None
+    assert a.deadlines.get("channels/2#Z", 1_000) is .None
+    // Fill a route cache to capacity with active mappings, then absorb an expired snapshot
+    // route and a live snapshot route: neither may evict an active mapping.
+    let full = RateBook {}
+    for i in 0..256u64 {
+        full.routes.put("GET/channels/${i}", "channels/${i}#live", 500_000)
+    }
+    assert full.routes.entries.len() == 256u64
+    let stale = RateBook {}
+    stale.routes.put("GET/channels/stale", "channels/stale#old", 0)
+    let fresh = RateBook {}
+    fresh.routes.put("GET/channels/new", "channels/new#fresh", 650_000)
+    full.absorb(stale, 700_000)
+    full.absorb(fresh, 700_000)
+    assert full.routes.entries.len() == 256u64
+    assert full.routes.get("GET/channels/0", 700_000) is .Some("channels/0#live")
+    assert full.routes.get("GET/channels/255", 700_000) is .Some("channels/255#live")
+    assert full.routes.get("GET/channels/stale", 700_000) is .None
+    assert full.routes.get("GET/channels/new", 700_000) is .None
+    // A full deadline cache also keeps its active cooldowns.
+    let d_full = RateBook {}
+    for i in 0..256u64 {
+        d_full.deadlines.put("bucket/${i}", "${2_000_000u64}", 0)
+    }
+    let d_snap = RateBook {}
+    d_snap.deadlines.put("bucket/extra", "1500000", 0)
+    d_full.absorb(d_snap, 1_000_000)
+    assert d_full.deadlines.entries.len() == 256u64
+    assert d_full.deadlines.get("bucket/extra", 1_000_000) is .None
+    assert d_full.deadlines.get("bucket/0", 1_000_000) is .Some("2000000")
+    // An active local direct cooldown is never shadowed by an incoming route mapping.
+    let guarded = RateBook {}
+    guarded.deadlines.put("GET/channels/9/messages", "5000", 0)
+    let snap = RateBook {}
+    snap.routes.put("GET/channels/9/messages", "channels/9#other", 500)
+    guarded.absorb(snap, 1_000)
+    assert guarded.routes.get("GET/channels/9/messages", 1_000) is .None
+    assert guarded.wait_ms("GET","/channels/9/messages",1_000) == 4_000
+}
+
+test "expired local deadlines free capacity and stop blocking route mappings" {
+    // A cache holding 256 expired local deadlines recovers capacity for a valid incoming cooldown.
+    let full = RateBook {}
+    for i in 0..256u64 {
+        full.deadlines.put("bucket/${i}", "500", 0)
+    }
+    assert full.deadlines.entries.len() == 256u64
+    let snap = RateBook {}
+    snap.deadlines.put("bucket/valid", "9000", 0)
+    full.absorb(snap, 1_000)
+    assert full.deadlines.get("bucket/valid", 1_000) is .Some("9000")
+    assert full.deadlines.entries.len() == 1u64
+    // Mixed active and expired local deadlines: expired pruned, active preserved, valid accepted.
+    let mixed = RateBook {}
+    for i in 0..200u64 {
+        mixed.deadlines.put("old/${i}", "500", 0)
+    }
+    for i in 0..56u64 {
+        mixed.deadlines.put("keep/${i}", "${5_000u64 + i}", 0)
+    }
+    assert mixed.deadlines.entries.len() == 256u64
+    let snap2 = RateBook {}
+    snap2.deadlines.put("bucket/valid", "9000", 0)
+    mixed.absorb(snap2, 1_000)
+    assert mixed.deadlines.entries.len() == 57u64
+    assert mixed.deadlines.get("bucket/valid", 1_000) is .Some("9000")
+    assert mixed.deadlines.get("keep/0", 1_000) is .Some("5000")
+    assert mixed.deadlines.get("keep/55", 1_000) is .Some("5055")
+    assert mixed.deadlines.get("old/0", 1_000) is .None
+}
+
+test "expired direct-route cooldowns stop blocking mappings and active ones are preserved" {
+    // An expired direct-route cooldown no longer blocks a valid incoming route mapping.
+    let stale_guard = RateBook {}
+    stale_guard.deadlines.put("GET/channels/9/messages", "500", 0)
+    let snap3 = RateBook {}
+    snap3.routes.put("GET/channels/9/messages", "channels/9#fresh", 500)
+    stale_guard.absorb(snap3, 1_000)
+    assert stale_guard.routes.get("GET/channels/9/messages", 1_000) is .Some("channels/9#fresh")
+    assert stale_guard.deadlines.get("GET/channels/9/messages", 1_000) is .None
+    // A genuinely active direct-route cooldown still blocks the mapping and keeps its wait.
+    let active_guard = RateBook {}
+    active_guard.deadlines.put("GET/channels/9/messages", "5000", 0)
+    let snap4 = RateBook {}
+    snap4.routes.put("GET/channels/9/messages", "channels/9#fresh", 500)
+    active_guard.absorb(snap4, 1_000)
+    assert active_guard.routes.get("GET/channels/9/messages", 1_000) is .None
+    assert active_guard.wait_ms("GET","/channels/9/messages",1_000) == 4_000
+    // Active cooldowns are preserved: a shorter incoming deadline is ignored, a later one wins.
+    let keep = RateBook {}
+    keep.deadlines.put("bucket/a", "9000", 0)
+    keep.deadlines.put("bucket/b", "2000", 0)
+    let snap5 = RateBook {}
+    snap5.deadlines.put("bucket/a", "8000", 0)
+    snap5.deadlines.put("bucket/b", "3000", 0)
+    keep.absorb(snap5, 1_000)
+    assert keep.deadlines.get("bucket/a", 1_000) is .Some("9000")
+    assert keep.deadlines.get("bucket/b", 1_000) is .Some("3000")
+}

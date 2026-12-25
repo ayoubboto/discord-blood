@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.7.0 — Gateway & SDK Evolution
+
+- Add grouped slash commands, scoped component collectors and startup upserts.
+- Add automatic shard discovery to the example and coordinate IDENTIFY permits inside a process.
+- Require valid HELLO and dispatch envelopes, track requested heartbeat acknowledgements and restrict resume hosts.
+- Remember observed REST cooldowns, support channel-specific invalidation, upload one binary attachment and read audit pages.
+- Exercise WebSocket fragmentation, control frames, grouped dispatch and HTTP requests offline. See the [developer guide](docs/index.md).
+- Extract `GatewaySession` (session.blood) from the socket loop so the protocol state machine is
+  driven deterministically by tests (HELLO timeout, duplicate/invalid HELLO, missing ACK,
+  server-requested heartbeat, sequence/duplicate dispatch, invalid session, 4007/4009/fatal,
+  backoff, RESUME without a permit).
+- Normalize `max_concurrency` 0 to one bucket in `SessionStartLimit.parse` (consistent with
+  `StartGate.new`, `session_start_plan`, `Discovery.parse`); add safe budget refresh and bounded
+  failed-shard recovery (`StartGate.refresh`, `may_retry`, `MAX_SHARD_ATTEMPTS`).
+- Shared rate-limit coordination by snapshot merge (`Rest.book`, `RateBook.absorb`,
+  `Rest.adopt`, `RateBook.global_waiting`); `Rest` keeps its value semantics.
+- Stability tests for bounded caches, collector sweep, interaction window cap, queue saturation
+  and rest epoch under load. 131 native tests on Windows x86-64, 0 lint findings.
+- Review fixes: `closes_normally(reason)` and `GatewaySession.close_reason` — only a graceful
+  shutdown sends a 1000 Close frame; other disconnects abort the socket to keep the session
+  resumable; 1000/1001 invalidation handled. `RunReport`/`Client.run_report`/`should_retry`
+  classify fatal Gateway closes (4004, 4010-4014) as non-retryable without parsing logs.
+  `StartGate.generation` + `refresh(..., expected_generation)` + `gate_generation` make budget
+  refresh race-safe. `RateBook.absorb(a, b, now_ms)` and merging `Rest.adopt` never shorten a
+  cooldown or overwrite a live route mapping. 140 native tests on Windows x86-64.
+- Second review fixes: explicit run completion semantics (`RUN_COMPLETED`, `RUN_STARTUP_FAILED`,
+  `RUN_TRANSPORT_EXHAUSTED`, `RUN_CANCELLED`, `RUN_FATAL`, `RUN_WORKER_FAILED`,
+  `RunSignals`, `run_completion`, `outcome_report`, `RunReport.cancelled`); a run that never
+  establishes a session (READY/RESUMED) can no longer report success; `GatewaySession.established`
+  tracks that. `merge_worker_failure` keeps fatal/invalid classification and diagnostics when a
+  delivery worker fails to join. `RateBook.absorb` rejects expired route mappings at the exact TTL
+  boundary, skips elapsed deadlines and never evicts active cooldowns from a full cache. 146
+  native tests on Windows x86-64.
+- Final stabilization fixes: `exit_disconnect(cause)` gives every abnormal socket exit a
+  disconnect reason (heartbeat send failure and IDENTIFY budget exhaustion abort the socket
+  instead of closing 1000); the IDENTIFY cooldown running past the deadline sets
+  `transport_exhausted` so an established session is classified correctly; `RateBook.absorb`
+  prunes elapsed local deadlines (value-based expiry, `ttl_ms: 0`) and counts active deadlines by
+  value before capacity checks, so expired cooldowns free capacity and stop blocking valid route
+  mappings while active ones are preserved. 150 native tests on Windows x86-64.
+- Verified on Windows x86-64 (Blood 0.0.22): check passed, 0 lint findings, 150 native tests passed, both builds, `--help`, JSON `--demo`, `--plan 4 2 2` (2 rows), `--plan 4 2 4` (4 rows), `--plan 2 1 1` (1 row) and `--probe` HTTP 200. Authenticated live verification with a dedicated test bot passed: bot authentication, read-only guild access, Gateway HELLO, IDENTIFY, READY, session establishment, two heartbeat acknowledgements in 120 seconds, graceful shutdown and `RunReport` completion=completed. Reconnection, RESUME, live multi-sharding, uploads and moderation remain unverified. See the [release notes](docs/release-notes-0.7.0.md).
+- Fix: `StartGate.new` treats `max_concurrency` 0 as one bucket (it previously built zero slots, so no shard could acquire an IDENTIFY permit).
+
 ## 0.6.1 preview candidate
 
 - Validate guild context in permission and hierarchy helpers.
