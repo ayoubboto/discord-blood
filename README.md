@@ -36,7 +36,7 @@ On Windows name the outputs showcase.exe and bdiscord.exe and invoke them with .
 
 ### Windows runtime requirements
 
-The prebuilt executables in `discord-blood-0.6.0-windows-x64.zip` link dynamically against the Microsoft C runtime: they import `VCRUNTIME140.dll` and the Universal CRT (`api-ms-win-crt-*`). The Universal CRT ships with Windows 10/11; `VCRUNTIME140.dll` comes from the Microsoft Visual C++ Redistributable for Visual Studio 2015-2022 (x64). Install that redistributable if the executables do not start. Builds produced from source with the Blood 0.0.22 toolchain use the same native linker and have the same requirement.
+The prebuilt executables in `discord-blood-0.6.1-windows-x64.zip` link dynamically against the Microsoft C runtime: they import `VCRUNTIME140.dll` and the Universal CRT (`api-ms-win-crt-*`). The Universal CRT ships with Windows 10/11; `VCRUNTIME140.dll` comes from the Microsoft Visual C++ Redistributable for Visual Studio 2015-2022 (x64). Install that redistributable if the executables do not start. Builds produced from source with the Blood 0.0.22 toolchain use the same native linker and have the same requirement.
 
 ## Test in Discord
 
