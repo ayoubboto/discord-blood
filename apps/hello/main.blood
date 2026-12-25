@@ -130,6 +130,7 @@ pub fn main() -> u8 {
         http.ClientFetch(http.ClientFetchConfig.default()), std.tasks.Tasks = std.tasks.PoolTasks,
     } {
         let args = std.os.args()
+        if args.len() == 1 && args[0] == "--schedule-demo" {return schedule_demo()}
         if args.len() == 1 && args[0] == "--smoke" { return live(false) }
         if args.len() == 1 && args[0] == "--testinglive" { return live(true) }
         if args.len() == 1 && args[0] == "--probe" { return probe() }
@@ -149,7 +150,18 @@ pub fn main() -> u8 {
             let .Ok(sent) = api.upload(args[1],"sdk.txt",b"Discord Blood upload demo") else { return 1 }
             return if sent.status == 200 { 0u8 } else { 1u8 }
         }
+        if args.len() == 1 && (args[0] == "--workshop-demo" || args[0] == "--workshop" || args[0] == "--workshop-register" || args[0] == "--workshop-schema") {
+            let .Ok(example) = workshop() else { return 1 }
+            if args[0] == "--workshop-demo" { return workshop_demo(example) }
+            if args[0] == "--workshop-schema" {
+                let .Ok(schema) = example.commands() else { return 1 }
+                let _ = try { std.sys.Stdio.write_out_or_broken_pipe("${schema}\n")? } catch { std.sys.IoError { .. } => return 1 }
+                return 0
+            }
+            return example.start(86_400,args[0] == "--workshop-register")
+        }
         let client = bot()
+        if args.len() == 1 && (args[0] == "--sync-plan" || args[0] == "--sync-changes") { return sync_preview(client,args[0] == "--sync-changes") }
         if args.len() == 1 && args[0] == "--sync" {
             client.intents = 1
             let code = client.start(0,true)

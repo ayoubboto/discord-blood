@@ -1,0 +1,254 @@
+namespace bdiscord;
+
+/// Zero disables throttling. Each scope is also isolated by guild and command.
+@derive(std.Eq, std.Show)
+pub struct Cooldown {
+    pub ms: u64 = 0,
+    pub scope: str = "user",
+}
+
+@derive(Copy)
+pub struct Guard { pub check: fn(Event) -> bool }
+
+/// Application codes are for the error hook only. Never echo arbitrary handler errors.
+@derive(std.Eq, std.Show)
+pub struct CommandFailure {
+    pub kind: str,
+    pub command: str,
+    pub detail: str = "",
+    pub retry_ms: u64 = 0,
+}
+
+priv fn default_failure(f: CommandFailure) -> str {
+    if f.kind == "permission" { return "Missing permission." }
+    if f.kind == "guard" { return "This command is unavailable here." }
+    if f.kind == "cooldown" { return "Try again in ${f.retry_ms} ms." }
+    if f.kind == "capacity" { return "Busy. Try again shortly." }
+    "Command unavailable."
+}
+
+pub fn Client.on_failure(mut bot: Client, handler: fn(CommandFailure) -> str) {
+    bot.failure_handler = .Some(handler)
+}
+
+priv fn rejected(bot: Client,e: Event,kind: str,detail: str,wait: u64) -> Option<Reply> {
+    if e.kind == "autocomplete" { return .Some(suggestions([])) }
+    let failure = CommandFailure {kind:kind.clone(),command:e.name.clone(),detail:detail.clone(),retry_ms:wait}
+    let message = if bot.failure_handler is .Some(render) { render(failure).clone() } else { default_failure(failure) }
+    let safe = if message.len() == 0 { "Command unavailable." } else { message.clone() }
+    if e.kind == "slash" || e.kind == "button" || e.kind == "select" || e.kind == "modal" { return .Some(ephemeral(safe)) }
+    .Some(Reply {})
+}
+
+/// A named, statically linked extension. Only mount after configuration.
+pub struct CommandModule {
+    pub name: str,
+    priv routes: Vec<Route> = [],
+    priv guards: Vec<Guard> = [],
+    priv invalid: bool = false,
+}
+
+pub fn CommandModule.guard(mut m: CommandModule, check: fn(Event) -> bool) {
+    m.guards.push(Guard {check:check})
+}
+
+priv fn unavailable(e: Event) -> Reply { ephemeral("Command unavailable.") }
+
+/// Invalid declarations poison the entire module, even if the caller ignores an error.
+pub fn CommandModule.command(mut m: CommandModule,spec: SlashBuilder,limit: Cooldown,handler: fn(Event) -> Result<Reply,str>) -> Result<(),str> {
+    if limit.ms > 86_400_000 || (limit.scope != "user" && limit.scope != "channel" && limit.scope != "guild") {
+        m.invalid = true
+        return .Err("invalid cooldown")
+    }
+    let schema = match spec.build() {
+        .Ok(data) => data,
+        .Err(reason) => { m.invalid = true; return .Err(reason) },
+    }
+    m.routes.push(Route {kind:"slash",key:spec.name.clone(),description:spec.description.clone(),permission:spec.permission,
+        schema:schema,handle:unavailable,checked:.Some(handler),cooldown:limit.clone()})
+    .Ok(())
+}
+
+/// Register a persistent custom-id route. Reinstall the module at each startup.
+pub fn CommandModule.component(mut m: CommandModule,kind: str,key: str,handler: fn(Event) -> Reply) {
+    if (kind != "button" && kind != "select" && kind != "modal" && kind != "autocomplete") || key.len() == 0 || key.len() > 100 {
+        m.invalid = true
+        return
+    }
+    m.routes.push(Route {kind:kind.clone(),key:key.clone(),handle:handler})
+}
+
+pub fn Client.mount(mut bot: Client,m: CommandModule) -> Result<(),str> {
+    if !valid_key(m.name) || m.invalid || m.routes.len() == 0 { return .Err("invalid module") }
+    let staged = Client {routes:bot.routes.clone()}
+    for existing in bot.routes.view_of() { if existing.owner == m.name { return .Err("duplicate module") } }
+    for i in 0..m.routes.len() {
+        let next = m.routes[i].clone()
+        for prev in staged.routes.view_of() {
+            if prev.kind == next.kind && prev.key == next.key { return .Err("duplicate route") }
+        }
+        let route = next
+        route.owner = m.name.clone()
+        route.guards = m.guards.clone()
+        staged.routes.push(route)
+    }
+    if staged.commands() is .Err(reason) { return .Err(reason) }
+    bot.routes = staged.routes
+    .Ok(())
+}
+
+pub fn Client.unmount(mut bot: Client,name: str) -> bool {
+    if !valid_key(name) { return false }
+    let kept: Vec<Route> = []
+    for i in 0..bot.routes.len() { if bot.routes[i].owner != name { kept.push(bot.routes[i].clone()) } }
+    if kept.len() == bot.routes.len() { return false }
+    bot.routes = kept
+    true
+}
+
+/// Explicit state per Gateway loop. Retain one instance for repeated offline dispatches.
+pub struct DispatchState {
+    pub capacity: u64 = 4096,
+    priv entries: Vec<CacheEntry> = [],
+}
+
+priv fn cooldown_key(e: Event,scope: str) -> str {
+    if e.guild.len() > 0 && !valid_id(e.guild) { return "" }
+    let id = if scope == "user" { e.user_id.clone() } else if scope == "channel" { e.channel.clone() } else { e.guild.clone() }
+    if !valid_id(id) { return "" }
+    "${e.name}/${scope}/${e.guild}/${id}"
+}
+
+priv fn permitted(r: Route,e: Event) -> bool {
+    for g in r.guards.view_of() {
+        let check = g.check
+        if !check(e) { return false }
+    }
+    true
+}
+
+/// Event kinds that carry an interaction callback token.
+priv fn interaction_event(kind: str) -> bool {
+    kind == "slash" || kind == "autocomplete" || kind == "button" || kind == "select" || kind == "modal"
+}
+
+/// Interaction callback types whose `data` field may be omitted (deferred acknowledgements).
+priv fn reply_allows_no_data(kind: u64) -> bool { kind == 5u64 || kind == 6u64 }
+
+/// Interaction callback types that carry message or modal data (data is required).
+priv fn reply_needs_data(kind: u64) -> bool { kind == 4u64 || kind == 7u64 || kind == 9u64 }
+
+/// Discord callback compatibility. 4 and 5 answer any interaction. 6 and 7 edit the source
+/// message, so they need a component-based interaction or a modal submitted from a component.
+/// 8 answers only autocomplete. 9 opens a modal, so it cannot answer a modal submission.
+priv fn callback_kind_valid(e: Event, kind: u64) -> bool {
+    if e.kind == "autocomplete" { return kind == 8u64 }
+    if e.kind == "slash" { return kind == 4u64 || kind == 5u64 || kind == 9u64 }
+    if e.kind == "button" || e.kind == "select" {
+        return kind == 4u64 || kind == 5u64 || kind == 6u64 || kind == 7u64 || kind == 9u64
+    }
+    if e.kind == "modal" {
+        if kind == 4u64 || kind == 5u64 { return true }
+        if kind == 6u64 || kind == 7u64 { return valid_id(e.source_message) }
+        return false
+    }
+    false
+}
+
+/// Callback data must be one JSON object. Autocomplete data must carry a `choices` array of at
+/// most 25 entries, each an object with a non-empty string `name` and a string or number `value`.
+priv fn callback_data_valid(kind: u64, data: str) -> bool {
+    let .Ok(v) = decode_json(data) else { return false }
+    if !(v is .Object) { return false }
+    if kind != 8u64 { return true }
+    let .Some(choices) = json_field(v,"choices") else { return false }
+    match choices {
+        std.json.Value.List { items } => {
+            if items.len() > 25u64 { return false }
+            for i in 0..items.len() {
+                let item = items.get(i).clone()
+                if !(item is .Object) { return false }
+                let name = json_str(item,"name")
+                if name.len() == 0 || name.len() > 100 { return false }
+                let .Some(value) = json_field(item,"value") else { return false }
+                match value {
+                    std.json.Value.Str { value } => {
+                        if value.len() > 100 { return false }
+                    },
+                    std.json.Value.Number { .. } => (),
+                    _ => return false,
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Whether `r` is a usable reply for `e`. Non-interaction events may stay silent (empty data).
+/// An interaction reply must use a callback type Discord accepts for that interaction and valid
+/// JSON data; deferred acknowledgements may omit data. Autocomplete always answers with choices.
+priv fn reply_valid_for(e: Event,r: Reply) -> bool {
+    if !interaction_event(e.kind) { return true }
+    if !callback_kind_valid(e,r.kind) { return false }
+    if r.data.len() == 0 { return reply_allows_no_data(r.kind) && !reply_needs_data(r.kind) }
+    callback_data_valid(r.kind,r.data)
+}
+
+/// Order is permission, guards, cooldown, observers, responder. Only success consumes a slot.
+pub fn Client.dispatch_at(bot: Client,mut state: DispatchState,e: Event,now_ms: u64) -> Option<Reply> {
+    if e.kind == "autocomplete" {
+        for parent in bot.routes.view_of() {
+            if parent.kind == "slash" && parent.key == e.name {
+                if !has_permission(e.permissions,parent.permission) || !permitted(parent,e) { return .Some(suggestions([])) }
+            }
+        }
+    }
+    for r in bot.routes.view_of() {
+        if r.kind != e.kind || r.key != e.name { continue }
+        if !has_permission(e.permissions,r.permission) { return rejected(bot,e,"permission","",0) }
+        if !permitted(r,e) { return rejected(bot,e,"guard","",0) }
+        let key = ""
+        let free = state.entries.len()
+        let duration = r.cooldown.ms
+        if duration > 0 {
+            key = cooldown_key(e,r.cooldown.scope)
+            if key.len() == 0 || now_ms > std.u64.MAX - duration { return rejected(bot,e,"context","",0) }
+            if state.capacity == 0 { return rejected(bot,e,"state_required","",0) }
+            // Reuse expired slots without rebuilding the entire table. A denied
+            // attempt must not evict or extend another user's active deadline.
+            for i in 0..state.entries.len() {
+                if state.entries[i].expires_ms <= now_ms { free = i; continue }
+                if state.entries[i].key == key {
+                    return rejected(bot,e,"cooldown","",state.entries[i].expires_ms-now_ms)
+                }
+            }
+            if free >= state.capacity { return rejected(bot,e,"capacity","",0) }
+        }
+        let observed = bot.notify(e)
+        let result = if r.checked is .Some(handler) {
+            match handler(observed) {
+                .Ok(answer) => answer.clone(),
+                .Err(reason) => return rejected(bot,e,"handler",reason,0),
+            }
+        } else {
+            let run = r.handle
+            run(observed).clone()
+        }
+        // Validate the reply before committing a cooldown slot: an unusable interaction reply
+        // gets one safe ephemeral fallback and must not consume the cooldown. Autocomplete
+        // failures become an empty choice list through `rejected`.
+        if !reply_valid_for(e,result) { return rejected(bot,e,"handler","empty_reply",0) }
+        if duration > 0 {
+            let slot = CacheEntry {key:key,expires_ms:now_ms+duration}
+            if free < state.entries.len() {state.entries[free] = slot} else {state.entries.push(slot)}
+        }
+        return .Some(result)
+    }
+    let _ = bot.notify(e)
+    if e.kind == "autocomplete" { return .Some(suggestions([])) }
+    .None
+}
+
+pub fn CommandModule.new(name: str) -> CommandModule { CommandModule {name:name.clone()} }
+pub fn DispatchState.new() -> DispatchState { DispatchState {} }

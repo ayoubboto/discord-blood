@@ -50,6 +50,9 @@ pub fn valid_custom_id(s: str) -> bool {
 /// A Discord embed under construction. Chain `title`, `description`, `field`, ... then `build`.
 @derive(std.Eq, std.Show)
 pub struct EmbedBuilder {
+    pub byline: str = "",
+    pub author_link: str = "",
+    pub title_link: str = "",
     pub title: str = "",
     pub description: str = "",
     pub color: u64 = 15_092_034u64,
@@ -85,6 +88,26 @@ pub fn EmbedBuilder.description(mut e: EmbedBuilder, text: str) {
         return
     }
     e.description = text.clone()
+}
+
+/// A linked author name counts toward the total embed text budget.
+pub fn EmbedBuilder.author(mut e: EmbedBuilder,name: str,link: str) {
+    if name.len() == 0 || name.len() > 256 || (link.len() > 0 && !valid_url(link)) {
+        e.invalid = true
+        e.reason = "invalid embed author"
+        return
+    }
+    e.byline = name.clone()
+    e.author_link = link.clone()
+}
+
+pub fn EmbedBuilder.url(mut e: EmbedBuilder,link: str) {
+    if !valid_url(link) {
+        e.invalid = true
+        e.reason = "invalid embed link"
+        return
+    }
+    e.title_link = link.clone()
 }
 
 /// Sets the accent colour (`0xRRGGBB`).
@@ -149,7 +172,7 @@ pub fn EmbedBuilder.field(mut e: EmbedBuilder, name: str, value: str, inline: bo
 /// Builds the embed JSON object, or a reason when a limit was exceeded.
 pub fn EmbedBuilder.build(e: EmbedBuilder) -> Result<str, str> {
     if e.invalid { return .Err(e.reason.clone()) }
-    if e.title.len() + e.description.len() + e.footer.len() + e.total > EMBED_TOTAL_MAX {
+    if e.title.len() + e.description.len() + e.footer.len() + e.byline.len() + e.total > EMBED_TOTAL_MAX {
         return .Err("embed exceeds 6000 characters")
     }
     if e.title.len() == 0u64 && e.description.len() == 0u64 && e.fields.len() == 0u64 {
@@ -157,6 +180,12 @@ pub fn EmbedBuilder.build(e: EmbedBuilder) -> Result<str, str> {
     }
     let out: str = std.text.with_capacity(256u64)
     out.push("{\"color\":${e.color}")
+    if e.byline.len() > 0 {
+        out.push(",\"author\":{\"name\":${json_string(e.byline)}")
+        if e.author_link.len() > 0 { out.push(",\"url\":${json_string(e.author_link)}") }
+        out.push("}")
+    }
+    if e.title_link.len() > 0 { out.push(",\"url\":${json_string(e.title_link)}") }
     if e.title.len() > 0u64 { out.push(",\"title\":${json_string(e.title)}") }
     if e.description.len() > 0u64 { out.push(",\"description\":${json_string(e.description)}") }
     if e.footer.len() > 0u64 { out.push(",\"footer\":{\"text\":${json_string(e.footer)}}") }

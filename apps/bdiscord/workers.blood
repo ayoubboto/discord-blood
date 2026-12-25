@@ -140,7 +140,7 @@ priv fn enqueue(bot: Client, token: str, t: str, d: std.json.Value, app: str, ur
     }
     let .Some(e) = stream.ingest(t,d,bot.prefix,now / 1_000_000) else { return }
     if interaction { seen.add(e.id,now / 1_000_000) }
-    let custom = bot.dispatch(e)
+    let custom = bot.dispatch_at(mut stream.dispatch_state,e,now / 1_000_000)
     if !interaction {
         let msg = match custom {
             .Some(r) => r,
@@ -160,8 +160,12 @@ priv fn enqueue(bot: Client, token: str, t: str, d: std.json.Value, app: str, ur
     if secret.len() == 0 { return }
     let task = Delivery { path: "/interactions/${e.id}/${secret}/callback", expires: now + 2_800_000_000u64 }
     if custom is .Some(r) {
-        if r.data.len() == 0 { return }
-        task.body = "{\"type\":${r.kind},\"data\":${r.data}}"
+        if !reply_valid_for(e,r) { return }
+        if r.data.len() == 0 {
+            task.body = "{\"type\":${r.kind}}"
+        } else {
+            task.body = "{\"type\":${r.kind},\"data\":${r.data}}"
+        }
     } else if bot.builtins && e.kind == "slash" {
         let call = SlashCall { name: e.name.clone(), option: e.text.clone(), channel: e.channel.clone(),
             guild: e.guild.clone(), user: e.user.clone(), user_id: e.user_id.clone(), permissions: e.permissions }

@@ -1,5 +1,176 @@
 # Testing
 
+## 0.8.0 preview candidate · Windows x86-64 (review verification)
+
+Blood 0.0.22, Windows x64, branch `review/0.8.0`. Check passed, zero lint findings, 206 native
+tests passed with zero failed, skipped or refused (150 from 0.7.0, 21 from the 0.8.0 candidate,
+12 review regression tests, 3 independent-review regression tests, 19 interaction-callback
+regression tests and 1 close-reporting regression test). Both development builds succeeded.
+
+| Command | Result |
+| --- | --- |
+| `blood check apps/bdiscord apps/hello` | `ok: check` |
+| `blood lint apps/bdiscord apps/hello` | `ok: 0 lint findings` |
+| `blood test --engine native apps/bdiscord apps/hello` | `picked=206 executed=206 passed=206 failed=0 skipped=0 refused=0` |
+| `blood build --dev apps/bdiscord -o bdiscord` | ok (`bdiscord.exe` 4943872 B) |
+| `blood build --dev apps/hello -o showcase` | ok (`showcase.exe` 4240384 B) |
+| `./bdiscord.exe --help` | usage text, exit 0 |
+| `./showcase.exe --demo` | valid Components V2 JSON (`flags` 32768), exit 0 |
+| `./showcase.exe --workshop-schema` | one command `notice` with `default_member_permissions` `8192` and a required `message` option (type 3, `max_length` 1500) |
+| `./showcase.exe --workshop-demo` | five keys: private denial, embed with author and `notice:read:v1` button, 25-second private wait, private acknowledgement, reopened payload equal to the published one, mentions suppressed |
+| `./showcase.exe --schedule-demo` | reminder message data with `allowed_mentions` `{"parse":[]}`, exit 0 |
+| `./showcase.exe --plan 4 2 2` | 2 rows on stderr, exit 0 |
+| `./showcase.exe --plan 4 2 4` | 4 rows on stderr, exit 0 |
+| `./showcase.exe --plan 2 1 1` | 1 row on stderr, exit 0 |
+| `./showcase.exe --probe` | `Gateway probe HTTP 200`, exit 0 |
+| `./showcase.exe --sync-plan` and `--sync-changes` without credentials | exit 2 |
+| `./showcase.exe --workshop` and `--workshop-register` without credentials | exit 2 |
+| `./showcase.exe --smoke` without credentials | exit 2 |
+
+Defects found during review and fixed:
+
+- `Schedule.tick` used `due_ms == std.u64.MAX` as the removal marker for a fired one-shot reminder
+  and then dropped every reminder carrying that value. A reminder configured with a deadline of
+  `u64.MAX` was therefore deleted as soon as any other reminder fired. The tick now records the
+  finished indices in a list and rebuilds the schedule without them, so a configured deadline is
+  never used as a sentinel.
+- `Client.sync_guild` treated a remote command whose `options` value was malformed (a string
+  instead of an array, or a malformed nested option) as a schema difference and wrote an update.
+  `valid_remote_options` now validates the remote option tree (array shape, at most 25 options,
+  nesting depth, non-empty name and description, numeric type, boolean `required`/`autocomplete`,
+  array `choices`/`channel_types`) before planning any write and returns `malformed remote
+  command` without issuing a POST. This is structural validation, not a full Discord schema
+  validator.
+- The sequential HTTP test provider kept its last default reply when the queue emptied, so an
+  unexpected extra request silently returned the previous reply. `SeqHttpClient` now installs a
+  transport error for unscripted requests in `open` and `execute_all` (test fixture only).
+- An interaction handler returning an empty `Reply {}` reached the empty-data early return in
+  `enqueue`: the interaction got no acknowledgement while the cooldown slot had already been
+  written. `dispatch_at` now validates an interaction reply against the interaction that produced
+  it before committing a cooldown slot (`reply_valid_for`). Discord callback compatibility:
+  callback types 4 and 5 answer any interaction; update callbacks 6 and 7 edit the source message,
+  so they need a component interaction or a modal submission that carries a source message; 9
+  opens a modal and cannot answer a modal submission; autocomplete answers only 8 with a valid
+  `choices` array of at most 25 entries (each with a name and a string or number value); callback
+  data must be one JSON object, so malformed JSON is rejected. An invalid reply returns one safe
+  ephemeral fallback through the failure hook (`handler`/`empty_reply`) and consumes no cooldown;
+  deferred 5 and 6 may omit `data`; intentional silent non-interaction handlers still send
+  nothing; an invalid reply is acknowledged once across duplicate deliveries.
+- `RunReport` gained `close` (`CLOSE_NONE`, `CLOSE_ABORTED`, `CLOSE_REQUESTED`) so a completed run
+  is never confused with a confirmed WebSocket close handshake: `http.WsConn.close` returns no
+  status, so a graceful run records only that a 1000 close frame was requested. `merge_worker_failure`
+  preserves it.
+
+Review regression tests (43): far-future reminder survives another reminder firing; the default
+dispatch table bounds at 4,096 active keys and recovers at expiry; a backwards timestamp cannot
+bypass an active cooldown; slash and component routes may share a key; parent command permission
+denies autocomplete until granted; the gateway queue denies a module command before the handler
+and replies privately once; sync detects reordered options; a re-plan after a failed apply lists
+only the remaining differences; sequential sync writes stop at the first failed POST with one
+confirmed write, no third POST and a re-plan that lists only the remaining commands; a transport
+failure after a confirmed write stops sync and reports it; a stable button route answers again
+after the client is recreated; channel cooldown is shared by the channel and isolated across
+channels and guilds; malformed remote options cause no write; an exhausted sequential reply queue
+answers with a transport error instead of replaying success; a malformed nested remote option
+blocks every pending write; empty interaction replies get one safe ephemeral fallback without
+consuming a cooldown; deferred callbacks 5 and 6 may omit data; silent non-interaction handlers
+stay silent; autocomplete keeps its choices requirement; an invalid reply is acknowledged once
+across duplicate deliveries; slash accepts 4, 5 and 9 but rejects 6 and 7 with or without data;
+slash rejects modal callbacks without data and unknown callback kinds; component interactions
+accept 4, 5, 6, 7 and 9 and reject 8; modal submissions cannot open another modal; modal
+submission updates need a source message (4 and 5 always allowed); autocomplete accepts 8 with
+choices up to 25 entries and rejects 26 entries, non-array choices and malformed entries;
+malformed JSON callback data is rejected; deferred callbacks omit data only where the context
+allows it; an invalid callback kind consumes no cooldown; a deferred component acknowledgement is
+queued without a data field; an invalid slash update callback is queued as a private fallback;
+a completed run never implies a confirmed close handshake (close field, worker merge).
+
+Sequential HTTP responses for the sync tests come from a project-local, test-only provider in the
+test batch (`apps/bdiscord/seq_http_tests.blood`: the `SeqHttpCtrl` queue plus `SeqHttpClient`, a
+one-hop `http.Client` layer over `http.Client.Stub`, every declaration `priv`). `*_tests.blood`
+files are not part of a production build: `blood build` ignores them while `blood check` and
+`blood test` cover them. The vendored `pkg/http` is unchanged.
+
+## 0.8.0 preview candidate · Windows x86-64 live verification (automated)
+
+Run 2026-12-25 with a dedicated test bot in a dedicated test guild through a temporary Blood-only
+harness kept outside the repository (hidden token input, token never stored; guild, category and
+channel ids not recorded here). Sanitized results: 16 PASS, 0 FAIL, 1 UNVERIFIED, exit code 0.
+
+| Area | Check | Result |
+| --- | --- | --- |
+| REST | Bot authentication and application id (`GET /users/@me`, bot flag, id equals the app id) | PASS |
+| REST | Guild access and channel isolation (channel `guild_id`/`parent_id`, guild channel list) | PASS |
+| REST | Embed create, read back and edit in the authorised channel | PASS |
+| REST | Dry-run guild sync `create=1 update=0 unchanged=0 written=0` | PASS |
+| Production Gateway loop (`Client.run_report`, shipped `listen_loop`) | HELLO, IDENTIFY, READY | PASS |
+| Production Gateway loop | 3 heartbeat acknowledgements in 110 seconds | PASS |
+| Production Gateway loop | `RunReport` `ok=true`, `established=true`, `completion=completed` | PASS |
+| Production Gateway loop | WebSocket close handshake | UNVERIFIED |
+| Separate test loop (`GatewaySession` + `http.WsConn`, not the production loop) | Controlled socket interruption | PASS |
+| Separate test loop | `RESUMED` dispatch after reconnect (RESUME sent) | PASS |
+| Production run | Scheduled reminder delivered, cancelled reminder absent (unique per-run marker) | PASS |
+| Offline dispatch | Permission denial is private; channel cooldown wait and expiry | PASS |
+
+Distinctions that matter:
+
+- Production Gateway results: HELLO, IDENTIFY, READY, three heartbeat acknowledgements and
+  `RunReport` completion came from the shipped `listen_loop` (`Client.run_report`).
+- Production-loop reconnection and RESUME were **not** verified live. The interruption and
+  `RESUMED` result came from a separate test loop that drives the production `GatewaySession`
+  state machine and `http.WsConn` directly, because the SDK has no transport injection seam.
+- Permission and cooldown results are deterministic offline dispatch tests, not live Discord
+  permission checks.
+- The close handshake stays UNVERIFIED: `http.WsConn.close` returns no status, so the run records
+  only that a 1000 close frame was requested (`RunReport.close = close_requested`). Exit code 0
+  covers the required checks; the UNVERIFIED line is an optional diagnostic.
+
+## 0.8.0 preview candidate · Windows x86-64 interactive workshop verification
+
+Run 2026-12-25 after the automated run, with the same dedicated test bot and guild, through the
+temporary workshop launcher kept outside the repository (hidden token input, token never stored;
+ids, usernames and message content not recorded here). Sanitized report: 12 PASS, 0 FAIL, 0 SKIP.
+
+| Check | Result |
+| --- | --- |
+| Preflight: bot identity and application id, guild/category/channel membership, existing guild commands, `/notice` absent | PASS |
+| Single-command registration (`POST` for `/notice` only, no other command touched) | PASS |
+| Publish a notice with `/notice message:<text>` | PASS |
+| Embed appearance (red Server notice, author, **Got it** button) | PASS |
+| Click **Got it** | PASS |
+| Private acknowledgement shown only to the clicking user | PASS |
+| Second `/notice` inside 30 s answered with the cooldown wait message | PASS |
+| `/notice` after the 30 s cooldown publishes | PASS |
+| Listener restart | PASS |
+| Previously created **Got it** button still answers after the restart | PASS |
+| Mentions remain suppressed in the published notice | PASS |
+| Cleanup: only the `/notice` command created by the launcher was removed | PASS |
+
+The harness listener dropped interactions outside the authorised guild and channel before
+dispatch, so nothing was sent outside the test scope. The harness copies of the workshop guard and
+the pre-dispatch filter are not part of the repository.
+
+Not verified live: production-loop reconnection and RESUME, multi-sharding, the repository
+showcase registration path (`--workshop-register`), moderation and upload paths.
+
+## 0.8.0 preview candidate · Linux x86-64 (independent review)
+
+Blood 0.0.22 and Clang 19. The reviewed source at `d41a1e4` passed 183 native tests on that host;
+after the two fixes it passed 186. Check and lint passed. The original Linux applications built
+and the revised showcase built. The native public probe failed at DNS resolution on that host. A
+separate HTTPS client verified a scoped bot identity, guild and category, created one
+demo-derived embed, read it back, edited it and verified the edit. No authenticated native
+Gateway session, command registration, moderation action, live scheduler, button interaction or
+reconnect test took place.
+
+## 0.8.0 preview candidate · Linux x86-64
+
+Blood 0.0.22, Clang 19. Check passed, zero lint findings, 171 native tests passed including the original 150. Both development builds succeeded. CLI help and the JSON output from --demo, --workshop-schema, --workshop-demo and --schedule-demo were checked. Shard plans 4 2 2, 4 2 4 and 2 1 1 produced two, four and one row respectively. Without credentials --sync-plan, --sync-changes, --workshop, --workshop-register and --smoke exited with code 2.
+
+The new tests cover module collisions, observer removal, permissions, autocomplete denial, error redaction, actor and channel isolation, capacity recovery, exact expiry, worker delivery deduplication, scheduling under queue pressure and stubbed sync requests. HTTP stubs exercise reads and writes locally.
+
+The public probe stopped at DNS resolution on that host. Windows, authenticated interactions, actual guild writes, reconnect and RESUME remained unverified on that host; the Windows live record above applies to the named run only. The earlier results below apply only to their named versions.
+
 ## 0.7.0 · Windows x86-64 (release verification)
 
 Blood 0.0.22, Windows x64, branch `review/0.7.0`.

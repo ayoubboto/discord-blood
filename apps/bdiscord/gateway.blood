@@ -497,12 +497,15 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
     let out: str = std.text.with_capacity(1024u64)
     let deadline: u64 = std.sys.Clock.now() + seconds * 1_000_000_000u64
     let stream = StreamState { collectors: bot.collectors.clone() }
+    let reminders = bot.schedule.clone()
     let seen = InteractionSeen { cap: 512 }
     // Protocol state lives in GatewaySession (session.blood); this loop only does I/O.
     let machine = GatewaySession.new(bot.shard_id, bot.shard_count, bot.intents)
     let identify_after: u64 = 0
     // Set when the loop gives up because the reconnect backoff no longer fits before the deadline.
     let transport_exhausted = false
+    // How the last socket was released (CLOSE_* in session.blood).
+    let close_state = "none"
     while !machine.stopping && std.sys.Clock.now() < deadline {
         cap_log(mut out)
         let clock = std.sys.Clock.now()
@@ -532,6 +535,7 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
             },
         }
         machine.begin(std.sys.Clock.now())
+        let online = false
         // Only an intentional graceful shutdown closes with 1000; every other exit aborts the
         // socket so the session stays resumable (Discord invalidates sessions closed 1000/1001).
         let disc = ""
@@ -553,6 +557,7 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
                 }
                 if hb_err is .Some(m) { out.push("heartbeat failed: $m\n"); disc = "transport"; break }
             }
+            if online && bot.shard_id == 0 && reminders.items.len() > 0 { let _ = reminders.tick(now,jobs) }
             let dl: u64 = std.sys.Clock.now() + 500_000_000u64
             let ev: Result<Option<http.WsEvent>, str> = try {
                 .Ok(conn.next_event(dl)?)
@@ -592,10 +597,12 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
                         out.push("${machine.reason}\n")
                     } else if step == "dispatch" {
                         if machine.dispatch_t == "READY" {
+                            online = true
                             // Initial READY keeps configured collectors; a replacement session cancels them.
                             if stream.session_ready() { stream.cancel_all() }
                             out.push("${machine.reason}\n")
                         } else if machine.dispatch_t == "RESUMED" {
+                            online = true
                             out.push("${machine.reason}\n")
                         }
                         let .Some(d) = json_field(root, "d") else { continue }
@@ -638,7 +645,15 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
             }
         }
         let reason = exit_disconnect(disc)
-        if closes_normally(reason) { conn.close(http.WsClose.normal(), 5_000u64) } else { http.WsConn.abort(conn) }
+        if closes_normally(reason) {
+            // http.WsConn.close reports no handshake result: record only that a close frame was
+            // requested, never that the peer confirmed it.
+            close_state = "close_requested"
+            conn.close(http.WsClose.normal(), 5_000u64)
+        } else {
+            close_state = "aborted"
+            http.WsConn.abort(conn)
+        }
         if !machine.stopping && std.sys.Clock.now() < deadline {
             out.push("gateway reconnecting within ${machine.backoff_ms} ms\n")
             cap_log(mut out)
@@ -651,7 +666,9 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
     stream.cancel_all()
     let signals = RunSignals { fatal: machine.fatal, established: machine.established, stopping: machine.stopping, transport_exhausted: transport_exhausted }
     let completion = run_completion(signals)
-    outcome_report(signals, completion, machine.fatal_code, out)
+    let report = outcome_report(signals, completion, machine.fatal_code, out)
+    report.close = close_state.clone()
+    report
 }
 
 /// Missing or malformed opcodes must never default to DISPATCH (0).

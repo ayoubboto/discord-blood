@@ -1,0 +1,99 @@
+namespace bdiscord;
+
+/// Compare only schema fields owned by the command builders. Ignore Discord-generated metadata.
+priv fn field_text(v: std.json.Value,k: str) -> str {
+    if json_field(v,k) is .Some(value) {
+        if !(value is .Null) { return value.encode() }
+    }
+    if k == "autocomplete" || k == "required" || k == "nsfw" { return "false" }
+    if k == "choices" || k == "channel_types" { return "[]" }
+    "null"
+}
+
+priv fn same_schema(a: std.json.Value,b: std.json.Value,depth: u64) -> bool {
+    if depth > 3 || !(a is .Object) || !(b is .Object) { return false }
+    for k in ["type","name","description","default_member_permissions","nsfw","required","autocomplete","choices","channel_types","min_length","max_length","min_value","max_value"] {
+        if field_text(a,k) != field_text(b,k) { return false }
+    }
+    let left = json_field(a,"options")
+    let right = json_field(b,"options")
+    let .Some(l) = left else { return right is .None || field_text(b,"options") == "[]" }
+    let .Some(r) = right else { return field_text(a,"options") == "[]" }
+    let .List {items: aa} = l else {return false}
+    let .List {items: bb} = r else {return false}
+    if aa.len() != bb.len() { return false }
+    for i in 0..aa.len() {
+        if !same_schema(aa.get(i).clone(),bb.get(i).clone(),depth+1) { return false }
+    }
+    true
+}
+
+pub struct CommandChanges {
+    pub create: Vec<str> = [],
+    pub update: Vec<str> = [],
+    pub unchanged: u64 = 0,
+    pub written: u64 = 0,
+}
+
+/// A malformed remote option tree is not a schema change. Validate before planning any POST.
+priv fn valid_remote_options(node: std.json.Value,depth: u64) -> bool {
+    let .Some(options) = json_field(node,"options") else {return true}
+    let .List {items} = options else {return false}
+    if items.len() > 25 || (depth >= 3 && items.len() > 0) {return false}
+    for i in 0..items.len() {
+        let option = items.get(i).clone()
+        if json_str(option,"name").len() == 0 || strict_decimal(json_number(option,"type")) == 0 {return false}
+        if json_str(option,"description").len() == 0 {return false}
+        for key in ["required","autocomplete"] {
+            if json_field(option,key) is .Some(flag) {if !flag.is_bool() {return false}}
+        }
+        for key in ["choices","channel_types"] {
+            if json_field(option,key) is .Some(list) {if !list.is_array() {return false}}
+        }
+        if !valid_remote_options(option,depth+1) {return false}
+    }
+    true
+}
+
+/// Read before writing. Dry runs issue exactly one GET. Never delete unrelated guild commands.
+pub fn Client.sync_guild(bot: Client,mut api: Rest,app: str,guild: str,apply: bool) -> Result<CommandChanges,str> needs {http.Client,std.sys.Clock} {
+    if !valid_id(app) || !valid_id(guild) { return .Err("invalid application or guild id") }
+    let .Ok(body) = bot.commands() else {return .Err("invalid local commands")}
+    let .Ok(v) = decode_json(body) else {return .Err("invalid local schema")}
+    let .List {items: specs} = v else {return .Err("invalid local list")}
+    let path = "/applications/${app}/guilds/${guild}/commands"
+    let .Ok(response) = api.request("GET",path,"") else {return .Err("failed to read guild commands")}
+    if response.status != 200 {return .Err("guild command list HTTP ${response.status}")}
+    let .Ok(remote) = decode_json(response.body) else {return .Err("invalid guild command response")}
+    let .List {items: current} = remote else {return .Err("expected a command list")}
+    let plan = CommandChanges {}
+    let pending: Vec<str> = []
+    for j in 0..current.len() {
+        let item = current.get(j).clone()
+        if json_str(item,"name").len() == 0 || strict_decimal(json_number(item,"type")) == 0 || !valid_remote_options(item,0) {return .Err("malformed remote command")}
+    }
+    for i in 0..specs.len() {
+        let spec = specs.get(i).clone()
+        let key = json_str(spec,"name")
+        let found = false
+        let same = false
+        for j in 0..current.len() {
+            let entry = current.get(j).clone()
+            if json_number(entry,"type") != "1" || json_str(entry,"name") != key {continue}
+            if found {return .Err("ambiguous remote slash command")}
+            found = true
+            same = same_schema(spec,entry,0)
+        }
+        if same {plan.unchanged += 1;continue}
+        if found {plan.update.push(key.clone())} else {plan.create.push(key.clone())}
+        pending.push(spec.encode())
+    }
+    if apply {
+        for payload in pending.view_of() {
+            let .Ok(r) = api.request("POST",path,payload) else {return .Err("sync interrupted after ${plan.written} confirmed writes")}
+            if r.status != 200 && r.status != 201 {return .Err("sync HTTP ${r.status} after ${plan.written} confirmed writes")}
+            plan.written += 1
+        }
+    }
+    .Ok(plan)
+}

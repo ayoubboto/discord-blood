@@ -92,6 +92,7 @@ pub fn invalidates_rest_cache(t: str) -> bool {
 
 /// Per connection. Cache only display names and never message bodies or credentials.
 pub struct StreamState {
+    pub dispatch_state: DispatchState = DispatchState {},
     pub collectors: Vec<Collector> = [],
     pub names: Cache = Cache { cap:256, ttl_ms:300_000 },
     /// Bumped by every gateway event that can change a cached REST GET ([[invalidates_rest_cache]]).

@@ -1,0 +1,128 @@
+/// Test-only sequential HTTP provider, in the test batch (`*_tests.blood`) so it is never part of
+/// a production build. Wraps `http.Client.Stub` and installs the next queued `http.StubReply` as
+/// the stub's default reply before every `http.Client.open` (and before each item of
+/// `execute_all`), so one test can drive a sequence of responses such as 201 then 403 or a
+/// transport failure after a successful write. Every declaration is `priv`; the vendored
+/// `pkg/http` implementation is not modified.
+namespace bdiscord;
+
+priv fn seq_clone_reply(r: http.StubReply) -> http.StubReply {
+    match r {
+        http.StubReply.Ok { status, headers, body } => http.StubReply.Ok {
+            status: status,
+            headers: headers.clone(),
+            body: body.clone(),
+        },
+        http.StubReply.Err { kind } => http.StubReply.Err { kind: kind.clone() },
+        http.StubReply.BodyErr { status, headers, prefix, kind } => http.StubReply.BodyErr {
+            status: status,
+            headers: headers.clone(),
+            prefix: prefix.clone(),
+            kind: kind.clone(),
+        },
+    }
+}
+
+/// A plain text reply for [[SeqHttpCtrl.push]].
+priv fn seq_reply(status: u16, body: str) -> http.StubReply {
+    http.StubReply.Ok { status: status, headers: http.ClientHeaders.new(), body: std.bytes.of_str(body) }
+}
+
+/// A transport failure reply for [[SeqHttpCtrl.push]].
+priv fn seq_transport(detail: str) -> http.StubReply {
+    http.StubReply.Err { kind: http.RequestError.Transport { detail: detail.clone() } }
+}
+
+priv struct SeqHttpState {
+    entries: Vec<http.StubReply>,
+    cursor: u64,
+}
+
+priv fn seq_http_state_new() -> SeqHttpState {
+    SeqHttpState { entries: [], cursor: 0u64 }
+}
+
+priv shareable service SeqHttpCtrl {
+    fn push(reply: http.StubReply);
+    fn next() -> Option<http.StubReply>;
+    fn remaining() -> u64;
+}
+
+priv layer SeqHttpCtlMem: SeqHttpCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<SeqHttpState>> = std.sync.Shared.new_mutex<SeqHttpState>(seq_http_state_new())
+
+    fn push(reply: http.StubReply) {
+        std.sync.Shared.with_mutex<SeqHttpState, ()>(state, |mut st: SeqHttpState| {
+            st.entries.push(seq_clone_reply(reply))
+        })
+    }
+
+    fn next() -> Option<http.StubReply> {
+        let out: Option<http.StubReply> = Option.None
+        std.sync.Shared.with_mutex<SeqHttpState, ()>(state, |mut st: SeqHttpState| {
+            if st.cursor < st.entries.len() {
+                let idx: u64 = st.cursor
+                st.cursor += 1u64
+                out = Option.Some(seq_clone_reply(st.entries[idx]))
+            }
+        })
+        out
+    }
+
+    fn remaining() -> u64 {
+        std.sync.Shared.with_mutex<SeqHttpState, u64>(state, |mut st: SeqHttpState| -> u64 {
+            st.entries.len() - st.cursor
+        })
+    }
+}
+
+/// One-hop wrapper over `http.Client.Stub`: each call pops the next queued reply.
+priv layer SeqHttpClient: http.Client needs { http.Client, http.ClientStubCtrl, SeqHttpCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let next_opt: Option<http.StubReply> = SeqHttpCtrl.next()
+        match next_opt {
+            .None => {
+                http.ClientStubCtrl.clear_routes()
+                http.ClientStubCtrl.set_default_reply(.Some(seq_transport("unexpected request after end of fixture")))
+            },
+            .Some(reply) => {
+                http.ClientStubCtrl.clear_routes()
+                http.ClientStubCtrl.set_default_reply(Option.Some(reply))
+            },
+        }
+        http.Client.open(req)?
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = max_in_flight
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for req in reqs {
+            let next_opt: Option<http.StubReply> = SeqHttpCtrl.next()
+            match next_opt {
+                .None => {
+                http.ClientStubCtrl.clear_routes()
+                http.ClientStubCtrl.set_default_reply(.Some(seq_transport("unexpected request after end of fixture")))
+            },
+                .Some(reply) => {
+                    http.ClientStubCtrl.clear_routes()
+                    http.ClientStubCtrl.set_default_reply(Option.Some(reply))
+                },
+            }
+            let res: Result<http.ClientResponse, http.ClientError> = try {
+                .Ok(http.Client.execute(req)?)
+            } catch {
+                err => .Err(err)
+            }
+            out.push(res)
+        }
+        out
+    }
+}

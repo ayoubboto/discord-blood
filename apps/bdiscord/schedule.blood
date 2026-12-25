@@ -1,0 +1,98 @@
+namespace bdiscord;
+
+/// A monotonic deadline in milliseconds. An interval of zero means one delivery.
+@derive(std.Eq, std.Show)
+pub struct Reminder {
+    pub name: str,
+    pub channel: str,
+    pub text: str,
+    pub due_ms: u64,
+    pub repeat_ms: u64 = 0,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Schedule { pub items: Vec<Reminder> = [] }
+
+pub fn Schedule.add(mut s: Schedule,r: Reminder) -> bool {
+    if s.items.len() >= 32 || !valid_key(r.name) || !valid_id(r.channel) { return false }
+    if r.text.len() == 0 || r.text.len() > 2000 || (r.repeat_ms != 0 && r.repeat_ms < 60_000) { return false }
+    for existing in s.items.view_of() { if existing.name == r.name { return false } }
+    s.items.push(r.clone())
+    true
+}
+
+pub fn Schedule.cancel(mut s: Schedule,name: str) -> bool {
+    let next: Vec<Reminder> = []
+    for r in s.items.view_of() { if r.name != name {next.push(r.clone())} }
+    if next.len() == s.items.len() {return false}
+    s.items = next
+    true
+}
+
+/// Advance only after the jobs queue accepts the occurrence. No blocking or catch-up burst.
+pub fn Schedule.tick(mut s: Schedule,now_ns: u64,jobs: std.sync.Channel<Delivery>) -> u64 {
+    let now = now_ns / 1_000_000
+    let sent: u64 = 0
+    if now_ns > std.u64.MAX - 15_000_000_000 {return 0}
+    // Indices of one-shot or overflowed reminders that finished in this tick. A configured
+    // deadline equal to u64.MAX is a real deadline, so it is never used as a removal marker.
+    let finished: Vec<u64> = []
+    for i in 0..s.items.len() {
+        let item = s.items[i].clone()
+        if now < item.due_ms {continue}
+        let job = Delivery {path:"/channels/${item.channel}/messages",body:message_data_text(item.text),expires:now_ns+15_000_000_000}
+        if jobs.try_send(move job).is_err() {break}
+        sent += 1
+        if item.repeat_ms == 0 || now > std.u64.MAX - item.repeat_ms {
+            finished.push(i)
+        } else {
+            s.items[i].due_ms = now + item.repeat_ms
+        }
+    }
+    if finished.len() > 0 {
+        let remaining: Vec<Reminder> = []
+        for i in 0..s.items.len() {
+            let done = false
+            for k in finished.view_of() { if k == i { done = true } }
+            if !done { remaining.push(s.items[i].clone()) }
+        }
+        s.items = remaining
+    }
+    sent
+}
+
+test "scheduler keeps due work when full and never replays missed intervals" {
+    let q = std.sync.Channel.new<Delivery>(1)
+    let s = Schedule {}
+    let r = Reminder {name:"weekly",channel:"1",text:"@everyone test",due_ms:20,repeat_ms:60000}
+    assert s.add(r) && !s.add(r)
+    assert s.tick(19_000_000,q) == 0
+    assert s.tick(20_000_000,q) == 1
+    assert s.tick(200_000_000_000,q) == 0
+    let .Ok(job) = q.try_recv() else {assert false;return}
+    assert job.body.contains("allowed_mentions") && job.body.contains("\"parse\":[]")
+    assert s.tick(200_000_000_000,q) == 1
+    assert s.items[0].due_ms == 260000
+    let pending = std.sync.Channel.into_vec(move q)
+    assert pending.len() == 1 && s.cancel("weekly") && !s.cancel("weekly")
+}
+
+test "scheduler validates scopes and frees a one-shot reminder" {
+    let q = std.sync.Channel.new<Delivery>(2)
+    let s = Schedule {}
+    assert !s.add(Reminder {name:"x",channel:"bad",text:"hello",due_ms:0})
+    assert !s.add(Reminder {name:"x",channel:"2",text:"hello",due_ms:0,repeat_ms:10})
+    assert s.add(Reminder {name:"x",channel:"2",text:"hello",due_ms:0})
+    assert s.tick(0,q) == 1 && s.items.len() == 0 && s.tick(1,q) == 0
+    let pending = std.sync.Channel.into_vec(move q)
+    assert pending.len() == 1 && pending[0].path == "/channels/2/messages"
+}
+test "scheduler keeps a far-future reminder when another reminder fires" {
+    let q = std.sync.Channel.new<Delivery>(4)
+    let s = Schedule {}
+    assert s.add(Reminder {name:"forever",channel:"2",text:"later",due_ms:std.u64.MAX})
+    assert s.add(Reminder {name:"now",channel:"2",text:"first",due_ms:10})
+    assert s.tick(10_000_000,q) == 1
+    let pending = std.sync.Channel.into_vec(move q)
+    assert pending.len() == 1 && s.items.len() == 1 && s.items[0].name == "forever"
+}

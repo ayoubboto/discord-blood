@@ -2,13 +2,28 @@
 
 # Discord Blood
 
-**0.7.0 · Made with ♥ by Ayouboto**
-[API guide](docs/API.md) · [Migration](docs/MIGRATION.md) · [Test results](docs/TESTING.md) · [Release notes](docs/release-notes-0.7.0.md)
+**0.8.0 preview candidate · Made with ♥ by Ayouboto**
+[API guide](docs/API.md) · [Migration](docs/MIGRATION.md) · [Test results](docs/TESTING.md) · [New in 0.8](docs/WORKSHOP.md) · [Release notes](docs/release-notes-0.8.0-preview.md)
 
 
 Build a Discord bot in Blood. Start with [the sample bot](apps/hello/main.blood), then read the [client and CLI guide](apps/bdiscord/README.md). The [Architecture](docs/ARCHITECTURE.md) covers what changed and what still needs testing.
 
-## Try 0.7.0
+## Try 0.8.0 without a token
+
+Publish a team notice, acknowledge it and try a second post during the channel cooldown. The [community workshop](docs/WORKSHOP.md) explains each response and links to the [complete Blood example](apps/hello/workshop.blood).
+
+```
+blood build --dev apps/hello -o showcase
+./showcase --workshop-demo
+./showcase --workshop-schema
+./showcase --schedule-demo
+```
+
+The preview adds command modules, removable observers, permission guards, rate-limited commands, private errors, linked embeds, scheduled reminders and a guild sync preview. The original showcase remains available. Read the [0.8.0-preview release notes](docs/release-notes-0.8.0-preview.md).
+
+Windows x86-64 verification is recorded in [Testing](docs/TESTING.md): 206 native tests, both development builds, an automated live run against Discord (16 PASS, 0 FAIL, 1 UNVERIFIED) and an interactive workshop run (12 PASS, 0 FAIL). Production Gateway loop results (HELLO, IDENTIFY, READY, 3 heartbeat acknowledgements, `RunReport` completed) are kept separate from a separate reconnection test loop (controlled interruption and RESUMED). Production-loop reconnection was not verified live, and the WebSocket close handshake stays UNVERIFIED because `http.WsConn.close` returns no status. The Windows binaries and live observations in the 0.7.0 section below belong to 0.7.0.
+
+## Previous release 0.7.0
 
 [Developer guide](docs/index.md) · [Grouped command example](apps/hello/main.blood) · [Network tests](apps/bdiscord/network_tests.blood)
 

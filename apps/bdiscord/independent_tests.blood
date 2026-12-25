@@ -1,0 +1,37 @@
+namespace bdiscord;
+priv fn review_cmd(e: Event) -> Reply {reply("test")}
+test "independent malformed options must not cause a write" {
+    let cfg = http.ClientStubConfig.empty()
+    provide {http.Client.Stub(move cfg),std.sys.Clock.Fixed} {
+        let bot = Client {}
+        bot.command("ping","Ping",review_cmd)
+        let api = Rest.new("fixture")
+        http.ClientStubCtrl.on_get("/api/v10/applications/1/guilds/2/commands",200,r#"[{"name":"ping","description":"Ping","type":1,"options":"broken"}]"#)
+        http.ClientStubCtrl.on_post("/api/v10/applications/1/guilds/2/commands",200,"{}")
+        let result = bot.sync_guild(mut api,"1","2",true)
+        assert http.ClientStubCtrl.request_count() == 1
+        assert result.is_err()
+    }
+}
+test "independent exhausted reply queue must not silently replay success" {
+    let cfg = http.ClientStubConfig.empty()
+    provide {http.Client.Stub(move cfg),std.sys.Clock.Fixed,SeqHttpCtlMem,SeqHttpClient} {
+        let api = Rest.new("fixture")
+        SeqHttpCtrl.push(seq_reply(200,"{}"))
+        let .Ok(first) = api.request("GET","/users/@me","") else {assert false;return}
+        assert first.status == 200
+        if api.request("GET","/users/@me","") is .Ok(second) {assert second.status != 200}
+    }
+}
+
+test "invalid nested option prevents even earlier pending writes" {
+    let cfg = http.ClientStubConfig.empty()
+    provide {http.Client.Stub(move cfg),std.sys.Clock.Fixed} {
+        let bot = Client {}
+        bot.command("new","New",review_cmd)
+        let api = Rest.new("fixture")
+        http.ClientStubCtrl.on_get("/api/v10/applications/1/guilds/2/commands",200,r#"[{"name":"other","description":"Other","type":1,"options":[{"name":"sub","description":"Sub","type":1,"options":[null]}]}]"#)
+        assert bot.sync_guild(mut api,"1","2",true).is_err()
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}

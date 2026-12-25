@@ -1,0 +1,118 @@
+namespace hello;
+
+priv fn in_server(e: bdiscord.Event) -> bool { bdiscord.valid_id(e.guild) }
+priv fn by_staff(e: bdiscord.Event) -> str { "Community team" }
+
+priv fn friendly(f: bdiscord.CommandFailure) -> str {
+    if f.kind == "cooldown" { return "Wait ${(f.retry_ms+999)/1000} seconds before posting again." }
+    if f.kind == "permission" { return "You need Manage Messages to publish a notice." }
+    if f.kind == "guard" { return "Use this command in a server." }
+    if f.kind == "handler" && f.detail == "empty" { return "Write a message first." }
+    "Cannot publish right now."
+}
+
+priv fn notice(e: bdiscord.Event) -> Result<bdiscord.Reply,str> {
+    let text = e.option("message")
+    if text.len() == 0 { return .Err("empty") }
+    let card = bdiscord.EmbedBuilder.new()
+    card.author(e.notes.get(0) ?? "Community","")
+    card.title("Server notice")
+    card.url("https://discord.com/channels/${e.guild}/${e.channel}")
+    card.color(0xED2346)
+    card.description(text)
+    card.footer("Discord Blood ${bdiscord.VERSION_TRIPLE}")
+    let .Ok(embed) = card.build() else { return .Err("card") }
+    let row = bdiscord.RowBuilder.new()
+    row.button("notice:read:v1","Got it",3)
+    let .Ok(actions) = row.build() else { return .Err("actions") }
+    .Ok(bdiscord.Reply {data:"{\"allowed_mentions\":{\"parse\":[]},\"embeds\":[${embed}],\"components\":[${actions}]}"})
+}
+
+priv fn acknowledge(e: bdiscord.Event) -> bdiscord.Reply {
+    bdiscord.ephemeral("Thanks for reading. No response was recorded.")
+}
+
+/// An isolated example. Normal showcase registration remains unchanged.
+priv fn workshop() -> Result<bdiscord.Client,str> {
+    let client = bdiscord.Client {}
+    client.on_failure(friendly)
+    let board = bdiscord.CommandModule.new("community")
+    board.guard(in_server)
+    let spec = bdiscord.SlashBuilder.new("notice","Post a team notice in this channel")
+    spec.permission(bdiscord.PERM_MANAGE_MESSAGES)
+    spec.text_option("message","Notice text",true,1500)
+    if board.command(spec,bdiscord.Cooldown {ms:30000,scope:"channel"},notice) is .Err(err) { return .Err(err) }
+    board.component("button","notice:read:v1",acknowledge)
+    if client.mount(board) is .Err(err) { return .Err(err) }
+    let id = client.subscribe("slash","notice",by_staff)
+    if id == 0 { return .Err("observer registration failed") }
+    .Ok(client)
+}
+
+priv fn workshop_demo(client: bdiscord.Client) -> u8 needs {std.sys.Stdio} {
+    let state = bdiscord.DispatchState.new()
+    let e = bdiscord.Event {kind:"slash",name:"notice",guild:"101",channel:"202",user_id:"303",keys:["message"],values:["Community night starts at 20:00 UTC. Bring a teammate!"]}
+    let .Some(denied) = client.dispatch_at(mut state,e,0) else {return 1}
+    e.permissions = bdiscord.PERM_MANAGE_MESSAGES
+    let .Some(post) = client.dispatch_at(mut state,e,1) else {return 1}
+    let .Some(wait) = client.dispatch_at(mut state,e,5001) else {return 1}
+    let .Some(ack) = client.dispatch_at(mut state,bdiscord.Event {kind:"button",name:"notice:read:v1",guild:"101"},5100) else {return 1}
+    let .Some(again) = client.dispatch_at(mut state,e,30001) else {return 1}
+    let clean = client.clone()
+    let temporary = clean.subscribe("slash","notice",by_staff)
+    if !clean.unsubscribe(temporary) || !clean.unmount("community") || clean.routes.len() != 0 { return 1 }
+    let data = "{\"denied\":${denied.data},\"published\":${post.data},\"cooldown\":${wait.data},\"ack\":${ack.data},\"reopened\":${again.data}}"
+    let _ = try { std.sys.Stdio.write_out_or_broken_pipe("${data}\n")? } catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+priv fn sync_preview(client: bdiscord.Client,apply: bool) -> u8 needs {std.sys.Env,http.Client,std.sys.Clock,std.sys.Stdio} {
+    let .Some(token) = bdiscord.bot_token() else {return 2}
+    let .Some(app) = std.sys.Env.var_non_empty("DISCORD_APPLICATION_ID") else {return 2}
+    let .Some(guild) = std.sys.Env.var_non_empty("DISCORD_GUILD_ID") else {return 2}
+    let api = bdiscord.Rest.new(token)
+    match client.sync_guild(mut api,app,guild,apply) {
+        .Err(msg) => {std.sys.Stdio.eprintln(msg);1u8},
+        .Ok(plan) => {
+            for name in plan.create.view_of() {std.sys.Stdio.eprintln("create /${name}")}
+            for name in plan.update.view_of() {std.sys.Stdio.eprintln("update /${name}")}
+            std.sys.Stdio.eprintln("Unchanged ${plan.unchanged}, written ${plan.written}")
+            0u8
+        },
+    }
+}
+
+test "notice guards run before the shared channel cooldown and users can acknowledge" {
+    let .Ok(client) = workshop() else {assert false;return}
+    let state = bdiscord.DispatchState.new()
+    let e = bdiscord.Event {kind:"slash",name:"notice",channel:"2",user_id:"4",keys:["message"],values:["Welcome"]}
+    let .Some(no) = client.dispatch_at(mut state,e,0) else {assert false;return}
+    assert no.data.contains("Manage Messages")
+    e.permissions = 8
+    let .Some(dm) = client.dispatch_at(mut state,e,1) else {assert false;return}
+    assert dm.data.contains("in a server")
+    e.guild = "9"
+    let .Some(post) = client.dispatch_at(mut state,e,2) else {assert false;return}
+    assert post.data.contains("Community team") && post.data.contains("notice:read:v1")
+    e.user_id = "5"
+    let .Some(wait) = client.dispatch_at(mut state,e,3) else {assert false;return}
+    assert wait.data.contains("30 seconds")
+    e.channel = "3"
+    let .Some(other) = client.dispatch_at(mut state,e,4) else {assert false;return}
+    assert other.data.contains("Welcome")
+    let .Some(ack) = client.dispatch(bdiscord.Event {kind:"button",name:"notice:read:v1",guild:"9"}) else {assert false;return}
+    assert ack.data.contains("Thanks") && ack.data.contains("\"flags\":64")
+}
+
+/// Synthetic time and a local queue only. No delivery worker is started.
+priv fn schedule_demo() -> u8 needs {std.sys.Stdio} {
+    let plan = bdiscord.Schedule {}
+    let entry = bdiscord.Reminder {name:"meeting",channel:"101",text:"Team meetup in 5 minutes.",due_ms:5000}
+    if !plan.add(entry) || !plan.cancel("meeting") || !plan.add(entry) {return 1}
+    let q = std.sync.Channel.new<bdiscord.Delivery>(1)
+    let sent = plan.tick(5_000_000_000,q)
+    let jobs = std.sync.Channel.into_vec(move q)
+    if sent != 1 || jobs.len() != 1 {return 1}
+    let _ = try { std.sys.Stdio.write_out_or_broken_pipe("${jobs[0].body}\n")? } catch { std.sys.IoError { .. } => return 1 }
+    0
+}

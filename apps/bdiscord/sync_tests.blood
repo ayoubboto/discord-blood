@@ -1,0 +1,162 @@
+namespace bdiscord;
+
+priv fn sync_reply(e: Event) -> Reply {reply("ok")}
+
+test "diff ignores metadata normalizes default flags and leaves unrelated routes alone" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg),std.sys.Clock.Fixed } {
+        let api = Rest.new("fixture")
+        let bot = Client {}
+        bot.command("ping","Latency",sync_reply)
+        http.ClientStubCtrl.on_get("/api/v10/applications/1/guilds/2/commands",200,r#"[{"description":"Latency","name":"ping","id":"1","version":"99","options":[],"default_member_permissions":null,"nsfw":false,"type":1},{"name":"unmanaged","type":1}]"#)
+        let .Ok(plan) = bot.sync_guild(mut api,"1","2",true) else {assert false;return}
+        assert plan.unchanged == 1 && plan.written == 0 && http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "sync dry run finds changed nested option and missing command without any writes" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg),std.sys.Clock.Fixed } {
+        let api = Rest.new("fixture")
+        let bot = Client {}
+        bot.command("ping","Latency",sync_reply)
+        let root = SlashBuilder.new("guide","Help")
+        let sub = SlashBuilder.new("find","Find")
+        sub.text_option("topic","Topic",true,100)
+        root.sub(sub)
+        assert bot.slash(root,sync_reply).is_ok()
+        http.ClientStubCtrl.on_get("/api/v10/applications/1/guilds/2/commands",200,r#"[{"name":"guide","description":"Help","type":1,"options":[{"name":"find","description":"Find","type":1,"options":[{"name":"topic","description":"Topic","type":3,"required":true,"max_length":99}]}]},{"name":"ping","type":2}]"#)
+        let .Ok(plan) = bot.sync_guild(mut api,"1","2",false) else {assert false;return}
+        assert plan.create[0] == "ping" && plan.update[0] == "guide" && plan.written == 0
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "sync applies only changed commands including permission changes" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg),std.sys.Clock.Fixed } {
+        let api = Rest.new("fixture")
+        let bot = Client {}
+        bot.command("ping","Latency",sync_reply)
+        bot.on_command("post","Post","",8192,sync_reply)
+        http.ClientStubCtrl.on_get("/api/v10/applications/1/guilds/2/commands",200,r#"[{"name":"ping","description":"Latency","type":1},{"name":"post","description":"Post","type":1}]"#)
+        http.ClientStubCtrl.on_post("/api/v10/applications/1/guilds/2/commands",200,"{}")
+        let .Ok(plan) = bot.sync_guild(mut api,"1","2",true) else {assert false;return}
+        assert plan.written == 1 && plan.unchanged == 1 && plan.update[0] == "post"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2
+        let .Json {data} = sent[1].body else {assert false;return}
+        assert data.contains("8192") && !data.contains("ping")
+    }
+}
+
+test "malformed command listing and invalid target fail before writes" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg),std.sys.Clock.Fixed } {
+        let api = Rest.new("fixture")
+        let bot = Client {}
+        bot.command("ping","Latency",sync_reply)
+        assert bot.sync_guild(mut api,"1","bad",true).is_err()
+        http.ClientStubCtrl.on_get("/api/v10/applications/1/guilds/2/commands",200,"[{}]")
+        assert bot.sync_guild(mut api,"1","2",true).is_err()
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "sync stops on first HTTP failure and reports confirmed count" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg),std.sys.Clock.Fixed } {
+        let api = Rest.new("fixture")
+        let bot = Client {}
+        bot.command("one","One",sync_reply)
+        bot.command("two","Two",sync_reply)
+        http.ClientStubCtrl.on_get("/api/v10/applications/1/guilds/2/commands",200,"[]")
+        http.ClientStubCtrl.on_post("/api/v10/applications/1/guilds/2/commands",403,"{}")
+        let .Err(reason) = bot.sync_guild(mut api,"1","2",true) else {assert false;return}
+        assert reason.contains("403") && reason.contains("0 confirmed") && http.ClientStubCtrl.request_count() == 2
+    }
+}
+test "sync detects reordered options as a change" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg),std.sys.Clock.Fixed } {
+        let api = Rest.new("fixture")
+        let bot = Client {}
+        let root = SlashBuilder.new("guide","Help")
+        root.text_option("a","A",true,100)
+        root.text_option("b","B",true,100)
+        assert bot.slash(root,sync_reply).is_ok()
+        http.ClientStubCtrl.on_get("/api/v10/applications/1/guilds/2/commands",200,r#"[{"name":"guide","description":"Help","type":1,"options":[{"name":"b","description":"B","type":3,"required":true,"max_length":100},{"name":"a","description":"A","type":3,"required":true,"max_length":100}]}]"#)
+        let .Ok(plan) = bot.sync_guild(mut api,"1","2",false) else {assert false;return}
+        assert plan.update.len() == 1 && plan.update[0] == "guide" && plan.unchanged == 0
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "sync replan after a failed apply lists only the remaining differences" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg),std.sys.Clock.Fixed } {
+        let api = Rest.new("fixture")
+        let bot = Client {}
+        bot.command("one","One",sync_reply)
+        bot.command("two","Two",sync_reply)
+        http.ClientStubCtrl.on_get("/api/v10/applications/1/guilds/2/commands",200,"[]")
+        http.ClientStubCtrl.on_post("/api/v10/applications/1/guilds/2/commands",200,"{}")
+        let .Ok(first) = bot.sync_guild(mut api,"1","2",true) else {assert false;return}
+        assert first.create.len() == 2 && first.written == 2 && first.unchanged == 0
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on_get("/api/v10/applications/1/guilds/2/commands",200,r#"[{"name":"one","description":"One","type":1}]"#)
+        http.ClientStubCtrl.on_post("/api/v10/applications/1/guilds/2/commands",403,"{}")
+        let .Err(reason) = bot.sync_guild(mut api,"1","2",true) else {assert false;return}
+        assert reason.contains("403") && reason.contains("0 confirmed")
+        let .Ok(second) = bot.sync_guild(mut api,"1","2",false) else {assert false;return}
+        assert second.create.len() == 1 && second.create[0] == "two" && second.unchanged == 1 && second.update.len() == 0
+    }
+}
+test "sync applies sequential writes, stops at the first failure and re-plans" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg),std.sys.Clock.Fixed,SeqHttpCtlMem,SeqHttpClient } {
+        let api = Rest.new("fixture")
+        let bot = Client {}
+        bot.command("keep","Keep",sync_reply)
+        bot.command("two","Two",sync_reply)
+        bot.command("three","Three",sync_reply)
+        bot.command("four","Four",sync_reply)
+        SeqHttpCtrl.push(seq_reply(200,r#"[{"name":"keep","description":"Keep","type":1}]"#))
+        SeqHttpCtrl.push(seq_reply(201,"{}"))
+        SeqHttpCtrl.push(seq_reply(403,"{}"))
+        let .Err(reason) = bot.sync_guild(mut api,"1","2",true) else {assert false;return}
+        assert reason.contains("403") && reason.contains("1 confirmed writes")
+        assert http.ClientStubCtrl.request_count() == 3 && SeqHttpCtrl.remaining() == 0
+        let sent = http.ClientStubCtrl.requests()
+        let third_sent = false
+        for i in 0..sent.len() {
+            if sent[i].body is .Json { data } { if data.contains("four") { third_sent = true } }
+        }
+        assert !third_sent
+        SeqHttpCtrl.push(seq_reply(200,r#"[{"name":"keep","description":"Keep","type":1},{"name":"two","description":"Two","type":1}]"#))
+        let .Ok(plan) = bot.sync_guild(mut api,"1","2",false) else {assert false;return}
+        assert plan.unchanged == 2 && plan.update.len() == 0 && plan.written == 0
+        assert plan.create.len() == 2 && plan.create[0] == "three" && plan.create[1] == "four"
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}
+
+test "sync stops on a transport failure after a confirmed write" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg),std.sys.Clock.Fixed,SeqHttpCtlMem,SeqHttpClient } {
+        let api = Rest.new("fixture")
+        let bot = Client {}
+        bot.command("one","One",sync_reply)
+        bot.command("two","Two",sync_reply)
+        SeqHttpCtrl.push(seq_reply(200,"[]"))
+        SeqHttpCtrl.push(seq_reply(201,"{}"))
+        SeqHttpCtrl.push(seq_transport("reset"))
+        let .Err(reason) = bot.sync_guild(mut api,"1","2",true) else {assert false;return}
+        assert reason.contains("interrupted") && reason.contains("1 confirmed writes")
+        assert http.ClientStubCtrl.request_count() == 3 && SeqHttpCtrl.remaining() == 0
+        SeqHttpCtrl.push(seq_reply(200,r#"[{"name":"one","description":"One","type":1}]"#))
+        let .Ok(plan) = bot.sync_guild(mut api,"1","2",false) else {assert false;return}
+        assert plan.unchanged == 1 && plan.create.len() == 1 && plan.create[0] == "two" && plan.written == 0
+    }
+}

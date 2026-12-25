@@ -1,4 +1,25 @@
-# API reference (0.7.0)
+# API reference (0.8.0 preview candidate)
+
+## Modules and runtime state
+
+See the [workshop](WORKSHOP.md) for complete usage, registration modes and limits.
+
+| Call | Behavior |
+| --- | --- |
+| `CommandModule.new(name)` | Create a named set of statically compiled handlers. |
+| `module.guard(predicate)` | Add an ordered Event → bool guard to the whole module. |
+| `module.command(spec, cooldown, handler)` | Attach a SlashBuilder to an Event → Result<Reply,str> handler. Check the result. |
+| `module.component(kind,key,handler)` | Add a button, select, modal or autocomplete route. |
+| `client.mount(module)` | Validate route collisions and the full command list before committing. |
+| `client.unmount(name)` | Remove the routes owned by a configured module. |
+| `client.subscribe(kind,key,observer)` | Return a handle for removing an observer with `unsubscribe`. |
+| `client.on_failure(handler)` | Map a CommandFailure to safe display text. |
+| `client.dispatch_at(mut state,event,now_ms)` | Dispatch with explicit local cooldown state. |
+| `client.sync_guild(mut api,app,guild,apply)` | Return CommandChanges with create/update lists and unchanged/written counts. False previews changes. |
+| `client.schedule.add(reminder)` | Configure a timed message. Remove by name with `cancel`. |
+| `embed.author(name,link)` and `embed.url(link)` | Set an author, optional author link and clickable title. |
+
+## Earlier APIs
 
 [Example modes and permissions](index.md) · [Migration](MIGRATION.md)
 
@@ -264,3 +285,50 @@ establishment, two heartbeat acknowledgements in 120 seconds, graceful shutdown 
 the time budget) and `RunReport` `completion=completed`. Still unverified live: reconnection and
 RESUME, live multi-sharding, uploads, moderation, `--sync`, `--upload-demo`, `--audit-count` and
 `--auto-shards`.
+
+## 0.8.0 review fixes
+
+- Interaction callback compatibility (`dispatch_at`, `reply_valid_for`): an interaction reply is
+  validated against the interaction that produced it before any cooldown slot is written.
+  Slash commands may answer with 4 (message), 5 (deferred message) or 9 (modal). Update callbacks
+  6 and 7 edit the source message, so they are valid only for button/select components and for
+  modal submissions that carry a source message; a modal submission cannot open another modal (9).
+  Autocomplete answers only 8 with a `choices` array of at most 25 entries, each with a non-empty
+  name and a string or number value. Callback data must be one JSON object; malformed JSON is
+  rejected. Deferred callbacks 5 and 6 may omit `data`. An invalid interaction reply becomes one
+  safe ephemeral fallback through the failure hook (`handler`/`empty_reply`), consumes no cooldown
+  and is acknowledged at most once per interaction id. Silent non-interaction handlers are
+  unchanged.
+- `RunReport.close`: how the last Gateway socket was released — `CLOSE_NONE`, `CLOSE_ABORTED` (no
+  close frame, so the session stays resumable) or `CLOSE_REQUESTED` (a 1000 close frame was sent
+  through `http.WsConn.close`). That call returns no status, so a graceful run records only that
+  the close was requested: `completion=completed` never implies a confirmed close handshake.
+  `merge_worker_failure` preserves `close`.
+
+## Live verification (0.8.0)
+
+Automated live run on Windows x86-64 (Blood 0.0.22, dedicated test bot and guild, temporary
+Blood-only harness outside the repository): 16 PASS, 0 FAIL, 1 UNVERIFIED, exit code 0.
+
+- Production Gateway loop (`Client.run_report`): HELLO, IDENTIFY, READY, 3 heartbeat
+  acknowledgements in 110 s and `RunReport` `ok=true` `established=true` `completion=completed`.
+- Separate test loop (`GatewaySession` + `http.WsConn`): controlled socket interruption and a
+  `RESUMED` dispatch after reconnect. Production-loop reconnection and RESUME were not verified
+  live; this loop is not the shipped `listen_loop`.
+- REST: bot identity and application id, guild/channel isolation, embed create/read/edit,
+  dry-run guild sync with zero writes (`create=1 update=0 unchanged=0 written=0`), scheduled
+  reminder delivered and cancelled reminder absent.
+- Offline dispatch: private permission denial, channel cooldown wait and expiry.
+- UNVERIFIED: the WebSocket close handshake. `http.WsConn.close` returns no status, so a graceful
+  run records only `RunReport.close = close_requested`.
+
+Interactive workshop run on the same day (temporary launcher outside the repository, hidden token
+input, ids not recorded): 12 PASS, 0 FAIL. Preflight identity and scope, single-command
+registration of `/notice` only, live `/notice` publication, embed rendering, the **Got it** button,
+the private acknowledgement, the 30 s channel cooldown and its expiry, a listener restart, the
+previously created button answering after the restart, mention suppression and cleanup of only the
+created command. Interactions outside the authorised guild and channel were dropped before
+dispatch.
+
+Still unverified live: production-loop reconnection and RESUME, multi-sharding, the repository
+showcase registration path (`--workshop-register`), moderation and upload paths.

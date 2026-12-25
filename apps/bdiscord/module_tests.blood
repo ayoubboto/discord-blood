@@ -1,0 +1,301 @@
+namespace bdiscord;
+
+priv fn test_post(e: Event) -> Result<Reply,str> {
+    if e.text == "bad" { return .Err("private diagnostics") }
+    .Ok(reply("posted"))
+}
+priv fn test_note(e: Event) -> str { "attached" }
+priv fn test_button(e: Event) -> Reply { ephemeral("handled") }
+priv fn test_reject(e: Event) -> bool { false }
+priv fn test_render(f: CommandFailure) -> str { "${f.kind}/${f.retry_ms}" }
+priv fn test_choices(e: Event) -> Reply { suggestions(["staff"]) }
+
+priv fn limited(scope: str) -> Client {
+    let m = CommandModule.new("team")
+    let bot = Client {}
+    let _ = m.command(SlashBuilder.new("post","Publish"),Cooldown {ms:500,scope:scope.clone()},test_post)
+    let _ = bot.mount(m)
+    bot
+}
+
+priv fn attempt(bot: Client,mut state: DispatchState,e: Event,ms: u64) -> str {
+    let .Some(r) = bot.dispatch_at(mut state,e,ms) else { return "unmatched" }
+    r.data.clone()
+}
+
+test "observer handles detach only one registration and leave legacy listeners" {
+    let bot = Client {}
+    bot.listen("button","a",test_note)
+    let a = bot.subscribe("button","a",test_note)
+    let b = bot.subscribe("button","a",test_note)
+    let e = Event {kind:"button",name:"a"}
+    assert a > 0 && b > a && bot.notify(e).notes.len() == 3
+    assert bot.unsubscribe(a) && !bot.unsubscribe(a) && !bot.unsubscribe(0)
+    assert bot.notify(e).notes.len() == 2 && bot.unsubscribe(b)
+    assert bot.notify(e).notes.len() == 1
+}
+
+test "mount rejects a late collision without committing earlier routes" {
+    let bot = Client {}
+    bot.on("button","a",test_button)
+    let m = CommandModule.new("team")
+    m.component("button","b",test_button)
+    m.component("button","a",test_button)
+    assert bot.mount(m).is_err() && bot.routes.len() == 1
+    assert bot.dispatch(Event {kind:"button",name:"b"}) is .None
+}
+
+test "invalid schema or cooldown poisons module even after valid entries" {
+    let bot = Client {}
+    let m = CommandModule.new("team")
+    m.component("button","a",test_button)
+    assert m.command(SlashBuilder.new("post","Publish"),Cooldown {scope:"oops"},test_post).is_err()
+    assert bot.mount(m).is_err() && bot.routes.len() == 0
+    let bad = CommandModule.new("team")
+    assert bad.command(SlashBuilder.new("BAD","Publish"),Cooldown {},test_post).is_err()
+    assert bot.mount(bad).is_err()
+}
+
+test "module removal respects ownership and permits clean remount" {
+    let bot = Client {}
+    bot.command("keep","Legacy",test_button)
+    let m = CommandModule.new("team")
+    m.component("button","v1:read",test_button)
+    assert bot.mount(m).is_ok()
+    let other = CommandModule.new("team")
+    other.component("button","v2:read",test_button)
+    assert bot.mount(other).is_err()
+    assert !bot.unmount("") && bot.unmount("team") && !bot.unmount("team")
+    assert bot.routes.len() == 1 && bot.routes[0].key == "keep"
+    assert bot.mount(m).is_ok() && bot.routes.len() == 2
+}
+
+test "user cooldown exact expiry changes neither on denial nor alternate actors" {
+    let bot = limited("user")
+    bot.on_failure(test_render)
+    let s = DispatchState.new()
+    let e = Event {kind:"slash",name:"post",user_id:"2",guild:"7"}
+    assert attempt(bot,mut s,e,10).contains("posted")
+    assert attempt(bot,mut s,e,11).contains("cooldown/499")
+    e.user_id = "3"
+    assert attempt(bot,mut s,e,12).contains("posted")
+    e.user_id = "2"
+    assert attempt(bot,mut s,e,509).contains("cooldown/1")
+    assert attempt(bot,mut s,e,510).contains("posted")
+    e.guild = "8"
+    assert attempt(bot,mut s,e,511).contains("posted")
+}
+
+test "guild cooldown rejects missing scope and shares across actors" {
+    let bot = limited("guild")
+    bot.on_failure(test_render)
+    let e = Event {kind:"slash",name:"post",user_id:"2"}
+    let s = DispatchState.new()
+    assert attempt(bot,mut s,e,0).contains("context")
+    e.guild = "5"
+    assert attempt(bot,mut s,e,0).contains("posted")
+    e.user_id = "8"
+    assert attempt(bot,mut s,e,1).contains("cooldown")
+}
+
+test "missing state and timestamp overflow never bypass a policy" {
+    let bot = limited("user")
+    bot.on_failure(test_render)
+    let e = Event {kind:"slash",name:"post",user_id:"2"}
+    let .Some(r) = bot.dispatch(e) else {assert false;return}
+    assert r.data.contains("state_required")
+    let s = DispatchState.new()
+    assert attempt(bot,mut s,e,std.u64.MAX).contains("context")
+}
+
+test "capacity never evicts active users and recovers at expiry" {
+    let bot = limited("user")
+    bot.on_failure(test_render)
+    let s = DispatchState.new()
+    s.capacity = 1
+    let e = Event {kind:"slash",name:"post",user_id:"2"}
+    assert attempt(bot,mut s,e,0).contains("posted")
+    e.user_id = "3"
+    assert attempt(bot,mut s,e,1).contains("capacity")
+    e.user_id = "2"
+    assert attempt(bot,mut s,e,2).contains("cooldown")
+    e.user_id = "3"
+    assert attempt(bot,mut s,e,500).contains("posted")
+}
+
+test "failed handler hides private detail and leaves cooldown free" {
+    let bot = limited("user")
+    let s = DispatchState.new()
+    let e = Event {kind:"slash",name:"post",user_id:"2",text:"bad"}
+    let body = attempt(bot,mut s,e,0)
+    assert body.contains("unavailable") && !body.contains("private diagnostics") && body.contains("\"flags\":64")
+    e.text = "ok"
+    assert attempt(bot,mut s,e,1).contains("posted")
+}
+
+test "module guard suppresses autocomplete and blocks command" {
+    let bot = Client {}
+    let m = CommandModule.new("private")
+    m.guard(test_reject)
+    let spec = SlashBuilder.new("post","Publish")
+    spec.suggest_text("topic","Topic",true)
+    assert m.command(spec,Cooldown {},test_post).is_ok()
+    m.component("autocomplete","post",test_choices)
+    assert bot.mount(m).is_ok()
+    let .Some(r) = bot.dispatch(Event {kind:"autocomplete",name:"post"}) else {assert false;return}
+    assert r.kind == 8 && !r.data.contains("staff")
+    let .Some(denied) = bot.dispatch(Event {kind:"slash",name:"post"}) else {assert false;return}
+    assert !denied.data.contains("posted")
+}
+
+test "module command cooldown applied by real gateway enqueue across deliveries" {
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact,[("BDISCORD_CATEGORY_ID","")])?
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.sys.Env.Fixed(move env), std.sys.SystemStdio } {
+        let bot = limited("user")
+        let urgent = std.sync.Channel.new<Delivery>(4)
+        let jobs = std.sync.Channel.new<Delivery>(4)
+        let seen = InteractionSeen {}
+        let stream = StreamState {}
+        for i in 1..4 {
+            let id = if i == 3 { 2u64 } else { i }
+            let .Ok(d) = decode_json("{\"id\":\"${id}\",\"type\":2,\"data\":{\"name\":\"post\"},\"token\":\"t\",\"member\":{\"user\":{\"id\":\"5\"}}}") else {assert false;return}
+            enqueue(bot,"fixture","INTERACTION_CREATE",d,"9",urgent,jobs,mut seen,mut stream)
+        }
+        let pending = std.sync.Channel.into_vec(move urgent)
+        let rest = std.sync.Channel.into_vec(move jobs)
+        assert pending.len() == 2 && rest.len() == 0
+        assert pending[0].body.contains("posted") && pending[1].body.contains("Try again")
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "linked embed author is escaped and unsupported links refused" {
+    let card = EmbedBuilder.new()
+    card.title("Notice")
+    card.author("A \"B\"","https://example.com")
+    card.url("https://example.com/post")
+    let .Ok(json) = card.build() else {assert false;return}
+    assert decode_json(json).is_ok() && json.contains("author")
+    card.url("file:///wrong")
+    assert card.build().is_err()
+}
+
+test "repeated expiry reuses capacity without overriding a later active key" {
+    let bot = limited("user")
+    let s = DispatchState.new()
+    s.capacity = 2
+    let e = Event {kind:"slash",name:"post",user_id:"2"}
+    assert attempt(bot,mut s,e,0).contains("posted")
+    e.user_id = "3"
+    assert attempt(bot,mut s,e,200).contains("posted")
+    assert attempt(bot,mut s,e,500).contains("Try again")
+    e.user_id = "4"
+    assert attempt(bot,mut s,e,501).contains("posted")
+    e.user_id = "3"
+    assert attempt(bot,mut s,e,700).contains("posted")
+}
+test "default dispatch table bounds 4096 active keys and recovers at expiry" {
+    let bot = limited("user")
+    bot.on_failure(test_render)
+    let s = DispatchState.new()
+    let e = Event {kind:"slash",name:"post",user_id:"1",guild:"7"}
+    for i in 1..4097 {
+        e.user_id = "${i}"
+        assert attempt(bot,mut s,e,0).contains("posted")
+    }
+    e.user_id = "99999"
+    assert attempt(bot,mut s,e,1).contains("capacity")
+    e.user_id = "1"
+    assert attempt(bot,mut s,e,500).contains("posted")
+}
+
+test "a backwards timestamp cannot bypass an active cooldown" {
+    let bot = limited("user")
+    bot.on_failure(test_render)
+    let s = DispatchState.new()
+    let e = Event {kind:"slash",name:"post",user_id:"2",guild:"7"}
+    assert attempt(bot,mut s,e,1000).contains("posted")
+    assert attempt(bot,mut s,e,999).contains("cooldown/501")
+    assert attempt(bot,mut s,e,1500).contains("posted")
+}
+
+test "slash and component routes may share a key without colliding" {
+    let bot = Client {}
+    let m = CommandModule.new("team")
+    assert m.command(SlashBuilder.new("notice","Publish"),Cooldown {},test_post).is_ok()
+    m.component("button","notice",test_button)
+    assert bot.mount(m).is_ok() && bot.routes.len() == 2
+    let .Some(s) = bot.dispatch(Event {kind:"slash",name:"notice"}) else {assert false;return}
+    assert s.data.contains("posted")
+    let .Some(b) = bot.dispatch(Event {kind:"button",name:"notice"}) else {assert false;return}
+    assert b.data.contains("handled")
+}
+
+test "parent command permission denies autocomplete until granted" {
+    let bot = Client {}
+    let m = CommandModule.new("team")
+    let spec = SlashBuilder.new("notice","Publish")
+    spec.permission(PERM_MANAGE_MESSAGES)
+    spec.suggest_text("topic","Topic",true)
+    assert m.command(spec,Cooldown {},test_post).is_ok()
+    m.component("autocomplete","notice",test_choices)
+    assert bot.mount(m).is_ok()
+    let .Some(denied) = bot.dispatch(Event {kind:"autocomplete",name:"notice"}) else {assert false;return}
+    assert denied.kind == 8 && !denied.data.contains("staff")
+    let .Some(allowed) = bot.dispatch(Event {kind:"autocomplete",name:"notice",permissions:PERM_MANAGE_MESSAGES}) else {assert false;return}
+    assert allowed.kind == 8 && allowed.data.contains("staff")
+}
+
+test "gateway queue denies a module command before the handler and replies privately" {
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact,[("BDISCORD_CATEGORY_ID","")])?
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.sys.Env.Fixed(move env), std.sys.SystemStdio } {
+        let bot = Client {}
+        let m = CommandModule.new("team")
+        let spec = SlashBuilder.new("notice","Publish")
+        spec.permission(PERM_MANAGE_MESSAGES)
+        assert m.command(spec,Cooldown {},test_post).is_ok()
+        assert bot.mount(m).is_ok()
+        let urgent = std.sync.Channel.new<Delivery>(4)
+        let jobs = std.sync.Channel.new<Delivery>(4)
+        let seen = InteractionSeen {}
+        let stream = StreamState {}
+        let .Ok(d) = decode_json("{\"id\":\"5\",\"type\":2,\"data\":{\"name\":\"notice\"},\"token\":\"t\",\"member\":{\"user\":{\"id\":\"6\"}}}") else {assert false;return}
+        enqueue(bot,"fixture","INTERACTION_CREATE",d,"9",urgent,jobs,mut seen,mut stream)
+        let pending = std.sync.Channel.into_vec(move urgent)
+        let _ = std.sync.Channel.into_vec(move jobs)
+        assert pending.len() == 1
+        assert pending[0].body.contains("Missing permission") && !pending[0].body.contains("posted")
+        assert pending[0].body.contains("\"flags\":64")
+    }
+}
+test "stable button route answers again after the client is recreated" {
+    let first = Client {}
+    let m = CommandModule.new("team")
+    m.component("button","notice:read:v1",test_button)
+    assert first.mount(m).is_ok()
+    let .Some(one) = first.dispatch(Event {kind:"button",name:"notice:read:v1"}) else {assert false;return}
+    assert one.data.contains("handled")
+    let second = Client {}
+    let m2 = CommandModule.new("team")
+    m2.component("button","notice:read:v1",test_button)
+    assert second.mount(m2).is_ok()
+    let .Some(two) = second.dispatch(Event {kind:"button",name:"notice:read:v1"}) else {assert false;return}
+    assert two.data.contains("handled")
+}
+
+test "channel cooldown is shared by the channel and isolated across channels and guilds" {
+    let bot = limited("channel")
+    bot.on_failure(test_render)
+    let s = DispatchState.new()
+    let e = Event {kind:"slash",name:"post",user_id:"2",channel:"10",guild:"7"}
+    assert attempt(bot,mut s,e,0).contains("posted")
+    e.user_id = "3"
+    assert attempt(bot,mut s,e,1).contains("cooldown/499")
+    e.channel = "11"
+    assert attempt(bot,mut s,e,2).contains("posted")
+    e.guild = "8"
+    e.channel = "10"
+    assert attempt(bot,mut s,e,3).contains("posted")
+}
