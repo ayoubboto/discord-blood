@@ -86,5 +86,7 @@ The comparison ignores generated IDs and versions. It compares option order, nes
 ## Optional live workshop
 
 Use an isolated Discord application and guild. Supply credentials through the process environment. `--workshop-register` upserts the workshop command and exits. `--workshop` listens for workshop interactions independently of the original example. It can publish real notices. The bot needs access to the channel, Send Messages and Embed Links. Grant Manage Messages to the human moderator for this example. No administrator permission is needed.
+Discord may hide `/notice` from members who lack Manage Messages, so a missing command in their
+picker is expected; the application-level denial itself is covered by the offline dispatch tests.
 
 The button uses a stable custom ID and responds after restart when the same module is mounted. It does not persist per-message state or validate the identity of an individual notice. Add source-message and actor checks to sensitive workflows.
