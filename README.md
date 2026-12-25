@@ -106,32 +106,69 @@ Registered slash commands: `/ping`, `/help`, `/echo <text>`, `/embed`, `/whoami`
 
 `wss://gateway.discord.gg/?v=10&encoding=json` (`pkg/http` `WsConn`, TLS).
 
-- **op 10 Hello**: read `heartbeat_interval`, send Identify.
+- **op 10 Hello**: read `heartbeat_interval`, then send Identify (op 2) or, when a session is
+  already known, Resume (op 6) with the session id and last sequence number to
+  `resume_gateway_url`.
 - **op 2 Identify**: `intents = 38405` (GUILDS 1 + GUILD_MODERATION 4 + GUILD_MESSAGES 512
   + GUILD_MESSAGE_REACTIONS 1024 + DIRECT_MESSAGES 4096 + MESSAGE_CONTENT 32768), properties
   os `windows`, browser/device `blood`.
 - **op 1 Heartbeat**: every `heartbeat_interval` ms with the last sequence number (`null`
   before the first event), and immediately on a server op 1 request.
-- **op 11** heartbeat ack; **op 7** reconnect requested and **op 9** invalid session end the
-  loop; a closed socket ends it too.
+- **op 11 Heartbeat ack**: clears the pending heartbeat. If the next heartbeat is due and the
+  previous one was never acknowledged, the connection is treated as dead and reopened.
+- **op 7 Reconnect** and **op 9 Invalid session** close the socket and reconnect (op 9 drops
+  the session first, so the next hello identifies fresh).
+- **Reconnect with resume**: a dropped socket, an error, op 7 or a missing heartbeat ack
+  all reconnect with backoff (1 s, 2 s, 4 s, 8 s, then 10 s), sending Resume when a session id
+  exists. Fatal close codes (4004 bad token, 4010-4014 intents/shard/disconnect) stop the
+  loop instead of reconnecting.
 - **op 0 Dispatch**:
-  - `READY` prints the bot name and id; `GUILD_CREATE` prints the guild name and id.
-  - `MESSAGE_CREATE` prints channel, author and content (with `[bot]` for bots) and answers
-    chat commands through `command_body`: `!ping` -> `pong from Blood`, `!help` -> the command
-    list, `!echo <text>` -> the text back, `!embed` -> the showcase embed, `!id` -> channel and
+  - `READY` prints the bot name and id and stores the session id, `resume_gateway_url` and
+    `application.id`; `RESUMED` confirms the session came back; `GUILD_CREATE` prints the
+    guild name and id.
+  - `MESSAGE_CREATE` prints channel, author and content (with `[bot]` for bots). Chat
+    commands are answered only for humans (a message whose author is a bot never runs
+    `command_body`): `!ping` -> `pong from Blood`, `!help` -> the command list,
+    `!echo <text>` -> the text back, `!embed` -> the showcase embed, `!id` -> channel and
     message ids.
-  - `INTERACTION_CREATE` type 2 (application command) prints `/name from user` and calls
-    `slash_answer`, then POSTs the callback to `/interactions/<id>/<token>/callback`.
+  - `INTERACTION_CREATE` type 2 (application command) prints `/name from user`. Commands
+    that call the REST API (`/channel`, `/role`, `/member`, `/user`, `/thread`, `/purge`) are
+    **deferred** first with a type 5 callback (so the 3-second Discord deadline is met) and
+    the answer is PATCHed to `/webhooks/<app_id>/<token>/messages/@original`; the other
+    commands answer directly with a type 4 callback.
     Type 3 (message component / button) answers `button <custom_id> clicked by <user>`.
   - Logged events: `GUILD_MEMBER_ADD`, `GUILD_MEMBER_REMOVE`, `MESSAGE_DELETE`,
     `MESSAGE_UPDATE`, `MESSAGE_REACTION_ADD`, `THREAD_CREATE`, `CHANNEL_CREATE`,
     `CHANNEL_DELETE`, `GUILD_ROLE_CREATE` / `GUILD_ROLE_DELETE`; anything else prints
     `dispatch <name>`.
+- **Bounded log**: the transcript is flushed to stdout and cleared whenever it passes
+  32 KiB, so a long session does not grow in memory.
+
+### Permissions
+
+Slash commands that manage the server check the caller's `member.permissions` bitfield
+(Administrator implies every permission):
+
+| Command | Required permission |
+|---|---|
+| `/purge` | Manage Messages (`1 << 13`) |
+| `/role` | Manage Roles (`1 << 28`) |
+| `/channel` | Manage Channels (`1 << 4`) |
+
+A caller without the bit gets a plain "you need the ... permission" reply instead of the
+action.
 
 ### Rate limits
 
 `rest_call` retries HTTP 429 up to 3 times, sleeping `retry_after` seconds read from the
 reply body (`retry_after_ms`), so bulk endpoint calls never drop a request on a rate limit.
+
+### Honest boundaries
+
+- `pkg/tls` (the TLS client under `http`) is **unaudited**; the bot token and all traffic to
+  Discord rest on it. Do not treat this as hardened production cryptography.
+- The gateway loop is a single connection with no sharding.
+- Nothing is persisted between runs (no session id on disk), so a restart re-identifies.
 
 ## State and databases
 
@@ -147,7 +184,7 @@ separate app, not a library dependency here.
 |---|---|
 | `package.blood` | Manifest: entry `bdiscord.main`, dep `http` |
 | `discord.blood` | REST: `rest_call` (429 retry, `Authorization: Bot <token>`), `retry_after_ms`, `api_url`, `auth_header`, `json_string`, `percent_encode`, `button_payload`, `json_array_len`, `message_ids_json`, JSON `Value` helpers, `decode_json`, `bot_token`, `default_category`, `parse_hex_color`, `slash_commands_json` |
-| `gateway.blood` | Gateway: `identify_payload`, `heartbeat_payload`, `parse_u64`, `ready_*`, `message_*`, `command_body`, `option_text`, `callback_text`, `SlashCall`, `slash_answer`, event field helpers, `gateway_run` |
+| `gateway.blood` | Gateway: `identify_payload`, `heartbeat_payload`, `resume_payload`, `gateway_url_with_query`, `close_code`, `is_fatal_close`, `parse_u64`, `ready_*`, `application_id`, `message_*`, `command_body`, `option_text`, `member_permissions`, `has_permission`, `callback_text`, `callback_with_data`, `callback_deferred`, `slash_is_slow`, `SlashCall`, `slash_answer`, event field helpers, `gateway_run` |
 | `main.blood` | CLI (`@derive(cli.Command) enum Cmd`), `parse_args`, `channel_type_word`, `showcase_embed_payload`, `exec_words`, `rest_print`, `purge_messages`, `main` provide block |
 | `bdiscord_tests.blood` | Tests for payloads, URLs, JSON helpers, rate-limit parsing, percent-encoding, button/thread/purge payloads, event helpers, slash command list, chat replies and help text |
 | `assets/dblood.png` | Discord Blood logo |

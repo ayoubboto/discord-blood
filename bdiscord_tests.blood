@@ -133,6 +133,75 @@ test "callback_text wraps text in a type 4 interaction callback" {
     assert callback_text("a \"b\"") == "{\"type\":4,\"data\":{\"content\":\"a \\\"b\\\"\"}}"
 }
 
+test "callback helpers: message data, type 4 wrapper and deferred type 5" {
+    assert message_data_text("hi") == "{\"content\":\"hi\"}"
+    assert callback_with_data("{\"content\":\"hi\"}") == "{\"type\":4,\"data\":{\"content\":\"hi\"}}"
+    assert callback_deferred() == "{\"type\":5}"
+    assert slash_is_slow("channel")
+    assert slash_is_slow("role")
+    assert slash_is_slow("member")
+    assert slash_is_slow("user")
+    assert slash_is_slow("thread")
+    assert slash_is_slow("purge")
+    assert !slash_is_slow("ping")
+    assert !slash_is_slow("help")
+    assert !slash_is_slow("echo")
+    assert !slash_is_slow("embed")
+    assert !slash_is_slow("button")
+}
+
+test "permissions: bit checks, administrator override and member field" {
+    assert has_permission(PERM_MANAGE_MESSAGES, PERM_MANAGE_MESSAGES)
+    assert !has_permission(0u64, PERM_MANAGE_MESSAGES)
+    assert !has_permission(PERM_MANAGE_CHANNELS, PERM_MANAGE_MESSAGES)
+    assert has_permission(PERM_ADMINISTRATOR, PERM_MANAGE_ROLES)
+    assert has_permission(PERM_ADMINISTRATOR | PERM_MANAGE_CHANNELS, PERM_MANAGE_MESSAGES)
+    assert PERM_MANAGE_CHANNELS == 16u64
+    assert PERM_MANAGE_MESSAGES == 8_192u64
+    assert PERM_MANAGE_ROLES == 268_435_456u64
+    assert PERM_ADMINISTRATOR == 8u64
+    let d: std.json.Value = match decode_json("{\"member\":{\"permissions\":\"8192\"}}") {
+        .Ok(x) => x,
+        .Err(_) => fail test_fail("decode failed"),
+    }
+    assert member_permissions(d) == 8_192u64
+    assert has_permission(member_permissions(d), PERM_MANAGE_MESSAGES)
+    assert !has_permission(member_permissions(d), PERM_MANAGE_ROLES)
+    let none: std.json.Value = match decode_json("{\"id\":\"1\"}") {
+        .Ok(x) => x,
+        .Err(_) => fail test_fail("decode failed"),
+    }
+    assert member_permissions(none) == 0u64
+}
+
+test "resume payload, gateway url with query and application id" {
+    assert resume_payload("tok", "sess", 42i64) == "{\"op\":6,\"d\":{\"token\":\"tok\",\"session_id\":\"sess\",\"seq\":42}}"
+    assert resume_payload("tok", "sess", -1i64) == "{\"op\":6,\"d\":{\"token\":\"tok\",\"session_id\":\"sess\",\"seq\":-1}}"
+    assert gateway_url_with_query("") == GATEWAY_URL
+    assert gateway_url_with_query("wss://gateway-us-east1-b.discord.gg") == "wss://gateway-us-east1-b.discord.gg/?v=10&encoding=json"
+    assert gateway_url_with_query("wss://x.discord.gg/?v=10&encoding=json") == "wss://x.discord.gg/?v=10&encoding=json"
+    let ready: std.json.Value = match decode_json("{\"application\":{\"id\":\"999\"},\"session_id\":\"abc\"}") {
+        .Ok(x) => x,
+        .Err(_) => fail test_fail("decode failed"),
+    }
+    assert application_id(ready) == "999"
+    assert json_str(ready, "session_id") == "abc"
+}
+
+test "close codes: clean, no status, abnormal and fatal ones" {
+    let clean: http.WsClosed = http.WsClosed.Clean(http.WsClose.Status { code: 4004u16, reason: "auth" })
+    assert close_code(clean) == 4004u16
+    assert is_fatal_close(close_code(clean))
+    assert close_code(http.WsClosed.Clean(http.WsClose.NoStatus)) == 1005u16
+    assert !is_fatal_close(1005u16)
+    assert close_code(http.WsClosed.Abnormal) == 1006u16
+    assert !is_fatal_close(1006u16)
+    assert !is_fatal_close(1000u16)
+    assert !is_fatal_close(4000u16)
+    assert is_fatal_close(4010u16)
+    assert is_fatal_close(4014u16)
+}
+
 test "parse_u64 reads decimal digits" {
     assert parse_u64("41250") == 41250u64
     assert parse_u64("") == 0u64
