@@ -3,7 +3,7 @@
 ## 0.6.0 preview · Windows x86-64
 
 Blood 0.0.22, Windows x64. `blood check apps/bdiscord apps/hello` passed, `blood lint` reported
-zero findings, `blood test --engine native apps/bdiscord apps/hello` executed 85 tests with 85
+zero findings, `blood test --engine native apps/bdiscord apps/hello` executed 89 tests with 89
 passed and zero failed, skipped or refused. Both development builds succeeded
 (`bdiscord.exe`, `showcase.exe`).
 
@@ -14,6 +14,12 @@ Runtime checks after the final edits:
 | `./showcase.exe --demo` | Components V2 panel JSON, exit 0 |
 | `./showcase.exe --probe` | `Gateway probe HTTP 200`, exit 0 (native DNS, TLS with certificate validation, HTTP) |
 | `./showcase.exe --plan 4 2 2` | two shard starts within the remaining-session budget, exit 0 |
+
+Four further regression tests (89 total) cover the permission overwrite algorithm (conflicting role
+overwrites, role-order independence, member deny over role allow, Administrator bypass,
+mismatched guild/member contexts failing closed) and the collector session lifecycle (initial READY
+keeps configured collectors, RESUMED keeps them, a replacement READY cancels them, idle sweep
+releases expired data without a new event).
 
 The 17 tests added since 0.5.0 cover transport stage labels and a stubbed DNS failure through
 `Rest.checked`, permission resolution (@everyone, roles, owner, role hierarchy, channel

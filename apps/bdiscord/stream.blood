@@ -34,6 +34,16 @@ pub fn Collector.accept(mut c: Collector,e: Event,now: u64) -> bool {
     true
 }
 
+/// Records a READY frame for a gateway session and reports whether it replaced an earlier
+/// session. Lifecycle: the first READY of the process keeps collectors registered before
+/// startup; a later READY starts a replacement session, so the caller cancels collectors that
+/// belonged to the old one. RESUMED keeps collectors; expiration releases their data through
+/// [[StreamState.sweep]]; cancellation and completion are per-collector states.
+pub fn StreamState.session_ready(mut state: StreamState) -> bool {
+    state.ready_count += 1u64
+    state.ready_count > 1u64
+}
+
 /// Cancels and releases every collector (used when a session ends or reconnects).
 pub fn StreamState.cancel_all(mut state: StreamState) {
     for c in mut state.collectors { c.cancel() }
@@ -73,6 +83,8 @@ pub struct StreamState {
     pub names: Cache = Cache { cap:256, ttl_ms:300_000 },
     /// Bumped by every gateway event that can change a cached REST GET ([[invalidates_rest_cache]]).
     pub rest_epoch: u64 = 0,
+    /// Number of READY frames this process has seen (see [[StreamState.session_ready]]).
+    pub ready_count: u64 = 0,
 }
 
 pub fn StreamState.ingest(mut state: StreamState,t: str,d: std.json.Value,prefix: str,now: u64) -> Option<Event> {

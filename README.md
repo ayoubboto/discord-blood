@@ -30,7 +30,7 @@ blood build --dev apps/bdiscord -o bdiscord
 ./showcase --demo
 ```
 
-On Windows name the outputs showcase.exe and bdiscord.exe and invoke them with .\showcase.exe and .\bdiscord.exe. Windows x86-64 is verified with Blood 0.0.22 (85 native tests, check and lint clean, `--demo`, `--probe` and `--plan` run). If your editor cannot find a package, open the workspace root instead of a single app directory.
+On Windows name the outputs showcase.exe and bdiscord.exe and invoke them with .\showcase.exe and .\bdiscord.exe. Windows x86-64 is verified with Blood 0.0.22 (89 native tests, check and lint clean, `--demo`, `--probe` and `--plan` run). If your editor cannot find a package, open the workspace root instead of a single app directory.
 
 ### Windows runtime requirements
 

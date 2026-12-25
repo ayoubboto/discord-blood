@@ -537,6 +537,8 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
         while open && !stopping && std.sys.Clock.now() < deadline {
             cap_log(mut out)
             let now: u64 = std.sys.Clock.now()
+            // Idle sweep: expired collectors release their retained data even without new events.
+            let _ = stream.sweep(now / 1_000_000u64)
             if heartbeat_lost(identified, now >= next_beat, awaiting_ack) {
                 out.push("heartbeat not acknowledged - reconnecting\n")
                 break
@@ -623,7 +625,8 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
                             resume_base = json_str(d, "resume_gateway_url")
                             app_id = application_id(d)
                             backoff_ms = 1_000u64
-                            stream.cancel_all()
+                            // Initial READY keeps configured collectors; a replacement session cancels them.
+                            if stream.session_ready() { stream.cancel_all() }
                             out.push("gateway ready as ${sanitize_terminal(ready_username(d))} (id ${ready_id(d)})\n")
                         } else if t == "RESUMED" {
                             backoff_ms = 1_000u64

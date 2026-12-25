@@ -334,3 +334,58 @@ test "duplicate interaction delivery queues exactly one acknowledgement" {
         assert pending.len() == 1
     }
 }
+
+test "role overwrites aggregate denies then allows independent of role order" {
+    let .Ok(gd) = decode_json(r#"{"id":"10","owner_id":"1","roles":[{"id":"10","name":"@everyone","permissions":"0","position":0},{"id":"20","name":"a","permissions":"0","position":2},{"id":"21","name":"b","permissions":"0","position":1}]}"#) else { assert false; return }
+    let .Some(g) = Guild.parse(gd) else { assert false; return }
+    let .Ok(cd) = decode_json(r#"{"id":"50","guild_id":"10","name":"general","type":0,"permission_overwrites":[{"id":"20","type":0,"allow":"2048","deny":"0"},{"id":"21","type":0,"allow":"0","deny":"2048"}]}"#) else { assert false; return }
+    let .Some(c) = Channel.parse(cd) else { assert false; return }
+    let first = Member { id:"2", guild:"10", username:"u", nick:"", roles:["20","21"] }
+    let second = Member { id:"2", guild:"10", username:"u", nick:"", roles:["21","20"] }
+    let a = c.permissions_for(g, first)
+    let b = c.permissions_for(g, second)
+    assert a == b
+    assert has_permission(a, 2048u64)
+}
+
+test "member overwrite beats role allows and administrator bypasses overwrites" {
+    let .Ok(gd) = decode_json(r#"{"id":"10","owner_id":"1","roles":[{"id":"10","name":"@everyone","permissions":"0","position":0},{"id":"20","name":"a","permissions":"0","position":2},{"id":"30","name":"admin","permissions":"8","position":9}]}"#) else { assert false; return }
+    let .Some(g) = Guild.parse(gd) else { assert false; return }
+    let .Ok(cd) = decode_json(r#"{"id":"50","guild_id":"10","name":"general","type":0,"permission_overwrites":[{"id":"20","type":0,"allow":"2048","deny":"0"},{"id":"2","type":1,"allow":"0","deny":"2048"},{"id":"30","type":0,"allow":"0","deny":"8192"}]}"#) else { assert false; return }
+    let .Some(c) = Channel.parse(cd) else { assert false; return }
+    let m = Member { id:"2", guild:"10", username:"u", nick:"", roles:["20"] }
+    assert !has_permission(c.permissions_for(g, m), 2048u64)
+    let admin = Member { id:"3", guild:"10", username:"a", nick:"", roles:["30"] }
+    assert (c.permissions_for(g, admin) & PERM_ADMINISTRATOR) == PERM_ADMINISTRATOR
+    let stranger = Member { id:"2", guild:"99", username:"u", nick:"", roles:["20"] }
+    assert c.permissions_for(g, stranger) == 0u64
+    let other = Channel { id:"51", guild:"99", name:"x", kind:"0", parent:"", overwrites:c.overwrites.clone() }
+    assert other.permissions_for(g, m) == 0u64
+}
+
+test "collectors survive initial ready and are cancelled by a replacement session" {
+    let state = StreamState {}
+    state.collectors.push(Collector { channel:"1", author:"2", limit:5, until_ms:1000 })
+    assert !state.session_ready()
+    let .Ok(msg) = decode_json(r#"{"id":"5","channel_id":"1","content":"hi","author":{"id":"2"}}"#) else { assert false; return }
+    let .Ok(resumed) = decode_json("{}") else { assert false; return }
+    let _ = state.ingest("RESUMED", resumed, "!", 1)
+    assert !state.collectors[0].cancelled
+    let .Some(e) = state.ingest("MESSAGE_CREATE", msg, "!", 1) else { assert false; return }
+    assert e.collected.len() == 1
+    assert state.session_ready()
+    state.cancel_all()
+    assert state.collectors[0].cancelled && state.collectors[0].texts.len() == 0
+    let .Some(after) = state.ingest("MESSAGE_CREATE", msg, "!", 2) else { assert false; return }
+    assert after.collected.len() == 0
+}
+
+test "idle sweep releases expired collector data with no new event" {
+    let state = StreamState {}
+    state.collectors.push(Collector { channel:"1", author:"2", limit:5, until_ms:100 })
+    let .Ok(msg) = decode_json(r#"{"id":"5","channel_id":"1","content":"hello","author":{"id":"2"}}"#) else { assert false; return }
+    let .Some(e) = state.ingest("MESSAGE_CREATE", msg, "!", 10) else { assert false; return }
+    assert e.collected.len() == 1
+    assert state.sweep(100) == 1
+    assert state.collectors[0].texts.len() == 0 && state.collectors[0].ids.len() == 0
+}

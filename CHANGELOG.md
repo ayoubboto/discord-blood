@@ -12,7 +12,13 @@
 - Collectors: `Collector.cancel`, `ended`, `complete`, `StreamState.sweep` and `cancel_all`.
 - Cache bridge: `invalidates_rest_cache`, `StreamState.rest_epoch` and `Rest.sync_epoch`.
 - Gateway: `heartbeat_lost` guard, `late_deferral`, nowait 429 path and retry-cap tests.
-- Docs reorganised under docs/ (API, ARCHITECTURE, MIGRATION, TESTING); 85 native tests, 0 lint.
+- Docs reorganised under docs/ (API, ARCHITECTURE, MIGRATION, TESTING); 89 native tests, 0 lint.
+- Permissions: `Channel.permissions_for` aggregates all matching role overwrites (denies, then
+  allows) so the result no longer depends on role order; member overwrites apply last, owner and
+  Administrator bypass overwrites, and mismatched guild contexts fail closed.
+- Gateway: the initial READY keeps collectors registered before startup; a replacement session
+  (second READY) cancels them; RESUMED keeps them; the idle loop sweeps expired collectors so
+  retained text is released without another event.
 
 ## 0.5.0 preview
 

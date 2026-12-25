@@ -128,16 +128,28 @@ pub fn Guild.outranks(g: Guild, actor: Member, target: Member) -> bool {
 /// overwrite, the member's role overwrites and finally the member overwrite (each deny then
 /// allow). Administrator bypasses every overwrite.
 pub fn Channel.permissions_for(c: Channel, g: Guild, m: Member) -> u64 {
+    // Mismatched contexts fail closed: a member or channel from another guild holds nothing.
+    if m.guild.len() > 0 && m.guild != g.id { return 0u64 }
+    if c.guild.len() > 0 && c.guild != g.id { return 0u64 }
     let bits = g.member_permissions(m)
     if (bits & PERM_ADMINISTRATOR) == PERM_ADMINISTRATOR { return bits }
     for ow in c.overwrites.view_of() {
         if ow.kind == "0" && ow.target == g.id { bits = (bits & (std.u64.MAX ^ ow.deny)) | ow.allow }
     }
+    // Discord's algorithm aggregates every matching non-everyone role overwrite first: all denies
+    // together, then all allows together. Applying them one role at a time would make the result
+    // depend on the order of Member.roles.
+    let denies: u64 = 0u64
+    let allows: u64 = 0u64
     for key in m.roles.view_of() {
         for ow in c.overwrites.view_of() {
-            if ow.kind == "0" && ow.target == key { bits = (bits & (std.u64.MAX ^ ow.deny)) | ow.allow }
+            if ow.kind == "0" && ow.target == key && key != g.id {
+                denies = denies | ow.deny
+                allows = allows | ow.allow
+            }
         }
     }
+    bits = (bits & (std.u64.MAX ^ denies)) | allows
     for ow in c.overwrites.view_of() {
         if ow.kind == "1" && ow.target == m.id { bits = (bits & (std.u64.MAX ^ ow.deny)) | ow.allow }
     }

@@ -34,6 +34,13 @@
 - `PERM_ADMINISTRATOR`, `PERM_MANAGE_CHANNELS`, `PERM_MANAGE_MESSAGES`, `PERM_MANAGE_ROLES`
 - `has_permission(bits, bit)`, `member_permissions(d)`, `valid_id(id)`, `required_permission(name)`, `command_allowed(name, bits)`
 
+Channel overwrite resolution (`models.blood`): `Channel.permissions_for(c, g, m)` follows Discord's
+algorithm — guild base permissions (`@everyone` role, member roles, owner Administrator), then the
+`@everyone` channel overwrite, then every matching non-everyone role overwrite aggregated (all
+denies together, then all allows together, so the result does not depend on role order), then the
+member-specific overwrite (deny, then allow). Owner and Administrator bypass every overwrite. A
+member or channel whose guild id does not match `g.id` yields 0.
+
 ## Public API quickstart
 
 The public API is the set of Blood functions and types another app imports from bdiscord. Everything runs in your process. The bot token stays in the host environment. There is no hosted service or public HTTP endpoint.
@@ -102,7 +109,7 @@ The live check requires View Channel, Send Messages and Read Message History. Ma
 - `Rest.checked` returns ApiError with kind, HTTP status, Discord code and retry milliseconds. Transport failures have status zero. Older REST methods retain their string errors.
 - `Channel.history(mut api, before, limit)` accepts an empty first cursor and a limit of 1–100. Pass the returned page.before to the next call. Stop on an empty cursor. A completely full final page can require one extra empty request.
 - `StreamState.ingest` updates a 256-entry, five-minute local display-name cache. It seeds up to 64 channels per guild creation, applies channel updates and deletions, and clears on READY or guild removal. See Event.guild_name and Event.channel_name. This is independent of the REST cache, which invalidates local writes.
-- `Collector` matches one author in one channel, deduplicates IDs and accepts at most 100 messages before an absolute deadline in milliseconds. Add it to Client.collectors before starting. Set until_ms from the same std.sys.Clock.now() / 1_000_000 clock. Matching events expose Event.collected. Use one collector per author and channel. Expired text is cleared on the next processed event. The prefix parser removes the command name from captured prefix text.
+- `Collector` matches one author in one channel, deduplicates IDs and accepts at most 100 messages before an absolute deadline in milliseconds. Add it to Client.collectors before starting. Set until_ms from the same std.sys.Clock.now() / 1_000_000 clock. Matching events expose Event.collected. Use one collector per author and channel. Lifecycle: collectors registered before startup survive the initial READY; a later READY starts a replacement session (`StreamState.session_ready()` is true from the second READY on) and the gateway calls `StreamState.cancel_all()`; RESUMED keeps them; `StreamState.sweep(now)` releases expired ids and text and is also called by the idle gateway loop, so expiry does not need another event; `Collector.cancel()` cancels explicitly; a collector becomes complete at its limit; shutdown cancels all collectors. The prefix parser removes the command name from captured prefix text.
 - `Client.shard_id` and `Client.shard_count` are checked before connecting. Each process manages one session. Consult Discord Get Gateway Bot for the recommended count and session start limits. Coordinate identify timing externally. No automatic supervisor or shared cache is included.
 
 ## Integration checklist
