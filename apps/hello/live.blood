@@ -115,7 +115,10 @@ pub fn live(post: bool) -> u8 needs { http.Client,std.sys.Clock,std.sys.Env,std.
         if m.id == msg.id && m.author == id {
             let final = "✅ Discord Blood ${bdiscord.VERSION_TRIPLE} • Live REST checks passed\nBot identity, membership, test channel, message creation and history readback confirmed. No moderation actions."
             let .Ok(edit) = msg.edit(mut api,final) else { return 1 }
-            if edit.status == 200 { return 0 }
+            if edit.status == 200 {
+                if bdiscord.decode_json(edit.body) is .Ok(updated) { api.apply_event("MESSAGE_UPDATE",updated) }
+                return 0
+            }
         }
     }
     1

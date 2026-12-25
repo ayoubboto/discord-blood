@@ -36,7 +36,7 @@ pub fn SessionStartLimit.parse(d: std.json.Value) -> SessionStartLimit {
 /// reset window instead of being scheduled.
 pub fn session_start_plan(count: u64, limit: SessionStartLimit, now_ms: u64) -> Vec<ShardStart> {
     let out: Vec<ShardStart> = []
-    let conc = if limit.max_concurrency == 0u64 { 1u64 } else if limit.max_concurrency > 16u64 { 16u64 } else { limit.max_concurrency }
+    let conc = if limit.max_concurrency == 0u64 { 1u64 } else if limit.max_concurrency > 64u64 { 64u64 } else { limit.max_concurrency }
     for i in 0..count {
         let slot = i / conc
         if i >= limit.remaining { break }
@@ -487,7 +487,7 @@ priv fn cap_log(mut out: str) needs { std.sys.Stdio } {
 /// the session (op 6) when the socket drops, the server asks for a reconnect (op 7) or a
 /// heartbeat is not acknowledged; a fatal close code (bad token or intents) stops the loop.
 /// Each log line is kept in the transcript up to 32 KiB, then flushed to stdout.
-priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Channel<Delivery>, jobs: std.sync.Channel<Delivery>) -> Result<str, str> needs {
+priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Channel<Delivery>, jobs: std.sync.Channel<Delivery>, gate: std.sync.Channel<StartGate>) -> Result<str, str> needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
     std.sys.Stdio, http.HostLookup, http.Client
 } {
@@ -532,6 +532,7 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
         let interval_ns: u64 = 41_250u64 * 1_000_000u64
         let next_beat: u64 = std.sys.Clock.now() + interval_ns
         let awaiting_ack: bool = false
+        let hello_deadline = std.sys.Clock.now() + 15_000_000_000u64
         let identified: bool = false
         let open: bool = true
         while open && !stopping && std.sys.Clock.now() < deadline {
@@ -539,6 +540,7 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
             let now: u64 = std.sys.Clock.now()
             // Idle sweep: expired collectors release their retained data even without new events.
             let _ = stream.sweep(now / 1_000_000u64)
+            if !identified && now >= hello_deadline { out.push("Gateway HELLO timed out\n"); break }
             if heartbeat_lost(identified, now >= next_beat, awaiting_ack) {
                 out.push("heartbeat not acknowledged - reconnecting\n")
                 break
@@ -575,19 +577,20 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
                         .Ok(v) => v,
                         .Err(_) => continue,
                     }
-                    let op: u64 = parse_u64(json_number(root, "op"))
+                    let .Some(op) = gateway_opcode(root) else { continue }
                     if op == 10u64 {
-                        match json_field(root, "d") {
-                            Option.Some(d) => {
-                                let ms: u64 = parse_u64(json_number(d, "heartbeat_interval"))
-                                if ms >= 100 && ms <= 600_000 { interval_ns = ms * 1_000_000u64 }
-                            },
-                            Option.None => (),
-                        }
+                        if identified { out.push("Duplicate HELLO\n"); break }
+                        let .Some(ms) = hello_interval(root) else { out.push("Invalid HELLO\n"); break }
+                        interval_ns = ms * 1_000_000u64
                         let hello: str = if session_id.len() > 0u64 {
                             out.push("gateway hello - resume sent\n")
                             resume_payload(token, session_id, seq)
                         } else {
+                            if !acquire_identify(gate,bot.shard_id,deadline) {
+                                out.push("session budget or time exhausted\n")
+                                stopping = true
+                                break
+                            }
                             out.push("gateway hello - identify sent (intents ${bot.intents})\n")
                             identify_after = std.sys.Clock.now() + 5_100_000_000u64
                             if bot.shard_count > 1 { shard_identify(token,bot.intents,bot.shard_id,bot.shard_count) } else if bot.intents == GATEWAY_INTENTS { identify_payload(token) } else { identify_for(token,bot.intents) }
@@ -609,20 +612,22 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
                         identified = true
                         awaiting_ack = false
                         next_beat = std.sys.Clock.now() + jitter_offset(interval_ns - 1, std.sys.Clock.now())
-                    } else if op == 0u64 {
+                    } else if op == 0u64 && identified {
                         let s_text: str = json_number(root, "s")
-                        if s_text.len() > 0u64 {
-                            seq = parse_u64(s_text).to_i64()
-                            got_seq = true
-                        }
+                        if s_text.len() == 0 || strict_decimal(s_text) > 9_223_372_036_854_775_807u64 || "${strict_decimal(s_text)}" != s_text { continue }
+                        if got_seq && strict_decimal(s_text).to_i64() <= seq { continue }
                         let t: str = json_str(root, "t")
                         let d: std.json.Value = match json_field(root, "d") {
                             Option.Some(v) => v,
                             Option.None => continue,
                         }
+                        if t.len() == 0 || !(d is .Object) { continue }
+                        if t == "READY" && json_str(d,"session_id").len() == 0 { continue }
+                        seq = strict_decimal(s_text).to_i64()
+                        got_seq = true
                         if t == "READY" {
                             session_id = json_str(d, "session_id")
-                            resume_base = json_str(d, "resume_gateway_url")
+                            resume_base = trusted_resume(json_str(d, "resume_gateway_url"))
                             app_id = application_id(d)
                             backoff_ms = 1_000u64
                             // Initial READY keeps configured collectors; a replacement session cancels them.
@@ -640,6 +645,10 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
                             conn.send_text(hb, hdl)?
                         } catch {
                             e => { out.push("heartbeat send failed: ${e}\n"); open = false }
+                        }
+                        if open && !awaiting_ack {
+                            awaiting_ack = true
+                            next_beat = std.sys.Clock.now() + interval_ns
                         }
                     } else if op == 11u64 {
                         awaiting_ack = false
@@ -702,4 +711,34 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
     stream.cancel_all()
     if stopping { return .Err(out) }
     .Ok(out)
+}
+
+/// Missing or malformed opcodes must never default to DISPATCH (0).
+pub fn gateway_opcode(v: std.json.Value) -> Option<u64> {
+    let raw = json_number(v,"op")
+    let op = strict_decimal(raw)
+    if raw != "${op}" { return .None }
+    .Some(op)
+}
+
+pub fn hello_interval(v: std.json.Value) -> Option<u64> {
+    let .Some(d) = json_field(v,"d") else { return .None }
+    let raw = json_number(d,"heartbeat_interval")
+    let ms = strict_decimal(raw)
+    if raw != "${ms}" || ms < 100 || ms > 600_000 { return .None }
+    .Some(ms)
+}
+
+/// Only send a resume credential to a TLS Discord Gateway authority.
+pub fn trusted_resume(url: str) -> str {
+    if !url.starts_with("wss://") { return "" }
+    let parts = url.split("/")
+    if parts.len() < 3 { return "" }
+    let host = parts[2].clone()
+    if host != "gateway.discord.gg" && !(host.starts_with("gateway-") && host.ends_with(".discord.gg")) { return "" }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '.') { return "" }
+    }
+    "wss://${host}"
 }

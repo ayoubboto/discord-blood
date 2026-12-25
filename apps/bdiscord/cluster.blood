@@ -1,0 +1,59 @@
+namespace bdiscord;
+
+/// One process coordinates the IDENTIFY budget. RESUME consumes no permit.
+pub struct StartGate {
+    pub remaining: u64,
+    pub slots: Vec<u64> = [],
+}
+
+pub fn StartGate.new(limit: SessionStartLimit) -> StartGate {
+    let g = StartGate { remaining: limit.remaining }
+    let width = if limit.max_concurrency == 0 { 1u64 } else if limit.max_concurrency > 64 { 64u64 } else { limit.max_concurrency }
+    for i in 0..width { g.slots.push(0u64) }
+    g
+}
+
+/// Reserve a bucket using an absolute millisecond clock. Never guess a reset.
+pub fn StartGate.reserve(mut g: StartGate,index: u64,now: u64) -> Option<u64> {
+    if g.slots.len() == 0 || g.remaining == 0 { return .None }
+    let bucket = index % g.slots.len()
+    let at = if g.slots[bucket] > now { g.slots[bucket] } else { now }
+    if at > std.u64.MAX - 5100 { return .None }
+    g.slots[bucket] = at + 5100
+    g.remaining -= 1
+    .Some(at)
+}
+
+pub fn acquire_identify(gate: std.sync.Channel<StartGate>,index: u64,deadline: u64) -> bool needs { std.sys.Clock } {
+    // Reserve only when the bucket is due. A delayed worker must not spend a
+    // stale permit alongside a newer one. Never hold the channel while sleeping.
+    while std.sys.Clock.now() < deadline {
+        let state = try { gate.recv()? } catch { std.sync.ChannelClosed {} => return false }
+        let now = std.sys.Clock.now() / 1_000_000
+        if state.slots.len() == 0 || state.remaining == 0 || now >= deadline / 1_000_000 {
+            let _ = gate.send(move state)
+            return false
+        }
+        let due = state.slots[index % state.slots.len()]
+        if due <= now {
+            let granted = state.reserve(index,now)
+            if gate.send(move state).is_err() { return false }
+            return granted is .Some(_) && std.sys.Clock.now() < deadline
+        }
+        if gate.send(move state).is_err() || due >= deadline / 1_000_000 { return false }
+        std.time.sleep(std.time.millis((due - now).to_i64()))
+    }
+    false
+}
+
+@derive(Copy)
+pub struct Discovery { pub count: u64, pub limit: SessionStartLimit }
+
+pub fn Discovery.parse(body: str) -> Result<Discovery,str> {
+    let .Ok(d) = decode_json(body) else { return .Err("invalid gateway discovery") }
+    let count = strict_decimal(json_number(d,"shards"))
+    let limit = SessionStartLimit.parse(d)
+    if count == 0 || count > 64 || limit.max_concurrency == 0 || limit.max_concurrency > 64 { return .Err("unsupported shard count or concurrency") }
+    if limit.remaining < count { return .Err("insufficient session starts, refresh after ${limit.reset_after_ms} ms") }
+    .Ok(Discovery {count:count,limit:limit})
+}

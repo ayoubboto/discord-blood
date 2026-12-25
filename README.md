@@ -2,20 +2,26 @@
 
 # Discord Blood
 
-**0.6.1 preview · Made with ♥ by Ayouboto**
+**0.7.0 preview candidate · Made with ♥ by Ayouboto**
 [API guide](docs/API.md) · [Migration](docs/MIGRATION.md) · [Test results](docs/TESTING.md)
 
 
 Build a Discord bot in Blood. Start with [the sample bot](apps/hello/main.blood), then read the [client and CLI guide](apps/bdiscord/README.md). The [Architecture](docs/ARCHITECTURE.md) covers what changed and what still needs testing.
 
-## What changed in 0.6.1
+## Try 0.7.0
+
+[Developer guide](docs/index.md) · [Grouped command example](apps/hello/main.blood) · [Network tests](apps/bdiscord/network_tests.blood)
+
+Build grouped slash commands and collect button or menu interactions. The sample now offers opt-in shard discovery, startup registration, audit counts and one-file uploads. A retained REST client remembers observed rate limits and can invalidate cached messages by channel. Windows x86-64 verification is recorded in [docs/TESTING.md](docs/TESTING.md) (111 native tests); authenticated Gateway sessions have not been exercised.
+
+## Previous release 0.6.1
 
 Guild permission helpers now require matching guild IDs. The interaction parser distinguishes numeric string choices from user selections. Applications using `Rest.sync_epoch` also refresh snapshots after new messages and reconnects. Read the [migration notes](docs/MIGRATION.md) before upgrading.
 
 ## Choose a layout
 
-- **Workspace archive** includes workspace.blood, std and pkg source. Extract to a new folder. Run the commands below from the directory containing workspace.blood.
-- **Source archive** contains the two packages under apps. For an existing Blood checkout, copy both folders under its apps directory. Avoid overwriting local changes or keeping two copies of the same namespace. For an exact upstream snapshot, use [Blood commit 6e78ffe](https://github.com/anomalyco/blood/tree/6e78ffe67d85e5f98313ce158257c69db66a1db1). The workspace archive is the tested layout.
+- **This workspace archive** includes workspace.blood, std and pkg source. Extract to a new folder. Run the commands below from the directory containing workspace.blood.
+- **Apps only** — select the two packages under apps from the workspace. For an existing Blood checkout, copy both folders under its apps directory. Avoid overwriting local changes or keeping two copies of the same namespace. For an exact upstream snapshot, use [Blood commit 6e78ffe](https://github.com/anomalyco/blood/tree/6e78ffe67d85e5f98313ce158257c69db66a1db1). The workspace archive is the tested layout.
 
 Both require [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) and a working native linker toolchain. The Linux verification used Clang 19; the Windows x86-64 verification used the MSVC linker through Blood 0.0.22. Blood uses the native toolchain at build time. All application, example and test source is Blood. No external language runtime, embedded credentials, compiled binaries or local stores are included.
 

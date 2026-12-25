@@ -1,4 +1,10 @@
-# 0.6.0 to 0.6.1 preview
+# 0.6.1 to 0.7.0 preview
+
+Keep existing single-shard launch commands. Re-register the example once to use the new /guide sdk group. Use --sync only if repeated command upserts on startup are intentional. Registration stops on failure and earlier writes can remain. Avoid running manual shards alongside --auto-shards.
+
+Existing collectors default to messages. For components set kind, custom_id and source_message as well as channel, author, limit and until_ms. A retained Rest may now wait before requests to a limited bucket. Check for HTTP 429 even when transport succeeds. Existing sync_epoch callers can continue unchanged.
+
+## 0.6.0 to 0.6.1 preview
 
 - Supply valid IDs for the guild, member and channel when computing permissions. A channel missing guild_id can occur in nested responses. When the parent guild is known, set the channel guild field from that trusted context. Unknown and conflicting guild contexts return zero permissions or false for hierarchy checks.
 - For wire events, use a User Select for selected_user(). Use values for string, role, channel and mentionable menus. Unnamed interactions and unsupported component types are ignored. A tokenless payload no longer reserves its ID in the live deduplication window.

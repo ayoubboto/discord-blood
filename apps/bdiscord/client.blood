@@ -18,6 +18,7 @@ pub struct Event {
     pub source_message: str = "",
     pub subcommand: str = "",
     pub focused: str = "",
+    pub collection_complete: bool = false,
     pub collected: Vec<str> = [],
     pub guild_name: str = "",
     pub channel_name: str = "",

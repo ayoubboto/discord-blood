@@ -436,6 +436,7 @@ pub fn PanelBuilder.build(p: PanelBuilder) -> Result<str, str> {
 pub struct SlashBuilder {
     pub name: str = "",
     pub description: str = "",
+    pub grouped: bool = false,
     pub nested: bool = false,
     pub options: Vec<str> = [],
     pub permission: u64 = 0u64,
@@ -472,7 +473,7 @@ priv fn option_start(mut s: SlashBuilder, kind: u64, name: str, description: str
         return .None
     }
     for prev in s.options.view_of() {
-        if prev.contains("\"name\":${json_string(name)},") && (!s.nested || prev.starts_with("{\"type\":1,\"name\":${json_string(name)},")) {
+        if prev.contains("\"name\":${json_string(name)},") && (!s.nested || prev.starts_with("{\"type\":1,\"name\":${json_string(name)},") || prev.starts_with("{\"type\":2,\"name\":${json_string(name)},")) {
             s.invalid = true
             s.reason = "duplicate option name"
             return .None
@@ -525,10 +526,12 @@ pub fn SlashBuilder.attachment_option(mut s: SlashBuilder, name: str, descriptio
 }
 
 /// Builds the command registration JSON object (`type` 1).
-pub fn SlashBuilder.build(s: SlashBuilder) -> Result<str, str> {
+pub fn SlashBuilder.build(s: SlashBuilder) -> Result<str, str> { slash_json(s,1) }
+
+priv fn slash_json(s: SlashBuilder,kind: u64) -> Result<str,str> {
     if s.invalid { return .Err(s.reason.clone()) }
     let out: str = std.text.with_capacity(256u64)
-    out.push("{\"type\":1,\"name\":${json_string(s.name)},\"description\":${json_string(s.description)}")
+    out.push("{\"type\":${kind},\"name\":${json_string(s.name)},\"description\":${json_string(s.description)}")
     if s.permission != 0u64 { out.push(",\"default_member_permissions\":\"${s.permission}\"") }
     if s.options.len() > 0u64 {
         out.push(",\"options\":[")
@@ -622,4 +625,20 @@ pub fn suggestions(items: Vec<str>) -> Reply {
     }
     data.push("]}")
     Reply { kind:8, data:data }
+}
+
+/// Discord group options contain one or more direct subcommands.
+pub fn SlashBuilder.group(mut root: SlashBuilder,group: SlashBuilder) {
+    if !group.nested || group.invalid || group.permission != 0 || group.grouped {
+        root.invalid = true
+        root.reason = "group must contain direct subcommands only"
+        return
+    }
+    if option_start(mut root,1,group.name,group.description,false) is .Some(_) {
+        if slash_json(group,2) is .Ok(data) {
+            root.nested = true
+            root.grouped = true
+            root.options.push(data.clone())
+        }
+    }
 }

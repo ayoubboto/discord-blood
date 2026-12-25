@@ -1,0 +1,66 @@
+namespace bdiscord;
+
+/// Per retained client. No query strings, webhook tokens or arbitrary text are stored.
+pub struct RateBook {
+    pub global_until: u64 = 0,
+    pub routes: Cache = Cache { cap:256, ttl_ms:600_000 },
+    pub deadlines: Cache = Cache { cap:256, ttl_ms:0 },
+}
+
+priv fn route_key(method: str,path: str) -> str {
+    let parts = path.split("?")
+    let clean = parts.get(0) ?? ""
+    let pieces = clean.split("/")
+    let key = method.clone()
+    let position: u64 = 0
+    for p in pieces.view_of() {
+        if p.len() == 0 { continue }
+        position += 1
+        if position == 1 && (p == "interactions" || p == "webhooks") { return "${method}/callback" }
+        if p == "reactions" { key.push("/reactions"); break }
+        key.push("/")
+        if valid_id(p) && position > 2 { key.push(":id") } else { key.push(p) }
+    }
+    key
+}
+
+priv fn major_key(path: str) -> str {
+    let fields = path.split("/")
+    if fields.len() < 3 { return "" }
+    if fields[1] != "guilds" && fields[1] != "channels" { return "" }
+    let id = fields[2].split("?")
+    if id.len() == 0 || !valid_id(id[0]) { return "" }
+    "${fields[1]}/${id[0]}"
+}
+
+pub fn RateBook.wait_ms(book: RateBook,method: str,path: str,now: u64) -> u64 {
+    let key = route_key(method,path)
+    let bucket = book.routes.get(key,now) ?? key
+    let deadline = strict_decimal(book.deadlines.get(bucket,now) ?? "0")
+    let until = if deadline > book.global_until { deadline } else { book.global_until }
+    if until > now { until - now } else { 0 }
+}
+
+pub fn RateBook.observe(mut book: RateBook,method: str,path: str,r: RestReply,now: u64) {
+    let key = route_key(method,path)
+    if r.bucket.len() > 0 {
+        book.routes.put(key,"${major_key(path)}#${r.bucket}",now)
+    }
+    let limited = r.status == 429
+    if !limited && r.remaining != 0 { return }
+    let delay = if limited { rate_limit_wait_ms(r) } else { r.reset_after_ms }
+    if delay == 0 { return }
+    let until = if delay > std.u64.MAX - now { std.u64.MAX } else { now + delay }
+    let global_limit = r.global
+    if limited {
+        if decode_json(r.body) is .Ok(d) { global_limit = global_limit || json_bool(d,"global") }
+    }
+    if global_limit {
+        if until > book.global_until { book.global_until = until }
+        return
+    }
+    let bucket = book.routes.get(key,now) ?? key
+    if until > strict_decimal(book.deadlines.get(bucket,now) ?? "0") {
+        book.deadlines.put(bucket,"${until}",now)
+    }
+}

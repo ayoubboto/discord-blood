@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.0 preview candidate
+
+- Add grouped slash commands, scoped component collectors and startup upserts.
+- Add automatic shard discovery to the example and coordinate IDENTIFY permits inside a process.
+- Require valid HELLO and dispatch envelopes, track requested heartbeat acknowledgements and restrict resume hosts.
+- Remember observed REST cooldowns, support channel-specific invalidation, upload one binary attachment and read audit pages.
+- Exercise WebSocket fragmentation, control frames, grouped dispatch and HTTP requests offline. See the [developer guide](docs/index.md).
+- Verified on Windows x86-64 (Blood 0.0.22): check passed, 0 lint findings, 111 native tests passed, both builds, `--help`, JSON `--demo`, `--plan 4 2 2` (2 rows), `--plan 4 2 4` (4 rows) and `--probe` HTTP 200.
+- Fix: `StartGate.new` treats `max_concurrency` 0 as one bucket (it previously built zero slots, so no shard could acquire an IDENTIFY permit).
+
 ## 0.6.1 preview candidate
 
 - Validate guild context in permission and hierarchy helpers.

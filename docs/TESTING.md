@@ -1,5 +1,35 @@
 # Testing
 
+## 0.7.0 preview candidate · Linux x86-64
+
+Blood 0.0.22 and Clang 19. Check passed, lint reported zero findings, and 109 native tests passed with no skips or refusals. Both development builds succeeded. The CLI help, JSON demo and offline plans for 4 shards with budgets of 2 and 4 succeeded. The automatic launcher rejected a missing token.
+
+The public HTTPS probe stopped at DNS resolution in the build environment. No authenticated sessions were started. The wire test sends an HTTP upgrade and fragmented frames through the native WebSocket parser in memory. It does not run the live socket loop. Windows builds, actual Discord command registration, multi-shard operation, uploads and audit access still require separate verification.
+
+## 0.7.0 preview candidate · Windows x86-64
+
+Blood 0.0.22, Windows x64. `blood check apps/bdiscord apps/hello` passed, `blood lint` reported zero
+findings, `blood test --engine native apps/bdiscord apps/hello` executed 111 tests with 111 passed and
+zero failed, skipped or refused (109 from the candidate plus 2 regression tests for the fix below).
+Both development builds succeeded (`bdiscord.exe`, `showcase.exe`).
+
+| Command | Result |
+| --- | --- |
+| `./bdiscord.exe --help` | usage text, exit 0 |
+| `./showcase.exe --demo` | valid Components V2 JSON (`flags` 32768, 1 component), exit 0 |
+| `./showcase.exe --plan 4 2 2` | 2 rows: shards 0-1 at 0 ms, exit 0 |
+| `./showcase.exe --plan 4 2 4` | 4 rows: shards 0-1 at 0 ms, shards 2-3 at 5000 ms, exit 0 |
+| `./showcase.exe --probe` | `Gateway probe HTTP 200`, exit 0 (native DNS, TLS with certificate validation, HTTP) |
+
+`--probe` returning HTTP 200 only shows the public Gateway endpoint is reachable; no authenticated
+session was started and no live Discord credentials were used.
+
+Defect found during review and fixed: `StartGate.new` built zero concurrency slots when
+`max_concurrency` was 0, so no shard could ever acquire an IDENTIFY permit (while
+`session_start_plan` and `SessionStartLimit.parse` treat 0 as 1). `StartGate.new` now clamps to at
+least one bucket; `start gate treats zero concurrency as one bucket` and
+`gateway opcodes reject strings and negative numbers` are the two regression tests.
+
 ## 0.6.1 preview candidate · Linux x86-64
 
 Blood 0.0.22 and Clang 19. Type check passed, lint reported zero findings, and all 98 native tests passed with none skipped or refused. Both development builds succeeded. CLI help, the offline Components V2 demo and the 4/2/2 shard plan ran. The previous source passed 89 tests. Nine new tests cover interaction validation, permission context, expiration, cache refresh and retry behavior. Two previous tests now expect cache invalidation on new messages and READY.

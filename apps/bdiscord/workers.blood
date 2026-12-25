@@ -80,6 +80,17 @@ pub fn Client.run(bot: Client, token: str, seconds: u64) -> Result<str,str> need
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
     std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks
 } {
+    let gate = std.sync.Channel.new<StartGate>(1)
+    let _ = gate.send(StartGate.new(SessionStartLimit {remaining:std.u64.MAX,max_concurrency:1}))
+    let result = bot.run_managed(token,seconds,gate)
+    let _ = std.sync.Channel.into_vec(move gate)
+    result
+}
+
+pub fn Client.run_managed(bot: Client, token: str, seconds: u64,gate: std.sync.Channel<StartGate>) -> Result<str,str> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks
+} {
     if bot.shard_count == 0 || bot.shard_id >= bot.shard_count { return .Err("invalid shard configuration") }
     if token.len() == 0 || seconds == 0 || seconds > 315_360_000 { return .Err("invalid token or duration") }
     if bot.commands() is .Err(reason) { return .Err(reason) }
@@ -88,7 +99,7 @@ pub fn Client.run(bot: Client, token: str, seconds: u64) -> Result<str,str> need
     let result: Result<str,str> = scope {
         let sender = fork { deliveries(token,jobs) }
         let acker = fork { callbacks(token,urgent,jobs) }
-        let outcome = listen_loop(bot,token,seconds,urgent,jobs)
+        let outcome = listen_loop(bot,token,seconds,urgent,jobs,gate)
         urgent.close()
         let acks = std.tasks.Task.join(move acker)
         jobs.close()

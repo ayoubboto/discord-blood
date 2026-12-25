@@ -1,4 +1,16 @@
-# API reference (0.6.1)
+# API reference (0.7.0 candidate)
+
+[Example modes and permissions](index.md) · [Migration](MIGRATION.md)
+
+## New SDK calls
+
+- `SlashBuilder.group(child)` takes a builder containing direct subcommands. Match the space-separated path in Event.subcommand. A group cannot contain another group.
+- `Collector` accepts kind "button" or "select" with exact custom_id, source_message, channel and author. Set an absolute monotonic until_ms and limit 1–100. Event.collected contains button IDs or the first value per menu submission. Event.collection_complete marks the final matching event. Overlapping matches expose the last matching collector snapshot. Normal handlers remain responsible for responding.
+- `Rest.upload(channel,name,data)` posts a single binary slice in files[0]. Use a nonempty ASCII basename of up to 128 bytes with letters, digits, dot, dash or underscore. The client caps files at 10 MiB and rejects boundary collisions. Check the HTTP status before assuming delivery.
+- `Rest.audit(guild,limit,before)` returns an uncached raw REST reply. Pass 1–100 and an empty string for the first page or an entry ID for the next.
+- `Rest.apply_event(t,d)` accepts individual Gateway event names and data. Message changes invalidate channel-specific keys and aggregate searches. Other recognized mutations flush the cache. If you only have an epoch, use sync_epoch. Avoid doing both for each event.
+- A retained Rest observes final responses and stores up to 256 route mappings and 256 cooldowns. Shared bucket hashes are scoped by channel or guild. A known wait above 30 seconds returns a local 429 with retry_after_ms. Each client has independent state. Low-level calls and Gateway workers do not share this book.
+- `Discovery.parse`, `StartGate` and `Client.run_managed` support the example launcher. It checks available worker slots and an initial budget for all shards, with a local cap of 64 shards and 64 buckets; `max_concurrency` 0 is treated as one bucket, as in `session_start_plan`. Each IDENTIFY consumes a permit, with 5100 ms reserved per bucket. RESUME uses none. Exhaustion stops the affected shard. Refresh discovery before a new launch. No automatic budget renewal, cross-process coordination, or restart of failed tasks is provided.
 
 
 - `Client.slash(spec, handler) -> Result<(),str>` accepts a SlashBuilder and binds its responder.
@@ -110,7 +122,7 @@ The live check requires View Channel, Send Messages and Read Message History. Ma
 - `Channel.history(mut api, before, limit)` accepts an empty first cursor and a limit of 1–100. Pass the returned page.before to the next call. Stop on an empty cursor. A completely full final page can require one extra empty request.
 - `StreamState.ingest` updates a 256-entry, five-minute local display-name cache. It seeds up to 64 channels per guild creation, applies channel updates and deletions, and clears on READY or guild removal. See Event.guild_name and Event.channel_name. This is independent of the REST cache, which invalidates local writes.
 - `Collector` matches one author in one channel, deduplicates IDs and accepts at most 100 messages before an absolute deadline in milliseconds. Add it to Client.collectors before starting. Set until_ms from the same std.sys.Clock.now() / 1_000_000 clock. Matching events expose Event.collected. Use one collector per author and channel. Lifecycle: collectors registered before startup survive the initial READY; a later READY starts a replacement session (`StreamState.session_ready()` is true from the second READY on) and the gateway calls `StreamState.cancel_all()`; RESUMED keeps them; `StreamState.sweep(now)` releases expired ids and text and is also called by the idle gateway loop, so expiry does not need another event; `Collector.cancel()` cancels explicitly; a collector becomes complete at its limit; shutdown cancels all collectors. The prefix parser removes the command name from captured prefix text.
-- `Client.shard_id` and `Client.shard_count` are checked before connecting. Each process manages one session. Consult Discord Get Gateway Bot for the recommended count and session start limits. Coordinate identify timing externally. No automatic supervisor or shared cache is included.
+- `Client.shard_id` and `Client.shard_count` are checked before connecting. Manual --shard mode manages one session per process. Consult Discord Get Gateway Bot for the recommended count and session start limits. Coordinate identify timing externally. No automatic supervisor or shared cache is included.
 
 ## Integration checklist
 
@@ -138,8 +150,7 @@ Known limitations:
   and moderation actions are covered by offline fixtures and HTTP stubs only.
 - `pkg/http` has no WebSocket test double; the Gateway loop is exercised through its worker
   functions (`enqueue`, `respond`, `work`, `callbacks`, `rest_call_nowait`) rather than a fake socket.
-- Shard session-start coordination is a deterministic planner; each process runs one shard and the
-  operator schedules the processes.
+- The automatic launcher coordinates one process. It reports aggregate success after all workers finish. Live multi-shard operation remains unverified.
 - `Rest.sync_epoch` requires the caller to pass the stream epoch; collectors release their retained
   data on `StreamState.sweep` but keep their entry.
 - `pkg/tls` is unaudited.
