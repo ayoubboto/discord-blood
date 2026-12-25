@@ -63,6 +63,39 @@ pub fn rest_timeout() -> http.ClientTimeout {
     http.ClientTimeout { connect_ms: 5_000u64, headers_ms: 10_000u64, total_ms: 20_000u64, idle_ms: 5_000u64 }
 }
 
+/// Redacted stage label for a transport failure: never includes the URL, host, raw detail
+/// text or credentials, so it is safe to print and log.
+pub fn transport_stage(err: http.ClientError) -> str {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Dns { .. } => "dns",
+            http.RequestError.Connect { .. } => "connect",
+            http.RequestError.Tls { .. } => "tls",
+            http.RequestError.Timeout { phase } => match phase {
+                http.TimeoutPhase.Connect => "timeout:connect",
+                http.TimeoutPhase.Header => "timeout:header",
+                http.TimeoutPhase.Idle => "timeout:idle",
+                http.TimeoutPhase.Total => "timeout:total",
+            },
+            http.RequestError.Cancelled => "cancelled",
+            http.RequestError.BodyRead { .. } => "body_read",
+            http.RequestError.InvalidUrl { .. } => "invalid_url",
+            http.RequestError.InvalidHeader { .. } => "invalid_header",
+            http.RequestError.Insecure => "insecure",
+            http.RequestError.Downgrade { .. } => "downgrade",
+            http.RequestError.BadRedirect { .. } => "redirect",
+            http.RequestError.TooManyRedirects { .. } => "redirect_limit",
+            http.RequestError.Transport { .. } => "transport",
+        },
+        http.ClientError.Response { kind, .. } => match kind {
+            http.ResponseError.Status => "status",
+            http.ResponseError.BodyTooLarge { .. } => "body_too_large",
+            http.ResponseError.Decode { .. } => "decode",
+            http.ResponseError.Malformed { .. } => "malformed",
+        },
+    }
+}
+
 /// One HTTP attempt: authorized request, [[rest_timeout]], reply read as text with its
 /// rate-limit headers. Never sleeps and never retries.
 priv fn rest_attempt(call: RestRequest) -> Result<RestReply, str> needs { http.Client } {
@@ -94,7 +127,7 @@ priv fn rest_attempt(call: RestRequest) -> Result<RestReply, str> needs { http.C
     let sent: Result<http.ClientResponse, str> = try {
         .Ok(http.Client.execute(req)?)
     } catch {
-        _ => .Err("Discord transport failed"),
+        err => .Err("transport: ${transport_stage(err)}"),
     }
     match sent {
         .Ok(resp) => {

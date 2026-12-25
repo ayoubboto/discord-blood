@@ -257,3 +257,31 @@ test "rest cache is per instance and expires with its ttl" {
         assert http.ClientStubCtrl.request_count() == 3
     }
 }
+
+test "expired interaction acknowledgement sends nothing" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        let jobs = std.sync.Channel.new<Delivery>(2)
+        let job = Delivery { path:"/interactions/1/test/callback", body: callback_deferred(), edit:"/webhooks/3/test/messages/@original", call: SlashCall { name:"ping" }, expires: 0 }
+        respond("stub", job, jobs)
+        let pending = std.sync.Channel.into_vec(move jobs)
+        assert pending.len() == 0
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "saturated work queue refuses new deferred work without running it" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        http.ClientStubCtrl.on_post("/api/v10/interactions/1/test/callback", 204, "")
+        http.ClientStubCtrl.on_patch("/api/v10/webhooks/3/test/messages/@original", 200, "{}")
+        let jobs = std.sync.Channel.new<Delivery>(1)
+        let filler = Delivery { path:"/interactions/2/test/callback", expires: 10_000_000_000 }
+        assert jobs.try_send(move filler).is_ok()
+        let job = Delivery { path:"/interactions/1/test/callback", body: callback_deferred(), edit:"/webhooks/3/test/messages/@original", call: SlashCall { name:"ping" }, expires: 10_000_000_000 }
+        respond("stub", job, jobs)
+        assert jobs.len() == 1
+        assert http.ClientStubCtrl.request_count() == 2
+        let _ = std.sync.Channel.into_vec(move jobs)
+    }
+}

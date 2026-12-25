@@ -13,6 +13,12 @@ pub struct Event {
     pub permissions: u64 = 0,
     pub values: Vec<str> = [],
     pub keys: Vec<str> = [],
+    pub source_message: str = "",
+    pub subcommand: str = "",
+    pub focused: str = "",
+    pub collected: Vec<str> = [],
+    pub guild_name: str = "",
+    pub channel_name: str = "",
     pub notes: Vec<str> = [],
 }
 
@@ -57,6 +63,9 @@ pub struct Route {
 
 pub struct Client {
     pub observers: Vec<Observer> = [],
+    pub collectors: Vec<Collector> = [],
+    pub shard_id: u64 = 0,
+    pub shard_count: u64 = 1,
     pub intents: u64 = 1,
     pub prefix: str = "!",
     pub routes: Vec<Route> = [],
@@ -77,15 +86,23 @@ pub fn Client.on_command(mut bot: Client, name: str, description: str, argument:
 }
 
 pub fn Client.dispatch(bot: Client, e: Event) -> Option<Reply> {
+    if e.kind == "autocomplete" {
+        for route in bot.routes.view_of() {
+            if route.kind == "slash" && route.key == e.name && !has_permission(e.permissions,route.permission) { return .Some(suggestions([])) }
+        }
+    }
     for route in bot.routes.view_of() {
         if route.kind == e.kind && route.key == e.name {
             if !has_permission(e.permissions, route.permission) { return .Some(ephemeral("Missing permission.")) }
             let observed = bot.notify(e)
             let run = route.handle
-            return .Some(run(observed).clone())
+            let result = run(observed).clone()
+            if e.kind == "autocomplete" && result.kind != 8 { return .Some(suggestions([])) }
+            return .Some(result)
         }
     }
     let _ = bot.notify(e)
+    if e.kind == "autocomplete" { return .Some(suggestions([])) }
     .None
 }
 
@@ -137,6 +154,14 @@ priv fn read_fields(mut e: Event, data: std.json.Value, field: str) {
                 } else {
                     let name = json_str(item, "name")
                     let id = json_str(item, "custom_id")
+                    let option_type = json_number(item,"type")
+                    if field == "options" && (option_type == "1" || option_type == "2") {
+                        if e.subcommand.len() > 0 { e.subcommand.push(" ") }
+                        e.subcommand.push(name)
+                        read_fields(mut e,item,field)
+                        continue
+                    }
+                    if json_bool(item,"focused") { e.focused = name.clone() }
                     if name.len() > 0 || id.len() > 0 {
                         e.keys.push(if name.len() > 0 { name } else { id })
                         let s = json_str(item, "value")
@@ -185,8 +210,9 @@ pub fn event_from(t: str, d: std.json.Value, prefix: str) -> Option<Event> {
         }
         e.permissions = member_permissions(d)
         let k = json_number(d, "type")
-        if k == "2" {
-            e.kind = "slash"
+        if json_field(d,"message") is .Some(source) { e.source_message = json_str(source,"id") }
+        if k == "2" || k == "4" {
+            e.kind = if k == "4" { "autocomplete" } else { "slash" }
             e.name = json_str(data,"name")
             read_fields(mut e, data, "options")
         } else if k == "3" {

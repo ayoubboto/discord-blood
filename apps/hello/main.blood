@@ -18,11 +18,11 @@ priv fn status(e: bdiscord.Event) -> bdiscord.Reply {
     embed.title("Discord Blood")
     embed.description("A Discord SDK written in Blood.")
     embed.color(0x2ECC71u64)
-    embed.footer("Discord Blood 0.3.0")
+    embed.footer("Discord Blood ${bdiscord.VERSION_TRIPLE}")
     embed.image("https://cdn.discordapp.com/embed/avatars/0.png")
     embed.thumbnail("https://cdn.discordapp.com/embed/avatars/1.png")
     embed.field("Language", "Blood", true)
-    embed.field("Version", "0.3.0", true)
+    embed.field("Version", bdiscord.VERSION_TRIPLE, true)
     embed.reply()
 }
 
@@ -71,7 +71,7 @@ priv fn legacy_modal(e: bdiscord.Event) -> bdiscord.Reply {
 }
 
 priv fn bot() -> bdiscord.Client {
-    let client = bdiscord.Client {}
+    let client = bdiscord.Client { intents:33281 }
     client.command("panel", "Show the Components V2 panel", panel)
     client.command("status", "Show the embed status card", status)
     client.command("verify", "Show the verification row", verify_row)
@@ -93,7 +93,29 @@ priv fn bot() -> bdiscord.Client {
     client.on("modal","review",confirm)
     client.on("modal","legacy",confirm)
     client.on("prefix","quote",quote)
+    let guide = bdiscord.SlashBuilder.new("guide","Browse SDK examples")
+    let find = bdiscord.SlashBuilder.new("find","Find an example")
+    find.suggest_text("topic","Pick a topic",true)
+    guide.sub(find)
+    guide.sub(bdiscord.SlashBuilder.new("context","Show cached names or IDs"))
+    if client.slash(guide,lookup).is_err() { return bdiscord.Client {} }
+    client.on("autocomplete","guide",topics)
     client
+}
+
+/// Offline session-start plan: `--plan <shards> <max_concurrency> <remaining_sessions>`.
+priv fn shard_plan(count_s: str, conc_s: str, remaining_s: str) -> u8 needs { std.sys.Stdio } {
+    let count = bdiscord.strict_decimal(count_s)
+    let conc = bdiscord.strict_decimal(conc_s)
+    let remaining = bdiscord.strict_decimal(remaining_s)
+    if count == 0 || "${count}" != count_s || "${conc}" != conc_s || "${remaining}" != remaining_s { std.sys.Stdio.eprintln("Usage: --plan <shards> <max_concurrency> <remaining_sessions>"); return 2 }
+    let text = "{\"session_start_limit\":{\"total\":${remaining + count},\"remaining\":${remaining},\"reset_after\":60000,\"max_concurrency\":${conc}}}"
+    let .Ok(d) = bdiscord.decode_json(text) else { return 1 }
+    let limit = bdiscord.SessionStartLimit.parse(d)
+    let plan = bdiscord.session_start_plan(count, limit, 0u64)
+    for s in plan.view_of() { std.sys.Stdio.eprintln("shard ${s.index} bucket ${s.bucket} at ${s.at_ms} ms") }
+    if plan.len() == 0 { std.sys.Stdio.eprintln("No session available: wait for the reset window") }
+    0
 }
 
 pub fn main() -> u8 {
@@ -104,7 +126,22 @@ pub fn main() -> u8 {
         http.ClientFetch(http.ClientFetchConfig.default()), std.tasks.Tasks = std.tasks.PoolTasks,
     } {
         let args = std.os.args()
+        if args.len() == 1 && args[0] == "--smoke" { return live(false) }
+        if args.len() == 1 && args[0] == "--testinglive" { return live(true) }
+        if args.len() == 1 && args[0] == "--probe" { return probe() }
+        if args.len() == 4 && args[0] == "--plan" { return shard_plan(args[1], args[2], args[3]) }
         let client = bot()
+        if args.len() == 3 && args[0] == "--shard" {
+            let index = bdiscord.strict_decimal(args[1])
+            let count = bdiscord.strict_decimal(args[2])
+            if "${index}" != args[1] || "${count}" != args[2] || count == 0 || index >= count { return 2 }
+            client.shard_id = index
+            client.shard_count = count
+            client.intents = 1
+            return client.start(86_400,false)
+        }
+        if args.len() == 0 { client.intents = 1 }
+        if args.len() == 1 && args[0] == "--prefix" { return client.start(86_400,false) }
         if client.routes.len() == 0 { std.sys.Stdio.eprintln("Invalid command schema"); return 1 }
         if args.len() == 1 && args[0] == "--demo" {
             let .Some(result) = client.dispatch(bdiscord.Event { kind: "slash", name: "panel" }) else { return 1 }
@@ -181,7 +218,7 @@ priv fn quantity(e: bdiscord.Event) -> bdiscord.Reply {
 }
 
 test "public slash API keeps typed schema and permission through dispatch" {
-    let client = bdiscord.Client {}
+    let client = bdiscord.Client { intents:33281 }
     let spec = bdiscord.SlashBuilder.new("quantity","Check quantity")
     spec.integer_option("count","How many",true,1,100)
     spec.bool_option("private","Private flag",false)
@@ -211,4 +248,44 @@ test "preview registers optional boolean and keeps reply private" {
     assert body.contains("show_id")
     let .Some(r) = client.dispatch(bdiscord.Event {kind:"slash",name:"preview",user_id:"111",keys:["text","show_id"],values:["hi","true"]}) else { assert false; return }
     assert r.data.contains("111") && r.data.contains("hi") && r.data.contains("\"flags\":64")
+}
+
+priv fn lookup(e: bdiscord.Event) -> bdiscord.Reply {
+    if e.subcommand == "context" {
+        let server = if e.guild_name.len() > 0 { e.guild_name.clone() } else { e.guild.clone() }
+        let channel = if e.channel_name.len() > 0 { e.channel_name.clone() } else { e.channel.clone() }
+        return bdiscord.ephemeral("Server ${server} • channel ${channel}")
+    }
+    let subject = e.option("topic")
+    if subject == "quote" { return bdiscord.ephemeral("Run --prefix and type !quote to inspect a message ID.") }
+    if subject == "verify" { return bdiscord.ephemeral("Use /verify for a private button acknowledgement.") }
+    bdiscord.ephemeral("Available topics are quote and verify.")
+}
+
+priv fn topics(e: bdiscord.Event) -> bdiscord.Reply {
+    let choices: Vec<str> = []
+    for item in ["quote","verify"] {
+        if item.starts_with(e.option(e.focused)) { choices.push(item.clone()) }
+    }
+    bdiscord.suggestions(choices)
+}
+
+test "prefix mode subscribes to messages and resolves a real message payload" {
+    let client = bot()
+    assert (client.intents & 33280u64) == 33280u64
+    let .Ok(raw) = bdiscord.decode_json(r#"{"id":"71","author":{"id":"11"},"channel_id":"8","content":"!quote"}"#) else { assert false; return }
+    let .Some(e) = bdiscord.event_from("MESSAGE_CREATE",raw,client.prefix) else { assert false; return }
+    let .Some(r) = client.dispatch(e) else { assert false; return }
+    assert r.data.contains("Quoted 71")
+}
+
+test "nested autocomplete uses focused option and callback eight" {
+    let client = bot()
+    let .Ok(raw) = bdiscord.decode_json(r#"{"id":"8","type":4,"data":{"name":"guide","options":[{"type":1,"name":"find","options":[{"type":3,"name":"topic","focused":true,"value":"ver"}]}]}}"#) else { assert false; return }
+    let .Some(e) = bdiscord.event_from("INTERACTION_CREATE",raw,"!") else { assert false; return }
+    assert e.subcommand == "find" && e.focused == "topic" && e.option("topic") == "ver"
+    let .Some(r) = client.dispatch(e) else { assert false; return }
+    assert r.kind == 8 && r.data.contains("verify") && !r.data.contains("quote")
+    let .Ok(spec) = client.commands() else { assert false; return }
+    assert spec.contains("\"autocomplete\":true")
 }

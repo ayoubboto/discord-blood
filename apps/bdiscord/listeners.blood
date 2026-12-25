@@ -29,8 +29,10 @@ pub fn Event.channel_ref(e: Event) -> Option<ChannelRef> {
 
 /// The message the event is about, or `.None` when the id is missing or not a snowflake.
 pub fn Event.message_ref(e: Event) -> Option<MessageRef> {
-    if !valid_id(e.id) { return .None }
-    .Some(MessageRef { id: e.id.clone() })
+    let direct = e.kind == "prefix" || e.kind == "MESSAGE_CREATE" || e.kind == "MESSAGE_UPDATE" || e.kind == "MESSAGE_DELETE" || e.kind == "MESSAGE_REACTION_ADD" || e.kind == "MESSAGE_REACTION_REMOVE"
+    let id = if direct { e.id.clone() } else { e.source_message.clone() }
+    if !valid_id(id) { return .None }
+    .Some(MessageRef { id: id })
 }
 
 pub fn Event.actor(e: Event) -> Option<UserRef> {

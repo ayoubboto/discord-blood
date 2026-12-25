@@ -10,6 +10,41 @@ pub const GATEWAY_URL: str = "wss://gateway.discord.gg/?v=10&encoding=json"
 pub const GATEWAY_INTENTS: u64 = 38_405u64
 
 /// The application id of a READY `d` (`application.id`), or "".
+/// Discord's documented `session_start_limit` from `GET /gateway/bot`.
+@derive(Copy)
+pub struct SessionStartLimit {
+    pub total: u64 = 0,
+    pub remaining: u64 = 0,
+    pub reset_after_ms: u64 = 0,
+    pub max_concurrency: u64 = 1,
+}
+
+/// Identifies in the same concurrency bucket must be at least 5 s apart.
+pub const IDENTIFY_COOLDOWN_MS: u64 = 5_000u64
+
+@derive(Copy)
+pub struct ShardStart { pub index: u64, pub bucket: u64, pub at_ms: u64 }
+
+pub fn SessionStartLimit.parse(d: std.json.Value) -> SessionStartLimit {
+    let .Some(s) = json_field(d, "session_start_limit") else { return SessionStartLimit {} }
+    SessionStartLimit { total: strict_decimal(json_number(s, "total")), remaining: strict_decimal(json_number(s, "remaining")), reset_after_ms: strict_decimal(json_number(s, "reset_after")), max_concurrency: strict_decimal(json_number(s, "max_concurrency")) }
+}
+
+/// Deterministic IDENTIFY schedule for `count` shards: shard `i` uses bucket
+/// `i % max_concurrency` and the k-th shard of a bucket starts k * 5 s after the first, so two
+/// IDENTIFYs of one bucket are never simultaneous. Shards past `remaining` sessions wait for the
+/// reset window instead of being scheduled.
+pub fn session_start_plan(count: u64, limit: SessionStartLimit, now_ms: u64) -> Vec<ShardStart> {
+    let out: Vec<ShardStart> = []
+    let conc = if limit.max_concurrency == 0u64 { 1u64 } else if limit.max_concurrency > 16u64 { 16u64 } else { limit.max_concurrency }
+    for i in 0..count {
+        let slot = i / conc
+        if i >= limit.remaining { break }
+        out.push(ShardStart { index: i, bucket: i % conc, at_ms: now_ms + slot * IDENTIFY_COOLDOWN_MS })
+    }
+    out
+}
+
 pub fn application_id(d: std.json.Value) -> str {
     match json_field(d, "application") {
         Option.Some(a) => json_str(a, "id"),
@@ -61,8 +96,13 @@ pub fn identify_payload(token: str) -> str {
 }
 
 pub fn identify_for(token: str, intents: u64) -> str {
+    shard_identify(token,intents,0,1)
+}
+
+pub fn shard_identify(token: str, intents: u64, index: u64, count: u64) -> str {
+    let shard = if count > 1 { ",\"shard\":[${index},${count}]" } else { "" }
     let os = if std.os.windows() { "windows" } else if std.os.macos() { "macos" } else { "linux" }
-    "{\"op\":2,\"d\":{\"token\":${json_string(token)},\"intents\":$intents,\"properties\":{\"os\":\"${os}\",\"browser\":\"blood\",\"device\":\"blood\"}}}"
+    "{\"op\":2,\"d\":{\"token\":${json_string(token)},\"intents\":${intents}${shard},\"properties\":{\"os\":\"${os}\",\"browser\":\"blood\",\"device\":\"blood\"}}}"
 }
 
 pub fn fresh_session(code: u16) -> bool {
@@ -70,6 +110,12 @@ pub fn fresh_session(code: u16) -> bool {
 }
 
 /// The heartbeat payload (op 1): the last sequence number, or null before the first event.
+/// Discord: when a heartbeat is due and the previous one was never acknowledged, the session is
+/// dead and the client reconnects instead of sending another heartbeat.
+priv fn heartbeat_lost(identified: bool, due: bool, awaiting_ack: bool) -> bool {
+    identified && due && awaiting_ack
+}
+
 pub fn heartbeat_payload(seq: i64) -> str {
     if seq < 0i64 {
         "{\"op\":1,\"d\":null}"
@@ -447,6 +493,7 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
 } {
     let out: str = std.text.with_capacity(1024u64)
     let deadline: u64 = std.sys.Clock.now() + seconds * 1_000_000_000u64
+    let stream = StreamState { collectors: bot.collectors.clone() }
     let seen = InteractionSeen { cap: 512 }
     let session_id: str = ""
     let resume_base: str = ""
@@ -490,11 +537,11 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
         while open && !stopping && std.sys.Clock.now() < deadline {
             cap_log(mut out)
             let now: u64 = std.sys.Clock.now()
+            if heartbeat_lost(identified, now >= next_beat, awaiting_ack) {
+                out.push("heartbeat not acknowledged - reconnecting\n")
+                break
+            }
             if identified && now >= next_beat {
-                if awaiting_ack {
-                    out.push("heartbeat not acknowledged - reconnecting\n")
-                    break
-                }
                 let hb: str = heartbeat_payload(if got_seq { seq } else { -1i64 })
                 let hdl: u64 = now + 5_000_000_000u64
                 let hb_err: Option<str> = try {
@@ -541,7 +588,7 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
                         } else {
                             out.push("gateway hello - identify sent (intents ${bot.intents})\n")
                             identify_after = std.sys.Clock.now() + 5_100_000_000u64
-                            if bot.intents == GATEWAY_INTENTS { identify_payload(token) } else { identify_for(token,bot.intents) }
+                            if bot.shard_count > 1 { shard_identify(token,bot.intents,bot.shard_id,bot.shard_count) } else if bot.intents == GATEWAY_INTENTS { identify_payload(token) } else { identify_for(token,bot.intents) }
                         }
                         let idl: u64 = std.sys.Clock.now() + 5_000_000_000u64
                         let id_err: Option<str> = try {
@@ -576,12 +623,13 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
                             resume_base = json_str(d, "resume_gateway_url")
                             app_id = application_id(d)
                             backoff_ms = 1_000u64
+                            stream.cancel_all()
                             out.push("gateway ready as ${sanitize_terminal(ready_username(d))} (id ${ready_id(d)})\n")
                         } else if t == "RESUMED" {
                             backoff_ms = 1_000u64
                             out.push("gateway resumed session\n")
                         }
-                        enqueue(bot, token, t, d, app_id, urgent, jobs, mut seen)
+                        enqueue(bot, token, t, d, app_id, urgent, jobs, mut seen, mut stream)
                     } else if op == 1u64 {
                         let hb: str = heartbeat_payload(if got_seq { seq } else { -1i64 })
                         let hdl: u64 = std.sys.Clock.now() + 5_000_000_000u64

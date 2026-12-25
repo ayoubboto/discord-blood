@@ -1,0 +1,150 @@
+namespace hello;
+
+priv fn fetch_json(mut api: bdiscord.Rest,method: str,path: str,body: str) -> Option<std.json.Value> needs { http.Client,std.sys.Clock,std.sys.Stdio } {
+    match api.checked(method,path,body) {
+        .Err(e) => {
+            if e.status == 0 { std.sys.Stdio.eprintln("No HTTP response; failed at stage ${e.kind}. Check DNS, proxy, TLS trust and network access.") } else { std.sys.Stdio.eprintln("Discord ${e.kind} HTTP ${e.status} code ${e.code}") }
+            .None
+        },
+        .Ok(r) => if bdiscord.decode_json(r.body) is .Ok(v) { .Some(v) } else { .None },
+    }
+}
+
+/// Public, unauthenticated, read-only transport probe: GET https://discord.com/api/v10/gateway
+/// through the native Blood HTTP client with certificate validation enabled.
+pub fn probe() -> u8 needs { http.Client,std.sys.Stdio } {
+    let req = http.ClientRequest.get("https://discord.com/api/v10/gateway").with_timeout(bdiscord.rest_timeout())
+    let got: Result<http.ClientResponse, str> = try {
+        .Ok(http.Client.execute(req)?)
+    } catch {
+        err => .Err(bdiscord.transport_stage(err)),
+    }
+    match got {
+        .Ok(resp) => {
+            std.sys.Stdio.eprintln("Gateway probe HTTP ${resp.status}")
+            if resp.status == 200 { 0u8 } else { 1u8 }
+        },
+        .Err(stage) => {
+            std.sys.Stdio.eprintln("Gateway probe failed before an HTTP response at stage ${stage}")
+            1u8
+        },
+    }
+}
+
+test "gateway probe reports an HTTP status through the native client" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg),std.sys.Clock.Fixed,std.sys.SystemStdio } {
+        http.ClientStubCtrl.on_get("/api/v10/gateway",200,r#"{"url":"wss://gateway.discord.gg"}"#)
+        assert probe() == 0
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+/// Only the explicit --testinglive flag may create channels or post a report.
+pub fn live(post: bool) -> u8 needs { http.Client,std.sys.Clock,std.sys.Env,std.sys.Stdio } {
+    let .Some(token) = bdiscord.bot_token() else { std.sys.Stdio.eprintln("Missing DISCORD_BOT_TOKEN"); return 2 }
+    let api = bdiscord.Rest.new(token)
+    let .Some(me) = fetch_json(mut api,"GET","/users/@me","") else { return 1 }
+    let id = bdiscord.json_str(me,"id")
+    if !bdiscord.valid_id(id) || !bdiscord.json_bool(me,"bot") { return 1 }
+    std.sys.Stdio.eprintln("Bot identity confirmed")
+    if !post { return 0 }
+    let .Some(gid) = std.sys.Env.var_non_empty("DISCORD_GUILD_ID") else { std.sys.Stdio.eprintln("Set DISCORD_GUILD_ID"); return 2 }
+    if !bdiscord.valid_id(gid) { return 2 }
+    let .Some(raw) = fetch_json(mut api,"GET","/guilds/${gid}","") else { return 1 }
+    let .Some(g) = bdiscord.Guild.parse(raw) else { return 1 }
+    if g.id != gid { return 1 }
+    let stream = bdiscord.StreamState {}
+    let _ = stream.ingest("GUILD_UPDATE", raw, "", 0)
+    let epoch = api.sync_epoch(0, stream.rest_epoch)
+    if epoch > 0u64 { std.sys.Stdio.eprintln("Gateway epoch ${epoch}: retained REST cache refreshed") }
+    let .Some(info) = fetch_json(mut api,"GET","/guilds/${gid}/members/${id}","") else { return 1 }
+    let .Some(member) = bdiscord.Member.parse(gid,info) else { return 1 }
+    if member.id != id || member.display().len() == 0 { return 1 }
+    for key in member.roles.view_of() {
+        if g.role(key) is .Some(role) {
+            if member.has_role(key) && role.has(8) { std.sys.Stdio.eprintln("Administrator is unnecessary for this check.") }
+        }
+    }
+    let path = "/guilds/${gid}/channels"
+    let .Some(list) = fetch_json(mut api,"GET",path,"") else { return 1 }
+    let .List {items} = list else { return 1 }
+    let parent = ""
+    for i in 0..items.len() {
+        let .Some(c) = bdiscord.Channel.parse(items.get(i).clone()) else { continue }
+        if c.kind == "4" && c.name == "testinglive" {
+            if parent.len() > 0 { std.sys.Stdio.eprintln("Ambiguous testinglive categories"); return 2 }
+            parent = c.id.clone()
+        }
+    }
+    if parent.len() == 0 {
+        let .Some(v) = fetch_json(mut api,"POST",path,r#"{"name":"testinglive","type":4}"#) else { return 1 }
+        let .Some(c) = bdiscord.Channel.parse(v) else { return 1 }
+        if c.guild != gid || c.kind != "4" { return 1 }
+        parent = c.id.clone()
+    }
+    let channel = ""
+    for i in 0..items.len() {
+        let .Some(c) = bdiscord.Channel.parse(items.get(i).clone()) else { continue }
+        if c.parent == parent && c.kind == "0" && c.name == "discord-blood-sdk-tests" {
+            if channel.len() > 0 { return 2 }
+            channel = c.id.clone()
+        }
+    }
+    if channel.len() == 0 {
+        let .Some(v) = fetch_json(mut api,"POST",path,"{\"name\":\"discord-blood-sdk-tests\",\"type\":0,\"parent_id\":\"${parent}\"}") else { return 1 }
+        channel = bdiscord.json_str(v,"id")
+    }
+    if !bdiscord.valid_id(channel) { return 1 }
+    let .Some(v) = fetch_json(mut api,"GET","/channels/${channel}","") else { return 1 }
+    let .Some(room) = bdiscord.Channel.parse(v) else { return 1 }
+    if room.guild != gid || room.parent != parent || room.id != channel || room.kind != "0" || room.name != "discord-blood-sdk-tests" { return 1 }
+    let body = "**Discord Blood 0.6.0 • Live REST check**\nBot identity, guild membership and test channel verified. Checking message history next."
+    if g.owner.len() > 0 {
+        let owner = bdiscord.Member { id: g.owner.clone(), guild: gid.clone(), username: "", nick: "" }
+        if g.outranks(member, owner) { std.sys.Stdio.eprintln("Role hierarchy is inconsistent: a member outranks the owner"); return 1 }
+    }
+    if !bdiscord.has_permission(room.permissions_for(g, member), 2048u64) { std.sys.Stdio.eprintln("Note: Send Messages is not reported for the test channel") }
+    let .Ok(msg) = room.send(mut api,body) else { return 1 }
+    if msg.author != id || msg.channel != channel { return 1 }
+    std.sys.Stdio.eprintln(msg.link(gid))
+    let .Ok(page) = room.history(mut api,"",5) else { return 1 }
+    let more = bdiscord.Page.next_before(page, "")
+    if more.len() > 0 { std.sys.Stdio.eprintln("Older messages exist before ${more}") }
+    for m in page.messages.view_of() {
+        if m.id == msg.id && m.author == id {
+            let final = "✅ Discord Blood 0.6.0 • Live REST checks passed\nBot identity, membership, test channel, message creation and history readback confirmed. No moderation actions."
+            let .Ok(edit) = msg.edit(mut api,final) else { return 1 }
+            if edit.status == 200 { return 0 }
+        }
+    }
+    1
+}
+
+test "live check reuses a scoped channel reads back and edits only its own fixture" {
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact,[("DISCORD_BOT_TOKEN","fixture"),("DISCORD_GUILD_ID","3")])?
+    provide { http.Client.Stub(move cfg),std.sys.Clock.Fixed,std.sys.Env.Fixed(move env),std.sys.SystemStdio } {
+        http.ClientStubCtrl.on_get("/api/v10/users/@me",200,r#"{"id":"1","bot":true}"#)
+        http.ClientStubCtrl.on_get("/api/v10/guilds/3",200,r#"{"id":"3","roles":[]}"#)
+        http.ClientStubCtrl.on_get("/api/v10/guilds/3/members/1",200,r#"{"user":{"id":"1","username":"test"}}"#)
+        http.ClientStubCtrl.on_get("/api/v10/guilds/3/channels",200,r#"[{"id":"4","name":"testinglive","type":4},{"id":"5","name":"discord-blood-sdk-tests","type":0,"parent_id":"4"}]"#)
+        http.ClientStubCtrl.on_get("/api/v10/channels/5",200,r#"{"id":"5","type":0,"parent_id":"4","guild_id":"3","name":"discord-blood-sdk-tests"}"#)
+        http.ClientStubCtrl.on_post("/api/v10/channels/5/messages",200,r#"{"id":"6","channel_id":"5","author":{"id":"1"}}"#)
+        http.ClientStubCtrl.on_get("/api/v10/channels/5/messages",200,r#"[{"id":"6","channel_id":"5","author":{"id":"1"}}]"#)
+        http.ClientStubCtrl.on_patch("/api/v10/channels/5/messages/6",200,"{}")
+        assert live(true) == 0
+        assert http.ClientStubCtrl.request_count() == 8
+    }
+}
+
+test "live check stops before any writes on missing guild" {
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact,[("DISCORD_BOT_TOKEN","fixture"),("DISCORD_GUILD_ID","3")])?
+    provide { http.Client.Stub(move cfg),std.sys.Clock.Fixed,std.sys.Env.Fixed(move env),std.sys.SystemStdio } {
+        http.ClientStubCtrl.on_get("/api/v10/users/@me",200,r#"{"id":"1","bot":true}"#)
+        http.ClientStubCtrl.on_get("/api/v10/guilds/3",404,r#"{"code":10004}"#)
+        assert live(true) == 1
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}

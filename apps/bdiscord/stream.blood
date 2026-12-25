@@ -1,0 +1,112 @@
+namespace bdiscord;
+
+/// A fixed author/channel scope prevents a collector from mixing conversations.
+@derive(std.Eq, std.Show)
+pub struct Collector {
+    pub channel: str,
+    pub author: str,
+    pub until_ms: u64,
+    pub limit: u64,
+    pub ids: Vec<str> = [],
+    pub texts: Vec<str> = [],
+    pub cancelled: bool = false,
+    pub complete: bool = false,
+}
+
+/// Whether this collector accepts nothing more: cancelled, complete or past its deadline.
+pub fn Collector.ended(c: Collector, now: u64) -> bool { c.cancelled || c.complete || now >= c.until_ms }
+
+/// Explicit cancellation: the collector accepts nothing more and releases its retained data.
+pub fn Collector.cancel(mut c: Collector) {
+    c.cancelled = true
+    c.ids = []
+    c.texts = []
+}
+
+pub fn Collector.accept(mut c: Collector,e: Event,now: u64) -> bool {
+    if c.cancelled || c.complete || now >= c.until_ms || c.limit > 100 || c.ids.len() >= c.limit { return false }
+    if e.kind != "MESSAGE_CREATE" && e.kind != "prefix" { return false }
+    if !valid_id(e.id) || !valid_id(c.channel) || !valid_id(c.author) || e.channel != c.channel || e.user_id != c.author { return false }
+    for id in c.ids.view_of() { if id == e.id { return false } }
+    c.ids.push(e.id.clone())
+    c.texts.push(truncate_chars(e.text,2000))
+    if c.ids.len() >= c.limit { c.complete = true }
+    true
+}
+
+/// Cancels and releases every collector (used when a session ends or reconnects).
+pub fn StreamState.cancel_all(mut state: StreamState) {
+    for c in mut state.collectors { c.cancel() }
+}
+
+/// Releases retained ids and texts of every ended collector (expired, cancelled or complete)
+/// without needing another message. Returns how many collectors were cleared.
+pub fn StreamState.sweep(mut state: StreamState, now: u64) -> u64 {
+    let cleared: u64 = 0u64
+    for i in 0..state.collectors.len() {
+        if !state.collectors[i].ended(now) { continue }
+        if state.collectors[i].ids.len() == 0 && state.collectors[i].texts.len() == 0 { continue }
+        let done = state.collectors[i].clone()
+        done.ids = []
+        done.texts = []
+        state.collectors[i] = done
+        cleared += 1u64
+    }
+    cleared
+}
+
+/// Gateway events that can change what a cached REST GET would return. The REST cache owner
+/// compares [[StreamState.rest_epoch]] with the epoch it last saw and drops its cache when it
+/// changed: the explicit bridge between the Gateway name cache and the REST cache.
+pub fn invalidates_rest_cache(t: str) -> bool {
+    t == "CHANNEL_CREATE" || t == "CHANNEL_UPDATE" || t == "CHANNEL_DELETE"
+        || t == "GUILD_UPDATE" || t == "GUILD_DELETE"
+        || t == "GUILD_ROLE_CREATE" || t == "GUILD_ROLE_UPDATE" || t == "GUILD_ROLE_DELETE"
+        || t == "GUILD_MEMBER_UPDATE" || t == "GUILD_MEMBER_REMOVE"
+        || t == "MESSAGE_UPDATE" || t == "MESSAGE_DELETE" || t == "MESSAGE_DELETE_BULK"
+        || t == "THREAD_CREATE" || t == "THREAD_UPDATE" || t == "THREAD_DELETE"
+}
+
+/// Per connection. Cache only display names and never message bodies or credentials.
+pub struct StreamState {
+    pub collectors: Vec<Collector> = [],
+    pub names: Cache = Cache { cap:256, ttl_ms:300_000 },
+    /// Bumped by every gateway event that can change a cached REST GET ([[invalidates_rest_cache]]).
+    pub rest_epoch: u64 = 0,
+}
+
+pub fn StreamState.ingest(mut state: StreamState,t: str,d: std.json.Value,prefix: str,now: u64) -> Option<Event> {
+    if invalidates_rest_cache(t) { state.rest_epoch += 1u64 }
+    let .Some(e) = event_from(t,d,prefix) else { return .None }
+    if t == "READY" || t == "GUILD_DELETE" { state.names.entries = [] }
+    if t == "GUILD_CREATE" || t == "GUILD_UPDATE" || t == "CHANNEL_CREATE" || t == "CHANNEL_UPDATE" || t == "CHANNEL_DELETE" {
+        let key = if t.starts_with("GUILD_") { "g:${e.id}" } else { "c:${e.id}" }
+        let name = if t == "CHANNEL_DELETE" { "" } else { json_str(d,"name") }
+        if valid_id(e.id) { state.names.put(key,name,now) }
+    }
+    if t == "GUILD_CREATE" {
+        if json_field(d,"channels") is .Some(list) {
+            if list is .List {items} {
+                for j in 0..items.len() {
+                    if j >= 64 { break }
+                    let channel = items.get(j).clone()
+                    let key = json_str(channel,"id")
+                    if valid_id(key) { state.names.put("c:${key}",json_str(channel,"name"),now) }
+                }
+            }
+        }
+    }
+    let _ = state.sweep(now)
+    for i in 0..state.collectors.len() {
+        if state.collectors[i].ended(now) { continue }
+        if t != "MESSAGE_CREATE" || state.collectors[i].author != e.user_id || state.collectors[i].channel != e.channel { continue }
+        let c = state.collectors[i].clone()
+        if c.accept(e,now) {
+            e.collected = c.texts.clone()
+            state.collectors[i] = c
+        }
+    }
+    e.guild_name = state.names.get("g:${e.guild}",now) ?? ""
+    e.channel_name = state.names.get("c:${e.channel}",now) ?? ""
+    .Some(e)
+}

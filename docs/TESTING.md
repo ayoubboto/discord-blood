@@ -1,3 +1,62 @@
+# Testing
+
+## 0.6.0 preview · Windows x86-64
+
+Blood 0.0.22, Windows x64. `blood check apps/bdiscord apps/hello` passed, `blood lint` reported
+zero findings, `blood test --engine native apps/bdiscord apps/hello` executed 85 tests with 85
+passed and zero failed, skipped or refused. Both development builds succeeded
+(`bdiscord.exe`, `showcase.exe`).
+
+Runtime checks after the final edits:
+
+| Command | Result |
+| --- | --- |
+| `./showcase.exe --demo` | Components V2 panel JSON, exit 0 |
+| `./showcase.exe --probe` | `Gateway probe HTTP 200`, exit 0 (native DNS, TLS with certificate validation, HTTP) |
+| `./showcase.exe --plan 4 2 2` | two shard starts within the remaining-session budget, exit 0 |
+
+The 17 tests added since 0.5.0 cover transport stage labels and a stubbed DNS failure through
+`Rest.checked`, permission resolution (@everyone, roles, owner, role hierarchy, channel
+overwrites), session-start plan (buckets, 5 s cooldown, session budget, clamping), pagination
+(duplicates, stalled cursor, loop guard), collector cancel/complete/sweep without another
+message, the Gateway-to-REST cache epoch bridge, expired and saturated work queues, duplicate
+interaction delivery, nowait 429 and the retry cap, malformed payloads, autocomplete limits and
+READY cache clearing.
+
+Known limitations: no live Discord credentials were used, so Gateway interactions, command
+registration and moderation paths remain covered by offline fixtures and HTTP stubs only. There
+is no WebSocket test double in `pkg/http`; the Gateway loop is exercised through its real worker
+functions (`enqueue`, `respond`, `work`, `callbacks`, `rest_call_nowait`) rather than a fake
+socket. Shard session-start coordination is a deterministic planner; each process still runs one
+shard and the operator schedules them.
+
+## 0.5.0 preview · Linux x86-64
+
+## 0.4.0 preview verification
+
+Linux x86-64, Blood 0.0.22 and Clang 19. Local check passed. Lint returned zero findings. Native tests executed 51, passed 51, failed 0, skipped 0, refused 0. Both development builds succeeded. The CLI printed help and showcase --demo rendered a Components V2 panel. No live credentials or remote CI used.
+
+The nine additional tests cover the Verify response, actor versus selection, empty selection, observer order, built-in registration, cache invalidation, wire parsing, typed command dispatch and private preview.
+
+All tests are offline and deterministic: payloads, JSON, permissions, purge planning, builders,
+cache and dispatch. HTTP-level tests use Blood's HTTP stub; nothing contacts Discord.
+
+```sh
+blood test --engine native apps/bdiscord apps/hello
+```
+
+Previous 0.3.0 result on Windows x86-64, Blood 0.0.22: **42 passed, 0 failed, 0 skipped, 0 refused**.
+
+- `bdiscord_tests.blood` — payloads, JSON helpers, rate limits, permissions, purge, gateway
+  decisions, slash commands.
+- `client_tests.blood` — dispatch, events, registration metadata, prefix parsing.
+- `builders_tests.blood` — embed/row/modal/panel/slash builders and the cache.
+- `apps/hello/main.blood` — the example's modal dispatch.
+
+Tests that touch workers/channels need the native engine (`--engine native`).
+
+## Earlier maintenance record
+
 # Maintenance record - 0.4.0 preview
 
 Compiler: Blood 0.0.22 (blood.exe), Windows x86-64 (Git Bash). Date: 2026-12-25.
@@ -48,7 +107,7 @@ Compiler: Blood 0.0.22 (blood.exe), Windows x86-64 (Git Bash). Date: 2026-12-25.
 - apps/bdiscord/listeners.blood - GuildRef, ChannelRef, MessageRef and accessors
 - apps/bdiscord/client_tests.blood - 4 new tests
 - apps/hello/main.blood - refs in verify_click, new `quote` prefix handler and test
-- CHANGELOG.md, MIGRATION.md, API.md, PUBLIC-API.md, MAINTENANCE.md
+- CHANGELOG.md, MIGRATION.md, API.md, API.md, TESTING.md
 
 ## Final verification (after changes)
 
@@ -65,4 +124,4 @@ Compiler: Blood 0.0.22 (blood.exe), Windows x86-64 (Git Bash). Date: 2026-12-25.
 - Windows only; Linux/macOS not run here.
 - GitHub Actions not run (account billing lock reported earlier); workflow unchanged.
 - Still no sharding, voice, presence, autocomplete, subcommand groups, per-bucket REST scheduler
-  or event-driven cache invalidation (see REVIEW.md).
+  or event-driven cache invalidation (see TESTING.md).
