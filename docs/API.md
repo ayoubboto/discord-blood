@@ -212,3 +212,25 @@ Known limitations:
   Coordinated across merged books: global 429 deadline, per-bucket deadlines, missing route-bucket
   mappings. Independent per client until merged: everything else; merging is a snapshot, not a
   lock, and gateway worker REST calls (`rest_call_nowait`) keep no book.
+
+## 0.7.0 second review pass
+
+- Run completion: `RunReport` gains `established` (a usable Gateway session — READY or RESUMED —
+  was reached during the run) and `completion` (one of `RUN_COMPLETED`, `RUN_STARTUP_FAILED`,
+  `RUN_TRANSPORT_EXHAUSTED`, `RUN_CANCELLED`, `RUN_FATAL`, `RUN_WORKER_FAILED`). `ok` is true
+  only for `completed`, so a bot that never established a session can never report success.
+  `run_completion(RunSignals { fatal, established, stopping, transport_exhausted })` is the
+  classification: fatal wins; never established is a startup failure; an established run that
+  stopped early (reconnect backoff past the deadline or the IDENTIFY budget running out) is
+  transport exhaustion; otherwise completed. `outcome_report(...)` builds the report with `ok`
+  derived; `RunReport.cancelled()` is the report of a cancelled launch (not retryable).
+  `GatewaySession.established` is set by a READY or RESUMED dispatch and survives reconnects.
+- Worker failure merge: `merge_worker_failure(outcome, WorkerStatus { acks_failed, sends_failed })`
+  returns the outcome unchanged when both workers joined; otherwise it keeps `fatal`,
+  `fatal_code`, `invalid`, `established` and `completion` (a completed run becomes
+  `RUN_WORKER_FAILED`), sets `ok` false and appends the failing workers to the transcript. A
+  simultaneous worker failure therefore never makes a fatal Gateway failure retryable.
+- `RateBook.absorb(a, b, now_ms)` expiration rules: incoming route mappings whose TTL expired at
+  `now_ms` (`now_ms >= expires_ms`) are dropped, never renewed; elapsed deadlines
+  (`deadline <= now_ms`) and an elapsed global deadline are skipped; a full local route or
+  deadline cache keeps its active entries instead of evicting them for snapshot entries.

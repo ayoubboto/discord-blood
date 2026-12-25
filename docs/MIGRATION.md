@@ -54,3 +54,10 @@ Nothing from 0.2.0 was removed.
   (60 s, 128 entries).
 - The example bot (`apps/hello`) gained `/status`, `/verify`, `/who`, `/language`, `/classic`,
   `/legacy`; `/panel` is now a Components V2 container.
+
+The second review pass adds `RunReport.established` and `RunReport.completion` (and the
+`RUN_COMPLETED`, `RUN_STARTUP_FAILED`, `RUN_TRANSPORT_EXHAUSTED`, `RUN_CANCELLED`, `RUN_FATAL`,
+`RUN_WORKER_FAILED` constants); `ok` is true only for `completed`. Build reports with
+`outcome_report(RunSignals { .. }, completion, fatal_code, transcript)` or
+`RunReport.cancelled()` rather than a bare `RunReport { .. }` literal, and combine worker join
+results with `merge_worker_failure(outcome, WorkerStatus { .. })`.

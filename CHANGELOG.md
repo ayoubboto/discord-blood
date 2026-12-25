@@ -25,6 +25,14 @@
   `StartGate.generation` + `refresh(..., expected_generation)` + `gate_generation` make budget
   refresh race-safe. `RateBook.absorb(a, b, now_ms)` and merging `Rest.adopt` never shorten a
   cooldown or overwrite a live route mapping. 140 native tests on Windows x86-64.
+- Second review fixes: explicit run completion semantics (`RUN_COMPLETED`, `RUN_STARTUP_FAILED`,
+  `RUN_TRANSPORT_EXHAUSTED`, `RUN_CANCELLED`, `RUN_FATAL`, `RUN_WORKER_FAILED`,
+  `RunSignals`, `run_completion`, `outcome_report`, `RunReport.cancelled`); a run that never
+  establishes a session (READY/RESUMED) can no longer report success; `GatewaySession.established`
+  tracks that. `merge_worker_failure` keeps fatal/invalid classification and diagnostics when a
+  delivery worker fails to join. `RateBook.absorb` rejects expired route mappings at the exact TTL
+  boundary, skips elapsed deadlines and never evicts active cooldowns from a full cache. 146
+  native tests on Windows x86-64.
 - Verified on Windows x86-64 (Blood 0.0.22): check passed, 0 lint findings, 111 native tests passed, both builds, `--help`, JSON `--demo`, `--plan 4 2 2` (2 rows), `--plan 4 2 4` (4 rows) and `--probe` HTTP 200.
 - Fix: `StartGate.new` treats `max_concurrency` 0 as one bucket (it previously built zero slots, so no shard could acquire an IDENTIFY permit).
 

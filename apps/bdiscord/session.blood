@@ -18,19 +18,102 @@ pub const GW_DISCONNECT_FATAL: str = "fatal"
 /// permits it. A fatal Gateway close needs no Close frame either.
 pub fn closes_normally(reason: str) -> bool { reason == GW_DISCONNECT_GRACEFUL }
 
+/// Run completion outcomes recorded in [[RunReport.completion]]. A run is `ok` only when it is
+/// [[RUN_COMPLETED]]: its time budget elapsed while a usable Gateway session (READY or RESUMED)
+/// was established and no terminal failure or exhaustion ended it early.
+pub const RUN_COMPLETED: str = "completed"
+/// The time budget ended before any usable session was established (repeated dial or HELLO
+/// failures, or an IDENTIFY permit never obtained).
+pub const RUN_STARTUP_FAILED: str = "startup_failed"
+/// A usable session had been established, but reconnection (or the IDENTIFY budget) ran out
+/// before the time budget did.
+pub const RUN_TRANSPORT_EXHAUSTED: str = "transport_exhausted"
+/// The launch was cancelled before it ran; never retried.
+pub const RUN_CANCELLED: str = "cancelled"
+/// A fatal Gateway close (4004, 4010-4014: bad token, intents or shard) stopped the run.
+pub const RUN_FATAL: str = "fatal"
+/// The Gateway run completed, but a delivery worker (callbacks or message sending) failed.
+pub const RUN_WORKER_FAILED: str = "worker_failed"
+
 /// Outcome of one managed gateway run. `fatal` marks a fatal Gateway close (4004, 4010-4014:
-/// bad token, intents or shard) that a launcher must never retry automatically.
+/// bad token, intents or shard) that a launcher must never retry automatically. `established`
+/// records whether a usable Gateway session (READY or RESUMED) was ever reached during the run.
 pub struct RunReport {
     pub ok: bool = false,
+    pub established: bool = false,
     pub fatal: bool = false,
     /// Set for locally detected invalid configuration; never worth retrying either.
     pub invalid: bool = false,
     pub fatal_code: u16 = 0,
+    pub completion: str = "",
     pub transcript: str = "",
 }
 
-/// Whether a run result is worth retrying: a successful run or a fatal Gateway close is not.
-pub fn RunReport.retryable(r: RunReport) -> bool { !r.ok && !r.fatal && !r.invalid }
+/// Whether a run result is worth retrying: a successful run, a fatal Gateway close, invalid
+/// configuration and a cancelled launch are not.
+pub fn RunReport.retryable(r: RunReport) -> bool {
+    !r.ok && !r.fatal && !r.invalid && r.completion != RUN_CANCELLED
+}
+
+/// A launch that was cancelled before it ran (for example a cancelled shard start delay).
+pub fn RunReport.cancelled() -> RunReport {
+    RunReport { completion: RUN_CANCELLED, transcript: "cancelled before launch\n" }
+}
+
+/// Raw terminal facts of one gateway run, classified by [[run_completion]].
+@derive(Copy)
+pub struct RunSignals {
+    pub fatal: bool = false,
+    pub established: bool = false,
+    pub stopping: bool = false,
+    pub transport_exhausted: bool = false,
+}
+
+/// Builds a run report whose `ok` is derived from its completion outcome.
+pub fn outcome_report(sig: RunSignals, completion: str, fatal_code: u16, transcript: str) -> RunReport {
+    let ok = completion == RUN_COMPLETED
+    RunReport { ok: ok, established: sig.established, fatal: sig.fatal, fatal_code: fatal_code, completion: completion.clone(), transcript: transcript.clone() }
+}
+
+/// Classifies how a run ended. Fatal termination wins; a run that never established a usable
+/// session is a startup failure whatever ended it; an established run that stopped early
+/// (reconnect backoff past the deadline, or the IDENTIFY budget running out) is transport
+/// exhaustion; otherwise the time budget elapsed with a usable session and the run completed.
+pub fn run_completion(sig: RunSignals) -> str {
+    if sig.fatal { return RUN_FATAL }
+    if !sig.established { return RUN_STARTUP_FAILED }
+    if sig.transport_exhausted || sig.stopping { return RUN_TRANSPORT_EXHAUSTED }
+    RUN_COMPLETED
+}
+
+/// Which delivery workers failed to join after a gateway run.
+@derive(Copy)
+pub struct WorkerStatus {
+    pub acks_failed: bool = false,
+    pub sends_failed: bool = false,
+}
+
+/// Combines the gateway run outcome with the delivery workers' join results. A worker failure
+/// never hides the original classification: `fatal`, `fatal_code`, `invalid`, `established` and
+/// `completion` are preserved (a completed run becomes [[RUN_WORKER_FAILED]]), `ok` becomes false
+/// and the worker failure is appended to the transcript.
+pub fn merge_worker_failure(move outcome: RunReport, workers: WorkerStatus) -> RunReport {
+    if !workers.acks_failed && !workers.sends_failed { return outcome }
+    let note: str = if workers.acks_failed && workers.sends_failed { "callbacks and delivery workers failed\n" }
+        else if workers.acks_failed { "callbacks worker failed\n" }
+        else { "delivery worker failed\n" }
+    let transcript: str = if outcome.transcript.len() == 0 { "${note}" } else { "${outcome.transcript}${note}" }
+    let completion: str = if outcome.ok { RUN_WORKER_FAILED } else { outcome.completion.clone() }
+    RunReport {
+        ok: false,
+        established: outcome.established,
+        fatal: outcome.fatal,
+        invalid: outcome.invalid,
+        fatal_code: outcome.fatal_code,
+        completion: completion,
+        transcript: transcript,
+    }
+}
 
 /// Gateway session state that survives socket reconnects inside one process run.
 pub struct GatewaySession {
@@ -49,6 +132,8 @@ pub struct GatewaySession {
     pub app_id: str = "",
     pub backoff_ms: u64 = 1_000u64,
     pub stopping: bool = false,
+    /// Whether a usable session (READY or RESUMED) was reached during this process run.
+    pub established: bool = false,
     pub fatal: bool = false,
     pub fatal_code: u16 = 0,
     /// Why the current connection ended ([[GW_DISCONNECT_GRACEFUL]] and friends).
@@ -145,6 +230,7 @@ pub fn GatewaySession.on_frame(mut s: GatewaySession, root: std.json.Value, now:
         if t == "READY" && json_str(d, "session_id").len() == 0 { return "ignore" }
         s.seq = strict_decimal(s_text).to_i64()
         s.got_seq = true
+        if t == "READY" || t == "RESUMED" { s.established = true }
         if t == "READY" {
             s.session_id = json_str(d, "session_id")
             s.resume_base = trusted_resume(json_str(d, "resume_gateway_url"))

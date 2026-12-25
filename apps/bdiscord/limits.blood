@@ -67,6 +67,15 @@ pub fn RateBook.observe(mut book: RateBook,method: str,path: str,r: RestReply,no
     }
 }
 
+/// Number of entries of `c` that are still live at `now_ms`.
+priv fn live_entries(c: Cache, now_ms: u64) -> u64 {
+    let n: u64 = 0u64
+    for e in c.entries.view_of() {
+        if e.expires_ms == 0u64 || now_ms < e.expires_ms { n += 1u64 }
+    }
+    n
+}
+
 /// Merges another book's cooldown state into this one: route-bucket mappings are copied (the
 /// latest observation wins), each bucket keeps the later deadline and the global 429 deadline is
 /// the later one. Coordination is by snapshot merge: read [[Rest.book]] from each retained client
@@ -77,17 +86,29 @@ pub fn RateBook.absorb(mut a: RateBook, b: RateBook, now_ms: u64) {
     // later value. Route assignments are only filled in where this book has none that is still
     // live, so a newer local bucket assignment survives an older snapshot; filled-in route
     // mappings are stamped at `now_ms` so they live for the normal route lifetime.
-    if b.global_until > a.global_until { a.global_until = b.global_until }
+    if b.global_until > now_ms && b.global_until > a.global_until { a.global_until = b.global_until }
     for e in b.routes.entries.view_of() {
+        // An expired incoming mapping is dropped, never renewed: it must not come back to life
+        // stamped at `now_ms`.
+        if e.expires_ms != 0u64 && now_ms >= e.expires_ms { continue }
         // Fill only a missing mapping, and never one that would shadow a local direct cooldown
         // recorded under the route key itself (makes the merge unable to shorten a wait).
         if a.routes.get(e.key, now_ms) is .None && a.deadlines.get(e.key, now_ms) is .None {
+            // A full local cache keeps its active entries: an incoming mapping is skipped rather
+            // than evicting one.
+            if a.routes.cap == 0u64 || live_entries(a.routes, now_ms) >= a.routes.cap { continue }
             a.routes.put(e.key, e.value, now_ms)
         }
     }
     for e in b.deadlines.entries.view_of() {
+        // A deadline that already elapsed is not copied.
+        let until = strict_decimal(e.value)
+        if until <= now_ms { continue }
         let have = strict_decimal(a.deadlines.get(e.key, now_ms) ?? "0")
-        if strict_decimal(e.value) > have { a.deadlines.put(e.key, e.value, now_ms) }
+        if until > have {
+            if a.deadlines.get(e.key, now_ms) is .None && (a.deadlines.cap == 0u64 || live_entries(a.deadlines, now_ms) >= a.deadlines.cap) { continue }
+            a.deadlines.put(e.key, e.value, now_ms)
+        }
     }
 }
 

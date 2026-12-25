@@ -168,3 +168,75 @@ test "fatal close codes are classified and never marked retryable" {
     assert RunReport { transcript: "transport" }.retryable()
     assert !RunReport { invalid: true, transcript: "invalid token or duration" }.retryable()
 }
+
+test "run completion distinguishes completion startup failure exhaustion cancellation and fatal" {
+    assert run_completion(RunSignals { fatal: true, established: true }) == RUN_FATAL
+    assert run_completion(RunSignals { fatal: true, stopping: true, transport_exhausted: true }) == RUN_FATAL
+    assert run_completion(RunSignals {}) == RUN_STARTUP_FAILED
+    assert run_completion(RunSignals { stopping: true }) == RUN_STARTUP_FAILED
+    assert run_completion(RunSignals { transport_exhausted: true }) == RUN_STARTUP_FAILED
+    assert run_completion(RunSignals { established: true, transport_exhausted: true }) == RUN_TRANSPORT_EXHAUSTED
+    assert run_completion(RunSignals { established: true, stopping: true }) == RUN_TRANSPORT_EXHAUSTED
+    assert run_completion(RunSignals { established: true }) == RUN_COMPLETED
+}
+
+test "a run that never establishes a session cannot report success" {
+    let startup = outcome_report(RunSignals {}, RUN_STARTUP_FAILED, 0u16, "gateway connect failed\n")
+    assert !startup.ok && !startup.established && startup.completion == RUN_STARTUP_FAILED && startup.retryable()
+    let exhausted = outcome_report(RunSignals { established: true }, RUN_TRANSPORT_EXHAUSTED, 0u16, "")
+    assert !exhausted.ok && exhausted.established && exhausted.retryable()
+    let done = outcome_report(RunSignals { established: true }, RUN_COMPLETED, 0u16, "")
+    assert done.ok && done.established && !done.retryable()
+    let fatal = outcome_report(RunSignals { fatal: true }, RUN_FATAL, 4014u16, "")
+    assert !fatal.ok && fatal.fatal && fatal.fatal_code == 4014u16 && !fatal.retryable()
+    let cancelled = RunReport.cancelled()
+    assert !cancelled.ok && cancelled.completion == RUN_CANCELLED && !cancelled.retryable() && cancelled.transcript.len() > 0u64
+    let worker = outcome_report(RunSignals { established: true }, RUN_WORKER_FAILED, 0u16, "")
+    assert !worker.ok && worker.established && worker.retryable()
+}
+
+test "session is established only after READY or RESUMED" {
+    let s = GatewaySession.new(0,1,0)
+    s.begin(0)
+    assert !s.established
+    let .Ok(h) = decode_json(r#"{"op":10,"d":{"heartbeat_interval":41250}}"#) else { assert false; return }
+    assert s.on_frame(h, 1) == "identify" && !s.established
+    let _ = s.hello("tok", 2)
+    let .Ok(ready) = decode_json(r#"{"op":0,"s":1,"t":"READY","d":{"session_id":"sess","resume_gateway_url":"wss://gateway.discord.gg/","application":{"id":"9"},"user":{"username":"b","id":"1"}}}"#) else { assert false; return }
+    assert s.on_frame(ready, 3) == "dispatch" && s.established && s.session_id == "sess"
+    // A reconnect keeps the run's established flag and a RESUMED dispatch is usable too.
+    s.begin(4)
+    assert s.established && s.on_frame(h, 5) == "resume"
+    let _ = s.hello("tok", 6)
+    let .Ok(resumed) = decode_json(r#"{"op":0,"s":2,"t":"RESUMED","d":{}}"#) else { assert false; return }
+    assert s.on_frame(resumed, 7) == "dispatch" && s.established
+    // A fresh session that only saw HELLO never counts as established.
+    let fresh = GatewaySession.new(0,1,0)
+    fresh.begin(0)
+    let _ = fresh.on_frame(h, 1)
+    let _ = fresh.hello("tok", 2)
+    assert !fresh.established
+}
+
+test "worker failure preserves fatal classification and diagnostics" {
+    let base = outcome_report(RunSignals { fatal: true }, RUN_FATAL, 4014u16, "fatal close code 4014 - not reconnecting\n")
+    let both = merge_worker_failure(move base, WorkerStatus { acks_failed: true, sends_failed: true })
+    assert both.fatal && both.fatal_code == 4014u16 && !both.ok && !both.invalid && !both.retryable()
+    assert both.completion == RUN_FATAL && !both.established
+    assert both.transcript.contains("fatal close code 4014") && both.transcript.contains("callbacks and delivery workers failed")
+    let ack_only = merge_worker_failure(outcome_report(RunSignals { fatal: true }, RUN_FATAL, 4004u16, "fatal\n"), WorkerStatus { acks_failed: true })
+    assert ack_only.fatal && ack_only.fatal_code == 4004u16 && !ack_only.retryable() && ack_only.transcript.contains("callbacks worker failed")
+    let send_only = merge_worker_failure(outcome_report(RunSignals { fatal: true }, RUN_FATAL, 4010u16, "fatal\n"), WorkerStatus { sends_failed: true })
+    assert send_only.fatal && send_only.fatal_code == 4010u16 && !send_only.retryable() && send_only.transcript.contains("delivery worker failed")
+    let inv = merge_worker_failure(RunReport { invalid: true, transcript: "invalid shard configuration" }, WorkerStatus { acks_failed: true })
+    assert inv.invalid && !inv.retryable() && inv.transcript.contains("invalid shard configuration")
+    let ok_run = merge_worker_failure(outcome_report(RunSignals { established: true }, RUN_COMPLETED, 0u16, "ready\n"), WorkerStatus { sends_failed: true })
+    assert !ok_run.ok && ok_run.established && ok_run.completion == RUN_WORKER_FAILED && ok_run.retryable()
+    assert ok_run.transcript.contains("ready") && ok_run.transcript.contains("delivery worker failed")
+    let plain = merge_worker_failure(outcome_report(RunSignals {}, RUN_STARTUP_FAILED, 0u16, "x\n"), WorkerStatus {})
+    assert !plain.ok && plain.completion == RUN_STARTUP_FAILED && plain.retryable() && plain.transcript == "x\n"
+    let early = merge_worker_failure(outcome_report(RunSignals { established: true }, RUN_TRANSPORT_EXHAUSTED, 0u16, "t\n"), WorkerStatus { acks_failed: true, sends_failed: true })
+    assert !early.ok && early.completion == RUN_TRANSPORT_EXHAUSTED && early.established && early.retryable()
+    let empty = merge_worker_failure(RunReport { invalid: true }, WorkerStatus { acks_failed: true })
+    assert empty.invalid && empty.transcript.contains("callbacks worker failed") && !empty.retryable()
+}

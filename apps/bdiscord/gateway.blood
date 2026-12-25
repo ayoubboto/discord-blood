@@ -501,6 +501,8 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
     // Protocol state lives in GatewaySession (session.blood); this loop only does I/O.
     let machine = GatewaySession.new(bot.shard_id, bot.shard_count, bot.intents)
     let identify_after: u64 = 0
+    // Set when the loop gives up because the reconnect backoff no longer fits before the deadline.
+    let transport_exhausted = false
     while !machine.stopping && std.sys.Clock.now() < deadline {
         cap_log(mut out)
         let clock = std.sys.Clock.now()
@@ -522,7 +524,7 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
                 cap_log(mut out)
                 if std.sys.Clock.now() + machine.backoff_ms * 1_000_000u64 < deadline {
                     std.time.sleep(std.time.millis((machine.backoff_ms - jitter_offset(machine.backoff_ms / 4,std.sys.Clock.now())).to_i64()))
-                } else { break }
+                } else { transport_exhausted = true; break }
                 machine.backoff_ms = next_backoff(machine.backoff_ms)
                 continue
             },
@@ -638,12 +640,14 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
             cap_log(mut out)
             if std.sys.Clock.now() + machine.backoff_ms * 1_000_000u64 < deadline {
                 std.time.sleep(std.time.millis((machine.backoff_ms - jitter_offset(machine.backoff_ms / 4,std.sys.Clock.now())).to_i64()))
-            } else { break }
+            } else { transport_exhausted = true; break }
             machine.backoff_ms = next_backoff(machine.backoff_ms)
         }
     }
     stream.cancel_all()
-    RunReport { ok: !machine.stopping, fatal: machine.fatal, fatal_code: machine.fatal_code, transcript: out }
+    let signals = RunSignals { fatal: machine.fatal, established: machine.established, stopping: machine.stopping, transport_exhausted: transport_exhausted }
+    let completion = run_completion(signals)
+    outcome_report(signals, completion, machine.fatal_code, out)
 }
 
 /// Missing or malformed opcodes must never default to DISPATCH (0).

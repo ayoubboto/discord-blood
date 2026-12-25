@@ -352,17 +352,20 @@ priv fn auto_shards(seconds: u64) -> Result<u64,str> needs {
                 let ready = if delay == 0 { true } else {
                     try { std.tasks.sleep(std.time.millis(delay.to_i64()))?; true } catch { std.tasks.Cancelled {} => false }
                 }
-                let done = false
+                // A cancelled start delay is reported as a cancelled launch, never retried.
+                let report: bdiscord.RunReport = if ready { shard.run_report(token,seconds,gate) } else { bdiscord.RunReport.cancelled() }
+                let done = report.ok
                 let attempts: u64 = 0u64
-                while ready && !done {
-                    let report = shard.run_report(token,seconds,gate)
-                    if report.ok { done = true; break }
-                    std.sys.Stdio.eprintln("Gateway shard ${i} stopped with an error")
-                    // A fatal Gateway close (4004, 4010-4014) is never retried automatically.
-                    if !report.retryable() {
+                if !done {
+                    // A fatal Gateway close (4004, 4010-4014) is never retried automatically; a
+                    // cancelled launch or invalid configuration is not retried either.
+                    if report.fatal {
                         std.sys.Stdio.eprintln("Fatal Gateway close ${report.fatal_code}: not retrying shard ${i}")
-                        break
+                    } else if report.retryable() {
+                        std.sys.Stdio.eprintln("Gateway shard ${i} stopped with an error (${report.completion})")
                     }
+                }
+                while !done && report.retryable() {
                     attempts += 1u64
                     if attempts >= bdiscord.MAX_SHARD_ATTEMPTS { break }
                     // Capture the budget generation before asking Discord, so a stale discovery
@@ -372,6 +375,8 @@ priv fn auto_shards(seconds: u64) -> Result<u64,str> needs {
                     let .Ok(r2) = api2.request("GET","/gateway/bot","") else { break }
                     if r2.status != 200 || !bdiscord.refresh_gate(gate, config.count, r2.body, gen) { break }
                     if !bdiscord.gate_should_retry(gate, report, ready, attempts) { break }
+                    report = shard.run_report(token,seconds,gate)
+                    if report.ok { done = true }
                 }
                 done
             }

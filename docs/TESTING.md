@@ -27,6 +27,31 @@ Review fixes covered by new tests (9):
   when no local direct deadline would be shadowed; `Rest.adopt` merges instead of replacing and
   needs the clock.
 
+## 0.7.0 preview candidate · Windows x86-64 (second review pass)
+
+Blood 0.0.22, Windows x64. `blood check` passed, `blood lint` reported 0 findings, `blood test
+--engine native` executed 146 tests: 146 passed, zero failed, skipped or refused (140 from the
+earlier passes plus 6 regression tests). Both development builds succeeded; `--help`, JSON
+`--demo`, `--plan 4 2 2` (2 rows), `--plan 4 2 4` (4 rows) and `--probe` HTTP 200 ran.
+
+Second review fixes covered by new tests (6):
+
+- Run completion semantics: `GatewaySession.established` is set only when a READY or RESUMED
+  dispatch arrives. `run_completion(RunSignals)` classifies a run as `completed` (the time budget
+  elapsed with an established session), `startup_failed` (never established: repeated dial or
+  HELLO failures, or an IDENTIFY permit never obtained), `transport_exhausted` (established, but
+  reconnect backoff or the IDENTIFY budget ran out before the deadline), `cancelled` or `fatal`.
+  `outcome_report` derives `ok` from the completion, so a run that never reached READY cannot
+  report success. The launcher reports a cancelled start delay as `RunReport.cancelled()`.
+- Worker failure merge: `merge_worker_failure(outcome, WorkerStatus { acks_failed, sends_failed })`
+  preserves `fatal`, `fatal_code`, `invalid`, `established` and `completion` (a completed run
+  becomes `worker_failed`), appends the worker diagnostics to the transcript and keeps `ok` false,
+  so a simultaneous worker failure cannot turn a fatal Gateway failure into a retryable one.
+- Rate book expiration: `RateBook.absorb` drops incoming route mappings that are expired at
+  `now_ms` (exact TTL boundary: live at `expires_ms - 1`, expired at `expires_ms`), skips elapsed
+  deadlines and elapsed global deadlines, and never evicts an active local mapping or cooldown
+  from a full cache.
+
 ## 0.7.0 preview candidate · Windows x86-64 (maintenance pass)
 
 Blood 0.0.22, Windows x64. `blood check` passed, `blood lint` reported 0 findings, `blood test

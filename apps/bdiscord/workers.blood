@@ -116,8 +116,7 @@ pub fn Client.run_report(bot: Client, token: str, seconds: u64, gate: std.sync.C
         let acks = std.tasks.Task.join(move acker)
         jobs.close()
         let sends = std.tasks.Task.join(move sender)
-        let status: RunReport = if acks.is_err() || sends.is_err() { RunReport { transcript: "worker failed" } } else { outcome }
-        status
+        merge_worker_failure(move outcome, WorkerStatus { acks_failed: acks.is_err(), sends_failed: sends.is_err() })
     }
     let _ = std.sync.Channel.into_vec(move urgent)
     let _ = std.sync.Channel.into_vec(move jobs)
