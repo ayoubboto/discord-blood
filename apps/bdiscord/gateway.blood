@@ -25,9 +25,12 @@ pub const IDENTIFY_COOLDOWN_MS: u64 = 5_000u64
 @derive(Copy)
 pub struct ShardStart { pub index: u64, pub bucket: u64, pub at_ms: u64 }
 
+/// Parses `session_start_limit`. `max_concurrency` 0 (or absent) is normalized to one bucket,
+/// the same value `StartGate.new` and `session_start_plan` use.
 pub fn SessionStartLimit.parse(d: std.json.Value) -> SessionStartLimit {
     let .Some(s) = json_field(d, "session_start_limit") else { return SessionStartLimit {} }
-    SessionStartLimit { total: strict_decimal(json_number(s, "total")), remaining: strict_decimal(json_number(s, "remaining")), reset_after_ms: strict_decimal(json_number(s, "reset_after")), max_concurrency: strict_decimal(json_number(s, "max_concurrency")) }
+    let raw = strict_decimal(json_number(s, "max_concurrency"))
+    SessionStartLimit { total: strict_decimal(json_number(s, "total")), remaining: strict_decimal(json_number(s, "remaining")), reset_after_ms: strict_decimal(json_number(s, "reset_after")), max_concurrency: if raw == 0u64 { 1u64 } else { raw } }
 }
 
 /// Deterministic IDENTIFY schedule for `count` shards: shard `i` uses bucket

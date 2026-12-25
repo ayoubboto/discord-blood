@@ -154,3 +154,33 @@ Known limitations:
 - `Rest.sync_epoch` requires the caller to pass the stream epoch; collectors release their retained
   data on `StreamState.sweep` but keep their entry.
 - `pkg/tls` is unaudited.
+
+## 0.7.0 reliability details
+
+- `GatewaySession` (`apps/bdiscord/session.blood`) holds the Gateway protocol state; the socket
+  loop in `gateway.blood` only does I/O. `begin(now)` resets per-connection timers and keeps the
+  resumable session; `due(now)` returns `"timeout"`, `"lost"`, `"beat"` or `""`; `beat(now)` and
+  `hello(token, now)` return the frame to send; `on_frame(root, now)` returns `"identify"`,
+  `"resume"`, `"dispatch"`, `"send"`, `"reconnect"`, `"ok"` or `"ignore"`; `on_close(code)`
+  returns `"fatal"` or `"reconnect"`; `clear_session()` drops the resumable state;
+  `next_backoff(ms)` doubles 1 s → 2 s → 4 s → 8 s, then holds 10 s. RESUME never needs an
+  IDENTIFY permit.
+- Zero concurrency is one bucket: `SessionStartLimit.parse` maps `max_concurrency` 0 to 1, the same
+  value `StartGate.new` and `session_start_plan` use, and `Discovery.parse` therefore accepts it.
+- Safe budget refresh: `StartGate.refresh(shard_count, body)` updates `remaining` only when a
+  fresh discovery payload matches the shard count and concurrency width (invalid payloads leave
+  the gate untouched; a budget below the shard count is accepted because a retry needs one
+  session). `refresh_gate(gate, shard_count, body)` does this on the shared gate channel.
+  `StartGate.may_retry(attempts)` is true for fewer than `MAX_SHARD_ATTEMPTS` (2) attempts while
+  a session remains; `gate_may_retry` applies it on the channel. `--auto-shards` refreshes the
+  budget and retries a failed shard at most once.
+- Shared rate-limit coordination is by snapshot merge: `Rest.book(api)` copies a client's
+  `RateBook`, `RateBook.absorb(a, b)` keeps the latest route mapping, the later deadline per
+  bucket and the later global 429 deadline, and `Rest.adopt(api, book)` installs it.
+  `RateBook.global_waiting(book, now)` reports an active global 429 deadline. A linear
+  `Shared<Mutex<RateBook>>` inside `Rest` was rejected because it would change `Rest`'s value
+  semantics.
+- Stability bounds: the GET cache holds at most 128 entries (expired entries are dropped on put),
+  the Gateway display-name cache at most 256, the interaction dedupe window at most `cap` ids, and
+  `try_send` on the worker queues reports saturation without blocking. `StreamState.sweep(now)`
+  releases expired collector data without another event.

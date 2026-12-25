@@ -49,11 +49,61 @@ pub fn acquire_identify(gate: std.sync.Channel<StartGate>,index: u64,deadline: u
 @derive(Copy)
 pub struct Discovery { pub count: u64, pub limit: SessionStartLimit }
 
-pub fn Discovery.parse(body: str) -> Result<Discovery,str> {
+/// Attempts allowed per shard in one launcher run: the first launch plus one recovery attempt.
+pub const MAX_SHARD_ATTEMPTS: u64 = 2u64
+
+/// Reads shard count and session budget without requiring enough sessions for every shard.
+priv fn discovery_read(body: str) -> Result<Discovery,str> {
     let .Ok(d) = decode_json(body) else { return .Err("invalid gateway discovery") }
     let count = strict_decimal(json_number(d,"shards"))
     let limit = SessionStartLimit.parse(d)
-    if count == 0 || count > 64 || limit.max_concurrency == 0 || limit.max_concurrency > 64 { return .Err("unsupported shard count or concurrency") }
-    if limit.remaining < count { return .Err("insufficient session starts, refresh after ${limit.reset_after_ms} ms") }
+    if count == 0 || count > 64 || limit.max_concurrency > 64 { return .Err("unsupported shard count or concurrency") }
     .Ok(Discovery {count:count,limit:limit})
+}
+
+pub fn Discovery.parse(body: str) -> Result<Discovery,str> {
+    let d = match discovery_read(body) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if d.limit.remaining < d.count { return .Err("insufficient session starts, refresh after ${d.limit.reset_after_ms} ms") }
+    .Ok(d)
+}
+
+/// Safely refreshes the remaining session budget from a fresh discovery payload. Accepts only a
+/// payload for the same shard count and concurrency width; invalid or mismatched payloads leave
+/// the gate untouched. Slot cooldowns are preserved and a budget below the shard count is allowed
+/// (a retry needs one session, not a full launch).
+pub fn StartGate.refresh(mut g: StartGate, shard_count: u64, body: str) -> bool {
+    if shard_count == 0 || g.slots.len() == 0 { return false }
+    let d = match discovery_read(body) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if d.count != shard_count || d.limit.max_concurrency != g.slots.len() { return false }
+    g.remaining = d.limit.remaining
+    true
+}
+
+/// Whether a shard that already made `attempts` attempts may be launched again: at most
+/// [[MAX_SHARD_ATTEMPTS]] attempts and only while the shared budget has a session left.
+pub fn StartGate.may_retry(g: StartGate, attempts: u64) -> bool {
+    attempts < MAX_SHARD_ATTEMPTS && g.remaining > 0
+}
+
+/// Applies a fresh discovery payload to a shared gate channel, returning the gate unchanged when
+/// it does not match. False when the channel is closed or the refresh is refused.
+pub fn refresh_gate(gate: std.sync.Channel<StartGate>, shard_count: u64, body: str) -> bool {
+    let state = try { gate.recv()? } catch { std.sync.ChannelClosed {} => return false }
+    let ok = state.refresh(shard_count, body)
+    if gate.send(move state).is_err() { return false }
+    ok
+}
+
+/// Whether a shard that already made `attempts` attempts may retry under the shared gate.
+pub fn gate_may_retry(gate: std.sync.Channel<StartGate>, attempts: u64) -> bool {
+    let state = try { gate.recv()? } catch { std.sync.ChannelClosed {} => return false }
+    let ok = state.may_retry(attempts)
+    if gate.send(move state).is_err() { return false }
+    ok
 }

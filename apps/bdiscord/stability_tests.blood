@@ -1,0 +1,77 @@
+namespace bdiscord;
+
+test "cache stays bounded and drops expired entries on put" {
+    let c = Cache.new(16u64, 0u64)
+    for i in 0..1_000 { c.put("k${i}","v${i}",0) }
+    assert c.entries.len() == 16u64
+    assert c.get("k999",1) is .Some(_) && c.get("k0",1) is .None
+    let t = Cache.new(8u64, 10u64)
+    for i in 0..8 { t.put("e${i}","x",0) }
+    assert t.entries.len() == 8u64
+    t.put("later","y",100)
+    assert t.entries.len() == 1u64 && t.get("later",105) is .Some(_)
+    assert t.get("later",110) is .None
+    let off = Cache.new(0u64, 10u64)
+    off.put("a","b",0)
+    assert off.entries.len() == 0u64
+}
+
+test "collector sweep releases many expired collectors without another event" {
+    let state = StreamState {}
+    for i in 0..200 {
+        state.collectors.push(Collector {channel:"${i + 1u64}",author:"9",limit:4,until_ms:50})
+    }
+    state.collectors[0].ids.push("1")
+    state.collectors[0].texts.push("hi")
+    state.collectors[199].ids.push("2")
+    state.collectors[199].texts.push("there")
+    assert state.sweep(49) == 0u64
+    assert state.sweep(50) == 2u64
+    assert state.sweep(50) == 0u64
+    assert state.collectors[0].texts.len() == 0 && state.collectors[199].ids.len() == 0
+    let live = Collector {channel:"1",author:"2",limit:2,until_ms:500}
+    assert live.accept(Event {kind:"MESSAGE_CREATE",channel:"1",user_id:"2",id:"8",text:"x"}, 60)
+}
+
+test "display-name cache stays within its cap while events stream in" {
+    let state = StreamState {}
+    let .Ok(t) = decode_json(r#"{"id":"7","name":"chan"}"#) else { assert false; return }
+    for i in 0..600 {
+        let id = "${1_000u64 + i}"
+        state.names.put("c:${id}", "chan ${i}", 1)
+    }
+    assert state.names.entries.len() == 256u64
+    let .Ok(m) = decode_json(r#"{"id":"9","channel_id":"7","author":{"id":"4"},"content":"x"}"#) else { assert false; return }
+    let .Some(e) = state.ingest("MESSAGE_CREATE", m, "", 2) else { assert false; return }
+    assert e.channel_name == ""
+    let _ = state.ingest("CHANNEL_CREATE", t, "", 3)
+    assert state.names.get("c:7", 4) == .Some("chan")
+}
+
+test "interaction dedupe window drops oldest ids at its cap and expires by ttl" {
+    let seen = InteractionSeen { cap: 8u64, ttl_ms: 1_000u64 }
+    for i in 0..1_000 { seen.add("id-${i}", 0) }
+    assert seen.ids.len() == 8u64
+    assert seen.has("id-999", 500) && !seen.has("id-0", 500)
+    assert !seen.has("id-999", 1_500)
+}
+
+test "bounded queues report saturation instead of blocking" {
+    let q = std.sync.Channel.new<Delivery>(2)
+    assert q.try_send(Delivery { path:"/a" }).is_ok()
+    assert q.try_send(Delivery { path:"/b" }).is_ok()
+    assert q.try_send(Delivery { path:"/c" }).is_err()
+    assert q.len() == 2u64
+    let pending = std.sync.Channel.into_vec(move q)
+    assert pending.len() == 2
+}
+
+test "rest epoch stays monotonic and bounded work per event under load" {
+    let state = StreamState {}
+    let .Ok(m) = decode_json(r#"{"id":"9","channel_id":"7","author":{"id":"4"},"content":"x"}"#) else { assert false; return }
+    for i in 0..2_000 { let _ = state.ingest("MESSAGE_CREATE", m, "", 1) }
+    assert state.rest_epoch == 2_000u64
+    let .Ok(u) = decode_json(r#"{"id":"9"}"#) else { assert false; return }
+    for i in 0..2_000 { let _ = state.ingest("CHANNEL_UPDATE", u, "", 1) }
+    assert state.rest_epoch == 4_000u64 && state.names.entries.len() <= 256u64
+}

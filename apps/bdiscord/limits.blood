@@ -1,6 +1,8 @@
 namespace bdiscord;
 
-/// Per retained client. No query strings, webhook tokens or arbitrary text are stored.
+/// Per retained client (or merged across clients, see [[RateBook.absorb]]). No query strings,
+/// webhook tokens or arbitrary text are stored.
+@derive(std.Eq, std.Show)
 pub struct RateBook {
     pub global_until: u64 = 0,
     pub routes: Cache = Cache { cap:256, ttl_ms:600_000 },
@@ -64,3 +66,22 @@ pub fn RateBook.observe(mut book: RateBook,method: str,path: str,r: RestReply,no
         book.deadlines.put(bucket,"${until}",now)
     }
 }
+
+/// Merges another book's cooldown state into this one: route-bucket mappings are copied (the
+/// latest observation wins), each bucket keeps the later deadline and the global 429 deadline is
+/// the later one. Coordination is by snapshot merge: read [[Rest.book]] from each retained client
+/// or worker, absorb the books into one, then install it with [[Rest.adopt]]. No lock is held
+/// across I/O and no shared pointer is needed, so `Rest` keeps its value semantics.
+pub fn RateBook.absorb(mut a: RateBook, b: RateBook) {
+    if b.global_until > a.global_until { a.global_until = b.global_until }
+    for e in b.routes.entries.view_of() {
+        a.routes.put(e.key, e.value, 0u64)
+    }
+    for e in b.deadlines.entries.view_of() {
+        let have = strict_decimal(a.deadlines.get(e.key, 0u64) ?? "0")
+        if strict_decimal(e.value) > have { a.deadlines.put(e.key, e.value, 0u64) }
+    }
+}
+
+/// Whether the book still holds a global 429 deadline in the future.
+pub fn RateBook.global_waiting(b: RateBook, now: u64) -> bool { b.global_until > now }

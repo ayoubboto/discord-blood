@@ -9,6 +9,12 @@ pub struct Rest {
 
 pub fn Rest.new(token: str) -> Rest { Rest { token: token.clone(), cache: Cache.new(128u64, 60_000u64) } }
 
+/// A copy of this client's rate book, for shared coordination with [[RateBook.absorb]].
+pub fn Rest.book(api: Rest) -> RateBook { api.limits.clone() }
+
+/// Installs a merged rate book (built with [[RateBook.absorb]]) as this client's own.
+pub fn Rest.adopt(mut api: Rest, book: RateBook) { api.limits = book.clone() }
+
 pub fn Rest.request(mut api: Rest, method: str, path: str, body: str) -> Result<RestReply,str> needs { http.Client, std.sys.Clock } {
     api.perform(method,path,body,[])
 }
@@ -16,7 +22,7 @@ pub fn Rest.request(mut api: Rest, method: str, path: str, body: str) -> Result<
 priv fn Rest.perform(mut api: Rest,method: str,path: str,body: str,multipart: Vec<u8>) -> Result<RestReply,str> needs { http.Client,std.sys.Clock } {
     if api.token.len() == 0 { return .Err("missing bot token") }
     let wait = api.limits.wait_ms(method,path,std.sys.Clock.now() / 1_000_000)
-    if wait > MAX_RATE_WAIT_MS { return .Ok(RestReply {status:429,retry_after_ms:wait,global:api.limits.global_until > std.sys.Clock.now() / 1_000_000}) }
+    if wait > MAX_RATE_WAIT_MS { return .Ok(RestReply {status:429,retry_after_ms:wait,global:api.limits.global_waiting(std.sys.Clock.now() / 1_000_000)}) }
     if wait > 0 { std.time.sleep(std.time.millis(wait.to_i64())) }
     if method != "GET" && method != "HEAD" { api.clear_cache() }
     let response = rest_call(RestRequest { method: method.clone(), path: path.clone(), token: api.token.clone(), body: body.clone(),multipart:multipart.clone() })

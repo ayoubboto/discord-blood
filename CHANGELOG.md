@@ -7,6 +7,17 @@
 - Require valid HELLO and dispatch envelopes, track requested heartbeat acknowledgements and restrict resume hosts.
 - Remember observed REST cooldowns, support channel-specific invalidation, upload one binary attachment and read audit pages.
 - Exercise WebSocket fragmentation, control frames, grouped dispatch and HTTP requests offline. See the [developer guide](docs/index.md).
+- Extract `GatewaySession` (session.blood) from the socket loop so the protocol state machine is
+  driven deterministically by tests (HELLO timeout, duplicate/invalid HELLO, missing ACK,
+  server-requested heartbeat, sequence/duplicate dispatch, invalid session, 4007/4009/fatal,
+  backoff, RESUME without a permit).
+- Normalize `max_concurrency` 0 to one bucket in `SessionStartLimit.parse` (consistent with
+  `StartGate.new`, `session_start_plan`, `Discovery.parse`); add safe budget refresh and bounded
+  failed-shard recovery (`StartGate.refresh`, `may_retry`, `MAX_SHARD_ATTEMPTS`).
+- Shared rate-limit coordination by snapshot merge (`Rest.book`, `RateBook.absorb`,
+  `Rest.adopt`, `RateBook.global_waiting`); `Rest` keeps its value semantics.
+- Stability tests for bounded caches, collector sweep, interaction window cap, queue saturation
+  and rest epoch under load. 131 native tests on Windows x86-64, 0 lint findings.
 - Verified on Windows x86-64 (Blood 0.0.22): check passed, 0 lint findings, 111 native tests passed, both builds, `--help`, JSON `--demo`, `--plan 4 2 2` (2 rows), `--plan 4 2 4` (4 rows) and `--probe` HTTP 200.
 - Fix: `StartGate.new` treats `max_concurrency` 0 as one bucket (it previously built zero slots, so no shard could acquire an IDENTIFY permit).
 

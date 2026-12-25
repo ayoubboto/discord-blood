@@ -1,5 +1,11 @@
 # 0.6.1 to 0.7.0 preview
 
+Gateway protocol state now lives in `GatewaySession`; `listen_loop` is I/O only and no public call
+changed shape. `max_concurrency` 0 is normalized to one bucket everywhere (parse, plan, gate,
+discovery). A failed `--auto-shards` shard is refreshed and retried at most once. To share rate
+limits between retained `Rest` clients, merge books with `Rest.book` / `RateBook.absorb` and
+install them with `Rest.adopt`.
+
 Keep existing single-shard launch commands. Re-register the example once to use the new /guide sdk group. Use --sync only if repeated command upserts on startup are intentional. Registration stops on failure and earlier writes can remain. Avoid running manual shards alongside --auto-shards.
 
 Existing collectors default to messages. For components set kind, custom_id and source_message as well as channel, author, limit and until_ms. A retained Rest may now wait before requests to a limited bucket. Check for HTTP 429 even when transport succeeds. Existing sync_epoch callers can continue unchanged.

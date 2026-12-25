@@ -1,5 +1,46 @@
 # Testing
 
+## 0.7.0 preview candidate · Windows x86-64 (maintenance pass)
+
+Blood 0.0.22, Windows x64. `blood check` passed, `blood lint` reported 0 findings, `blood test
+--engine native` executed 131 tests with 131 passed and zero failed, skipped or refused (109
+candidate + 2 earlier regression tests + 20 new: 7 Gateway session, 5 shard coordination,
+2 shared rate books, 6 stability). Both development builds succeeded.
+
+| Command | Result |
+| --- | --- |
+| `./bdiscord.exe --help` | usage text, exit 0 |
+| `./showcase.exe --demo` | valid Components V2 JSON, exit 0 |
+| `./showcase.exe --plan 4 2 2` | 2 rows, exit 0 |
+| `./showcase.exe --plan 4 2 4` | 4 rows, exit 0 |
+| `./showcase.exe --probe` | `Gateway probe HTTP 200`, exit 0 |
+
+Changes in this pass:
+
+- `GatewaySession` (session.blood) now holds all Gateway protocol state; `listen_loop` only does
+  WebSocket I/O. Deterministic tests drive HELLO timeout, duplicate/invalid HELLO, IDENTIFY vs
+  RESUME (no permit on resume), missing heartbeat ACK, server-requested heartbeat, sequence and
+  duplicate dispatch rejection, invalid session, close codes 4007/4009/fatal, backoff schedule
+  and per-connection reset.
+- Zero-concurrency is normalized to one bucket in `SessionStartLimit.parse`, consistent with
+  `StartGate.new`, `session_start_plan` and `Discovery.parse`.
+- Safe budget refresh (`StartGate.refresh`, `refresh_gate`) and bounded failed-shard recovery
+  (`StartGate.may_retry`, `gate_may_retry`, `MAX_SHARD_ATTEMPTS = 2`); `--auto-shards` refreshes
+  the budget from a fresh discovery payload before one recovery attempt.
+- Shared rate-limit coordination by snapshot merge: `Rest.book`, `RateBook.absorb`, `Rest.adopt`,
+  `RateBook.global_waiting`. `Rest` keeps its value semantics (a linear `Shared<Mutex<...>>`
+  inside `Rest` would change its copy behaviour).
+- Stability: bounded caches (GET cache cap 128, display-name cache cap 256, eviction of the oldest
+  entry), `StreamState.sweep` releases 200 expired collectors without another event, bounded
+  interaction dedupe window (cap), non-blocking `try_send` saturation for the work queues.
+- Measurements on this host: 200 000 `MESSAGE_CREATE` ingests took ~222 ms more than an empty
+  loop (~1.1 us/event including JSON event extraction, cache lookups and collector matching).
+
+Not verified: no authenticated Gateway session, registration, upload or moderation; the loop's
+WebSocket transport is still exercised only by the wire tests; blocking channel helpers
+(`acquire_identify`, `refresh_gate`, `gate_may_retry`) need VM fibers and are covered only through
+their pure `StartGate` counterparts.
+
 ## 0.7.0 preview candidate · Linux x86-64
 
 Blood 0.0.22 and Clang 19. Check passed, lint reported zero findings, and 109 native tests passed with no skips or refusals. Both development builds succeeded. The CLI help, JSON demo and offline plans for 4 shards with budgets of 2 and 4 succeeded. The automatic launcher rejected a missing token.

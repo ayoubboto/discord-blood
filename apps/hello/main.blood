@@ -352,9 +352,21 @@ priv fn auto_shards(seconds: u64) -> Result<u64,str> needs {
                 let ready = if delay == 0 { true } else {
                     try { std.tasks.sleep(std.time.millis(delay.to_i64()))?; true } catch { std.tasks.Cancelled {} => false }
                 }
-                let result: Result<str,str> = if ready { shard.run_managed(token,seconds,gate) } else { .Err("cancelled") }
-                if result.is_err() { std.sys.Stdio.eprintln("Gateway shard ${i} stopped with an error") }
-                result.is_ok()
+                let done = false
+                let attempts: u64 = 0u64
+                while ready && !done {
+                    let result: Result<str,str> = shard.run_managed(token,seconds,gate)
+                    if result.is_ok() { done = true; break }
+                    std.sys.Stdio.eprintln("Gateway shard ${i} stopped with an error")
+                    attempts += 1u64
+                    if attempts >= bdiscord.MAX_SHARD_ATTEMPTS { break }
+                    // Refresh the shared session budget before a bounded recovery attempt.
+                    let api2 = bdiscord.Rest.new(token)
+                    let .Ok(r2) = api2.request("GET","/gateway/bot","") else { break }
+                    if r2.status != 200 || !bdiscord.refresh_gate(gate, config.count, r2.body) { break }
+                    if !bdiscord.gate_may_retry(gate, attempts) { break }
+                }
+                done
             }
             tasks.push_linear(move task)
         }

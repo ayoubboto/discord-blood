@@ -1,0 +1,62 @@
+namespace bdiscord;
+
+test "zero concurrency means one bucket across parse plan gate and discovery" {
+    let .Ok(d) = decode_json(r#"{"shards":2,"session_start_limit":{"total":10,"remaining":4,"reset_after":60000,"max_concurrency":0}}"#) else { assert false; return }
+    let limit = SessionStartLimit.parse(d)
+    assert limit.max_concurrency == 1u64
+    let plan = session_start_plan(2, limit, 0)
+    assert plan.len() == 2 && plan[1].bucket == 0 && plan[1].at_ms == 5_000u64
+    assert Discovery.parse(r#"{"shards":2,"session_start_limit":{"remaining":4,"max_concurrency":0}}"#).is_ok()
+    assert StartGate.new(limit).slots.len() == 1
+    let .Ok(none) = decode_json(r#"{"shards":2}"#) else { assert false; return }
+    let absent = SessionStartLimit.parse(none)
+    assert absent.max_concurrency == 1u64 && absent.remaining == 0u64
+}
+
+test "shared gate spacing is per bucket for same-time and late reservations" {
+    let g = StartGate.new(SessionStartLimit {remaining:6,max_concurrency:2})
+    assert g.reserve(0,1_000) == .Some(1_000u64)
+    assert g.reserve(2,1_000) == .Some(6_100u64)
+    assert g.reserve(1,1_000) == .Some(1_000u64)
+    assert g.reserve(3,20_000) == .Some(20_000u64)
+    assert g.reserve(4,20_000) == .Some(20_000u64)
+    assert g.reserve(5,20_000) == .Some(25_100u64)
+    assert g.remaining == 0u64 && g.reserve(6,20_000) is .None
+    assert g.slots[0] == 25_100u64 && g.slots[1] == 30_200u64
+    let near = StartGate.new(SessionStartLimit {remaining:5,max_concurrency:2})
+    near.slots[0] = std.u64.MAX - 100u64
+    assert near.reserve(0,0) is .None && near.remaining == 5u64
+}
+
+test "budget refresh validates shard count concurrency width and payload" {
+    let g = StartGate.new(SessionStartLimit {remaining:2,max_concurrency:2})
+    assert !g.refresh(2, "{bad")
+    assert !g.refresh(2, r#"{"shards":3,"session_start_limit":{"remaining":9,"max_concurrency":2}}"#)
+    assert !g.refresh(2, r#"{"shards":2,"session_start_limit":{"remaining":9,"max_concurrency":3}}"#)
+    assert !g.refresh(2, r#"{"shards":0,"session_start_limit":{"remaining":9,"max_concurrency":2}}"#)
+    assert g.remaining == 2u64
+    assert g.refresh(2, r#"{"shards":2,"session_start_limit":{"remaining":1,"max_concurrency":2}}"#)
+    assert g.remaining == 1u64
+    assert g.refresh(2, r#"{"shards":2,"session_start_limit":{"remaining":9,"max_concurrency":2}}"#)
+    assert g.remaining == 9u64
+}
+
+test "failed shard retry is bounded and needs remaining budget" {
+    let g = StartGate.new(SessionStartLimit {remaining:1,max_concurrency:1})
+    assert g.may_retry(0) && g.may_retry(1) && !g.may_retry(2)
+    let spent = StartGate.new(SessionStartLimit {remaining:0,max_concurrency:1})
+    assert !spent.may_retry(1)
+    let refreshed = StartGate.new(SessionStartLimit {remaining:1,max_concurrency:1})
+    assert refreshed.refresh(1, r#"{"shards":1,"session_start_limit":{"remaining":4,"max_concurrency":1}}"#)
+    assert refreshed.may_retry(1) && !refreshed.may_retry(2)
+}
+
+test "malformed discovery responses are rejected safely" {
+    assert Discovery.parse("").is_err()
+    assert Discovery.parse("[]").is_err()
+    assert Discovery.parse(r#"{"shards":0,"session_start_limit":{"remaining":4,"max_concurrency":2}}"#).is_err()
+    assert Discovery.parse(r#"{"shards":2,"session_start_limit":{"remaining":4,"max_concurrency":65}}"#).is_err()
+    assert Discovery.parse(r#"{"shards":2,"session_start_limit":{"remaining":1,"max_concurrency":2}}"#).is_err()
+    let .Ok(ok) = Discovery.parse(r#"{"shards":2,"session_start_limit":{"remaining":2,"max_concurrency":2}}"#) else { assert false; return }
+    assert ok.count == 2 && ok.limit.remaining == 2 && ok.limit.max_concurrency == 2
+}
