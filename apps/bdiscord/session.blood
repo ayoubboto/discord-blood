@@ -1,0 +1,168 @@
+/// Deterministic Gateway session state machine. The socket loop in gateway.blood keeps no
+/// protocol state: it feeds decoded frames and the monotonic clock in, forwards whatever text
+/// the returned step requires, and follows the step to reconnect or stop.
+namespace bdiscord;
+
+/// Gateway session state that survives socket reconnects inside one process run.
+pub struct GatewaySession {
+    pub shard_id: u64 = 0,
+    pub shard_count: u64 = 1,
+    pub intents: u64 = 0,
+    pub interval_ns: u64 = 41_250_000_000u64,
+    pub next_beat: u64 = 0,
+    pub hello_deadline: u64 = 0,
+    pub awaiting_ack: bool = false,
+    pub identified: bool = false,
+    pub got_seq: bool = false,
+    pub seq: i64 = 0i64,
+    pub session_id: str = "",
+    pub resume_base: str = "",
+    pub app_id: str = "",
+    pub backoff_ms: u64 = 1_000u64,
+    pub stopping: bool = false,
+    pub dispatch_t: str = "",
+    /// Outgoing text produced by the last step (`send` step, or the HELLO frame via [[hello]]).
+    pub frame: str = "",
+    /// Human-readable reason for the last decision.
+    pub reason: str = "",
+}
+
+pub fn GatewaySession.new(shard_id: u64, shard_count: u64, intents: u64) -> GatewaySession {
+    GatewaySession { shard_id: shard_id, shard_count: shard_count, intents: intents }
+}
+
+/// Per-connection reset: fresh timers and no IDENTIFY yet. The session id and sequence survive
+/// so the next connection can RESUME; the reconnect backoff also survives.
+pub fn GatewaySession.begin(mut s: GatewaySession, now: u64) {
+    s.interval_ns = 41_250_000_000u64
+    s.next_beat = now + s.interval_ns
+    s.hello_deadline = now + 15_000_000_000u64
+    s.awaiting_ack = false
+    s.identified = false
+    s.dispatch_t = ""
+    s.frame = ""
+    s.reason = ""
+}
+
+/// Drops the resumable session state so the next HELLO identifies from scratch.
+pub fn GatewaySession.clear_session(mut s: GatewaySession) {
+    s.session_id = ""
+    s.resume_base = ""
+    s.got_seq = false
+    s.seq = 0i64
+}
+
+/// Timed decision at `now`: "timeout" (no HELLO in time), "lost" (a heartbeat is due and the
+/// previous one was never acknowledged), "beat" (send a heartbeat), or "" for nothing to do.
+pub fn GatewaySession.due(s: GatewaySession, now: u64) -> str {
+    if !s.identified && now >= s.hello_deadline { return "timeout" }
+    if s.identified && now >= s.next_beat {
+        if heartbeat_lost(s.identified, true, s.awaiting_ack) { return "lost" }
+        return "beat"
+    }
+    ""
+}
+
+/// Arms the acknowledgement deadline for a heartbeat sent at `now` and returns its payload.
+pub fn GatewaySession.beat(mut s: GatewaySession, now: u64) -> str {
+    s.awaiting_ack = true
+    s.next_beat = now + s.interval_ns
+    heartbeat_payload(if s.got_seq { s.seq } else { -1i64 })
+}
+
+/// The frame to send after a valid HELLO: RESUME when a session id survives, otherwise IDENTIFY
+/// (the caller must hold an IDENTIFY permit first). Sets the post-HELLO heartbeat timer.
+pub fn GatewaySession.hello(mut s: GatewaySession, token: str, now: u64) -> str {
+    let frame = if s.session_id.len() > 0u64 { resume_payload(token, s.session_id, s.seq) }
+        else if s.shard_count > 1u64 { shard_identify(token, s.intents, s.shard_id, s.shard_count) }
+        else if s.intents == GATEWAY_INTENTS { identify_payload(token) }
+        else { identify_for(token, s.intents) }
+    s.identified = true
+    s.awaiting_ack = false
+    s.next_beat = now + jitter_offset(s.interval_ns - 1u64, now)
+    frame
+}
+
+/// Applies one decoded Gateway frame at `now`. Returns "identify" (the caller must acquire an
+/// IDENTIFY permit, then call [[hello]]), "resume" (call [[hello]] directly), "dispatch" (the
+/// event named by `dispatch_t`), "send" (send `frame`), "reconnect", "ok" or "ignore".
+pub fn GatewaySession.on_frame(mut s: GatewaySession, root: std.json.Value, now: u64) -> str {
+    s.frame = ""
+    s.reason = ""
+    let .Some(op) = gateway_opcode(root) else { return "ignore" }
+    if op == 10u64 {
+        if s.identified { s.reason = "Duplicate HELLO"; return "reconnect" }
+        let .Some(ms) = hello_interval(root) else { s.reason = "Invalid HELLO"; return "reconnect" }
+        s.interval_ns = ms * 1_000_000u64
+        if s.session_id.len() > 0u64 {
+            s.reason = "gateway hello - resume sent"
+            return "resume"
+        }
+        s.reason = "gateway hello - identify sent"
+        return "identify"
+    }
+    if op == 0u64 && s.identified {
+        let s_text: str = json_number(root, "s")
+        if s_text.len() == 0 || strict_decimal(s_text) > 9_223_372_036_854_775_807u64 || "${strict_decimal(s_text)}" != s_text { return "ignore" }
+        if s.got_seq && strict_decimal(s_text).to_i64() <= s.seq { return "ignore" }
+        let t: str = json_str(root, "t")
+        let .Some(d) = json_field(root, "d") else { return "ignore" }
+        if t.len() == 0 || !(d is .Object) { return "ignore" }
+        if t == "READY" && json_str(d, "session_id").len() == 0 { return "ignore" }
+        s.seq = strict_decimal(s_text).to_i64()
+        s.got_seq = true
+        if t == "READY" {
+            s.session_id = json_str(d, "session_id")
+            s.resume_base = trusted_resume(json_str(d, "resume_gateway_url"))
+            s.app_id = application_id(d)
+            s.backoff_ms = 1_000u64
+            s.reason = "gateway ready as ${sanitize_terminal(ready_username(d))} (id ${ready_id(d)})"
+        } else if t == "RESUMED" {
+            s.backoff_ms = 1_000u64
+            s.reason = "gateway resumed session"
+        }
+        s.dispatch_t = t
+        return "dispatch"
+    }
+    if op == 1u64 {
+        s.frame = heartbeat_payload(if s.got_seq { s.seq } else { -1i64 })
+        if !s.awaiting_ack {
+            s.awaiting_ack = true
+            s.next_beat = now + s.interval_ns
+        }
+        return "send"
+    }
+    if op == 11u64 {
+        s.awaiting_ack = false
+        s.reason = "heartbeat ack"
+        return "ok"
+    }
+    if op == 7u64 {
+        s.reason = "gateway reconnect requested"
+        return "reconnect"
+    }
+    if op == 9u64 {
+        let resumable = match json_field(root, "d") {
+            Option.Some(flag) => value_bool(flag),
+            Option.None => false,
+        }
+        if !resumable { s.clear_session() }
+        s.reason = "gateway invalid session"
+        return "reconnect"
+    }
+    "ignore"
+}
+
+/// Applies a close frame. A fresh-session code (4007/4009) drops the resumable state; a fatal
+/// code stops the run and returns "fatal", otherwise "reconnect".
+pub fn GatewaySession.on_close(mut s: GatewaySession, code: u16) -> str {
+    if fresh_session(code) { s.clear_session() }
+    if is_fatal_close(code) {
+        s.stopping = true
+        return "fatal"
+    }
+    "reconnect"
+}
+
+/// Next reconnect backoff: doubles from 1 s up to 8 s, then holds at 10 s.
+pub fn next_backoff(ms: u64) -> u64 { if ms < 8_000u64 { ms * 2u64 } else { 10_000u64 } }

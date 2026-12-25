@@ -1,0 +1,124 @@
+namespace bdiscord;
+
+test "session hello timeout valid hello identify and duplicate hello" {
+    let s = GatewaySession.new(0,1,0)
+    s.begin(0)
+    assert s.due(14_999_999_999u64) == ""
+    assert s.due(15_000_000_000u64) == "timeout"
+    let .Ok(h) = decode_json(r#"{"op":10,"d":{"heartbeat_interval":41250}}"#) else { assert false; return }
+    assert s.on_frame(h, 2_000) == "identify" && s.interval_ns == 41_250_000_000u64
+    let frame = s.hello("tok", 3_000)
+    assert frame.contains("\"op\":2") && frame.contains("\"token\":\"tok\"") && s.identified && !s.awaiting_ack
+    assert s.due(s.next_beat - 1u64) == "" && s.due(s.next_beat) == "beat"
+    assert s.on_frame(h, 4_000) == "reconnect" && s.reason == "Duplicate HELLO"
+    let bad = GatewaySession.new(0,1,0)
+    bad.begin(0)
+    let .Ok(bh) = decode_json(r#"{"op":10,"d":{"heartbeat_interval":0}}"#) else { assert false; return }
+    assert bad.on_frame(bh, 1) == "reconnect" && bad.reason == "Invalid HELLO"
+}
+
+test "session resume does not consume an identify permit" {
+    let s = GatewaySession.new(0,1,0)
+    s.begin(0)
+    s.session_id = "abc"
+    s.got_seq = true
+    s.seq = 7i64
+    let .Ok(h) = decode_json(r#"{"op":10,"d":{"heartbeat_interval":41250}}"#) else { assert false; return }
+    assert s.on_frame(h, 5) == "resume"
+    let frame = s.hello("tok", 6)
+    assert frame.contains("\"op\":6") && frame.contains("\"session_id\":\"abc\"") && frame.contains("\"seq\":7")
+    assert s.identified && !s.awaiting_ack
+}
+
+test "session heartbeat ack loss and server requested heartbeat" {
+    let s = GatewaySession.new(0,1,0)
+    s.begin(0)
+    s.identified = true
+    s.interval_ns = 1_000u64
+    s.next_beat = 1_000u64
+    assert s.due(1_000u64) == "beat"
+    let hb = s.beat(1_000u64)
+    assert hb == "{\"op\":1,\"d\":null}" && s.awaiting_ack && s.next_beat == 2_000u64
+    assert s.due(2_000u64) == "lost"
+    let .Ok(ack) = decode_json(r#"{"op":11}"#) else { assert false; return }
+    assert s.on_frame(ack, 2_500u64) == "ok" && !s.awaiting_ack && s.reason == "heartbeat ack"
+    assert s.due(2_000u64) == "beat"
+    let .Ok(req) = decode_json(r#"{"op":1}"#) else { assert false; return }
+    assert s.on_frame(req, 3_000u64) == "send"
+    assert s.frame == "{\"op\":1,\"d\":null}" && s.awaiting_ack && s.next_beat == 4_000u64
+    s.got_seq = true
+    s.seq = 12i64
+    s.awaiting_ack = false
+    assert s.on_frame(req, 3_500u64) == "send" && s.frame == "{\"op\":1,\"d\":12}" && s.next_beat == 4_500u64
+}
+
+test "session dispatch validates sequence readiness and duplicate delivery" {
+    let s = GatewaySession.new(0,1,0)
+    s.begin(0)
+    let .Ok(early) = decode_json(r#"{"op":0,"s":1,"t":"MESSAGE_CREATE","d":{"channel_id":"3"}}"#) else { assert false; return }
+    assert s.on_frame(early, 1) == "ignore"
+    s.identified = true
+    let .Ok(bad_ready) = decode_json(r#"{"op":0,"s":1,"t":"READY","d":{}}"#) else { assert false; return }
+    assert s.on_frame(bad_ready, 2) == "ignore"
+    let .Ok(ready) = decode_json(r#"{"op":0,"s":1,"t":"READY","d":{"session_id":"sess","resume_gateway_url":"wss://gateway.discord.gg/","application":{"id":"9"},"user":{"username":"b","id":"1"}}}"#) else { assert false; return }
+    assert s.on_frame(ready, 3) == "dispatch"
+    assert s.dispatch_t == "READY" && s.session_id == "sess" && s.resume_base == "wss://gateway.discord.gg" && s.app_id == "9"
+    assert s.got_seq && s.seq == 1i64
+    assert s.on_frame(ready, 4) == "ignore"
+    let .Ok(next) = decode_json(r#"{"op":0,"s":2,"t":"MESSAGE_CREATE","d":{"channel_id":"3"}}"#) else { assert false; return }
+    assert s.on_frame(next, 5) == "dispatch" && s.seq == 2i64 && s.dispatch_t == "MESSAGE_CREATE"
+    let .Ok(padded) = decode_json(r#"{"op":0,"s":"02","t":"MESSAGE_CREATE","d":{}}"#) else { assert false; return }
+    assert s.on_frame(padded, 6) == "ignore"
+    let .Ok(not_obj) = decode_json(r#"{"op":0,"s":3,"t":"MESSAGE_CREATE","d":[]}"#) else { assert false; return }
+    assert s.on_frame(not_obj, 7) == "ignore" && s.seq == 2i64
+}
+
+test "session invalid session and close codes drive fresh or resumable reconnects" {
+    let s = GatewaySession.new(0,1,0)
+    s.begin(0)
+    s.identified = true
+    s.session_id = "sess"
+    s.got_seq = true
+    s.seq = 7i64
+    let .Ok(yes) = decode_json(r#"{"op":9,"d":true}"#) else { assert false; return }
+    assert s.on_frame(yes, 1) == "reconnect" && s.session_id == "sess" && s.got_seq && s.seq == 7i64
+    let .Ok(no) = decode_json(r#"{"op":9,"d":false}"#) else { assert false; return }
+    assert s.on_frame(no, 2) == "reconnect" && s.session_id == "" && !s.got_seq && s.seq == 0i64
+    s.session_id = "sess"
+    s.got_seq = true
+    assert s.on_close(4000u16) == "reconnect" && s.session_id == "sess"
+    assert s.on_close(4007u16) == "reconnect" && s.session_id == ""
+    s.session_id = "sess"
+    assert s.on_close(4009u16) == "reconnect" && s.session_id == "" && !s.got_seq
+    assert s.on_close(4010u16) == "fatal" && s.stopping
+}
+
+test "session op seven reconnect and backoff schedule" {
+    assert next_backoff(1_000u64) == 2_000u64
+    assert next_backoff(2_000u64) == 4_000u64
+    assert next_backoff(4_000u64) == 8_000u64
+    assert next_backoff(8_000u64) == 10_000u64
+    assert next_backoff(10_000u64) == 10_000u64
+    let s = GatewaySession.new(0,1,0)
+    s.begin(0)
+    s.identified = true
+    let .Ok(rec) = decode_json(r#"{"op":7}"#) else { assert false; return }
+    assert s.on_frame(rec, 1) == "reconnect" && s.reason == "gateway reconnect requested"
+    let .Ok(unk) = decode_json(r#"{"op":99}"#) else { assert false; return }
+    assert s.on_frame(unk, 2) == "ignore"
+}
+
+test "session begin resets timers but keeps the resume session" {
+    let s = GatewaySession.new(2,4,33281)
+    s.begin(100)
+    s.identified = true
+    s.session_id = "keep"
+    s.got_seq = true
+    s.seq = 9i64
+    s.awaiting_ack = true
+    s.backoff_ms = 4_000u64
+    s.begin(1_000)
+    assert !s.identified && !s.awaiting_ack && s.interval_ns == 41_250_000_000u64
+    assert s.next_beat == 1_000u64 + 41_250_000_000u64 && s.hello_deadline == 1_000u64 + 15_000_000_000u64
+    assert s.session_id == "keep" && s.got_seq && s.seq == 9i64 && s.backoff_ms == 4_000u64
+}

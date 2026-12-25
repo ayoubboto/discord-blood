@@ -495,22 +495,17 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
     let deadline: u64 = std.sys.Clock.now() + seconds * 1_000_000_000u64
     let stream = StreamState { collectors: bot.collectors.clone() }
     let seen = InteractionSeen { cap: 512 }
-    let session_id: str = ""
-    let resume_base: str = ""
-    let app_id: str = ""
-    let seq: i64 = 0i64
-    let got_seq: bool = false
-    let backoff_ms: u64 = 1_000u64
+    // Protocol state lives in GatewaySession (session.blood); this loop only does I/O.
+    let machine = GatewaySession.new(bot.shard_id, bot.shard_count, bot.intents)
     let identify_after: u64 = 0
-    let stopping: bool = false
-    while !stopping && std.sys.Clock.now() < deadline {
+    while !machine.stopping && std.sys.Clock.now() < deadline {
         cap_log(mut out)
         let clock = std.sys.Clock.now()
-        if session_id.len() == 0 && clock < identify_after {
+        if machine.session_id.len() == 0 && clock < identify_after {
             if identify_after >= deadline { break }
             std.time.sleep(std.time.millis(((identify_after - clock) / 1_000_000 + 1).to_i64()))
         }
-        let url: str = gateway_url_with_query(resume_base)
+        let url: str = gateway_url_with_query(machine.resume_base)
         let cfg: http.WsDialConfig = http.WsDialConfig {}
         let dial: Result<http.WsConn, str> = try {
             .Ok(http.WsConn.connect(url, [], Option.None, cfg)?)
@@ -522,47 +517,31 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
             .Err(m) => {
                 out.push("gateway connect failed: $m\n")
                 cap_log(mut out)
-                if std.sys.Clock.now() + backoff_ms * 1_000_000u64 < deadline {
-                    std.time.sleep(std.time.millis((backoff_ms - jitter_offset(backoff_ms / 4,std.sys.Clock.now())).to_i64()))
+                if std.sys.Clock.now() + machine.backoff_ms * 1_000_000u64 < deadline {
+                    std.time.sleep(std.time.millis((machine.backoff_ms - jitter_offset(machine.backoff_ms / 4,std.sys.Clock.now())).to_i64()))
                 } else { break }
-                backoff_ms = if backoff_ms < 8_000u64 { backoff_ms * 2u64 } else { 10_000u64 }
+                machine.backoff_ms = next_backoff(machine.backoff_ms)
                 continue
             },
         }
-        let interval_ns: u64 = 41_250u64 * 1_000_000u64
-        let next_beat: u64 = std.sys.Clock.now() + interval_ns
-        let awaiting_ack: bool = false
-        let hello_deadline = std.sys.Clock.now() + 15_000_000_000u64
-        let identified: bool = false
-        let open: bool = true
-        while open && !stopping && std.sys.Clock.now() < deadline {
+        machine.begin(std.sys.Clock.now())
+        while !machine.stopping && std.sys.Clock.now() < deadline {
             cap_log(mut out)
             let now: u64 = std.sys.Clock.now()
             // Idle sweep: expired collectors release their retained data even without new events.
             let _ = stream.sweep(now / 1_000_000u64)
-            if !identified && now >= hello_deadline { out.push("Gateway HELLO timed out\n"); break }
-            if heartbeat_lost(identified, now >= next_beat, awaiting_ack) {
-                out.push("heartbeat not acknowledged - reconnecting\n")
-                break
-            }
-            if identified && now >= next_beat {
-                let hb: str = heartbeat_payload(if got_seq { seq } else { -1i64 })
-                let hdl: u64 = now + 5_000_000_000u64
+            let due = machine.due(now)
+            if due == "timeout" { out.push("Gateway HELLO timed out\n"); break }
+            if due == "lost" { out.push("heartbeat not acknowledged - reconnecting\n"); break }
+            if due == "beat" {
+                let hb: str = machine.beat(now)
                 let hb_err: Option<str> = try {
-                    conn.send_text(hb, hdl)?
+                    conn.send_text(hb, now + 5_000_000_000u64)?
                     Option.None
                 } catch {
                     e => Option.Some("${e}")
                 }
-                match hb_err {
-                    Option.Some(m) => {
-                        out.push("heartbeat failed: $m\n")
-                        break
-                    },
-                    Option.None => (),
-                }
-                awaiting_ack = true
-                next_beat = now + interval_ns
+                if hb_err is .Some(m) { out.push("heartbeat failed: $m\n"); break }
             }
             let dl: u64 = std.sys.Clock.now() + 500_000_000u64
             let ev: Result<Option<http.WsEvent>, str> = try {
@@ -572,144 +551,89 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
             }
             match ev {
                 .Ok(Option.Some(http.WsEvent.Message(http.WsMessage.Text(text)))) => {
-                    let dec: Result<std.json.Value, str> = decode_json(text)
-                    let root: std.json.Value = match dec {
-                        .Ok(v) => v,
-                        .Err(_) => continue,
-                    }
-                    let .Some(op) = gateway_opcode(root) else { continue }
-                    if op == 10u64 {
-                        if identified { out.push("Duplicate HELLO\n"); break }
-                        let .Some(ms) = hello_interval(root) else { out.push("Invalid HELLO\n"); break }
-                        interval_ns = ms * 1_000_000u64
-                        let hello: str = if session_id.len() > 0u64 {
-                            out.push("gateway hello - resume sent\n")
-                            resume_payload(token, session_id, seq)
-                        } else {
-                            if !acquire_identify(gate,bot.shard_id,deadline) {
-                                out.push("session budget or time exhausted\n")
-                                stopping = true
-                                break
-                            }
-                            out.push("gateway hello - identify sent (intents ${bot.intents})\n")
-                            identify_after = std.sys.Clock.now() + 5_100_000_000u64
-                            if bot.shard_count > 1 { shard_identify(token,bot.intents,bot.shard_id,bot.shard_count) } else if bot.intents == GATEWAY_INTENTS { identify_payload(token) } else { identify_for(token,bot.intents) }
+                    let .Ok(root) = decode_json(text) else { continue }
+                    let step = machine.on_frame(root, std.sys.Clock.now())
+                    if step == "identify" {
+                        if !acquire_identify(gate,bot.shard_id,deadline) {
+                            out.push("session budget or time exhausted\n")
+                            machine.stopping = true
+                            break
                         }
-                        let idl: u64 = std.sys.Clock.now() + 5_000_000_000u64
-                        let id_err: Option<str> = try {
-                            conn.send_text(hello, idl)?
+                        let frame = machine.hello(token, std.sys.Clock.now())
+                        identify_after = std.sys.Clock.now() + 5_100_000_000u64
+                        let err: Option<str> = try {
+                            conn.send_text(frame, std.sys.Clock.now() + 5_000_000_000u64)?
                             Option.None
                         } catch {
                             e => Option.Some("${e}")
                         }
-                        match id_err {
-                            Option.Some(m) => {
-                                out.push("identify failed: $m\n")
-                                break
-                            },
-                            Option.None => (),
+                        if err is .Some(m) { out.push("identify failed: $m\n"); break }
+                        out.push("${machine.reason} (intents ${bot.intents})\n")
+                    } else if step == "resume" {
+                        let frame = machine.hello(token, std.sys.Clock.now())
+                        let err: Option<str> = try {
+                            conn.send_text(frame, std.sys.Clock.now() + 5_000_000_000u64)?
+                            Option.None
+                        } catch {
+                            e => Option.Some("${e}")
                         }
-                        identified = true
-                        awaiting_ack = false
-                        next_beat = std.sys.Clock.now() + jitter_offset(interval_ns - 1, std.sys.Clock.now())
-                    } else if op == 0u64 && identified {
-                        let s_text: str = json_number(root, "s")
-                        if s_text.len() == 0 || strict_decimal(s_text) > 9_223_372_036_854_775_807u64 || "${strict_decimal(s_text)}" != s_text { continue }
-                        if got_seq && strict_decimal(s_text).to_i64() <= seq { continue }
-                        let t: str = json_str(root, "t")
-                        let d: std.json.Value = match json_field(root, "d") {
-                            Option.Some(v) => v,
-                            Option.None => continue,
-                        }
-                        if t.len() == 0 || !(d is .Object) { continue }
-                        if t == "READY" && json_str(d,"session_id").len() == 0 { continue }
-                        seq = strict_decimal(s_text).to_i64()
-                        got_seq = true
-                        if t == "READY" {
-                            session_id = json_str(d, "session_id")
-                            resume_base = trusted_resume(json_str(d, "resume_gateway_url"))
-                            app_id = application_id(d)
-                            backoff_ms = 1_000u64
+                        if err is .Some(m) { out.push("resume failed: $m\n"); break }
+                        out.push("${machine.reason}\n")
+                    } else if step == "dispatch" {
+                        if machine.dispatch_t == "READY" {
                             // Initial READY keeps configured collectors; a replacement session cancels them.
                             if stream.session_ready() { stream.cancel_all() }
-                            out.push("gateway ready as ${sanitize_terminal(ready_username(d))} (id ${ready_id(d)})\n")
-                        } else if t == "RESUMED" {
-                            backoff_ms = 1_000u64
-                            out.push("gateway resumed session\n")
+                            out.push("${machine.reason}\n")
+                        } else if machine.dispatch_t == "RESUMED" {
+                            out.push("${machine.reason}\n")
                         }
-                        enqueue(bot, token, t, d, app_id, urgent, jobs, mut seen, mut stream)
-                    } else if op == 1u64 {
-                        let hb: str = heartbeat_payload(if got_seq { seq } else { -1i64 })
-                        let hdl: u64 = std.sys.Clock.now() + 5_000_000_000u64
-                        let _ = try {
-                            conn.send_text(hb, hdl)?
+                        let .Some(d) = json_field(root, "d") else { continue }
+                        enqueue(bot, token, machine.dispatch_t, d, machine.app_id, urgent, jobs, mut seen, mut stream)
+                    } else if step == "send" {
+                        let err: Option<str> = try {
+                            conn.send_text(machine.frame, std.sys.Clock.now() + 5_000_000_000u64)?
+                            Option.None
                         } catch {
-                            e => { out.push("heartbeat send failed: ${e}\n"); open = false }
+                            e => Option.Some("${e}")
                         }
-                        if open && !awaiting_ack {
-                            awaiting_ack = true
-                            next_beat = std.sys.Clock.now() + interval_ns
-                        }
-                    } else if op == 11u64 {
-                        awaiting_ack = false
-                        out.push("heartbeat ack\n")
-                    } else if op == 7u64 {
-                        out.push("gateway reconnect requested\n")
-                        open = false
-                    } else if op == 9u64 {
-                        out.push("gateway invalid session\n")
-                        let resumable = match json_field(root,"d") {
-                            .Some(flag) => value_bool(flag),
-                            .None => false,
-                        }
-                        if !resumable {
-                            session_id = ""
-                            resume_base = ""
-                            got_seq = false
-                            seq = 0
-                        }
-                        open = false
+                        if err is .Some(m) { out.push("heartbeat send failed: $m\n"); break }
+                    } else if step == "reconnect" {
+                        out.push("${machine.reason}\n")
+                        break
+                    } else if step == "ok" {
+                        out.push("${machine.reason}\n")
                     }
                 },
                 .Ok(Option.Some(http.WsEvent.Closed(closed))) => {
                     let code: u16 = close_code(closed)
                     out.push("gateway closed (code ${code})\n")
-                    if fresh_session(code) {
-                        session_id = ""
-                        resume_base = ""
-                        got_seq = false
-                        seq = 0
-                    }
-                    if is_fatal_close(code) {
-                        out.push("fatal close code ${code} - not reconnecting\n")
-                        stopping = true
-                    }
-                    open = false
+                    if machine.on_close(code) == "fatal" { out.push("fatal close code ${code} - not reconnecting\n") }
+                    break
                 },
                 .Ok(Option.Some(_)) => (),
                 .Ok(Option.None) => {
                     out.push("gateway closed\n")
-                    open = false
+                    break
                 },
                 .Err(m) => {
                     if m.contains("timed out") { continue }
                     out.push("gateway error: $m\n")
-                    open = false
+                    break
                 },
             }
         }
         conn.close(http.WsClose.normal(), 5_000u64)
-        if !stopping && std.sys.Clock.now() < deadline {
-            out.push("gateway reconnecting within ${backoff_ms} ms\n")
+        if !machine.stopping && std.sys.Clock.now() < deadline {
+            out.push("gateway reconnecting within ${machine.backoff_ms} ms\n")
             cap_log(mut out)
-            if std.sys.Clock.now() + backoff_ms * 1_000_000u64 < deadline {
-                std.time.sleep(std.time.millis((backoff_ms - jitter_offset(backoff_ms / 4,std.sys.Clock.now())).to_i64()))
+            if std.sys.Clock.now() + machine.backoff_ms * 1_000_000u64 < deadline {
+                std.time.sleep(std.time.millis((machine.backoff_ms - jitter_offset(machine.backoff_ms / 4,std.sys.Clock.now())).to_i64()))
             } else { break }
-            backoff_ms = if backoff_ms < 8_000u64 { backoff_ms * 2u64 } else { 10_000u64 }
+            machine.backoff_ms = next_backoff(machine.backoff_ms)
         }
     }
     stream.cancel_all()
-    if stopping { return .Err(out) }
+    if machine.stopping { return .Err(out) }
     .Ok(out)
 }
 
