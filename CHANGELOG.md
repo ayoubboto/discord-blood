@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.0 preview candidate
+## 0.7.0 — Gateway & SDK Evolution
 
 - Add grouped slash commands, scoped component collectors and startup upserts.
 - Add automatic shard discovery to the example and coordinate IDENTIFY permits inside a process.
@@ -40,7 +40,7 @@
   prunes elapsed local deadlines (value-based expiry, `ttl_ms: 0`) and counts active deadlines by
   value before capacity checks, so expired cooldowns free capacity and stop blocking valid route
   mappings while active ones are preserved. 150 native tests on Windows x86-64.
-- Verified on Windows x86-64 (Blood 0.0.22): check passed, 0 lint findings, 111 native tests passed, both builds, `--help`, JSON `--demo`, `--plan 4 2 2` (2 rows), `--plan 4 2 4` (4 rows) and `--probe` HTTP 200.
+- Verified on Windows x86-64 (Blood 0.0.22): check passed, 0 lint findings, 150 native tests passed, both builds, `--help`, JSON `--demo`, `--plan 4 2 2` (2 rows), `--plan 4 2 4` (4 rows), `--plan 2 1 1` (1 row) and `--probe` HTTP 200. Authenticated Gateway sessions were not exercised (no live Discord token in the release environment). See the [release notes](docs/release-notes-0.7.0.md).
 - Fix: `StartGate.new` treats `max_concurrency` 0 as one bucket (it previously built zero slots, so no shard could acquire an IDENTIFY permit).
 
 ## 0.6.1 preview candidate

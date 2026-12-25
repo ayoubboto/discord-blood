@@ -1,4 +1,4 @@
-# API reference (0.7.0 candidate)
+# API reference (0.7.0)
 
 [Example modes and permissions](index.md) · [Migration](MIGRATION.md)
 

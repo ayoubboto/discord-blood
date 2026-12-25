@@ -1,6 +1,6 @@
 # Discord Blood SDK
 
-**0.7.0 preview candidate** · [Start here](../README.md) · [API](API.md) · [Upgrade](MIGRATION.md) · [Internals](ARCHITECTURE.md) · [Tests](TESTING.md)
+**0.7.0** · [Start here](../README.md) · [API](API.md) · [Upgrade](MIGRATION.md) · [Internals](ARCHITECTURE.md) · [Tests](TESTING.md)
 
 ## Run your first example
 

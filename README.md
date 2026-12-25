@@ -2,8 +2,8 @@
 
 # Discord Blood
 
-**0.7.0 preview candidate · Made with ♥ by Ayouboto**
-[API guide](docs/API.md) · [Migration](docs/MIGRATION.md) · [Test results](docs/TESTING.md)
+**0.7.0 · Made with ♥ by Ayouboto**
+[API guide](docs/API.md) · [Migration](docs/MIGRATION.md) · [Test results](docs/TESTING.md) · [Release notes](docs/release-notes-0.7.0.md)
 
 
 Build a Discord bot in Blood. Start with [the sample bot](apps/hello/main.blood), then read the [client and CLI guide](apps/bdiscord/README.md). The [Architecture](docs/ARCHITECTURE.md) covers what changed and what still needs testing.
@@ -12,7 +12,7 @@ Build a Discord bot in Blood. Start with [the sample bot](apps/hello/main.blood)
 
 [Developer guide](docs/index.md) · [Grouped command example](apps/hello/main.blood) · [Network tests](apps/bdiscord/network_tests.blood)
 
-Build grouped slash commands and collect button or menu interactions. The sample now offers opt-in shard discovery, startup registration, audit counts and one-file uploads. A retained REST client remembers observed rate limits and can invalidate cached messages by channel. Windows x86-64 verification is recorded in [docs/TESTING.md](docs/TESTING.md) (111 native tests); authenticated Gateway sessions have not been exercised.
+Build grouped slash commands and collect button or menu interactions. The sample now offers opt-in shard discovery, startup registration, audit counts and one-file uploads. A retained REST client remembers observed rate limits and can invalidate cached messages by channel. Windows x86-64 verification is recorded in [docs/TESTING.md](docs/TESTING.md) (150 native tests); authenticated Gateway sessions were not exercised in the release environment because no live Discord token was available.
 
 ## Previous release 0.6.1
 
@@ -38,11 +38,11 @@ blood build --dev apps/bdiscord -o bdiscord
 ./showcase --demo
 ```
 
-On Windows name the outputs showcase.exe and bdiscord.exe and invoke them with .\showcase.exe and .\bdiscord.exe. Windows x86-64 is verified with Blood 0.0.22 for 0.6.1 (98 native tests, check and lint clean, `--demo`, `--probe` and `--plan` run); 0.6.0 passed 89 there. If your editor cannot find a package, open the workspace root instead of a single app directory.
+On Windows name the outputs showcase.exe and bdiscord.exe and invoke them with .\showcase.exe and .\bdiscord.exe. Windows x86-64 is verified with Blood 0.0.22 for 0.7.0 (150 native tests, check and lint clean, `--help`, `--demo`, `--probe` and `--plan` run); 0.6.1 passed 98 there and 0.6.0 passed 89. If your editor cannot find a package, open the workspace root instead of a single app directory.
 
 ### Windows runtime requirements
 
-The prebuilt executables in `discord-blood-0.6.1-windows-x64.zip` link dynamically against the Microsoft C runtime: they import `VCRUNTIME140.dll` and the Universal CRT (`api-ms-win-crt-*`). The Universal CRT ships with Windows 10/11; `VCRUNTIME140.dll` comes from the Microsoft Visual C++ Redistributable for Visual Studio 2015-2022 (x64). Install that redistributable if the executables do not start. Builds produced from source with the Blood 0.0.22 toolchain use the same native linker and have the same requirement.
+The prebuilt executables in `discord-blood-0.7.0-windows-x64.zip` link dynamically against the Microsoft C runtime: they import `VCRUNTIME140.dll` and the Universal CRT (`api-ms-win-crt-*`). The Universal CRT ships with Windows 10/11; `VCRUNTIME140.dll` comes from the Microsoft Visual C++ Redistributable for Visual Studio 2015-2022 (x64). Install that redistributable if the executables do not start. Builds produced from source with the Blood 0.0.22 toolchain use the same native linker and have the same requirement.
 
 ## Test in Discord
 

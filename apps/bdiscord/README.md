@@ -1,6 +1,6 @@
 <p align="center"><img src="assets/dblood.png" width="160" alt="Discord Blood"></p>
 
-# Discord Blood · 0.7.0 preview candidate
+# Discord Blood · 0.7.0
 
 Made with ♥ by Ayouboto
 

@@ -1,6 +1,36 @@
 # Testing
 
-## 0.7.0 preview candidate · Windows x86-64 (review fixes)
+## 0.7.0 · Windows x86-64 (release verification)
+
+Blood 0.0.22, Windows x64, local run without live Discord credentials. Branch `review/0.7.0` head
+`d7c0749` plus the release documentation pass.
+
+| Command | Result |
+| --- | --- |
+| `blood check apps/bdiscord apps/hello` | `ok: check` |
+| `blood lint apps/bdiscord apps/hello` | `ok: 0 lint findings` |
+| `blood test --engine native apps/bdiscord apps/hello` | 150 picked, 150 executed, 150 passed, 0 failed, 0 skipped, 0 refused |
+| `blood build --dev apps/bdiscord -o bdiscord` | ok |
+| `blood build --dev apps/hello -o showcase` | ok |
+| `./bdiscord.exe --help` | usage lists the CLI commands |
+| `./showcase.exe --demo` | valid Components V2 JSON (`flags` 32768, one component) |
+| `./showcase.exe --plan 4 2 2` | 2 rows (shards 0-1, bucket 0-1 at 0 ms) |
+| `./showcase.exe --plan 4 2 4` | 4 rows (shards 2-3 at 5000 ms) |
+| `./showcase.exe --plan 2 1 1` | 1 row (shard 0 at 0 ms) |
+| `./showcase.exe --probe` | `Gateway probe HTTP 200` |
+| `./bdiscord.exe whoami` without a token | `bdiscord: DISCORD_BOT_TOKEN is not set` (fails closed) |
+
+Authenticated Gateway checks (authentication, READY, heartbeat acknowledgement, graceful shutdown,
+reconnection and session recovery against Discord) were **not run**: no freshly rotated
+`DISCORD_BOT_TOKEN` (or `DISCORD_GUILD_ID`) was present in the environment, and no `.env` file is
+read or stored. Those paths remain covered only by the offline state-machine, wire-framing and
+simulated-HTTP tests below.
+
+The GitHub Actions job for `d7c0749` did not start: its annotation reads "The job was not started
+because your account is locked due to a billing issue." That is an account condition, not a test
+failure; the same commands pass locally as recorded above.
+
+## 0.7.0 · Windows x86-64 (review fixes)
 
 Blood 0.0.22, Windows x64. `blood check` passed, `blood lint` reported 0 findings, `blood test
 --engine native` executed 140 tests with 140 passed and zero failed, skipped or refused (131 from
@@ -27,7 +57,7 @@ Review fixes covered by new tests (9):
   when no local direct deadline would be shadowed; `Rest.adopt` merges instead of replacing and
   needs the clock.
 
-## 0.7.0 preview candidate · Windows x86-64 (final stabilization pass)
+## 0.7.0 · Windows x86-64 (final stabilization pass)
 
 Blood 0.0.22, Windows x64. `blood check` passed, `blood lint` reported 0 findings, `blood test
 --engine native` executed 150 tests: 150 passed, zero failed, skipped or refused (146 from the
@@ -54,7 +84,7 @@ Final stabilization fixes covered by new tests (4):
   mapping, and genuinely active cooldowns are preserved (later incoming deadline wins, shorter is
   ignored).
 
-## 0.7.0 preview candidate · Windows x86-64 (second review pass)
+## 0.7.0 · Windows x86-64 (second review pass)
 
 Blood 0.0.22, Windows x64. `blood check` passed, `blood lint` reported 0 findings, `blood test
 --engine native` executed 146 tests: 146 passed, zero failed, skipped or refused (140 from the
@@ -79,7 +109,7 @@ Second review fixes covered by new tests (6):
   deadlines and elapsed global deadlines, and never evicts an active local mapping or cooldown
   from a full cache.
 
-## 0.7.0 preview candidate · Windows x86-64 (maintenance pass)
+## 0.7.0 · Windows x86-64 (maintenance pass)
 
 Blood 0.0.22, Windows x64. `blood check` passed, `blood lint` reported 0 findings, `blood test
 --engine native` executed 131 tests with 131 passed and zero failed, skipped or refused (109
@@ -120,13 +150,13 @@ WebSocket transport is still exercised only by the wire tests; blocking channel 
 (`acquire_identify`, `refresh_gate`, `gate_may_retry`) need VM fibers and are covered only through
 their pure `StartGate` counterparts.
 
-## 0.7.0 preview candidate · Linux x86-64
+## 0.7.0 · Linux x86-64
 
 Blood 0.0.22 and Clang 19. Check passed, lint reported zero findings, and 109 native tests passed with no skips or refusals. Both development builds succeeded. The CLI help, JSON demo and offline plans for 4 shards with budgets of 2 and 4 succeeded. The automatic launcher rejected a missing token.
 
 The public HTTPS probe stopped at DNS resolution in the build environment. No authenticated sessions were started. The wire test sends an HTTP upgrade and fragmented frames through the native WebSocket parser in memory. It does not run the live socket loop. Windows builds, actual Discord command registration, multi-shard operation, uploads and audit access still require separate verification.
 
-## 0.7.0 preview candidate · Windows x86-64
+## 0.7.0 · Windows x86-64
 
 Blood 0.0.22, Windows x64. `blood check apps/bdiscord apps/hello` passed, `blood lint` reported zero
 findings, `blood test --engine native apps/bdiscord apps/hello` executed 111 tests with 111 passed and

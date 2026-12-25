@@ -6,7 +6,7 @@ discovery). A failed `--auto-shards` shard is refreshed and retried at most once
 limits between retained `Rest` clients, merge books with `Rest.book` / `RateBook.absorb` and
 install them with `Rest.adopt`.
 
-This pass changes three 0.7.0-candidate signatures (none were in 0.6.x): `StartGate.refresh` now
+This pass changes three 0.7.0 signatures (none were in 0.6.x): `StartGate.refresh` now
 takes the expected generation (read `gate_generation(gate)` or `gate.generation` before requesting
 discovery); `RateBook.absorb` takes `now_ms` (route mappings are stamped at that time); `Rest.adopt`
 merges into the client's book and needs `std.sys.Clock` instead of replacing it. `Client.run_managed`
