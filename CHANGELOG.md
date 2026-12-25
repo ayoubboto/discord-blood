@@ -1,0 +1,30 @@
+# Changelog
+
+## 0.3.0 (unreleased candidate)
+
+### Added
+- `builders.blood`: validated, reusable builders with clear errors —
+  `EmbedBuilder` (title, description, colour, footer, image, thumbnail, fields, 6000-char total),
+  `RowBuilder` (buttons, link buttons, string/user select menus, 5-per-row and one-select rules),
+  `ModalBuilder` (title/id/input limits, paragraph or single line),
+  `PanelBuilder` (Components V2: container 17, text display 10, section 9, separator 14,
+  media gallery 12, message flag 32768), `SlashBuilder` (name/description rules, text option,
+  `default_member_permissions`).
+- `*.reply()` helpers returning a `Reply` for each builder (embed, row, modal kind 9, panel).
+- `cache.blood`: bounded TTL `Cache` (cap, ttl, oldest-first eviction, disabled at cap 0).
+- `Rest.get_cached(path, now_ms)`: GET served from the in-process cache while fresh (60 s, 128 entries).
+- `slash_commands_json()` now built through `SlashBuilder` (same 14 commands; `channel`, `role`
+  and `purge` carry `default_member_permissions`).
+- Example app (`apps/hello`) uses every builder: Components V2 `/panel`, embed `/status`,
+  `/verify` row, `/who` user select, `/language` select, `/feedback` modal, plus the v0.2.0
+  `Card` (`/classic`) and single-input `modal()` (`/legacy`) kept for compatibility.
+
+### Changed
+- `Rest` owns a `Cache`; the CLI `channel`, `channels` and `messages` reads go through
+  `Rest.get_cached`.
+- 42 native tests (36 from 0.2.0 + 6 builder/cache tests), `blood check` ok, 0 lint findings.
+
+### Not done in this candidate
+- Gateway sharding, voice, presence, autocomplete, subcommand groups, per-bucket REST
+  scheduler, event-driven cache invalidation, benchmarks, extra example apps and docs site.
+  See `REVIEW.md` for the remaining boundaries.

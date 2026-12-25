@@ -1,0 +1,102 @@
+/// High-level REST operations. No automatically printable token-bearing type.
+namespace bdiscord;
+
+pub struct Rest {
+    priv cache: Cache,
+    priv token: str,
+}
+
+pub fn Rest.new(token: str) -> Rest { Rest { token: token.clone(), cache: Cache.new(128u64, 60_000u64) } }
+
+pub fn Rest.request(api: Rest, method: str, path: str, body: str) -> Result<RestReply,str> needs { http.Client, std.sys.Clock } {
+    if api.token.len() == 0 { return .Err("missing bot token") }
+    rest_call(RestRequest { method: method.clone(), path: path.clone(), token: api.token.clone(), body: body.clone() })
+}
+
+pub fn Rest.send(api: Rest, channel: str, card: Card) -> Result<RestReply,str> needs { http.Client, std.sys.Clock } {
+    if !valid_id(channel) || card.private_reply { return .Err("invalid channel or ephemeral message") }
+    match card.build() {
+        .Ok(body) => api.request("POST","/channels/${channel}/messages",body),
+        .Err(m) => .Err(m),
+    }
+}
+
+pub fn Rest.edit(api: Rest, channel: str, id: str, text: str) -> Result<RestReply,str> needs { http.Client, std.sys.Clock } {
+    if !valid_id(channel) || !valid_id(id) || text.len() > 2000 || text.len() == 0 { return .Err("invalid edit") }
+    api.request("PATCH","/channels/${channel}/messages/${id}",message_data_text(text))
+}
+
+pub fn Rest.delete_message(api: Rest, channel: str, id: str) -> Result<RestReply,str> needs { http.Client, std.sys.Clock } {
+    if !valid_id(channel) || !valid_id(id) { return .Err("invalid message target") }
+    api.request("DELETE","/channels/${channel}/messages/${id}","")
+}
+
+pub fn Rest.react(api: Rest, channel: str, id: str, emoji: str) -> Result<RestReply,str> needs { http.Client, std.sys.Clock } {
+    if !valid_id(channel) || !valid_id(id) || emoji.len() == 0 { return .Err("invalid reaction target") }
+    api.request("PUT","/channels/${channel}/messages/${id}/reactions/${percent_encode(emoji)}/@me","")
+}
+
+/// Explicit, non-pruning guild registration. Upsert only managed commands.
+pub fn Client.register(bot: Client, api: Rest, app: str, guild: str) -> Result<u64,str> needs { http.Client,std.sys.Clock } {
+    if !valid_id(app) || !valid_id(guild) { return .Err("invalid application or guild id") }
+    let specs = match bot.commands() {
+        .Ok(body) => body,
+        .Err(m) => return .Err(m),
+    }
+    let .Ok(v) = decode_json(specs) else { return .Err("bad command definitions") }
+    let .List { items } = v else { return .Err("expected commands") }
+    for i in 0..items.len() {
+        let command = items.get(i).clone()
+        let path = "/applications/${app}/guilds/${guild}/commands"
+        match api.request("POST",path,command.encode()) {
+            .Ok(r) => if r.status != 200 && r.status != 201 { return .Err("command $i HTTP ${r.status}") },
+            .Err(m) => return .Err(m),
+        }
+    }
+    .Ok(items.len())
+}
+
+/// Start a live bot with standard Blood providers. Register only when explicitly requested.
+pub fn Client.start(bot: Client, seconds: u64, register: bool) -> u8 needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks
+} {
+    let .Some(token) = bot_token() else {
+        std.sys.Stdio.eprintln("Set DISCORD_BOT_TOKEN")
+        return 2
+    }
+    if register {
+        let .Some(app) = std.sys.Env.var_non_empty("DISCORD_APPLICATION_ID") else {
+            std.sys.Stdio.eprintln("Set DISCORD_APPLICATION_ID")
+            return 2
+        }
+        let .Some(guild) = std.sys.Env.var_non_empty("DISCORD_GUILD_ID") else {
+            std.sys.Stdio.eprintln("Set DISCORD_GUILD_ID")
+            return 2
+        }
+        match bot.register(Rest.new(token),app,guild) {
+            .Ok(n) => { print_out("Registered $n guild commands"); 0u8 },
+            .Err(m) => { std.sys.Stdio.eprintln(m); 1u8 },
+        }
+    } else {
+        match bot.run(token,seconds) {
+            .Ok(log) => { print_out(log); 0u8 },
+            .Err(m) => { std.sys.Stdio.eprintln(m); 1u8 },
+        }
+    }
+}
+
+/// GET `path`, answered from the in-process cache while fresh (60 s, 128 entries): repeated
+/// lookups of the same resource cost one request.
+pub fn Rest.get_cached(mut api: Rest, path: str, now_ms: u64) -> Result<RestReply,str> needs { http.Client, std.sys.Clock } {
+    if api.cache.get(path, now_ms) is .Some(body) {
+        return .Ok(RestReply { status: 200u16, body: body })
+    }
+    match api.request("GET", path, "") {
+        .Ok(r) => {
+            if r.status == 200u16 { api.cache.put(path, r.body, now_ms) }
+            .Ok(r)
+        },
+        .Err(m) => .Err(m),
+    }
+}

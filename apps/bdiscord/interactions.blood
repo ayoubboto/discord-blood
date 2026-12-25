@@ -1,0 +1,63 @@
+/// Interaction helpers: bounded, time-limited duplicate detection so a re-delivered
+/// INTERACTION_CREATE is never executed twice.
+namespace bdiscord;
+
+/// Recently answered interaction ids: bounded ([[InteractionSeen.cap]]) and time-limited
+/// ([[InteractionSeen.ttl_ms]]), so a re-delivered interaction is recognised and skipped.
+@derive(std.Eq, std.Show)
+pub struct InteractionSeen {
+    pub ids: Vec<str> = [],
+    pub stamps_ms: Vec<u64> = [],
+    /// How many ids are kept at most (the oldest is dropped first).
+    pub cap: u64 = 64u64,
+    /// How long (milliseconds) an id counts as already answered.
+    pub ttl_ms: u64 = 300_000u64,
+}
+
+/// An empty record.
+pub fn InteractionSeen.new() -> InteractionSeen {
+    InteractionSeen {}
+}
+
+/// Whether `id` was already recorded within the time limit (a duplicate delivery).
+pub fn InteractionSeen.has(s: InteractionSeen, id: str, now_ms: u64) -> bool {
+    for i in 0u64..s.ids.len() {
+        let prev: str = s.ids.get(i) ?? ""
+        let stamp: u64 = s.stamps_ms.get(i) ?? 0u64
+        if prev == id && now_ms <= stamp + s.ttl_ms { return true }
+    }
+    false
+}
+
+/// Records `id` at `now_ms`: expired entries are dropped first, and the oldest entries are
+/// dropped when the record is over its cap.
+pub fn InteractionSeen.add(mut s: InteractionSeen, id: str, now_ms: u64) {
+    let keep_ids: Vec<str> = Vec.with_capacity(s.ids.len() + 1u64)
+    let keep_stamps: Vec<u64> = Vec.with_capacity(s.stamps_ms.len() + 1u64)
+    for i in 0u64..s.ids.len() {
+        let stamp: u64 = s.stamps_ms.get(i) ?? 0u64
+        if now_ms <= stamp + s.ttl_ms {
+            keep_ids.push(s.ids.get(i) ?? "")
+            keep_stamps.push(stamp)
+        }
+    }
+    keep_ids.push(id.clone())
+    keep_stamps.push(now_ms)
+    if keep_ids.len() > s.cap {
+        let drop_ids: Vec<str> = Vec.with_capacity(keep_ids.len() - 1u64)
+        let drop_stamps: Vec<u64> = Vec.with_capacity(keep_stamps.len() - 1u64)
+        for i in 1u64..keep_ids.len() {
+            drop_ids.push(keep_ids.get(i) ?? "")
+            drop_stamps.push(keep_stamps.get(i) ?? 0u64)
+        }
+        keep_ids = drop_ids
+        keep_stamps = drop_stamps
+    }
+    s.ids = keep_ids
+    s.stamps_ms = keep_stamps
+}
+
+/// Whether a deferred acknowledgement reply counts as accepted: HTTP 200 or 204, nothing else.
+pub fn ack_accepted(status: u16) -> bool {
+    status == 200u16 || status == 204u16
+}

@@ -1,0 +1,447 @@
+/// Discord REST calls for a bot: JSON over https://discord.com/api/v10 with an
+/// `Authorization: Bot <token>` header. The token comes from the environment
+/// (`DISCORD_BOT_TOKEN`) and is never written to a file.
+namespace bdiscord;
+
+pub const API_BASE: str = "https://discord.com/api/v10"
+
+/// The bot token from the environment (`DISCORD_BOT_TOKEN`), or `.None` when unset or blank.
+pub fn bot_token() -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("DISCORD_BOT_TOKEN")
+}
+
+/// JSON string literal for `s`, escaping `"`, `\`, and control characters.
+pub fn json_string(s: str) -> str {
+    std.json.encode(s)
+}
+
+/// The Authorization header value for `token`: `Bot <token>`.
+pub fn auth_header(token: str) -> str {
+    let out: str = std.text.with_capacity(token.len() + 8u64)
+    out.push("Bot ")
+    out.push(token)
+    out
+}
+
+/// The full URL of Discord REST `path` (which starts with `/`) on the API base.
+pub fn api_url(path: str) -> str {
+    let out: str = std.text.with_capacity(API_BASE.len() + path.len())
+    out.push(API_BASE)
+    out.push(path)
+    out
+}
+
+/// One REST reply: the HTTP status, the body read as text and the rate-limit facts of the reply.
+@derive(std.Eq, std.Show)
+pub struct RestReply {
+    pub status: u16 = 0u16,
+    pub body: str = "",
+    /// `X-RateLimit-Bucket`, or "" when Discord sent none.
+    pub bucket: str = "",
+    /// `X-RateLimit-Remaining`, or -1 when the header was absent.
+    pub remaining: i64 = -1i64,
+    /// `X-RateLimit-Reset-After` in milliseconds (0 when absent).
+    pub reset_after_ms: u64 = 0u64,
+    /// `Retry-After` in milliseconds (0 when absent).
+    pub retry_after_ms: u64 = 0u64,
+    /// `X-RateLimit-Global` (true for a global rate limit).
+    pub global: bool = false,
+}
+
+/// One REST request: the bot token, the HTTP method (GET, POST, PATCH, PUT or DELETE), the API
+/// path (starting with "/") and the JSON body ("" for none).
+pub struct RestRequest {
+    pub token: str = "",
+    pub method: str = "GET",
+    pub path: str = "",
+    pub body: str = "",
+}
+
+/// The timeout of every Discord REST call: bounded, so a hung socket cannot stall the caller
+/// (or the gateway loop) for a minute.
+pub fn rest_timeout() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 5_000u64, headers_ms: 10_000u64, total_ms: 20_000u64, idle_ms: 5_000u64 }
+}
+
+/// One HTTP attempt: authorized request, [[rest_timeout]], reply read as text with its
+/// rate-limit headers. Never sleeps and never retries.
+priv fn rest_attempt(call: RestRequest) -> Result<RestReply, str> needs { http.Client } {
+    if !call.path.starts_with("/") || call.path.starts_with("//") || call.path.contains("..") { return .Err("invalid REST path") }
+    if call.method != "GET" && call.method != "POST" && call.method != "PATCH" && call.method != "DELETE" && call.method != "PUT" { return .Err("unsupported HTTP method") }
+    let url: str = api_url(call.path)
+    let base: http.ClientRequest = if call.method == "GET" {
+        http.ClientRequest.get(url)
+    } else if call.method == "POST" {
+        http.ClientRequest.post(url)
+    } else if call.method == "PATCH" {
+        http.ClientRequest.patch(url)
+    } else if call.method == "DELETE" {
+        http.ClientRequest.delete(url)
+    } else {
+        http.ClientRequest.put(url)
+    }
+    let signed: http.ClientRequest = if call.path.starts_with("/webhooks/") || call.path.starts_with("/interactions/") {
+        base
+    } else {
+        try { base.with_header("Authorization", auth_header(call.token))? } catch {
+            _ => return .Err("bad authorization header"),
+        }
+    }
+    let timed: http.ClientRequest = signed.with_timeout(if call.path.starts_with("/interactions/") {
+        http.ClientTimeout { connect_ms: 1200, headers_ms: 2000, total_ms: 2400, idle_ms: 1500 }
+    } else { rest_timeout() })
+    let req: http.ClientRequest = if call.body.len() > 0u64 { timed.with_json_body(call.body) } else { timed }
+    let sent: Result<http.ClientResponse, str> = try {
+        .Ok(http.Client.execute(req)?)
+    } catch {
+        _ => .Err("Discord transport failed"),
+    }
+    match sent {
+        .Ok(resp) => {
+            let text: str = std.text.from_utf8_lossy(resp.body.view_of())
+            let rl: RateLimit = rate_limit_of(resp)
+            .Ok(RestReply {
+                status: resp.status,
+                body: text,
+                bucket: rl.bucket,
+                remaining: rl.remaining,
+                reset_after_ms: rl.reset_after_ms,
+                retry_after_ms: rl.retry_after_ms,
+                global: rl.global,
+            })
+        },
+        .Err(m) => .Err(m),
+    }
+}
+
+/// The longest a single rate-limit wait `rest_call` sleeps. A reply that asks for longer is
+/// returned instead of waited on.
+pub const MAX_RATE_WAIT_MS: u64 = 30_000u64
+
+/// How many times `rest_call` retries a rate-limited (429) request.
+pub const MAX_RATE_RETRIES: u64 = 3u64
+
+/// Sends one authorized REST request built from `call`. Only HTTP 429 is retried: it waits the
+/// rate-limit delay (the `Retry-After` header, else `retry_after` in the body), at most
+/// [[MAX_RATE_RETRIES]] times and never longer than [[MAX_RATE_WAIT_MS]] per wait - a longer
+/// wait returns the 429 reply instead of sleeping. Every other status and every network failure
+/// is returned as it came: no other request is ever blindly retried.
+pub fn rest_call(call: RestRequest) -> Result<RestReply, str> needs { http.Client, std.sys.Clock } {
+    let attempt: u64 = 0u64
+    while attempt <= MAX_RATE_RETRIES {
+        let reply: RestReply = match rest_attempt(call) {
+            .Ok(r) => r,
+            .Err(m) => return .Err(m),
+        }
+        if reply.status != 429u16 || attempt >= MAX_RATE_RETRIES {
+            return .Ok(reply)
+        }
+        let wait: u64 = rate_limit_wait_ms(reply)
+        if wait > MAX_RATE_WAIT_MS {
+            return .Ok(reply)
+        }
+        if wait > 0u64 {
+            std.time.sleep(std.time.millis(wait.to_i64()))
+        }
+        attempt += 1u64
+    }
+    .Err("rate limited")
+}
+
+/// One authorized REST request without waiting: a 429 comes back as the reply and is never slept
+/// on. The gateway loop uses this so a rate limit cannot stall heartbeats.
+pub fn rest_call_nowait(call: RestRequest) -> Result<RestReply, str> needs { http.Client } {
+    rest_attempt(call)
+}
+
+/// Decodes JSON text into a `Value`, or a failure text.
+pub fn decode_json(text: str) -> Result<std.json.Value, str> {
+    let v: Result<std.json.Value, str> = try {
+        .Ok(std.json.decode_value_bytes(text, 128u64)?)
+    } catch {
+        std.json.Bad { .. } => .Err("bad json"),
+    }
+    v
+}
+
+/// The value at `key` of a JSON object, or `.None`.
+pub fn json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let got: Result<std.json.Value, str> = try {
+        .Ok(std.json.Value.get(v, key)?)
+    } catch {
+        std.NotFound { .. } => .Err("missing"),
+    }
+    match got {
+        .Ok(x) => Option.Some(x),
+        .Err(_) => Option.None,
+    }
+}
+
+/// The string at `key` of a JSON object, or "".
+pub fn json_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        Option.Some(x) => match x {
+            std.json.Value.Str { value } => value.clone(),
+            _ => "",
+        },
+        Option.None => "",
+    }
+}
+
+/// The exact text of the number at `key` of a JSON object, or "".
+pub fn json_number(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        Option.Some(x) => match x {
+            std.json.Value.Number { value } => value.text.clone(),
+            _ => "",
+        },
+        Option.None => "",
+    }
+}
+
+/// The boolean at `key` of a JSON object, false when absent or not a boolean.
+pub fn json_bool(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        Option.Some(x) => match x {
+            std.json.Value.Bool { value } => value,
+            _ => false,
+        },
+        Option.None => false,
+    }
+}
+
+/// The category id new channels go under, from `BDISCORD_CATEGORY_ID`, or `.None` when unset.
+pub fn default_category() -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("BDISCORD_CATEGORY_ID")
+}
+
+/// The number of items of the top-level JSON array in `body` (0 when not a list).
+pub fn json_array_len(body: str) -> u64 {
+    match decode_json(body) {
+        .Ok(v) => match v {
+            std.json.Value.List { items } => items.len(),
+            _ => 0u64,
+        },
+        .Err(_) => 0u64,
+    }
+}
+
+/// The `id` of every message in the JSON array `body`, as a JSON array string (`[]` when none).
+pub fn message_ids_json(body: str) -> str {
+    match decode_json(body) {
+        .Ok(v) => match v {
+            std.json.Value.List { items } => {
+                let out: str = std.text.with_capacity(items.len() * 24u64 + 2u64)
+                out.push("[")
+                for i in 0u64..items.len() {
+                    let m: std.json.Value = items.get(i).clone()
+                    if i > 0u64 { out.push(",") }
+                    out.push(json_string(json_str(m, "id")))
+                }
+                out.push("]")
+                out
+            },
+            _ => "[]",
+        },
+        .Err(_) => "[]",
+    }
+}
+
+/// Parses a hex colour (`RRGGBB` or `#RRGGBB`) into its integer, or 0.
+pub fn parse_hex_color(s: str) -> u64 {
+    let text: str = s.trim().clone()
+    let start: u64 = if text.starts_with("#") { 1u64 } else { 0u64 }
+    let v: u64 = 0u64
+    for i in start..text.len() {
+        let c: u8 = text.byte(i)
+        let d: u64 = if c >= '0' && c <= '9' {
+            (c - 48u8).to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 87u8).to_u64()
+        } else if c >= 'A' && c <= 'F' {
+            (c - 55u8).to_u64()
+        } else {
+            break
+        }
+        v = v * 16u64 + d
+    }
+    v
+}
+
+/// The ASCII code of the upper-case hex digit `n` (0..15).
+priv fn hex_code(n: u64) -> u32 {
+    if n < 10u64 { 48u32 + n.to_u32() } else { 55u32 + n.to_u32() }
+}
+
+/// Percent-encodes `s` for a URL path segment (keeps `A-Za-z0-9-_.~:`).
+pub fn percent_encode(s: str) -> str {
+    let out: str = std.text.with_capacity(s.len() + 8u64)
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        let keep: bool = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' || c == ':'
+        if keep {
+            out.push_byte(c & 127u8)
+        } else {
+            out.push("%")
+            out.push_scalar(hex_code((c >> 4u8).to_u64()))
+            out.push_scalar(hex_code((c & 15u8).to_u64()))
+        }
+    }
+    out
+}
+
+/// A message body with `content` and one primary button (ActionRow 1 + Button 2, style 1)
+/// carrying `label` and `custom_id`.
+pub fn button_payload(content: str, label: str, custom_id: str) -> str {
+    let out: str = std.text.with_capacity(content.len() + label.len() + custom_id.len() + 160u64)
+    out.push("{\"content\":")
+    out.push(json_string(content))
+    out.push(",\"allowed_mentions\":{\"parse\":[]},\"components\":[{\"type\":1,\"components\":[{\"type\":2,\"style\":1,\"label\":")
+    out.push(json_string(label))
+    out.push(",\"custom_id\":")
+    out.push(json_string(custom_id))
+    out.push("}]}]}")
+    out
+}
+
+/// The bot's slash commands as the JSON array PUT to
+/// `/applications/<app>/guilds/<guild>/commands`: ping, help, echo <text>, embed, whoami,
+/// server, category, channel <name>, role <name>.
+pub fn slash_commands_json() -> str {
+    let out: str = std.text.with_capacity(1024u64)
+    out.push("[")
+    let s1 = SlashBuilder.new("ping", "Ping bdiscord (Blood)")
+    out.push(built(s1))
+    let s2 = SlashBuilder.new("help", "List the bdiscord slash commands")
+    out.push(",")
+    out.push(built(s2))
+    let s3 = SlashBuilder.new("echo", "Echo your text back")
+    s3.text_option("text", "Text to echo", true, 1900u64)
+    out.push(",")
+    out.push(built(s3))
+    let s4 = SlashBuilder.new("embed", "Send the bdiscord showcase embed")
+    out.push(",")
+    out.push(built(s4))
+    let s5 = SlashBuilder.new("whoami", "Show your username and id")
+    out.push(",")
+    out.push(built(s5))
+    let s6 = SlashBuilder.new("server", "Show the server id and name")
+    out.push(",")
+    out.push(built(s6))
+    let s7 = SlashBuilder.new("category", "Show the bdiscord category id")
+    out.push(",")
+    out.push(built(s7))
+    let s8 = SlashBuilder.new("channel", "Create a text channel under the bdiscord category")
+    s8.text_option("name", "Channel name", true, 100u64)
+    s8.permission(PERM_MANAGE_CHANNELS)
+    out.push(",")
+    out.push(built(s8))
+    let s9 = SlashBuilder.new("role", "Create a role in this server")
+    s9.text_option("name", "Role name", true, 100u64)
+    s9.permission(PERM_MANAGE_ROLES)
+    out.push(",")
+    out.push(built(s9))
+    let s10 = SlashBuilder.new("member", "Show a guild member")
+    s10.text_option("user", "User id", true, 32u64)
+    out.push(",")
+    out.push(built(s10))
+    let s11 = SlashBuilder.new("user", "Show a Discord user")
+    s11.text_option("user", "User id", true, 32u64)
+    out.push(",")
+    out.push(built(s11))
+    let s12 = SlashBuilder.new("thread", "Create a public thread in this channel")
+    s12.text_option("name", "Thread name", true, 100u64)
+    out.push(",")
+    out.push(built(s12))
+    let s13 = SlashBuilder.new("button", "Reply with a button component")
+    out.push(",")
+    out.push(built(s13))
+    let s14 = SlashBuilder.new("purge", "Delete the last messages of this channel")
+    s14.text_option("count", "How many messages (1-100)", true, 3u64)
+    s14.permission(PERM_MANAGE_MESSAGES)
+    out.push(",")
+    out.push(built(s14))
+    out.push("]")
+    out
+}
+
+/// The boolean inside a JSON `Value` (false for anything that is not a boolean).
+pub fn value_bool(v: std.json.Value) -> bool {
+    match v {
+        std.json.Value.Bool { value } => value,
+        _ => false,
+    }
+}
+
+/// `s` made safe for a terminal transcript: control characters (bytes below 0x20 and 0x7F) become
+/// `?`, so user-controlled text cannot inject escape sequences into the terminal.
+pub fn sanitize_terminal(s: str) -> str {
+    let out: str = std.text.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c < 0x20u8 || c == 0x7Fu8 {
+            out.push("?")
+            i += 1u64
+        } else if c < 0x80u8 {
+            out.push_byte(c)
+            i += 1u64
+        } else {
+            let len: u64 = if (c & 0xE0u8) == 0xC0u8 {
+                2u64
+            } else if (c & 0xF0u8) == 0xE0u8 {
+                3u64
+            } else if (c & 0xF8u8) == 0xF0u8 {
+                4u64
+            } else {
+                1u64
+            }
+            let end: u64 = if i + len > s.len() { s.len() } else { i + len }
+            out.push(s[i..end].clone())
+            i = end
+        }
+    }
+    out
+}
+
+/// `s` cut to at most `max` bytes without splitting a UTF-8 character, with `...` appended when
+/// something was cut.
+pub fn truncate_chars(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let cut: u64 = max
+    while cut > 0u64 && (s.byte(cut) & 0xC0u8) == 0x80u8 {
+        cut -= 1u64
+    }
+    let out: str = std.text.with_capacity(cut + 3u64)
+    out.push(s[0u64..cut].clone())
+    out.push("...")
+    out
+}
+
+/// The `id` of every message of the JSON array `body`, in order (`[]` when not a list).
+pub fn message_id_list(body: str) -> Vec<str> {
+    let ids: Vec<str> = Vec.with_capacity(8u64)
+    match decode_json(body) {
+        .Ok(v) => match v {
+            std.json.Value.List { items } => {
+                for i in 0u64..items.len() {
+                    let m: std.json.Value = items.get(i).clone()
+                    let id: str = json_str(m, "id")
+                    if id.len() > 0u64 { ids.push(id) }
+                }
+            },
+            _ => (),
+        },
+        .Err(_) => (),
+    }
+    ids
+}
+
+/// The JSON of a built slash command, or `{}` when a field was invalid (registration never sends
+/// a malformed command).
+priv fn built(s: SlashBuilder) -> str {
+    match s.build() {
+        .Ok(json) => json,
+        .Err(_) => "{}",
+    }
+}

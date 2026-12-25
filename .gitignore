@@ -1,6 +1,8 @@
 .blood/
-.blood-db/
-bdiscord
-bdiscord.exe
-*.pdb
+.env
+.env.*
+*.exe
+/bdiscord
+/showcase
 *.log
+*.pdb

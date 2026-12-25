@@ -1,0 +1,149 @@
+/// Discord rate limits: the header facts of a reply, the wait a 429 asks for, and the backoff
+/// for gateway reconnects.
+namespace bdiscord;
+
+/// Discord's documented rate-limit facts carried by a reply's headers (`X-RateLimit-Bucket`,
+/// `X-RateLimit-Remaining`, `X-RateLimit-Reset-After`, `Retry-After`, `X-RateLimit-Global`).
+@derive(std.Eq, std.Show)
+pub struct RateLimit {
+    pub bucket: str = "",
+    pub remaining: i64 = -1i64,
+    pub reset_after_ms: u64 = 0u64,
+    pub retry_after_ms: u64 = 0u64,
+    pub global: bool = false,
+}
+
+/// The largest value `seconds_to_ms` accepts before it would overflow (about 584 million years).
+pub const SECONDS_MS_MAX: u64 = 18_446_744_073_709u64
+
+/// Parses a decimal seconds string ("0.5", "1.25", "2", " 0.07 ") into milliseconds, or 0 when
+/// it is empty, malformed or out of range.
+pub fn seconds_to_ms(s: str) -> u64 {
+    let text: str = s.trim().clone()
+    let whole: u64 = 0u64
+    let digits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let c: u8 = text.byte(i)
+        if c >= '0' && c <= '9' {
+            if whole > SECONDS_MS_MAX { return 0u64 }
+            whole = whole * 10u64 + (c - 48u8).to_u64()
+            i += 1u64
+            digits += 1u64
+        } else {
+            break
+        }
+    }
+    let frac: u64 = 0u64
+    let k: u64 = 0u64
+    if i < text.len() && text.byte(i) == '.' {
+        i += 1u64
+        while i < text.len() && k < 3u64 {
+            let c: u8 = text.byte(i)
+            if c >= '0' && c <= '9' {
+                frac = frac * 10u64 + (c - 48u8).to_u64()
+                i += 1u64
+                k += 1u64
+            } else {
+                break
+            }
+        }
+        if k == 0 { return 0 }
+        let round_up = false
+        while i < text.len() {
+            let digit = text.byte(i)
+            if digit < '0' || digit > '9' { return 0 }
+            if digit != '0' { round_up = true }
+            i += 1
+        }
+        while k < 3u64 {
+            frac = frac * 10u64
+            k += 1u64
+        }
+        if round_up { frac += 1 }
+    }
+    if i != text.len() || digits == 0u64 { return 0u64 }
+    if whole > SECONDS_MS_MAX { return 0u64 }
+    whole * 1_000u64 + frac
+}
+
+/// Parses a decimal integer (`-` allowed) from `s`, or `fallback` when `s` is empty, blank or
+/// malformed.
+pub fn parse_i64_or(s: str, fallback: i64) -> i64 {
+    let text: str = s.trim().clone()
+    if text.len() == 0u64 { return fallback }
+    let neg: bool = text.byte(0u64) == '-'
+    let start: u64 = if neg { 1u64 } else { 0u64 }
+    if start >= text.len() { return fallback }
+    let v: u64 = 0u64
+    for i in start..text.len() {
+        let c: u8 = text.byte(i)
+        if c < '0' || c > '9' { return fallback }
+        if v > 922_337_203_685_477_580u64 { return fallback }
+        v = v * 10u64 + (c - 48u8).to_u64()
+    }
+    if v > 9_223_372_036_854_775_807u64 { return fallback }
+    if neg { -(v.to_i64()) } else { v.to_i64() }
+}
+
+/// The `retry_after` seconds of a 429 reply body, in milliseconds (1000 when absent).
+pub fn retry_after_ms(body: str) -> u64 {
+    let .Ok(v) = decode_json(body) else { return 1000 }
+    let raw = json_number(v, "retry_after")
+    let value = if raw.len() > 0 { raw } else { json_str(v, "retry_after") }
+    if value == "0" || value == "0.0" { return 50 }
+    let wait = seconds_to_ms(value)
+    if wait == 0 { 1000 } else { wait }
+}
+
+/// The rate-limit facts of a reply's headers (defaults when a header is absent).
+pub fn rate_limit_of(resp: http.ClientResponse) -> RateLimit {
+    let bucket: str = match resp.header("X-RateLimit-Bucket") {
+        Option.Some(b) => b.clone(),
+        Option.None => "",
+    }
+    let remaining: i64 = match resp.header("X-RateLimit-Remaining") {
+        Option.Some(v) => parse_i64_or(v, -1i64),
+        Option.None => -1i64,
+    }
+    let reset_after_ms: u64 = match resp.header("X-RateLimit-Reset-After") {
+        Option.Some(v) => seconds_to_ms(v),
+        Option.None => 0u64,
+    }
+    let retry_after_ms: u64 = match resp.header("Retry-After") {
+        Option.Some(v) => seconds_to_ms(v),
+        Option.None => 0u64,
+    }
+    let global: bool = match resp.header("X-RateLimit-Global") {
+        Option.Some(v) => v.trim().clone() == "true",
+        Option.None => false,
+    }
+    RateLimit { bucket: bucket, remaining: remaining, reset_after_ms: reset_after_ms, retry_after_ms: retry_after_ms, global: global }
+}
+
+/// The wait a 429 reply asks for, in milliseconds: its `Retry-After` header, else `retry_after`
+/// in the body, else 1000.
+pub fn rate_limit_wait_ms(reply: RestReply) -> u64 {
+    if reply.retry_after_ms > 0u64 { return reply.retry_after_ms }
+    let from_body: u64 = retry_after_ms(reply.body)
+    if from_body > 0u64 { from_body } else { 1_000u64 }
+}
+
+/// A deterministic jitter offset in `0..=span` derived from `seed` (for the initial heartbeat
+/// delay and reconnect timing).
+pub fn jitter_offset(span: u64, seed: u64) -> u64 {
+    if span == 0u64 { 0u64 } else { seed % (span + 1u64) }
+}
+
+/// Exponential backoff with jitter: `base_ms * 2^attempt` capped at `cap_ms`, reduced by a
+/// deterministic jitter in `0..=value/2`. Always at least 1 millisecond.
+pub fn backoff_ms(attempt: u64, base_ms: u64, cap_ms: u64, seed: u64) -> u64 {
+    let shift: u64 = if attempt > 16u64 { 16u64 } else { attempt }
+    let mult: u64 = 1u64 << shift
+    let raw: u64 = if base_ms > cap_ms / mult { cap_ms } else { base_ms * mult }
+    let capped: u64 = if raw > cap_ms { cap_ms } else { raw }
+    let span: u64 = capped / 2u64
+    let jitter: u64 = jitter_offset(span, seed)
+    let v: u64 = capped - jitter
+    if v == 0u64 { 1u64 } else { v }
+}

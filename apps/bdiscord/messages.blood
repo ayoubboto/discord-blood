@@ -1,0 +1,103 @@
+/// Message builders use conservative UTF-8 byte limits and disable mentions.
+namespace bdiscord;
+
+pub struct Card {
+    pub content: str = "",
+    pub title: str = "",
+    pub description: str = "",
+    pub color: u64 = 15_092_034,
+    pub buttons: Vec<str> = [],
+    pub menu: str = "",
+    pub private_reply: bool = false,
+    pub invalid: bool = false,
+    pub ids: Vec<str> = [],
+}
+
+pub fn Card.button(mut card: Card, id: str, label: str, style: u64) {
+    for key in card.ids.view_of() {
+        if key == id { card.invalid = true; return }
+    }
+    if id.len() == 0 || id.len() > 100 || label.len() == 0 || label.len() > 80 || style < 1 || style > 4 || card.buttons.len() >= 5 {
+        card.invalid = true
+        return
+    }
+    card.ids.push(id.clone())
+    card.buttons.push("{\"type\":2,\"style\":$style,\"label\":${json_string(label)},\"custom_id\":${json_string(id)}}")
+}
+
+/// Each label is also the value returned to the select handler.
+pub fn Card.select(mut card: Card, id: str, labels: Vec<str>) {
+    if id.len() == 0 || id.len() > 100 || labels.len() < 1 || labels.len() > 25 || card.menu.len() != 0 {
+        card.invalid = true
+        return
+    }
+    for key in card.ids.view_of() { if key == id { card.invalid = true; return } }
+    card.ids.push(id.clone())
+    let menu = std.text.with_capacity(256)
+    menu.push("{\"type\":3,\"custom_id\":${json_string(id)},\"options\":[")
+    for i in 0..labels.len() {
+        let label = labels.get(i) ?? ""
+        if label.len() == 0 || label.len() > 100 { card.invalid = true; return }
+        for j in 0..i { if labels[j] == label { card.invalid = true; return } }
+        let q = json_string(label)
+        if i > 0 { menu.push(",") }
+        menu.push("{\"label\":$q,\"value\":$q}")
+    }
+    menu.push("]}")
+    card.menu = menu
+}
+
+pub fn Card.build(card: Card) -> Result<str,str> {
+    let embed = card.title.len() + card.description.len() > 0
+    if card.invalid || card.content.len() > 2000 || card.title.len() > 256 || card.description.len() > 4096 || card.color > 16_777_215 {
+        return .Err("invalid card fields or components")
+    }
+    if !embed && card.content.len() == 0 && card.buttons.len() == 0 && card.menu.len() == 0 {
+        return .Err("empty message")
+    }
+    let out = std.text.with_capacity(512)
+    out.push("{\"allowed_mentions\":{\"parse\":[]}")
+    if card.private_reply { out.push(",\"flags\":64") }
+    if card.content.len() > 0 { out.push(",\"content\":${json_string(card.content)}") }
+    if embed {
+        out.push(",\"embeds\":[{\"color\":${card.color}")
+        if card.title.len() > 0 { out.push(",\"title\":${json_string(card.title)}") }
+        if card.description.len() > 0 { out.push(",\"description\":${json_string(card.description)}") }
+        out.push("}]")
+    }
+    if card.buttons.len() > 0 || card.menu.len() > 0 {
+        out.push(",\"components\":[")
+        if card.buttons.len() > 0 {
+            out.push("{\"type\":1,\"components\":[")
+            for i in 0..card.buttons.len() {
+                if i > 0 { out.push(",") }
+                out.push(card.buttons[i])
+            }
+            out.push("]}")
+        }
+        if card.menu.len() > 0 {
+            if card.buttons.len() > 0 { out.push(",") }
+            out.push("{\"type\":1,\"components\":[${card.menu}]}")
+        }
+        out.push("]")
+    }
+    out.push("}")
+    .Ok(out)
+}
+
+pub fn Card.reply(card: Card) -> Reply {
+    match card.build() {
+        .Ok(body) => Reply { data: body },
+        .Err(reason) => ephemeral(reason),
+    }
+}
+
+/// Open one required paragraph input. Read the submission with event.option("text").
+pub fn modal(id: str, title: str, label: str) -> Reply {
+    if id.len() == 0 || id.len() > 100 || title.len() == 0 || title.len() > 45 || label.len() == 0 || label.len() > 45 {
+        return ephemeral("Invalid modal fields.")
+    }
+    let data = "{\"custom_id\":${json_string(id)},\"title\":${json_string(title)},\"components\":[{\"type\":18,\"label\":${json_string(label)},\"component\":{\"type\":4,\"custom_id\":\"text\",\"style\":2,\"max_length\":1800,\"required\":true}}]}"
+    Reply { kind: 9, data: data }
+}
+

@@ -5,36 +5,32 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   check:
-    name: check, lint and test
+    name: check, lint, test and build
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
-      - name: Check out the Blood workspace
-        uses: actions/checkout@v4
-        with:
-          repository: anomalyco/blood
-          path: blood
-
-      - name: Check out Discord Blood into the workspace
-        uses: actions/checkout@v4
-        with:
-          path: blood/apps/discord-blood
-
+      - uses: actions/checkout@v4
       - name: Install the Blood toolchain
         run: |
           curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
           sh install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-
+      - name: Install a native linker toolchain
+        run: sudo apt-get update && sudo apt-get install -y clang lld
       - name: Check
-        working-directory: blood
-        run: blood check apps/discord-blood
-
+        run: blood check apps/bdiscord apps/hello
       - name: Lint
-        working-directory: blood
-        run: blood lint apps/discord-blood
-
-      - name: Test
-        working-directory: blood
-        run: blood test apps/discord-blood
+        run: blood lint apps/bdiscord apps/hello
+      - name: Test (native engine)
+        run: blood test --engine native apps/bdiscord apps/hello
+      - name: Build CLI
+        run: blood build --dev apps/bdiscord -o bdiscord
+      - name: Build example
+        run: blood build --dev apps/hello -o showcase
+      - name: Offline demo
+        run: ./showcase --demo

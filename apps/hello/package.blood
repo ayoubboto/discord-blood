@@ -1,0 +1,8 @@
+Package {
+    name: "hello"
+    src: "."
+    entry: "hello.main"
+    deps: [Dep { name: "http", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bdiscord", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }]
+    ffi: Ffi {}
+}

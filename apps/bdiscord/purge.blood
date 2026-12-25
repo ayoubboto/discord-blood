@@ -1,0 +1,142 @@
+/// Purge planning: Discord's bulk-delete rules (2-100 messages, none older than 14 days) taken
+/// from message snowflakes, shared by the CLI `purge` command and the `/purge` slash command.
+namespace bdiscord;
+
+/// Discord's epoch in Unix milliseconds (2015-01-01T00:00:00Z).
+pub const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000u64
+/// Discord refuses bulk delete for messages older than 14 days.
+pub const BULK_MAX_AGE_MS: u64 = 14u64 * 24u64 * 60u64 * 60u64 * 1_000u64
+/// Margin kept under the 14-day boundary so a message never crosses it between plan and request.
+pub const BULK_SAFETY_MARGIN_MS: u64 = 60_000u64
+/// The most messages one purge may ask for (Discord's limit).
+pub const PURGE_MAX: u64 = 100u64
+/// The fewest messages one purge may ask for.
+pub const PURGE_MIN: u64 = 1u64
+
+/// Whether `count` is a valid purge count: 1..=100.
+pub fn valid_purge_count(count: u64) -> bool {
+    count >= PURGE_MIN && count <= PURGE_MAX
+}
+
+/// The creation time of Discord snowflake `id` in Unix milliseconds, or 0 when `id` is not a
+/// valid decimal snowflake.
+pub fn snowflake_ms(id: str) -> u64 {
+    if !valid_id(id) { return 0 }
+    let v = strict_decimal(id)
+    (v >> 22u64) + DISCORD_EPOCH_MS
+}
+
+/// Whether message `id` may go through bulk delete at `now_ms`: a valid snowflake created inside
+/// the 14-day window, with [[BULK_SAFETY_MARGIN_MS]] kept under the boundary. A clock behind the
+/// snowflake (age 0) is treated as recent.
+pub fn bulk_eligible(id: str, now_ms: u64) -> bool {
+    let created: u64 = snowflake_ms(id)
+    if created == 0u64 { return false }
+    if now_ms <= created { return true }
+    let age: u64 = now_ms - created
+    age <= BULK_MAX_AGE_MS - BULK_SAFETY_MARGIN_MS
+}
+
+/// A purge plan: what goes to the single-message DELETE, what goes to bulk delete, and what is
+/// skipped (and why).
+@derive(std.Eq, std.Show)
+pub struct PurgePlan {
+    /// The single id to delete with `DELETE /channels/<c>/messages/<id>` ("" for none).
+    pub single: str = "",
+    /// The JSON body `{"messages":[...]}` for bulk delete ("" for none).
+    pub bulk_json: str = "",
+    /// How many ids `bulk_json` holds.
+    pub bulk_count: u64 = 0u64,
+    /// Messages skipped because they are older than the bulk-delete window (or past the cap).
+    pub skipped_old: u64 = 0u64,
+    /// Ids skipped because they are not valid snowflakes.
+    pub skipped_invalid: u64 = 0u64,
+    /// Ids skipped because they appeared twice in the input.
+    pub skipped_duplicate: u64 = 0u64,
+}
+
+/// The JSON array of `ids` (`["1","2"]`).
+pub fn ids_array_json(ids: Vec<str>) -> str {
+    let out: str = std.text.with_capacity(ids.len() * 24u64 + 2u64)
+    out.push("[")
+    for i in 0u64..ids.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(json_string(ids.get(i) ?? ""))
+    }
+    out.push("]")
+    out
+}
+
+/// Plans the deletion of `ids` at `now_ms`: one eligible id goes to the single-message endpoint,
+/// two or more eligible ids go to bulk delete (the input is never widened), ids too old for bulk
+/// delete, malformed ids and repeats are skipped and counted.
+pub fn plan_purge(ids: Vec<str>, now_ms: u64) -> PurgePlan {
+    let plan: PurgePlan = PurgePlan {}
+    let eligible: Vec<str> = Vec.with_capacity(ids.len())
+    for i in 0u64..ids.len() {
+        let id: str = ids.get(i) ?? ""
+        if snowflake_ms(id) == 0u64 {
+            plan.skipped_invalid = plan.skipped_invalid + 1u64
+            continue
+        }
+        let dup: bool = false
+        for k in 0u64..eligible.len() {
+            if (eligible.get(k) ?? "") == id { dup = true }
+        }
+        if dup {
+            plan.skipped_duplicate = plan.skipped_duplicate + 1u64
+            continue
+        }
+        if !bulk_eligible(id, now_ms) {
+            plan.skipped_old = plan.skipped_old + 1u64
+            continue
+        }
+        if eligible.len() >= PURGE_MAX {
+            plan.skipped_old = plan.skipped_old + 1u64
+            continue
+        }
+        eligible.push(id)
+    }
+    let n: u64 = eligible.len()
+    if n == 1u64 {
+        plan.single = eligible.get(0u64) ?? ""
+    } else if n >= 2u64 {
+        let out: str = std.text.with_capacity(n * 24u64 + 24u64)
+        out.push("{\"messages\":")
+        out.push(ids_array_json(eligible))
+        out.push("}")
+        plan.bulk_json = out
+        plan.bulk_count = n
+    }
+    plan
+}
+
+/// Wall-clock Unix milliseconds now (for snowflake age checks).
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    (std.time.wall_ns() / 1_000_000i64).to_u64()
+}
+
+/// Both front ends use the same validated scope and the same deletion plan.
+pub fn purge_channel(token: str, channel: str, count: u64) -> Result<str, str> needs { http.Client, std.sys.Clock } {
+    if !valid_id(channel) || !valid_purge_count(count) { return .Err("invalid channel or count (1-100)") }
+    let path = "/channels/${channel}/messages?limit=$count"
+    let listed = rest_call_nowait(RestRequest { token: token.clone(), path: path })
+    let .Ok(response) = listed else { return .Err("message listing failed") }
+    if response.status != 200 { return .Err("message listing HTTP ${response.status}") }
+    let .Ok(array) = decode_json(response.body) else { return .Err("invalid message list") }
+    let .List { items } = array else { return .Err("expected message list") }
+    if items.len() > count { return .Err("message list exceeds requested scope") }
+    let ids: Vec<str> = []
+    for i in 0..items.len() { ids.push(json_str(items.get(i).clone(), "id")) }
+    let plan = plan_purge(ids, now_ms())
+    let skipped = plan.skipped_old + plan.skipped_invalid + plan.skipped_duplicate
+    let single = plan.single.len() != 0
+    if !single && plan.bulk_count == 0 { return .Ok("purged 0, skipped $skipped") }
+    let amount: u64 = if single { 1 } else { plan.bulk_count }
+    let target = if single { "/channels/${channel}/messages/${plan.single}" } else { "/channels/${channel}/messages/bulk-delete" }
+    let result = rest_call_nowait(RestRequest { token: token.clone(), path: target, method: if single { "DELETE" } else { "POST" }, body: plan.bulk_json })
+    match result {
+        .Ok(r) => if ack_accepted(r.status) { .Ok("purged $amount, skipped $skipped") } else { .Err("purge HTTP ${r.status}, failed $amount, skipped $skipped") },
+        .Err(_) => .Err("purge outcome unknown, check channel before retrying"),
+    }
+}

@@ -1,0 +1,154 @@
+/// Two bounded FIFOs. Only the acknowledgement worker can admit a deferred
+/// command to the REST worker. Keep interaction tokens out of printable events.
+namespace bdiscord;
+
+pub struct Delivery {
+    pub path: str = "",
+    pub body: str = "",
+    pub edit: str = "",
+    pub call: SlashCall = SlashCall {},
+    pub expires: u64 = 0,
+}
+
+pub fn accepted(result: Result<RestReply, str>) -> bool {
+    match result {
+        .Ok(r) => ack_accepted(r.status),
+        .Err(_) => false,
+    }
+}
+
+priv fn respond(token: str, job: Delivery, jobs: std.sync.Channel<Delivery>) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    if std.sys.Clock.now() >= job.expires {
+        std.sys.Stdio.eprintln("interaction expired in queue")
+        return
+    }
+    if !accepted(post_json(token, job.path, job.body)) {
+        std.sys.Stdio.eprintln("interaction acknowledgement failed")
+        return
+    }
+    if job.edit.len() > 0 {
+        if jobs.try_send(job.clone()).is_err() {
+            std.sys.Stdio.eprintln("work queue full, command skipped")
+            let _ = patch_json(token,job.edit,message_data_text("Busy. No action taken."))
+        }
+    }
+}
+
+priv fn work(token: str, job: Delivery) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    if job.edit.len() == 0 && job.expires != 0 && std.sys.Clock.now() >= job.expires { return }
+    if job.edit.len() > 0 {
+        let result = if std.sys.Clock.now() > job.expires + 10_000_000_000u64 {
+            message_data_text("Queue timeout. No action taken.")
+        } else {
+            match execute_command(token, job.call) {
+                .Ok(body) => body,
+                .Err(_) => message_data_text("Request failed. Check the result before retrying."),
+            }
+        }
+        if !accepted(patch_json(token,job.edit,result)) { std.sys.Stdio.eprintln("interaction edit failed") }
+    } else {
+        let .Ok(r) = post_json(token,job.path,job.body) else {
+            std.sys.Stdio.eprintln("message transport failed")
+            return
+        }
+        if r.status >= 300 { std.sys.Stdio.eprintln("send HTTP ${r.status}") }
+    }
+}
+
+priv fn callbacks(token: str, urgent: std.sync.Channel<Delivery>, jobs: std.sync.Channel<Delivery>) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    while true {
+        let job = try { urgent.recv()? } catch { std.sync.ChannelClosed {} => break }
+        respond(token,job,jobs)
+    }
+}
+
+priv fn deliveries(token: str, jobs: std.sync.Channel<Delivery>) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    while true {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => break }
+        work(token,job)
+    }
+}
+
+pub fn Client.run(bot: Client, token: str, seconds: u64) -> Result<str,str> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks
+} {
+    if token.len() == 0 || seconds == 0 || seconds > 315_360_000 { return .Err("invalid token or duration") }
+    if bot.commands() is .Err(reason) { return .Err(reason) }
+    let urgent = std.sync.Channel.new<Delivery>(64)
+    let jobs = std.sync.Channel.new<Delivery>(64)
+    let result: Result<str,str> = scope {
+        let sender = fork { deliveries(token,jobs) }
+        let acker = fork { callbacks(token,urgent,jobs) }
+        let outcome = listen_loop(bot,token,seconds,urgent,jobs)
+        urgent.close()
+        let acks = std.tasks.Task.join(move acker)
+        jobs.close()
+        let sends = std.tasks.Task.join(move sender)
+        let status: Result<str,str> = if acks.is_err() || sends.is_err() { .Err("worker failed") } else { outcome }
+        status
+    }
+    let _ = std.sync.Channel.into_vec(move urgent)
+    let _ = std.sync.Channel.into_vec(move jobs)
+    result
+}
+
+pub fn gateway_run(token: str, seconds: u64) -> Result<str, str> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks
+} {
+    let bot = Client { intents: GATEWAY_INTENTS, builtins: true }
+    bot.run(token,seconds)
+}
+
+priv fn enqueue(bot: Client, token: str, t: str, d: std.json.Value, app: str, urgent: std.sync.Channel<Delivery>, jobs: std.sync.Channel<Delivery>, mut seen: InteractionSeen) needs { std.sys.Clock, std.sys.Env, http.Client, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    let interaction = t == "INTERACTION_CREATE"
+    if interaction {
+        let id = json_str(d,"id")
+        if !valid_id(id) || seen.has(id,now / 1_000_000) { return }
+        seen.add(id,now / 1_000_000)
+    }
+    let .Some(e) = event_from(t,d,bot.prefix) else { return }
+    let custom = bot.dispatch(e)
+    if !interaction {
+        let msg = match custom {
+            .Some(r) => r,
+            .None => if bot.builtins && t == "MESSAGE_CREATE" {
+                Reply { data: command_body(json_str(d,"content"),e.channel,e.id) }
+            } else { return },
+        }
+        let channel = if msg.channel.len() == 0 { e.channel.clone() } else { msg.channel.clone() }
+        if valid_id(channel) && msg.data.len() > 0 {
+            if jobs.try_send(Delivery { path: "/channels/${channel}/messages", body: msg.data, expires: now + 15_000_000_000u64 }).is_err() {
+                std.sys.Stdio.eprintln("message queue full")
+            }
+        }
+        return
+    }
+    let secret = json_str(d,"token")
+    if secret.len() == 0 { return }
+    let task = Delivery { path: "/interactions/${e.id}/${secret}/callback", expires: now + 2_800_000_000u64 }
+    if custom is .Some(r) {
+        if r.data.len() == 0 { return }
+        task.body = "{\"type\":${r.kind},\"data\":${r.data}}"
+    } else if bot.builtins && e.kind == "slash" {
+        let call = SlashCall { name: e.name.clone(), option: e.text.clone(), channel: e.channel.clone(),
+            guild: e.guild.clone(), user: e.user.clone(), user_id: e.user_id.clone(), permissions: e.permissions }
+        if !command_allowed(e.name,e.permissions) {
+            task.body = callback_with_data(ephemeral("Missing permission.").data)
+        } else if slash_is_slow(e.name) {
+            if !valid_id(app) { return }
+            task.body = callback_deferred()
+            task.edit = "/webhooks/${app}/${secret}/messages/@original"
+            task.call = call
+            task.call.category = match default_category() { .Some(c) => c, .None => "" }
+        } else {
+            let .Ok(answer) = slash_answer(token,call) else { return }
+            task.body = callback_with_data(answer)
+        }
+    } else if bot.builtins && e.kind == "button" {
+        task.body = callback_text("button ${e.name} clicked by ${e.user}")
+    } else { return }
+    if urgent.try_send(move task).is_err() { std.sys.Stdio.eprintln("ack queue full, interaction dropped") }
+}

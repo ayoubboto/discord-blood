@@ -1,0 +1,117 @@
+/// Example consumer. Run with --register once per guild, then run without arguments.
+/// Every handler returns a builder reply: Components V2 panel, embed card, action rows, modal.
+namespace hello;
+
+priv fn panel(e: bdiscord.Event) -> bdiscord.Reply {
+    let p = bdiscord.PanelBuilder.new()
+    p.accent(0xE74C3Cu64)
+    p.text("**Discord Blood** - choose an option below.")
+    p.separator(true, 2u64)
+    p.section("Open a private feedback form", "feedback", "Feedback")
+    p.section("Show your Discord id", "me", "My ID")
+    p.gallery(["https://cdn.discordapp.com/embed/avatars/0.png"])
+    p.reply()
+}
+
+priv fn status(e: bdiscord.Event) -> bdiscord.Reply {
+    let embed = bdiscord.EmbedBuilder.new()
+    embed.title("Discord Blood")
+    embed.description("A Discord SDK written in Blood.")
+    embed.color(0x2ECC71u64)
+    embed.footer("Discord Blood 0.3.0")
+    embed.image("https://cdn.discordapp.com/embed/avatars/0.png")
+    embed.thumbnail("https://cdn.discordapp.com/embed/avatars/1.png")
+    embed.field("Language", "Blood", true)
+    embed.field("Version", "0.3.0", true)
+    embed.reply()
+}
+
+priv fn verify_row(e: bdiscord.Event) -> bdiscord.Reply {
+    let row = bdiscord.RowBuilder.new()
+    row.button("verify", "Verify", 3u64)
+    row.link("Docs", "https://docs.discord.com/developers/")
+    row.reply()
+}
+
+priv fn who_menu(e: bdiscord.Event) -> bdiscord.Reply {
+    let row = bdiscord.RowBuilder.new()
+    row.user_select("who", "Pick a member")
+    row.reply()
+}
+
+priv fn languages(e: bdiscord.Event) -> bdiscord.Reply {
+    let row = bdiscord.RowBuilder.new()
+    row.select("language", "Pick a language", ["English", "Français", "العربية"])
+    row.reply()
+}
+
+priv fn identify(e: bdiscord.Event) -> bdiscord.Reply { bdiscord.ephemeral("Your ID is ${e.user_id}") }
+
+priv fn feedback(e: bdiscord.Event) -> bdiscord.Reply {
+    let m = bdiscord.ModalBuilder.new("review", "Feedback")
+    m.input("text", "What would you change?", 2u64, true, 1800u64)
+    m.reply()
+}
+
+priv fn confirm(e: bdiscord.Event) -> bdiscord.Reply { bdiscord.ephemeral("Preview only • ${e.option("text")}") }
+
+priv fn picked(e: bdiscord.Event) -> bdiscord.Reply { bdiscord.ephemeral("Selected ${e.text}") }
+
+priv fn ping(e: bdiscord.Event) -> bdiscord.Reply { bdiscord.reply("Pong!") }
+
+priv fn classic(e: bdiscord.Event) -> bdiscord.Reply {
+    let card = bdiscord.Card { title: "Classic card", description: "Embed plus button and select." }
+    card.button("me", "My ID", 2u64)
+    card.select("language", ["English", "العربية"])
+    card.reply()
+}
+
+priv fn legacy_modal(e: bdiscord.Event) -> bdiscord.Reply {
+    bdiscord.modal("legacy", "Legacy form", "Your text")
+}
+
+priv fn bot() -> bdiscord.Client {
+    let client = bdiscord.Client {}
+    client.command("panel", "Show the Components V2 panel", panel)
+    client.command("status", "Show the embed status card", status)
+    client.command("verify", "Show the verification row", verify_row)
+    client.command("who", "Show the member picker", who_menu)
+    client.command("language", "Show the language menu", languages)
+    client.command("ping", "Check if the bot is online", ping)
+    client.command("classic", "Show the classic card (v0.2.0 API)", classic)
+    client.command("legacy", "Show the single-input modal (v0.2.0 API)", legacy_modal)
+    client.on_command("preview", "Preview private text", "text", 0, confirm)
+    client.on("button","me",identify)
+    client.on("button","feedback",feedback)
+    client.on("select","language",picked)
+    client.on("select","who",identify)
+    client.on("modal","review",confirm)
+    client.on("modal","legacy",confirm)
+    client
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio,
+        std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig.default()), std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--demo" {
+            let client = bot()
+            let .Some(result) = client.dispatch(bdiscord.Event { kind: "slash", name: "panel" }) else { return 1 }
+            let _ = try { std.sys.Stdio.write_out_or_broken_pipe("${result.data}\n")? } catch { std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("Demo output failed (${kind})"); return 1 } }
+            return 0
+        }
+        if args.len() > 1 || (args.len() == 1 && args[0] != "--register") { return 2 }
+        bot().start(86_400,args.len() == 1)
+    }
+}
+
+test "example opens a feedback modal" {
+    let result = bot().dispatch(bdiscord.Event { kind: "button", name: "feedback" })
+    let .Some(r) = result else { assert false; return }
+    assert r.kind == 9
+    assert r.data.contains("review")
+}

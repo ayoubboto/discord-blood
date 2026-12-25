@@ -1,0 +1,183 @@
+namespace bdiscord;
+
+priv fn echo_test(e: Event) -> Reply { reply(e.text) }
+
+test "multilingual content round trips with mentions off" {
+    let s = "مرحبا 👋 café • \"@everyone\"\n"
+    let .Ok(v) = decode_json(reply(s).data) else { assert false; return }
+    assert json_str(v,"content") == s
+    assert reply(s).data.contains("\"parse\":[]")
+}
+
+test "strict permissions reject partial or overflowing decimal fields" {
+    assert strict_decimal("8oops") == 0
+    assert strict_decimal("18446744073709551616") == 0
+    assert strict_decimal("18446744073709551615") == std.u64.MAX
+    assert !command_allowed("role",strict_decimal("8x"))
+    assert !command_allowed("thread",0)
+    assert command_allowed("thread",34_359_738_368)
+    assert slash_commands_json().contains("\"default_member_permissions\":\"8192\"")
+}
+
+test "named commands use the same routes for registration and execution" {
+    let bot = Client {}
+    bot.on_command("say","Say something","text",8192,echo_test)
+    let .Ok(payload) = bot.commands() else { assert false; return }
+    assert json_array_len(payload) == 1
+    assert payload.contains("\"default_member_permissions\":\"8192\"")
+    let .Ok(d) = decode_json(r#"{"type":2,"member":{"permissions":"8192"},"data":{"name":"say","options":[{"name":"text","value":"hey"}]}}"#) else { assert false; return }
+    let .Some(e) = event_from("INTERACTION_CREATE",d,"!") else { assert false; return }
+    assert e.option("text") == "hey"
+    let .Some(msg) = bot.dispatch(e) else { assert false; return }
+    assert msg.data == message_data_text("hey")
+    let .Some(denied) = bot.dispatch(Event { kind:"slash", name:"say" }) else { assert false; return }
+    assert denied.data.contains("\"flags\":64")
+    bot.command("say","duplicate",echo_test)
+    assert bot.commands().is_err()
+}
+
+test "prefix and bot filter" {
+    let .Ok(msg) = decode_json(r#"{"content":"?say hi there","author":{"id":"123","username":"abc"}}"#) else { assert false; return }
+    let .Some(e) = event_from("MESSAGE_CREATE",msg,"?") else { assert false; return }
+    assert e.kind == "prefix" && e.name == "say" && e.text == "hi there"
+    let .Ok(other) = decode_json(r#"{"content":"?say hi","author":{"bot":true}}"#) else { assert false; return }
+    assert event_from("MESSAGE_CREATE",other,"?") is .None
+}
+
+test "select and modal values survive dispatch" {
+    let .Ok(p) = decode_json(r#"{"type":3,"data":{"component_type":3,"custom_id":"lang","values":["Français"]}}"#) else { assert false; return }
+    let .Some(e) = event_from("INTERACTION_CREATE",p,"!") else { assert false; return }
+    assert e.kind == "select" && e.text == "Français"
+    let .Ok(form) = decode_json(r#"{"type":5,"data":{"custom_id":"form","components":[{"type":18,"component":{"type":4,"custom_id":"text","value":"OK"}}]}}"#) else { assert false; return }
+    let .Some(f) = event_from("INTERACTION_CREATE",form,"!") else { assert false; return }
+    assert f.kind == "modal" && f.option("text") == "OK"
+    assert decode_json(modal("form","Feedback","Text").data).is_ok()
+}
+
+test "invalid cards never generate malformed component requests" {
+    let card = Card { title: "Test", description: "مرحبا" }
+    card.button("press","Press",1)
+    card.select("colors",["Red","Blue"])
+    let .Ok(body) = card.build() else { assert false; return }
+    assert decode_json(body).is_ok()
+    assert body.contains("\"components\"")
+    card.button("colors","duplicate",1)
+    assert card.build().is_err()
+    let empty = Card {}
+    assert empty.build().is_err()
+}
+
+test "session reset and idempotency window" {
+    assert fresh_session(4007) && fresh_session(4009) && !fresh_session(1006)
+    assert !accepted(.Err("network"))
+    assert !accepted(.Ok(RestReply { status: 429 }))
+    assert accepted(.Ok(RestReply { status: 204 }))
+    let seen = InteractionSeen { cap: 2, ttl_ms: 10 }
+    seen.add("a",0)
+    seen.add("b",1)
+    assert seen.has("a",5)
+    seen.add("c",6)
+    assert !seen.has("a",6) && !seen.has("b",12)
+}
+
+test "purge excludes duplicates and old IDs and respects limits" {
+    let a = "1400000000000000000"
+    let b = "1400000000000000001"
+    let now = snowflake_ms(a)
+    assert !valid_purge_count(0) && !valid_purge_count(101)
+    assert plan_purge([],now).bulk_count == 0
+    assert plan_purge([a.clone()],now).single == a
+    let plan = plan_purge([a.clone(),b,a.clone(),"bad","1"],now)
+    assert plan.bulk_count == 2 && plan.skipped_old == 1 && plan.skipped_invalid == 1 && plan.skipped_duplicate == 1
+    assert !bulk_eligible(a,now + BULK_MAX_AGE_MS)
+    let ids: Vec<str> = []
+    for i in 0..100 { ids.push("${1400000000000000000u64 + i}") }
+    assert plan_purge(ids,now).bulk_count == 100
+}
+
+test "fractional retries round up" {
+    assert seconds_to_ms("0.00101") == 2
+    assert seconds_to_ms("1.3junk") == 0
+    assert retry_after_ms("{\"retry_after\" : 0.25}") == 250
+    assert rate_limit_wait_ms(RestReply { retry_after_ms: 1500 }) == 1500
+}
+
+test "stub HTTP rejection cannot schedule a destructive operation" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        http.ClientStubCtrl.on_post("/api/v10/interactions/1/test/callback", 400, "{}")
+        let jobs = std.sync.Channel.new<Delivery>(2)
+        let job = Delivery { path: "/interactions/1/test/callback", body: callback_deferred(), edit: "/webhooks/3/test/messages/@original", call: SlashCall { name:"purge" }, expires: 10_000_000_000 }
+        respond("stub",job,jobs)
+        let blocked = jobs.len()
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/api/v10/interactions/1/test/callback", 204, "")
+        respond("stub",job,jobs)
+        let pending = std.sync.Channel.into_vec(move jobs)
+        assert blocked == 0 && pending.len() == 1
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "REST client registration and single purge use exact HTTP routes" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/api/v10/applications/1/guilds/2/commands",201,"{}")
+        http.ClientStubCtrl.on_get("/api/v10/channels/2/messages",200,"[{\"id\":\"1400000000000000000\"}]")
+        http.ClientStubCtrl.on_delete("/api/v10/channels/2/messages/1400000000000000000",204,"")
+        let bot = Client {}
+        bot.command("echo","echo",echo_test)
+        let api = Rest.new("stub")
+        assert bot.register(api,"1","2") == .Ok(1u64)
+        assert purge_channel("stub","2",0).is_err()
+        assert purge_channel("stub","2",1) == .Ok("purged 1, skipped 0")
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "bounded FIFO workers deliver exactly one acknowledgement and one edit" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.sys.SystemStdio, std.tasks.Tasks = std.tasks.PoolTasks } {
+        http.ClientStubCtrl.on_post("/api/v10/interactions/1/test/callback",204,"")
+        http.ClientStubCtrl.on_patch("/api/v10/webhooks/3/test/messages/@original",200,"{}")
+        let urgent = std.sync.Channel.new<Delivery>(2)
+        let jobs = std.sync.Channel.new<Delivery>(2)
+        let job = Delivery { path: "/interactions/1/test/callback", body: callback_deferred(), edit: "/webhooks/3/test/messages/@original", call: SlashCall { name:"ping" }, expires: 5_000_000_000 }
+        let _ = urgent.try_send(move job)
+        urgent.close()
+        let joined = scope {
+            let acker = fork { callbacks("stub",urgent,jobs) }
+            let first = std.tasks.Task.join(move acker)
+            jobs.close()
+            let sender = fork { deliveries("stub",jobs) }
+            let second = std.tasks.Task.join(move sender)
+            first.is_ok() && second.is_ok()
+        }
+        let _ = std.sync.Channel.into_vec(move urgent)
+        let _ = std.sync.Channel.into_vec(move jobs)
+        assert joined
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "reaction data and command permissions stay bound to the event" {
+    let .Ok(d) = decode_json(r#"{"message_id":"123","user_id":"456","emoji":{"name":"✅"}}"#) else { assert false; return }
+    let .Some(e) = event_from("MESSAGE_REACTION_ADD",d,"!") else { assert false; return }
+    assert e.id == "123" && e.user_id == "456" && e.text == "✅"
+    let custom = identify_for("abc",1)
+    assert custom.contains("\"intents\":1,")
+}
+
+test "REST posts and edits return status and reject malformed IDs before HTTP" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/api/v10/channels/2/messages",200,"{}")
+        http.ClientStubCtrl.on_patch("/api/v10/channels/2/messages/3",200,"{}")
+        let api = Rest.new("test")
+        assert api.send("2",Card { content: "hey" }).is_ok()
+        assert api.edit("2","3","edited").is_ok()
+        assert api.delete_message("2","bad").is_err()
+        assert api.send("2",Card { content: "private", private_reply: true }).is_err()
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}

@@ -1,0 +1,563 @@
+/// Reusable Discord builders for v0.3.0: embeds, action rows, buttons, select menus, modals,
+/// Components V2 panels and slash commands. Every builder validates Discord's documented limits
+/// and answers a clear error instead of a payload Discord would reject.
+namespace bdiscord;
+
+/// Embed title limit (characters).
+pub const EMBED_TITLE_MAX: u64 = 256u64
+/// Embed description limit.
+pub const EMBED_DESCRIPTION_MAX: u64 = 4096u64
+/// Embed fields limit.
+pub const EMBED_FIELDS_MAX: u64 = 25u64
+/// Embed field name limit.
+pub const EMBED_FIELD_NAME_MAX: u64 = 256u64
+/// Embed field value limit.
+pub const EMBED_FIELD_VALUE_MAX: u64 = 1024u64
+/// Embed footer text limit.
+pub const EMBED_FOOTER_MAX: u64 = 2048u64
+/// Embed total (title + description + fields + footer) limit.
+pub const EMBED_TOTAL_MAX: u64 = 6000u64
+/// Button label limit.
+pub const BUTTON_LABEL_MAX: u64 = 80u64
+/// Custom id limit.
+pub const CUSTOM_ID_MAX: u64 = 100u64
+/// Action row children limit.
+pub const ROW_COMPONENTS_MAX: u64 = 5u64
+/// Select menu options limit.
+pub const SELECT_OPTIONS_MAX: u64 = 25u64
+/// Modal inputs limit.
+pub const MODAL_INPUTS_MAX: u64 = 5u64
+/// Message flag: Components V2 (1 << 15).
+pub const COMPONENTS_V2_FLAG: u64 = 32_768u64
+/// Message flag: ephemeral (1 << 6).
+pub const EPHEMERAL_FLAG: u64 = 64u64
+/// Text display limit (Components V2).
+pub const TEXT_DISPLAY_MAX: u64 = 4000u64
+/// URL limit.
+pub const URL_MAX: u64 = 2048u64
+
+/// Whether `url` is an http(s) URL within Discord's length limit.
+pub fn valid_url(url: str) -> bool {
+    if url.len() == 0u64 || url.len() > URL_MAX { return false }
+    url.starts_with("https://") || url.starts_with("http://")
+}
+
+/// Whether `s` is a usable custom id (1..=100 characters).
+pub fn valid_custom_id(s: str) -> bool {
+    s.len() >= 1u64 && s.len() <= CUSTOM_ID_MAX
+}
+
+/// A Discord embed under construction. Chain `title`, `description`, `field`, ... then `build`.
+@derive(std.Eq, std.Show)
+pub struct EmbedBuilder {
+    pub title: str = "",
+    pub description: str = "",
+    pub color: u64 = 15_092_034u64,
+    pub footer: str = "",
+    pub image: str = "",
+    pub thumbnail: str = "",
+    pub fields: Vec<str> = [],
+    pub total: u64 = 0u64,
+    pub invalid: bool = false,
+    pub reason: str = "",
+}
+
+/// A new, empty embed.
+pub fn EmbedBuilder.new() -> EmbedBuilder {
+    EmbedBuilder {}
+}
+
+/// Sets the title (at most 256 characters).
+pub fn EmbedBuilder.title(mut e: EmbedBuilder, text: str) {
+    if text.len() > EMBED_TITLE_MAX {
+        e.invalid = true
+        e.reason = "embed title exceeds 256 characters"
+        return
+    }
+    e.title = text.clone()
+}
+
+/// Sets the description (at most 4096 characters).
+pub fn EmbedBuilder.description(mut e: EmbedBuilder, text: str) {
+    if text.len() > EMBED_DESCRIPTION_MAX {
+        e.invalid = true
+        e.reason = "embed description exceeds 4096 characters"
+        return
+    }
+    e.description = text.clone()
+}
+
+/// Sets the accent colour (`0xRRGGBB`).
+pub fn EmbedBuilder.color(mut e: EmbedBuilder, rgb: u64) {
+    if rgb > 16_777_215u64 {
+        e.invalid = true
+        e.reason = "embed colour out of range"
+        return
+    }
+    e.color = rgb
+}
+
+/// Sets the footer text (at most 2048 characters).
+pub fn EmbedBuilder.footer(mut e: EmbedBuilder, text: str) {
+    if text.len() > EMBED_FOOTER_MAX {
+        e.invalid = true
+        e.reason = "embed footer exceeds 2048 characters"
+        return
+    }
+    e.footer = text.clone()
+}
+
+/// Sets the image URL.
+pub fn EmbedBuilder.image(mut e: EmbedBuilder, url: str) {
+    if !valid_url(url) {
+        e.invalid = true
+        e.reason = "embed image is not a valid url"
+        return
+    }
+    e.image = url.clone()
+}
+
+/// Sets the thumbnail URL.
+pub fn EmbedBuilder.thumbnail(mut e: EmbedBuilder, url: str) {
+    if !valid_url(url) {
+        e.invalid = true
+        e.reason = "embed thumbnail is not a valid url"
+        return
+    }
+    e.thumbnail = url.clone()
+}
+
+/// Adds an inline-capable field (at most 25 fields; name 1..=256, value 1..=1024).
+pub fn EmbedBuilder.field(mut e: EmbedBuilder, name: str, value: str, inline: bool) {
+    if e.fields.len() >= EMBED_FIELDS_MAX {
+        e.invalid = true
+        e.reason = "embed has more than 25 fields"
+        return
+    }
+    if name.len() == 0u64 || name.len() > EMBED_FIELD_NAME_MAX || value.len() == 0u64 || value.len() > EMBED_FIELD_VALUE_MAX {
+        e.invalid = true
+        e.reason = "embed field name or value out of range"
+        return
+    }
+    let flag: str = if inline { "true" } else { "false" }
+    let f: str = std.text.with_capacity(name.len() + value.len() + 64u64)
+    f.push("{\"name\":${json_string(name)},\"value\":${json_string(value)},\"inline\":${flag}}")
+    e.fields.push(f)
+    e.total = e.total + name.len() + value.len()
+}
+
+/// Builds the embed JSON object, or a reason when a limit was exceeded.
+pub fn EmbedBuilder.build(e: EmbedBuilder) -> Result<str, str> {
+    if e.invalid { return .Err(e.reason.clone()) }
+    if e.title.len() + e.description.len() + e.footer.len() + e.total > EMBED_TOTAL_MAX {
+        return .Err("embed exceeds 6000 characters")
+    }
+    if e.title.len() == 0u64 && e.description.len() == 0u64 && e.fields.len() == 0u64 {
+        return .Err("embed needs a title, a description or a field")
+    }
+    let out: str = std.text.with_capacity(256u64)
+    out.push("{\"color\":${e.color}")
+    if e.title.len() > 0u64 { out.push(",\"title\":${json_string(e.title)}") }
+    if e.description.len() > 0u64 { out.push(",\"description\":${json_string(e.description)}") }
+    if e.footer.len() > 0u64 { out.push(",\"footer\":{\"text\":${json_string(e.footer)}}") }
+    if e.image.len() > 0u64 { out.push(",\"image\":{\"url\":${json_string(e.image)}}") }
+    if e.thumbnail.len() > 0u64 { out.push(",\"thumbnail\":{\"url\":${json_string(e.thumbnail)}}") }
+    if e.fields.len() > 0u64 {
+        out.push(",\"fields\":[")
+        for i in 0..e.fields.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(e.fields[i])
+        }
+        out.push("]")
+    }
+    out.push("}")
+    .Ok(out)
+}
+
+/// A single action row under construction: up to 5 buttons, or one select menu alone.
+@derive(std.Eq, std.Show)
+pub struct RowBuilder {
+    pub parts: Vec<str> = [],
+    pub has_select: bool = false,
+    pub invalid: bool = false,
+    pub reason: str = "",
+}
+
+/// A new, empty action row.
+pub fn RowBuilder.new() -> RowBuilder {
+    RowBuilder {}
+}
+
+/// Adds a button (style 1 primary, 2 secondary, 3 success, 4 danger).
+pub fn RowBuilder.button(mut r: RowBuilder, id: str, label: str, style: u64) {
+    if r.invalid { return }
+    if r.has_select || r.parts.len() >= ROW_COMPONENTS_MAX || !valid_custom_id(id) || label.len() == 0u64 || label.len() > BUTTON_LABEL_MAX || style < 1u64 || style > 4u64 {
+        r.invalid = true
+        r.reason = "invalid button or action row is full"
+        return
+    }
+    let b: str = std.text.with_capacity(label.len() + id.len() + 96u64)
+    b.push("{\"type\":2,\"style\":${style},\"label\":${json_string(label)},\"custom_id\":${json_string(id)}}")
+    r.parts.push(b)
+}
+
+/// Adds a link button (style 5): opens `url` instead of calling back.
+pub fn RowBuilder.link(mut r: RowBuilder, label: str, url: str) {
+    if r.invalid { return }
+    if r.has_select || r.parts.len() >= ROW_COMPONENTS_MAX || label.len() == 0u64 || label.len() > BUTTON_LABEL_MAX || !valid_url(url) {
+        r.invalid = true
+        r.reason = "invalid link button"
+        return
+    }
+    let b: str = std.text.with_capacity(label.len() + url.len() + 96u64)
+    b.push("{\"type\":2,\"style\":5,\"label\":${json_string(label)},\"url\":${json_string(url)}}")
+    r.parts.push(b)
+}
+
+/// Adds a string select menu (must be the only component of its row, 1..=25 options).
+pub fn RowBuilder.select(mut r: RowBuilder, id: str, placeholder: str, labels: Vec<str>) {
+    if r.invalid { return }
+    if r.has_select || r.parts.len() > 0u64 || !valid_custom_id(id) || labels.len() == 0u64 || labels.len() > SELECT_OPTIONS_MAX {
+        r.invalid = true
+        r.reason = "invalid select menu"
+        return
+    }
+    let m: str = std.text.with_capacity(labels.len() * 64u64 + 96u64)
+    m.push("{\"type\":3,\"custom_id\":${json_string(id)}")
+    if placeholder.len() > 0u64 && placeholder.len() <= 100u64 { m.push(",\"placeholder\":${json_string(placeholder)}") }
+    m.push(",\"options\":[")
+    for i in 0..labels.len() {
+        let label: str = labels.get(i) ?? ""
+        if label.len() == 0u64 || label.len() > 100u64 {
+            r.invalid = true
+            r.reason = "select option out of range"
+            return
+        }
+        if i > 0u64 { m.push(",") }
+        let q: str = json_string(label)
+        m.push("{\"label\":${q},\"value\":${q}}")
+    }
+    m.push("]}")
+    r.parts.push(m)
+    r.has_select = true
+}
+
+/// Adds a user select menu (type 5; alone in its row).
+pub fn RowBuilder.user_select(mut r: RowBuilder, id: str, placeholder: str) {
+    select_menu(mut r, 5u64, id, placeholder)
+}
+
+
+
+
+priv fn select_menu(mut r: RowBuilder, kind: u64, id: str, placeholder: str) {
+    if r.invalid { return }
+    if r.has_select || r.parts.len() > 0u64 || !valid_custom_id(id) {
+        r.invalid = true
+        r.reason = "invalid select menu"
+        return
+    }
+    let m: str = std.text.with_capacity(id.len() + placeholder.len() + 96u64)
+    m.push("{\"type\":${kind},\"custom_id\":${json_string(id)}")
+    if placeholder.len() > 0u64 && placeholder.len() <= 100u64 { m.push(",\"placeholder\":${json_string(placeholder)}") }
+    m.push("}")
+    r.parts.push(m)
+    r.has_select = true
+}
+
+/// Builds the action row JSON object, or a reason when it is invalid.
+pub fn RowBuilder.build(r: RowBuilder) -> Result<str, str> {
+    if r.invalid { return .Err(r.reason.clone()) }
+    if r.parts.len() == 0u64 { return .Err("action row is empty") }
+    if r.has_select && r.parts.len() > 1u64 { return .Err("a select menu must be alone in its action row") }
+    let out: str = std.text.with_capacity(256u64)
+    out.push("{\"type\":1,\"components\":[")
+    for i in 0..r.parts.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(r.parts[i])
+    }
+    out.push("]}")
+    .Ok(out)
+}
+
+/// A modal under construction: a custom id, a title and 1..=5 text inputs.
+@derive(std.Eq, std.Show)
+pub struct ModalBuilder {
+    pub id: str = "",
+    pub title: str = "",
+    pub inputs: Vec<str> = [],
+    pub invalid: bool = false,
+    pub reason: str = "",
+}
+
+/// A new modal (title at most 45 characters).
+pub fn ModalBuilder.new(id: str, title: str) -> ModalBuilder {
+    let m: ModalBuilder = ModalBuilder {}
+    m.id = id.clone()
+    m.title = title.clone()
+    if !valid_custom_id(id) {
+        m.invalid = true
+        m.reason = "invalid modal custom id"
+    } else if title.len() == 0u64 || title.len() > 45u64 {
+        m.invalid = true
+        m.reason = "modal title must be 1..=45 characters"
+    }
+    m
+}
+
+/// Adds a text input (paragraph or single line). `max_length` is clamped to 1..=4000.
+pub fn ModalBuilder.input(mut m: ModalBuilder, id: str, label: str, style: u64, required: bool, max_length: u64) {
+    if m.invalid { return }
+    if m.inputs.len() >= MODAL_INPUTS_MAX || !valid_custom_id(id) || label.len() == 0u64 || label.len() > 45u64 || style < 1u64 || style > 2u64 {
+        m.invalid = true
+        m.reason = "invalid modal input"
+        return
+    }
+    let max: u64 = if max_length < 1u64 { 1u64 } else if max_length > 4000u64 { 4000u64 } else { max_length }
+    let req: str = if required { "true" } else { "false" }
+    let i: str = std.text.with_capacity(label.len() + id.len() + 160u64)
+    i.push("{\"type\":18,\"label\":${json_string(label)},\"component\":{\"type\":4,\"custom_id\":${json_string(id)},\"style\":${style},\"max_length\":${max},\"required\":${req}}}")
+    m.inputs.push(i)
+}
+
+/// Builds the modal JSON object (`{"custom_id":...,"title":...,"components":[...]}`).
+pub fn ModalBuilder.build(m: ModalBuilder) -> Result<str, str> {
+    if m.invalid { return .Err(m.reason.clone()) }
+    if m.inputs.len() == 0u64 { return .Err("modal has no inputs") }
+    let out: str = std.text.with_capacity(256u64)
+    out.push("{\"custom_id\":${json_string(m.id)},\"title\":${json_string(m.title)},\"components\":[")
+    for i in 0..m.inputs.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(m.inputs[i])
+    }
+    out.push("]}")
+    .Ok(out)
+}
+
+/// A Components V2 panel: a container (type 17) of text displays, sections, separators and media
+/// galleries, sent with the Components V2 message flag (1 << 15).
+@derive(std.Eq, std.Show)
+pub struct PanelBuilder {
+    pub parts: Vec<str> = [],
+    pub accent: u64 = 0u64,
+    pub invalid: bool = false,
+    pub reason: str = "",
+}
+
+/// A new, empty panel.
+pub fn PanelBuilder.new() -> PanelBuilder {
+    PanelBuilder {}
+}
+
+/// Sets the container accent colour (`0xRRGGBB`).
+pub fn PanelBuilder.accent(mut p: PanelBuilder, rgb: u64) {
+    if rgb > 16_777_215u64 {
+        p.invalid = true
+        p.reason = "panel accent colour out of range"
+        return
+    }
+    p.accent = rgb
+}
+
+/// Adds a text display (type 10, at most 4000 characters).
+pub fn PanelBuilder.text(mut p: PanelBuilder, text: str) {
+    if p.invalid { return }
+    if text.len() == 0u64 || text.len() > TEXT_DISPLAY_MAX {
+        p.invalid = true
+        p.reason = "text display must be 1..=4000 characters"
+        return
+    }
+    p.parts.push("{\"type\":10,\"content\":${json_string(text)}}")
+}
+
+/// Adds a separator (type 14); `large` picks the bigger spacing.
+pub fn PanelBuilder.separator(mut p: PanelBuilder, divider: bool, spacing: u64) {
+    if p.invalid { return }
+    let div: str = if divider { "true" } else { "false" }
+    let sp: u64 = if spacing > 2u64 { 2u64 } else if spacing < 1u64 { 1u64 } else { spacing }
+    p.parts.push("{\"type\":14,\"divider\":${div},\"spacing\":${sp}}")
+}
+
+/// Adds a section (type 9): text plus a primary button accessory.
+pub fn PanelBuilder.section(mut p: PanelBuilder, text: str, button_id: str, button_label: str) {
+    if p.invalid { return }
+    if text.len() == 0u64 || text.len() > TEXT_DISPLAY_MAX || !valid_custom_id(button_id) || button_label.len() == 0u64 || button_label.len() > BUTTON_LABEL_MAX {
+        p.invalid = true
+        p.reason = "invalid section or button"
+        return
+    }
+    let s: str = std.text.with_capacity(text.len() + button_id.len() + button_label.len() + 160u64)
+    s.push("{\"type\":9,\"components\":[{\"type\":10,\"content\":${json_string(text)}}],\"accessory\":{\"type\":2,\"style\":1,\"label\":${json_string(button_label)},\"custom_id\":${json_string(button_id)}}}")
+    p.parts.push(s)
+}
+
+/// Adds a media gallery (type 12) of 1..=10 image URLs.
+pub fn PanelBuilder.gallery(mut p: PanelBuilder, urls: Vec<str>) {
+    if p.invalid { return }
+    if urls.len() == 0u64 || urls.len() > 10u64 {
+        p.invalid = true
+        p.reason = "media gallery needs 1..=10 items"
+        return
+    }
+    let g: str = std.text.with_capacity(urls.len() * 64u64 + 64u64)
+    g.push("{\"type\":12,\"items\":[")
+    for i in 0..urls.len() {
+        let url: str = urls.get(i) ?? ""
+        if !valid_url(url) {
+            p.invalid = true
+            p.reason = "media gallery url is invalid"
+            return
+        }
+        if i > 0u64 { g.push(",") }
+        g.push("{\"media\":{\"url\":${json_string(url)}}}")
+    }
+    g.push("]}")
+    p.parts.push(g)
+}
+
+/// Builds the full Components V2 message body: flag 32768, no mentions, one container.
+pub fn PanelBuilder.build(p: PanelBuilder) -> Result<str, str> {
+    if p.invalid { return .Err(p.reason.clone()) }
+    if p.parts.len() == 0u64 { return .Err("panel is empty") }
+    let out: str = std.text.with_capacity(256u64)
+    out.push("{\"flags\":${COMPONENTS_V2_FLAG},\"allowed_mentions\":{\"parse\":[]},\"components\":[{\"type\":17")
+    if p.accent != 0u64 { out.push(",\"accent_color\":${p.accent}") }
+    out.push(",\"components\":[")
+    for i in 0..p.parts.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(p.parts[i])
+    }
+    out.push("]}]}")
+    .Ok(out)
+}
+
+/// A slash command under construction: name, description, typed options and default permission.
+@derive(std.Eq, std.Show)
+pub struct SlashBuilder {
+    pub name: str = "",
+    pub description: str = "",
+    pub options: Vec<str> = [],
+    pub permission: u64 = 0u64,
+    pub invalid: bool = false,
+    pub reason: str = "",
+}
+
+/// A new slash command (name 1..=32 of a-z, 0-9, `-`, `_`; description 1..=100).
+pub fn SlashBuilder.new(name: str, description: str) -> SlashBuilder {
+    let s: SlashBuilder = SlashBuilder {}
+    s.name = name.clone()
+    s.description = description.clone()
+    if !valid_key(name) {
+        s.invalid = true
+        s.reason = "invalid slash command name"
+    } else if description.len() == 0u64 || description.len() > 100u64 {
+        s.invalid = true
+        s.reason = "slash description must be 1..=100 characters"
+    }
+    s
+}
+
+/// Requires a permission bit at registration (`default_member_permissions`).
+pub fn SlashBuilder.permission(mut s: SlashBuilder, bit: u64) {
+    s.permission = bit
+}
+
+priv fn option_start(mut s: SlashBuilder, kind: u64, name: str, description: str, required: bool) -> Option<str> {
+    if s.invalid { return .None }
+    if s.options.len() >= 25u64 || !valid_key(name) || description.len() == 0u64 || description.len() > 100u64 {
+        s.invalid = true
+        s.reason = "invalid option or too many options"
+        return .None
+    }
+    for prev in s.options.view_of() {
+        if prev.contains("\"name\":${json_string(name)},") {
+            s.invalid = true
+            s.reason = "duplicate option name"
+            return .None
+        }
+    }
+    let req: str = if required { "true" } else { "false" }
+    let o: str = std.text.with_capacity(160u64)
+    o.push("{\"type\":${kind},\"name\":${json_string(name)},\"description\":${json_string(description)},\"required\":${req}")
+    .Some(o)
+}
+
+/// Adds a string option (`max_length` 1..=6000).
+pub fn SlashBuilder.text_option(mut s: SlashBuilder, name: str, description: str, required: bool, max_length: u64) {
+    let max: u64 = if max_length < 1u64 { 1u64 } else if max_length > 6000u64 { 6000u64 } else { max_length }
+    if option_start(mut s, 3u64, name, description, required) is .Some(o) {
+        o.push(",\"max_length\":${max}}")
+        s.options.push(o)
+    }
+}
+
+
+/// Adds a boolean option.
+pub fn SlashBuilder.bool_option(mut s: SlashBuilder, name: str, description: str, required: bool) {
+    if option_start(mut s, 5u64, name, description, required) is .Some(o) {
+        o.push("}")
+        s.options.push(o)
+    }
+}
+
+
+
+
+
+/// Adds an attachment option (type 11).
+pub fn SlashBuilder.attachment_option(mut s: SlashBuilder, name: str, description: str, required: bool) {
+    if option_start(mut s, 11u64, name, description, required) is .Some(o) {
+        o.push("}")
+        s.options.push(o)
+    }
+}
+
+/// Builds the command registration JSON object (`type` 1).
+pub fn SlashBuilder.build(s: SlashBuilder) -> Result<str, str> {
+    if s.invalid { return .Err(s.reason.clone()) }
+    let out: str = std.text.with_capacity(256u64)
+    out.push("{\"type\":1,\"name\":${json_string(s.name)},\"description\":${json_string(s.description)}")
+    if s.permission != 0u64 { out.push(",\"default_member_permissions\":\"${s.permission}\"") }
+    if s.options.len() > 0u64 {
+        out.push(",\"options\":[")
+        for i in 0..s.options.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(s.options[i])
+        }
+        out.push("]")
+    }
+    out.push("}")
+    .Ok(out)
+}
+
+/// A message data reply carrying this embed (interaction callback or channel message).
+pub fn EmbedBuilder.reply(e: EmbedBuilder) -> Reply {
+    match e.build() {
+        .Ok(json) => Reply { data: "{\"allowed_mentions\":{\"parse\":[]},\"embeds\":[${json}]}" },
+        .Err(reason) => ephemeral(reason),
+    }
+}
+
+/// A message data reply carrying this action row.
+pub fn RowBuilder.reply(r: RowBuilder) -> Reply {
+    match r.build() {
+        .Ok(json) => Reply { data: "{\"allowed_mentions\":{\"parse\":[]},\"components\":[${json}]}" },
+        .Err(reason) => ephemeral(reason),
+    }
+}
+
+/// An interaction reply opening this modal (kind 9).
+pub fn ModalBuilder.reply(m: ModalBuilder) -> Reply {
+    match m.build() {
+        .Ok(json) => Reply { kind: 9, data: json },
+        .Err(reason) => ephemeral(reason),
+    }
+}
+
+/// A message data reply carrying this Components V2 panel (flag 32768).
+pub fn PanelBuilder.reply(p: PanelBuilder) -> Reply {
+    match p.build() {
+        .Ok(json) => Reply { data: json },
+        .Err(reason) => ephemeral(reason),
+    }
+}

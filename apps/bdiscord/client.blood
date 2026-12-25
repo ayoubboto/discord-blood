@@ -1,0 +1,213 @@
+/// The same dispatch API drives offline tests and live bots. No credentials in events.
+namespace bdiscord;
+
+pub struct Event {
+    pub kind: str = "",
+    pub name: str = "",
+    pub guild: str = "",
+    pub channel: str = "",
+    pub id: str = "",
+    pub user: str = "",
+    pub user_id: str = "",
+    pub text: str = "",
+    pub permissions: u64 = 0,
+    pub values: Vec<str> = [],
+    pub keys: Vec<str> = [],
+}
+
+pub fn Event.option(e: Event, key: str) -> str {
+    for i in 0..e.keys.len() {
+        if e.keys[i] == key { return e.values.get(i) ?? "" }
+    }
+    ""
+}
+
+/// Callback type 4 replies, 7 edits the button's source, 9 opens a modal.
+/// For non-interaction events, set channel to send an announcement.
+pub struct Reply {
+    pub data: str = "",
+    pub kind: u64 = 4,
+    pub channel: str = "",
+}
+
+pub fn reply(text: str) -> Reply {
+    Reply { data: message_data_text(truncate_chars(text, MAX_MESSAGE_CHARS)) }
+}
+
+pub fn ephemeral(text: str) -> Reply {
+    let content = json_string(truncate_chars(text, MAX_MESSAGE_CHARS))
+    Reply { data: "{\"content\":$content,\"flags\":64,\"allowed_mentions\":{\"parse\":[]}}" }
+}
+
+pub fn announce(channel: str, text: str) -> Reply {
+    Reply { channel: channel.clone(), data: message_data_text(truncate_chars(text, MAX_MESSAGE_CHARS)) }
+}
+
+/// One route per (kind, key). Handlers are named Blood functions.
+pub struct Route {
+    pub kind: str,
+    pub key: str,
+    pub handle: fn(Event) -> Reply,
+    pub description: str = "",
+    pub permission: u64 = 0,
+    pub argument: str = "",
+}
+
+pub struct Client {
+    pub intents: u64 = 1,
+    pub prefix: str = "!",
+    pub routes: Vec<Route> = [],
+    pub builtins: bool = false,
+}
+
+pub fn Client.on(mut bot: Client, kind: str, key: str, handler: fn(Event) -> Reply) {
+    bot.routes.push(Route { kind: kind.clone(), key: key.clone(), handle: handler })
+}
+
+pub fn Client.command(mut bot: Client, name: str, description: str, handler: fn(Event) -> Reply) {
+    bot.on_command(name, description, "", 0, handler)
+}
+
+pub fn Client.on_command(mut bot: Client, name: str, description: str, argument: str, permission: u64, handler: fn(Event) -> Reply) {
+    bot.routes.push(Route { kind: "slash", key: name.clone(), description: description.clone(),
+        argument: argument.clone(), permission: permission, handle: handler })
+}
+
+pub fn Client.dispatch(bot: Client, e: Event) -> Option<Reply> {
+    for route in bot.routes.view_of() {
+        if route.kind == e.kind && route.key == e.name {
+            if !has_permission(e.permissions, route.permission) { return .Some(ephemeral("Missing permission.")) }
+            let run = route.handle
+            return .Some(run(e).clone())
+        }
+    }
+    .None
+}
+
+pub fn valid_key(s: str) -> bool {
+    if s.len() == 0 || s.len() > 32 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+/// Generate the guild registration payload from the same routes used to dispatch.
+pub fn Client.commands(bot: Client) -> Result<str, str> {
+    let body = std.text.with_capacity(512)
+    body.push("[")
+    let names: Vec<str> = []
+    for route in bot.routes.view_of() {
+        if route.kind != "slash" { continue }
+        let key = route.key.clone()
+        if !valid_key(key) || route.description.len() == 0 || route.description.len() > 100 { return .Err("invalid command metadata") }
+        for prev in names.view_of() {
+            if prev == key { return .Err("duplicate slash command") }
+        }
+        if names.len() >= 100 { return .Err("too many slash commands") }
+        if names.len() > 0 { body.push(",") }
+        names.push(key.clone())
+        body.push("{\"type\":1,\"name\":${json_string(key)},\"description\":${json_string(route.description)}")
+        if route.permission != 0 { body.push(",\"default_member_permissions\":\"${route.permission}\"") }
+        if route.argument.len() > 0 {
+            if !valid_key(route.argument) { return .Err("invalid option name") }
+            body.push(",\"options\":[{\"name\":${json_string(route.argument)},\"type\":3,\"description\":\"Text\",\"required\":true,\"max_length\":1900}]")
+        }
+        body.push("}")
+    }
+    body.push("]")
+    .Ok(body)
+}
+
+priv fn read_fields(mut e: Event, data: std.json.Value, field: str) {
+    if json_field(data, field) is .Some(v) {
+        if v is .List { items } {
+            for i in 0..items.len() {
+                let item = items.get(i).clone()
+                if item is .Str { value } {
+                    e.values.push(value.clone())
+                    e.keys.push("")
+                } else {
+                    let name = json_str(item, "name")
+                    let id = json_str(item, "custom_id")
+                    if name.len() > 0 || id.len() > 0 {
+                        e.keys.push(if name.len() > 0 { name } else { id })
+                        let s = json_str(item, "value")
+                        e.values.push(if s.len() > 0 { s } else { json_number(item, "value") })
+                    }
+                    if field == "components" {
+                        if json_field(item, "component") is .Some(input) {
+                            e.keys.push(json_str(input, "custom_id"))
+                            e.values.push(json_str(input, "value"))
+                        } else if json_number(item, "type") == "1" {
+                            read_fields(mut e, item, field)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Decode one Dispatch event. Drop bot/webhook messages before calling application code.
+pub fn event_from(t: str, d: std.json.Value, prefix: str) -> Option<Event> {
+    let e = Event { kind: t.clone(), guild: json_str(d, "guild_id"), channel: json_str(d, "channel_id"), id: json_str(d, "id") }
+    if t == "MESSAGE_CREATE" {
+        if message_from_bot(d) || json_str(d, "webhook_id").len() > 0 { return .None }
+        e.user = message_author(d)
+        if json_field(d, "author") is .Some(a) { e.user_id = json_str(a, "id") }
+        let content = json_str(d, "content")
+        e.text = content.clone()
+        if prefix.len() > 0 && content.starts_with(prefix) {
+            let tail = content[prefix.len()..content.len()].trim().clone()
+            let sep: u64 = 0
+            while sep < tail.len() && tail.byte(sep) > 32 { sep += 1 }
+            e.kind = "prefix"
+            e.name = tail[0..sep].clone()
+            e.text = tail[sep..tail.len()].trim().clone()
+        }
+    } else if t == "INTERACTION_CREATE" {
+        let .Some(data) = json_field(d, "data") else { return .None }
+        e.user = member_username(d)
+        e.user_id = member_user_id(d)
+        if e.user_id.len() == 0 {
+            if json_field(d,"user") is .Some(u) {
+                e.user_id = json_str(u,"id")
+                e.user = json_str(u,"username")
+            }
+        }
+        e.permissions = member_permissions(d)
+        let k = json_number(d, "type")
+        if k == "2" {
+            e.kind = "slash"
+            e.name = json_str(data,"name")
+            read_fields(mut e, data, "options")
+        } else if k == "3" {
+            e.kind = if json_number(data, "component_type") == "2" { "button" } else { "select" }
+            e.name = component_custom_id(d)
+            read_fields(mut e, data, "values")
+        } else if k == "5" {
+            e.kind = "modal"
+            e.name = component_custom_id(d)
+            read_fields(mut e, data, "components")
+        } else { return .None }
+        e.text = if k == "2" && e.values.len() == 0 { option_text(data) } else { e.values.get(0) ?? "" }
+    } else if t == "READY" {
+        e.user = ready_username(d)
+        e.user_id = ready_id(d)
+    } else if t == "MESSAGE_REACTION_ADD" || t == "MESSAGE_REACTION_REMOVE" {
+        e.user_id = json_str(d,"user_id")
+        e.id = json_str(d,"message_id")
+        e.text = reaction_emoji(d)
+    } else if t == "GUILD_ROLE_CREATE" || t == "GUILD_ROLE_UPDATE" {
+        e.text = role_event_name(d)
+        if json_field(d,"role") is .Some(role) { e.id = json_str(role,"id") }
+    } else if t == "GUILD_ROLE_DELETE" {
+        e.id = json_str(d,"role_id")
+    } else if json_field(d,"user") is .Some(u) {
+        e.user_id = json_str(u,"id")
+        e.user = json_str(u,"username")
+    }
+    .Some(e)
+}

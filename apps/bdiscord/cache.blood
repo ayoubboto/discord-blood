@@ -1,0 +1,63 @@
+/// Bounded, time-limited in-memory cache for Discord model snapshots (guild, channel, user,
+/// member, role, message metadata). No database, no background task: `cap` 0 disables caching.
+namespace bdiscord;
+
+/// One cached value: its key, the snapshot and the expiry time (0 = never expires).
+@derive(std.Eq, std.Show)
+pub struct CacheEntry {
+    pub key: str = "",
+    pub value: str = "",
+    pub expires_ms: u64 = 0u64,
+}
+
+/// A bounded TTL cache: at most `cap` entries, oldest evicted first, entries expire after
+/// `ttl_ms` milliseconds (0 = never).
+@derive(std.Eq, std.Show)
+pub struct Cache {
+    pub entries: Vec<CacheEntry> = [],
+    pub cap: u64 = 512u64,
+    pub ttl_ms: u64 = 300_000u64,
+}
+
+/// A new cache with `cap` entries (0 disables it) and a `ttl_ms` lifetime (0 = no expiry).
+pub fn Cache.new(cap: u64, ttl_ms: u64) -> Cache {
+    Cache { cap: cap, ttl_ms: ttl_ms }
+}
+
+
+/// The value of `key` at `now_ms`, or `.None` when it is absent or expired.
+pub fn Cache.get(c: Cache, key: str, now_ms: u64) -> Option<str> {
+    for e in c.entries.view_of() {
+        if e.key == key {
+            if e.expires_ms == 0u64 || now_ms <= e.expires_ms { return .Some(e.value.clone()) }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Records `key` -> `value` at `now_ms`: replaces an existing key, drops expired entries and
+/// evicts the oldest entry when the cache is full. A disabled cache stores nothing.
+pub fn Cache.put(mut c: Cache, key: str, value: str, now_ms: u64) {
+    if c.cap == 0u64 || key.len() == 0u64 { return }
+    let expires: u64 = if c.ttl_ms == 0u64 { 0u64 } else { now_ms + c.ttl_ms }
+    let next: Vec<CacheEntry> = Vec.with_capacity(c.entries.len() + 1u64)
+    for e in c.entries.view_of() {
+        if e.key == key { continue }
+        if e.expires_ms != 0u64 && now_ms > e.expires_ms { continue }
+        next.push(CacheEntry { key: e.key.clone(), value: e.value.clone(), expires_ms: e.expires_ms })
+    }
+    next.push(CacheEntry { key: key.clone(), value: value.clone(), expires_ms: expires })
+    while next.len() > c.cap {
+        let trimmed: Vec<CacheEntry> = Vec.with_capacity(c.cap)
+        let idx: u64 = 0u64
+        for e in next.view_of() {
+            if idx > 0u64 {
+                trimmed.push(CacheEntry { key: e.key.clone(), value: e.value.clone(), expires_ms: e.expires_ms })
+            }
+            idx = idx + 1u64
+        }
+        next = trimmed
+    }
+    c.entries = next
+}
