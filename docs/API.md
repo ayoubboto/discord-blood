@@ -254,3 +254,13 @@ Known limitations:
   checks: expired local deadlines free capacity, mixed active/expired caches preserve every
   active cooldown, an expired direct-route cooldown no longer blocks a valid incoming route
   mapping, and active cooldowns are never shortened or evicted.
+
+## Live verification (0.7.0)
+
+Verified against Discord with a dedicated test bot and server (Windows x86-64, Blood 0.0.22): bot
+authentication (`GET /users/@me`), read-only guild access (`GET /users/@me/guilds`), Gateway
+WebSocket connection and HELLO, IDENTIFY with the GUILDS intent only, READY, session
+establishment, two heartbeat acknowledgements in 120 seconds, graceful shutdown (normal close at
+the time budget) and `RunReport` `completion=completed`. Still unverified live: reconnection and
+RESUME, live multi-sharding, uploads, moderation, `--sync`, `--upload-demo`, `--audit-count` and
+`--auto-shards`.

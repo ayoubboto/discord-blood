@@ -12,7 +12,7 @@ Build a Discord bot in Blood. Start with [the sample bot](apps/hello/main.blood)
 
 [Developer guide](docs/index.md) · [Grouped command example](apps/hello/main.blood) · [Network tests](apps/bdiscord/network_tests.blood)
 
-Build grouped slash commands and collect button or menu interactions. The sample now offers opt-in shard discovery, startup registration, audit counts and one-file uploads. A retained REST client remembers observed rate limits and can invalidate cached messages by channel. Windows x86-64 verification is recorded in [docs/TESTING.md](docs/TESTING.md) (150 native tests); authenticated Gateway sessions were not exercised in the release environment because no live Discord token was available.
+Build grouped slash commands and collect button or menu interactions. The sample now offers opt-in shard discovery, startup registration, audit counts and one-file uploads. A retained REST client remembers observed rate limits and can invalidate cached messages by channel. Windows x86-64 verification is recorded in [docs/TESTING.md](docs/TESTING.md) (150 native tests). Authenticated live verification passed with a dedicated test bot: bot authentication, read-only guild access, Gateway HELLO, IDENTIFY, READY, session establishment, two heartbeat acknowledgements in 120 seconds, graceful shutdown and `RunReport` completion=completed. Reconnection, RESUME, live multi-sharding, uploads and moderation remain unverified.
 
 ## Previous release 0.6.1
 

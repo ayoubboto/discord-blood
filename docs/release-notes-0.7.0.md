@@ -61,12 +61,31 @@ need to run reliably on more than one server.
 
 Full command log: [TESTING.md](TESTING.md).
 
+### Authenticated live verification (PASS)
+
+Run with a dedicated test bot in a dedicated test server (Windows x86-64, Blood 0.0.22, native
+client, GUILDS intent only, no handlers and no built-in responses). No commands were registered,
+no messages sent, no uploads, no channel or moderation changes.
+
+| Live check | Result |
+| --- | --- |
+| Bot authentication (`GET /users/@me`) | PASS |
+| Authenticated identity is a bot user | PASS |
+| Read-only guild access (`GET /users/@me/guilds` lists the test guild) | PASS |
+| Gateway WebSocket connection and HELLO received | PASS |
+| IDENTIFY sent (GUILDS intent only) | PASS |
+| READY received | PASS |
+| Session established | PASS |
+| Two heartbeat acknowledgements in 120 seconds | PASS |
+| Graceful shutdown (normal close at the time budget) | PASS |
+| `RunReport` `completion=completed`, `ok=true`, `fatal=false` | PASS |
+
 ## Known limitations
 
-- **Authenticated Gateway sessions were not exercised** in the release environment: no live
-  Discord token was available. Authentication, READY, heartbeat acknowledgement, graceful
-  shutdown, reconnection and session recovery against Discord remain to be verified with a
-  dedicated development bot and server.
+- **Unverified live:** reconnection and RESUME after a disconnect, live multi-sharding,
+  `--sync`, `--upload-demo`, `--audit-count`, `--auto-shards`, file uploads and moderation
+  actions. Those paths are covered only by offline state-machine, wire-framing and
+  simulated-HTTP tests.
 - Socket dial/send/timeout I/O is not injected into `listen_loop`; the state machine, exit
   classification and wire framing are tested offline, but there is no fake transport into the
   loop.
@@ -74,5 +93,4 @@ Full command log: [TESTING.md](TESTING.md).
   `gate_should_retry`) need VM fibers; native tests cover their pure `StartGate` counterparts.
 - Shared rate coordination is snapshot merge, not lock-step; Gateway worker REST calls keep no
   book.
-- `--sync`, `--upload-demo`, `--audit-count` and `--auto-shards` were not run against Discord.
 - `pkg/tls` is unaudited.

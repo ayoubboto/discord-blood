@@ -2,8 +2,7 @@
 
 ## 0.7.0 · Windows x86-64 (release verification)
 
-Blood 0.0.22, Windows x64, local run without live Discord credentials. Branch `review/0.7.0` head
-`d7c0749` plus the release documentation pass.
+Blood 0.0.22, Windows x64, branch `review/0.7.0`.
 
 | Command | Result |
 | --- | --- |
@@ -20,15 +19,36 @@ Blood 0.0.22, Windows x64, local run without live Discord credentials. Branch `r
 | `./showcase.exe --probe` | `Gateway probe HTTP 200` |
 | `./bdiscord.exe whoami` without a token | `bdiscord: DISCORD_BOT_TOKEN is not set` (fails closed) |
 
-Authenticated Gateway checks (authentication, READY, heartbeat acknowledgement, graceful shutdown,
-reconnection and session recovery against Discord) were **not run**: no freshly rotated
-`DISCORD_BOT_TOKEN` (or `DISCORD_GUILD_ID`) was present in the environment, and no `.env` file is
-read or stored. Those paths remain covered only by the offline state-machine, wire-framing and
-simulated-HTTP tests below.
+### Authenticated live verification - PASS
 
-The GitHub Actions job for `d7c0749` did not start: its annotation reads "The job was not started
-because your account is locked due to a billing issue." That is an account condition, not a test
-failure; the same commands pass locally as recorded above.
+Run with a dedicated test bot in a dedicated test server (Windows x86-64, Blood 0.0.22, native
+client; token entered through hidden input and kept only in process memory). No commands were
+registered, no messages sent, no uploads, no channel or moderation changes. Bot id, guild id and
+credentials are intentionally not recorded here.
+
+| Live check | Result |
+| --- | --- |
+| Bot authentication (`GET /users/@me`) | PASS |
+| Authenticated identity is a bot user | PASS |
+| Read-only guild access (`GET /users/@me/guilds` lists the test guild) | PASS |
+| Gateway WebSocket connection and HELLO received | PASS |
+| IDENTIFY sent (GUILDS intent only) | PASS |
+| READY received | PASS |
+| Session established (`GatewaySession.established`) | PASS |
+| Two heartbeat acknowledgements in 120 seconds | PASS |
+| Graceful shutdown (normal close at the time budget) | PASS |
+| `RunReport` `completion=completed`, `ok=true`, `fatal=false` | PASS |
+
+The 120 second Gateway run used a minimal Blood-only client: no command handlers, no built-in
+responses, GUILDS intent only (`intents` 1).
+
+Still unverified against Discord: reconnection and RESUME after a disconnect, live multi-sharding,
+`--sync`, `--upload-demo`, `--audit-count`, `--auto-shards`, file uploads and moderation actions.
+Those paths are covered only by the offline state-machine, wire-framing and simulated-HTTP tests
+below.
+
+GitHub Actions did not run for this commit (account billing lock); the same commands pass locally
+as recorded above.
 
 ## 0.7.0 · Windows x86-64 (review fixes)
 
