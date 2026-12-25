@@ -91,8 +91,42 @@ one-hop `http.Client` layer over `http.Client.Stub`, every declaration `priv`). 
 files are not part of a production build: `blood build` ignores them while `blood check` and
 `blood test` cover them. The vendored `pkg/http` is unchanged.
 
-Not verified on this host: authenticated Discord operations, live guild writes, reconnect/RESUME
-and multi-sharding (no credentials used).
+## 0.8.0 preview candidate · Windows x86-64 live verification (automated)
+
+Run 2026-12-25 with a dedicated test bot in a dedicated test guild through a temporary Blood-only
+harness kept outside the repository (hidden token input, token never stored; guild, category and
+channel ids not recorded here). Sanitized results: 16 PASS, 0 FAIL, 1 UNVERIFIED, exit code 0.
+
+| Area | Check | Result |
+| --- | --- | --- |
+| REST | Bot authentication and application id (`GET /users/@me`, bot flag, id equals the app id) | PASS |
+| REST | Guild access and channel isolation (channel `guild_id`/`parent_id`, guild channel list) | PASS |
+| REST | Embed create, read back and edit in the authorised channel | PASS |
+| REST | Dry-run guild sync `create=1 update=0 unchanged=0 written=0` | PASS |
+| Production Gateway loop (`Client.run_report`, shipped `listen_loop`) | HELLO, IDENTIFY, READY | PASS |
+| Production Gateway loop | 3 heartbeat acknowledgements in 110 seconds | PASS |
+| Production Gateway loop | `RunReport` `ok=true`, `established=true`, `completion=completed` | PASS |
+| Production Gateway loop | WebSocket close handshake | UNVERIFIED |
+| Separate test loop (`GatewaySession` + `http.WsConn`, not the production loop) | Controlled socket interruption | PASS |
+| Separate test loop | `RESUMED` dispatch after reconnect (RESUME sent) | PASS |
+| Production run | Scheduled reminder delivered, cancelled reminder absent (unique per-run marker) | PASS |
+| Offline dispatch | Permission denial is private; channel cooldown wait and expiry | PASS |
+
+Distinctions that matter:
+
+- Production Gateway results: HELLO, IDENTIFY, READY, three heartbeat acknowledgements and
+  `RunReport` completion came from the shipped `listen_loop` (`Client.run_report`).
+- Production-loop reconnection and RESUME were **not** verified live. The interruption and
+  `RESUMED` result came from a separate test loop that drives the production `GatewaySession`
+  state machine and `http.WsConn` directly, because the SDK has no transport injection seam.
+- Permission and cooldown results are deterministic offline dispatch tests, not live Discord
+  permission checks.
+- The close handshake stays UNVERIFIED: `http.WsConn.close` returns no status, so the run records
+  only that a 1000 close frame was requested (`RunReport.close = close_requested`). Exit code 0
+  covers the required checks; the UNVERIFIED line is an optional diagnostic.
+
+Not verified live: production-loop reconnection and RESUME, multi-sharding, `--workshop-register`
+command registration, interactive `/notice` flows and moderation paths.
 
 ## 0.8.0 preview candidate · Linux x86-64 (independent review)
 
@@ -110,7 +144,7 @@ Blood 0.0.22, Clang 19. Check passed, zero lint findings, 171 native tests passe
 
 The new tests cover module collisions, observer removal, permissions, autocomplete denial, error redaction, actor and channel isolation, capacity recovery, exact expiry, worker delivery deduplication, scheduling under queue pressure and stubbed sync requests. HTTP stubs exercise reads and writes locally.
 
-The public probe stopped at DNS resolution on this host. Windows, authenticated interactions, actual guild writes, reconnect and RESUME remain unverified for this candidate. The earlier results below apply only to their named versions.
+The public probe stopped at DNS resolution on that host. Windows, authenticated interactions, actual guild writes, reconnect and RESUME remained unverified on that host; the Windows live record above applies to the named run only. The earlier results below apply only to their named versions.
 
 ## 0.7.0 · Windows x86-64 (release verification)
 

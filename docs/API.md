@@ -304,3 +304,23 @@ RESUME, live multi-sharding, uploads, moderation, `--sync`, `--upload-demo`, `--
   through `http.WsConn.close`). That call returns no status, so a graceful run records only that
   the close was requested: `completion=completed` never implies a confirmed close handshake.
   `merge_worker_failure` preserves `close`.
+
+## Live verification (0.8.0)
+
+Automated live run on Windows x86-64 (Blood 0.0.22, dedicated test bot and guild, temporary
+Blood-only harness outside the repository): 16 PASS, 0 FAIL, 1 UNVERIFIED, exit code 0.
+
+- Production Gateway loop (`Client.run_report`): HELLO, IDENTIFY, READY, 3 heartbeat
+  acknowledgements in 110 s and `RunReport` `ok=true` `established=true` `completion=completed`.
+- Separate test loop (`GatewaySession` + `http.WsConn`): controlled socket interruption and a
+  `RESUMED` dispatch after reconnect. Production-loop reconnection and RESUME were not verified
+  live; this loop is not the shipped `listen_loop`.
+- REST: bot identity and application id, guild/channel isolation, embed create/read/edit,
+  dry-run guild sync with zero writes (`create=1 update=0 unchanged=0 written=0`), scheduled
+  reminder delivered and cancelled reminder absent.
+- Offline dispatch: private permission denial, channel cooldown wait and expiry.
+- UNVERIFIED: the WebSocket close handshake. `http.WsConn.close` returns no status, so a graceful
+  run records only `RunReport.close = close_requested`.
+
+Still unverified live: production-loop reconnection and RESUME, multi-sharding, interactive
+`/notice` registration and flows, moderation and upload paths.

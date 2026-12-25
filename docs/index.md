@@ -10,6 +10,7 @@
 | Read the implementation | [Workshop source](../apps/hello/workshop.blood) |
 | Add commands and handlers | [Client package](../apps/bdiscord/README.md) |
 | Upgrade an existing application | [Migration](MIGRATION.md) |
+| Review this release | [0.8.0-preview notes](release-notes-0.8.0-preview.md) |
 | Review the previous release | [0.7.0 notes](release-notes-0.7.0.md) |
 
 ## Run your first example

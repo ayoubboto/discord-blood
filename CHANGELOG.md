@@ -7,7 +7,10 @@
 - Add linked embed titles and authors, a stable button route and a community notice example.
 - Preview guild command changes and optionally upsert differences without pruning unrelated commands.
 - Schedule bounded, mention-safe reminders on shard zero.
+- Validate interaction replies per interaction context (slash, component, modal, autocomplete) before a cooldown is written; invalid replies get one safe ephemeral fallback.
+- Report how the Gateway socket was released (`RunReport.close`) separately from run completion.
 - Add 21 native tests and [offline examples](docs/WORKSHOP.md).
+- Verified on Windows x86-64 (Blood 0.0.22): check passed, 0 lint findings, 206 native tests passed, both development builds, all CLI demos and `--probe` HTTP 200. Automated live run against Discord: 16 PASS, 0 FAIL, 1 UNVERIFIED (WebSocket close handshake), 3 production heartbeat acknowledgements, RESUME/RESUMED through a separate test loop. Production-loop reconnection was not verified live. See the [release notes](docs/release-notes-0.8.0-preview.md) and [Testing](docs/TESTING.md).
 
 ## 0.7.0 — Gateway & SDK Evolution
 

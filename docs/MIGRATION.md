@@ -4,6 +4,8 @@ Existing command, slash, on, listen and dispatch calls continue to work for lega
 
 The original showcase registration is separate from the workshop. The new --sync-plan mode reads Discord metadata and --sync-changes writes only changed or missing managed commands. The original --sync retains its full upsert behavior. No new intents are required for the workshop. Review the [workshop guide](WORKSHOP.md) before making any live changes.
 
+Review fixes in this preview are additive: interaction replies are validated against the interaction that produced them (slash accepts 4, 5 and 9; components accept 4, 5, 6, 7 and 9; a modal submission cannot open another modal and accepts 6/7 only with a source message; autocomplete answers only 8 with a valid `choices` array of at most 25 entries; callback data must be one JSON object). A handler that previously returned an unusable callback now gets one safe ephemeral fallback and consumes no cooldown. `RunReport` gained `close` (`CLOSE_NONE`, `CLOSE_ABORTED`, `CLOSE_REQUESTED`) with a default, so existing `RunReport` literals keep working; `completion=completed` does not imply a confirmed close handshake. `Client.sync_guild` rejects a malformed remote option tree before any write.
+
 ## 0.6.1 to 0.7.0 preview
 
 Gateway protocol state now lives in `GatewaySession`; `listen_loop` is I/O only and no public call

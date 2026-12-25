@@ -3,7 +3,7 @@
 # Discord Blood
 
 **0.8.0 preview candidate · Made with ♥ by Ayouboto**
-[API guide](docs/API.md) · [Migration](docs/MIGRATION.md) · [Test results](docs/TESTING.md) · [New in 0.8](docs/WORKSHOP.md)
+[API guide](docs/API.md) · [Migration](docs/MIGRATION.md) · [Test results](docs/TESTING.md) · [New in 0.8](docs/WORKSHOP.md) · [Release notes](docs/release-notes-0.8.0-preview.md)
 
 
 Build a Discord bot in Blood. Start with [the sample bot](apps/hello/main.blood), then read the [client and CLI guide](apps/bdiscord/README.md). The [Architecture](docs/ARCHITECTURE.md) covers what changed and what still needs testing.
@@ -19,7 +19,9 @@ blood build --dev apps/hello -o showcase
 ./showcase --schedule-demo
 ```
 
-The source candidate adds command modules, removable observers, permission guards, rate-limited commands, private errors, linked embeds, scheduled reminders and a guild sync preview. The original showcase remains available. Linux native verification is recorded in [Testing](docs/TESTING.md). The Windows binaries and live observations below belong to 0.7.0.
+The preview adds command modules, removable observers, permission guards, rate-limited commands, private errors, linked embeds, scheduled reminders and a guild sync preview. The original showcase remains available. Read the [0.8.0-preview release notes](docs/release-notes-0.8.0-preview.md).
+
+Windows x86-64 verification is recorded in [Testing](docs/TESTING.md): 206 native tests, both development builds and an automated live run against Discord with 16 PASS, 0 FAIL and 1 UNVERIFIED. Production Gateway loop results (HELLO, IDENTIFY, READY, 3 heartbeat acknowledgements, `RunReport` completed) are kept separate from a separate reconnection test loop (controlled interruption and RESUMED). Production-loop reconnection was not verified live, and the WebSocket close handshake stays UNVERIFIED because `http.WsConn.close` returns no status. The Windows binaries and live observations in the 0.7.0 section below belong to 0.7.0.
 
 ## Previous release 0.7.0
 
