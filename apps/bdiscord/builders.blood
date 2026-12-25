@@ -436,6 +436,7 @@ pub fn PanelBuilder.build(p: PanelBuilder) -> Result<str, str> {
 pub struct SlashBuilder {
     pub name: str = "",
     pub description: str = "",
+    pub nested: bool = false,
     pub options: Vec<str> = [],
     pub permission: u64 = 0u64,
     pub invalid: bool = false,
@@ -464,13 +465,14 @@ pub fn SlashBuilder.permission(mut s: SlashBuilder, bit: u64) {
 
 priv fn option_start(mut s: SlashBuilder, kind: u64, name: str, description: str, required: bool) -> Option<str> {
     if s.invalid { return .None }
+    if (s.nested && kind != 1) || (kind == 1 && !s.nested && s.options.len() > 0) { s.invalid = true; s.reason = "cannot mix subcommands and options"; return .None }
     if s.options.len() >= 25u64 || !valid_key(name) || description.len() == 0u64 || description.len() > 100u64 {
         s.invalid = true
         s.reason = "invalid option or too many options"
         return .None
     }
     for prev in s.options.view_of() {
-        if prev.contains("\"name\":${json_string(name)},") {
+        if prev.contains("\"name\":${json_string(name)},") && (!s.nested || prev.starts_with("{\"type\":1,\"name\":${json_string(name)},")) {
             s.invalid = true
             s.reason = "duplicate option name"
             return .None
@@ -485,6 +487,7 @@ priv fn option_start(mut s: SlashBuilder, kind: u64, name: str, description: str
             }
         }
     }
+    if kind == 1 { return .Some("") }
     let req: str = if required { "true" } else { "false" }
     let o: str = std.text.with_capacity(160u64)
     o.push("{\"type\":${kind},\"name\":${json_string(name)},\"description\":${json_string(description)},\"required\":${req}")
@@ -582,4 +585,41 @@ pub fn SlashBuilder.integer_option(mut s: SlashBuilder, name: str, description: 
         o.push(",\"min_value\":${low},\"max_value\":${high}}")
         s.options.push(o)
     }
+}
+
+pub fn SlashBuilder.sub(mut s: SlashBuilder, child: SlashBuilder) {
+    if child.nested || child.invalid || child.permission != 0 {
+        s.invalid = true
+        s.reason = "invalid child or child permission"
+        return
+    }
+    if option_start(mut s,1,child.name,child.description,false) is .Some(_) {
+        if child.build() is .Ok(data) {
+            s.nested = true
+            s.options.push(data.clone())
+        }
+    }
+}
+
+pub fn SlashBuilder.suggest_text(mut s: SlashBuilder, name: str, description: str, required: bool) {
+    if option_start(mut s,3,name,description,required) is .Some(o) {
+        o.push(",\"autocomplete\":true}")
+        s.options.push(o)
+    }
+}
+
+pub fn suggestions(items: Vec<str>) -> Reply {
+    let data = std.text.with_capacity(256)
+    data.push("{\"choices\":[")
+    let count: u64 = 0
+    for item in items.view_of() {
+        if count == 25 { break }
+        if item.len() == 0 || item.len() > 100 { continue }
+        if count > 0 { data.push(",") }
+        let value = json_string(item)
+        data.push("{\"name\":${value},\"value\":${value}}")
+        count += 1
+    }
+    data.push("]}")
+    Reply { kind:8, data:data }
 }

@@ -107,3 +107,11 @@ pub fn Rest.get_cached(mut api: Rest, path: str, now_ms: u64) -> Result<RestRepl
 pub fn Rest.clear_cache(mut api: Rest) {
     api.cache.entries = []
 }
+
+/// Drops the cached GET replies when the gateway's epoch moved past the last epoch this REST
+/// client saw, and returns the epoch to remember. Unchanged epochs clear nothing, so unrelated
+/// gateway traffic never wipes the cache.
+pub fn Rest.sync_epoch(mut api: Rest, last_epoch: u64, stream_epoch: u64) -> u64 {
+    if stream_epoch != last_epoch { api.clear_cache() }
+    stream_epoch
+}

@@ -1,0 +1,224 @@
+namespace bdiscord;
+
+/// No response body or request token is stored on the error.
+pub struct ApiError {
+    pub kind: str,
+    pub status: u16 = 0,
+    pub code: u64 = 0,
+    pub retry_ms: u64 = 0,
+}
+
+pub fn Rest.checked(mut api: Rest, method: str, path: str, body: str) -> Result<RestReply,ApiError> needs { http.Client,std.sys.Clock } {
+    let r = match api.request(method,path,body) {
+        .Ok(r) => r,
+        .Err(stage) => return .Err(ApiError {kind:stage}),
+    }
+    if r.status >= 200 && r.status < 300 { return .Ok(r) }
+    let code = if decode_json(r.body) is .Ok(d) { strict_decimal(json_number(d,"code")) } else { 0u64 }
+    .Err(ApiError {kind:if r.status == 429 { "rate_limit" } else { "http" },status:r.status,code:code,retry_ms:r.retry_after_ms})
+}
+
+pub struct Guild { pub id: str, pub name: str, pub owner: str, pub roles: Vec<Role> = [] }
+/// One channel permission overwrite: `kind` is "0" for a role, "1" for a member.
+pub struct Overwrite { pub target: str, pub kind: str, pub allow: u64, pub deny: u64 }
+pub struct Channel { pub id: str, pub guild: str, pub name: str, pub kind: str, pub parent: str, pub overwrites: Vec<Overwrite> = [] }
+pub struct Member { pub id: str, pub guild: str, pub username: str, pub nick: str, pub roles: Vec<str> = [] }
+pub struct Role { pub id: str, pub name: str, pub bits: u64, pub position: str }
+pub struct Message { pub id: str, pub channel: str, pub author: str, pub content: str, pub timestamp: str }
+
+pub fn Guild.parse(d: std.json.Value) -> Option<Guild> {
+    let id = json_str(d,"id")
+    if !valid_id(id) { return .None }
+    let g = Guild {id:id,name:json_str(d,"name"),owner:json_str(d,"owner_id")}
+    if json_field(d,"roles") is .Some(list) {
+        if list is .List {items} {
+            for i in 0..items.len() {
+                let r = items.get(i).clone()
+                let key = json_str(r,"id")
+                if valid_id(key) { g.roles.push(Role {id:key,name:json_str(r,"name"),bits:strict_decimal(json_str(r,"permissions")),position:json_number(r,"position")}) }
+            }
+        }
+    }
+    .Some(g)
+}
+
+pub fn Guild.role(g: Guild, id: str) -> Option<Role> {
+    for role in g.roles.view_of() { if role.id == id { return .Some(role.clone()) } }
+    .None
+}
+
+pub fn Role.has(r: Role, bit: u64) -> bool { has_permission(r.bits,bit) }
+
+pub fn Member.parse(guild: str,d: std.json.Value) -> Option<Member> {
+    let .Some(user) = json_field(d,"user") else { return .None }
+    let id = json_str(user,"id")
+    if !valid_id(id) || !valid_id(guild) { return .None }
+    let m = Member {id:id,guild:guild.clone(),username:json_str(user,"username"),nick:json_str(d,"nick")}
+    if json_field(d,"roles") is .Some(list) {
+        if list is .List {items} {
+            for i in 0..items.len() {
+                if items.get(i).clone() is .Str {value} { if valid_id(value) { m.roles.push(value.clone()) } }
+            }
+        }
+    }
+    .Some(m)
+}
+
+pub fn Member.display(m: Member) -> str { if m.nick.len() > 0 { m.nick.clone() } else { m.username.clone() } }
+
+pub fn Member.has_role(m: Member,id: str) -> bool {
+    for r in m.roles.view_of() { if r == id { return true } }
+    false
+}
+
+pub fn Channel.parse(d: std.json.Value) -> Option<Channel> {
+    let id = json_str(d,"id")
+    if !valid_id(id) { return .None }
+    let c = Channel {id:id,guild:json_str(d,"guild_id"),name:json_str(d,"name"),kind:json_number(d,"type"),parent:json_str(d,"parent_id")}
+    if json_field(d,"permission_overwrites") is .Some(list) {
+        if list is .List {items} {
+            for i in 0..items.len() {
+                let o = items.get(i).clone()
+                let target = json_str(o,"id")
+                if valid_id(target) {
+                    c.overwrites.push(Overwrite {target:target,kind:json_number(o,"type"),allow:strict_decimal(json_str(o,"allow")),deny:strict_decimal(json_str(o,"deny"))})
+                }
+            }
+        }
+    }
+    .Some(c)
+}
+
+/// Guild-level permissions of a member: the @everyone role, every role the member holds, and
+/// the owner's implicit Administrator. Channel overwrites are applied by
+/// [[Channel.permissions_for]].
+pub fn Guild.member_permissions(g: Guild, m: Member) -> u64 {
+    let bits: u64 = 0u64
+    if m.id.len() > 0 && m.id == g.owner { return bits | PERM_ADMINISTRATOR }
+    if g.role(g.id) is .Some(everyone) { bits = bits | everyone.bits }
+    for key in m.roles.view_of() {
+        if g.role(key) is .Some(role) { bits = bits | role.bits }
+    }
+    bits
+}
+
+/// Highest role position a member holds (0 when they hold no positioned role).
+pub fn Guild.highest_position(g: Guild, m: Member) -> u64 {
+    let top: u64 = 0u64
+    for key in m.roles.view_of() {
+        if g.role(key) is .Some(role) {
+            let pos = strict_decimal(role.position)
+            if pos > top { top = pos }
+        }
+    }
+    top
+}
+
+/// Whether `actor` outranks `target` by role hierarchy: the guild owner outranks everyone,
+/// nobody outranks the owner, and otherwise the higher top role position wins. Equal positions
+/// never outrank each other.
+pub fn Guild.outranks(g: Guild, actor: Member, target: Member) -> bool {
+    if actor.id.len() == 0 || actor.id == target.id { return false }
+    if target.id == g.owner { return false }
+    if actor.id == g.owner { return true }
+    g.highest_position(actor) > g.highest_position(target)
+}
+
+/// Effective permissions of a member in a channel: the guild union, then the @everyone
+/// overwrite, the member's role overwrites and finally the member overwrite (each deny then
+/// allow). Administrator bypasses every overwrite.
+pub fn Channel.permissions_for(c: Channel, g: Guild, m: Member) -> u64 {
+    // Mismatched contexts fail closed: a member or channel from another guild holds nothing.
+    if m.guild.len() > 0 && m.guild != g.id { return 0u64 }
+    if c.guild.len() > 0 && c.guild != g.id { return 0u64 }
+    let bits = g.member_permissions(m)
+    if (bits & PERM_ADMINISTRATOR) == PERM_ADMINISTRATOR { return bits }
+    for ow in c.overwrites.view_of() {
+        if ow.kind == "0" && ow.target == g.id { bits = (bits & (std.u64.MAX ^ ow.deny)) | ow.allow }
+    }
+    // Discord's algorithm aggregates every matching non-everyone role overwrite first: all denies
+    // together, then all allows together. Applying them one role at a time would make the result
+    // depend on the order of Member.roles.
+    let denies: u64 = 0u64
+    let allows: u64 = 0u64
+    for key in m.roles.view_of() {
+        for ow in c.overwrites.view_of() {
+            if ow.kind == "0" && ow.target == key && key != g.id {
+                denies = denies | ow.deny
+                allows = allows | ow.allow
+            }
+        }
+    }
+    bits = (bits & (std.u64.MAX ^ denies)) | allows
+    for ow in c.overwrites.view_of() {
+        if ow.kind == "1" && ow.target == m.id { bits = (bits & (std.u64.MAX ^ ow.deny)) | ow.allow }
+    }
+    bits
+}
+
+pub fn Message.parse(d: std.json.Value) -> Option<Message> {
+    let id = json_str(d,"id")
+    let channel = json_str(d,"channel_id")
+    if !valid_id(id) || !valid_id(channel) { return .None }
+    let author = if json_field(d,"author") is .Some(a) { json_str(a,"id") } else { "" }
+    .Some(Message {id:id,channel:channel,author:author,content:json_str(d,"content"),timestamp:json_str(d,"timestamp")})
+}
+
+pub fn Message.link(m: Message,guild: str) -> str {
+    if !valid_id(guild) || !valid_id(m.channel) || !valid_id(m.id) { return "" }
+    "https://discord.com/channels/${guild}/${m.channel}/${m.id}"
+}
+
+pub struct Page { pub messages: Vec<Message> = [], pub before: str = "", pub full: bool = false }
+
+/// The cursor to pass as `before` for the next page, or "" when the loop must stop: a short
+/// page, an empty page, or a cursor that did not move (which would loop forever).
+pub fn Page.next_before(p: Page, requested: str) -> str {
+    if !p.full || p.before.len() == 0 || p.before == requested { return "" }
+    p.before.clone()
+}
+
+pub fn Channel.history(c: Channel, mut api: Rest, before: str, limit: u64) -> Result<Page,ApiError> needs { http.Client,std.sys.Clock } {
+    if !valid_id(c.id) || limit < 1 || limit > 100 || (before.len() > 0 && !valid_id(before)) { return .Err(ApiError {kind:"invalid_page"}) }
+    let suffix = if before.len() > 0 { "&before=${before}" } else { "" }
+    let result = match api.checked("GET","/channels/${c.id}/messages?limit=${limit}${suffix}","") {
+        .Ok(r) => r,
+        .Err(err) => return .Err(err),
+    }
+    let bad = ApiError {kind:"invalid_payload"}
+    let .Ok(v) = decode_json(result.body) else { return .Err(bad) }
+    let .List {items} = v else { return .Err(bad) }
+    let page = Page {}
+    if items.len() > limit { return .Err(bad) }
+    let cursor = before.clone()
+    for i in 0..items.len() {
+        let .Some(m) = Message.parse(items.get(i).clone()) else { return .Err(bad) }
+        if m.channel != c.id { return .Err(bad) }
+        // A repeated id (the cursor message itself, or a duplicate caused by a deletion) is
+        // skipped rather than treated as a bad payload, so a page never loops or fails on it.
+        if cursor.len() > 0 && strict_decimal(m.id) >= strict_decimal(cursor) { continue }
+        cursor = m.id.clone()
+        page.messages.push(m)
+    }
+    if before.len() > 0 && cursor == before && items.len() > 0 { return .Err(ApiError {kind:"stalled_cursor"}) }
+    if items.len() == limit { page.full = true; page.before = cursor }
+    .Ok(page)
+}
+
+/// Send ordinary channel text with mention parsing disabled.
+pub fn Channel.send(c: Channel,mut api: Rest,text: str) -> Result<Message,ApiError> needs { http.Client,std.sys.Clock } {
+    if !valid_id(c.id) || text.len() == 0 || text.len() > 2000 { return .Err(ApiError {kind:"invalid_message"}) }
+    let r = match api.checked("POST","/channels/${c.id}/messages",reply(text).data) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let .Ok(v) = decode_json(r.body) else { return .Err(ApiError {kind:"invalid_payload"}) }
+    let .Some(msg) = Message.parse(v) else { return .Err(ApiError {kind:"invalid_payload"}) }
+    if msg.channel != c.id { return .Err(ApiError {kind:"channel_mismatch"}) }
+    .Ok(msg)
+}
+
+pub fn Message.edit(m: Message,mut api: Rest,text: str) -> Result<RestReply,ApiError> needs { http.Client,std.sys.Clock } {
+    if !valid_id(m.id) || !valid_id(m.channel) || text.len() == 0 || text.len() > 2000 { return .Err(ApiError {kind:"invalid_message"}) }
+    api.checked("PATCH","/channels/${m.channel}/messages/${m.id}",reply(text).data)
+}

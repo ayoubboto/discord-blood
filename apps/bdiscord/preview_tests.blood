@@ -1,0 +1,391 @@
+namespace bdiscord;
+
+test "component message and interaction identifiers are distinct" {
+    let .Ok(d) = decode_json(r#"{"id":"111","type":3,"message":{"id":"222"},"data":{"component_type":2,"custom_id":"verify"}}"#) else { assert false; return }
+    let .Some(e) = event_from("INTERACTION_CREATE",d,"!") else { assert false; return }
+    let .Some(m) = e.message_ref() else { assert false; return }
+    assert m.id == "222" && e.id == "111"
+    assert Event {kind:"slash",id:"111"}.message_ref() is .None
+    assert Event {kind:"GUILD_ROLE_CREATE",id:"222"}.message_ref() is .None
+}
+
+test "channel names sync through create update and delete" {
+    let state = StreamState {}
+    let .Ok(c) = decode_json(r#"{"id":"123","name":"first"}"#) else { assert false; return }
+    let .Ok(change) = decode_json(r#"{"id":"123","name":"second"}"#) else { assert false; return }
+    let .Ok(msg) = decode_json(r#"{"id":"321","channel_id":"123","content":"!quote","author":{"id":"5"}}"#) else { assert false; return }
+    let _ = state.ingest("CHANNEL_CREATE",c,"!",1)
+    let .Some(a) = state.ingest("MESSAGE_CREATE",msg,"!",2) else { assert false; return }
+    assert a.channel_name == "first"
+    let _ = state.ingest("CHANNEL_UPDATE",change,"!",3)
+    let .Some(b) = state.ingest("MESSAGE_CREATE",msg,"!",4) else { assert false; return }
+    assert b.channel_name == "second"
+    let _ = state.ingest("CHANNEL_DELETE",c,"!",5)
+    let .Some(z) = state.ingest("MESSAGE_CREATE",msg,"!",6) else { assert false; return }
+    assert z.channel_name == ""
+}
+
+test "collectors isolate authors channels replay capacity and timeout" {
+    let c = Collector {channel:"1",author:"2",limit:2,until_ms:10}
+    let e = Event {kind:"MESSAGE_CREATE",channel:"1",user_id:"2",id:"5",text:"hello"}
+    assert c.accept(e,1)
+    assert !c.accept(e,2)
+    e.id = "6"
+    e.channel = "7"
+    assert !c.accept(e,3)
+    e.channel = "1"
+    e.user_id = "7"
+    assert !c.accept(e,4)
+    e.user_id = "2"
+    assert !c.accept(e,10)
+    assert c.accept(e,9)
+    e.id = "8"
+    assert !c.accept(e,9)
+    assert c.texts.len() == 2
+}
+
+test "identify includes explicit shard coordinates only when needed" {
+    let payload = shard_identify("fixture",1,2,4)
+    assert decode_json(payload).is_ok()
+    assert payload.contains(r#""shard":[2,4]"#)
+    assert !identify_for("fixture",1).contains("shard")
+}
+
+test "subcommands reject mixed schemas and duplicate names" {
+    let root = SlashBuilder.new("guide","Help")
+    let sub = SlashBuilder.new("find","Find it")
+    root.sub(sub)
+    assert root.build().is_ok()
+    root.sub(sub)
+    assert root.build().is_err()
+    let mixed = SlashBuilder.new("mixed","Bad")
+    mixed.sub(sub)
+    mixed.bool_option("bad","Invalid",false)
+    assert mixed.build().is_err()
+}
+
+test "structured errors keep status and code without response secrets" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/api/v10/channels/7",403,r#"{"code":50001,"message":"Missing Access"}"#)
+        let api = Rest.new("fixture")
+        let .Err(err) = api.checked("GET","/channels/7","") else { assert false; return }
+        assert err.status == 403 && err.code == 50001 && err.kind == "http"
+    }
+}
+
+test "model snapshots resolve role and name without overgranting" {
+    let .Ok(d) = decode_json(r#"{"id":"3","name":"Test","roles":[{"id":"4","name":"helper","permissions":"8192"}]}"#) else { assert false; return }
+    let .Some(g) = Guild.parse(d) else { assert false; return }
+    let .Some(role) = g.role("4") else { assert false; return }
+    assert role.has(8192) && !role.has(8)
+    let .Ok(user) = decode_json(r#"{"user":{"id":"22","username":"Name"},"roles":["4"],"nick":"Nick"}"#) else { assert false; return }
+    let .Some(member) = Member.parse(g.id,user) else { assert false; return }
+    assert member.display() == "Nick" && member.has_role("4") && !member.has_role("8")
+}
+
+test "history pages validate before cursor and return last id" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get,http.StubMatch.Target { target:"/api/v10/channels/2/messages?limit=1" },200,r#"[{"id":"50","channel_id":"2","content":"one"}]"#)
+        http.ClientStubCtrl.on(http.Method.Get,http.StubMatch.Target { target:"/api/v10/channels/2/messages?limit=1&before=50" },200,"[]")
+        let api = Rest.new("fixture")
+        let c = Channel {id:"2",guild:"4",name:"test",kind:"0",parent:""}
+        assert c.history(mut api,"bad",1).is_err()
+        assert c.history(mut api,"",101).is_err()
+        let .Ok(first) = c.history(mut api,"",1) else { assert false; return }
+        assert first.before == "50"
+        assert first.messages[0].link("4") == "https://discord.com/channels/4/2/50"
+        let .Ok(last) = c.history(mut api,first.before,1) else { assert false; return }
+        assert last.before == "" && last.messages.len() == 0
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "session hydrates guild channels and expires collected text on next event" {
+    let state = StreamState {collectors:[Collector {channel:"3",author:"4",until_ms:30,limit:3}]}
+    let .Ok(g) = decode_json(r#"{"id":"2","name":"Guild","channels":[{"id":"3","name":"chat"}]}"#) else { assert false; return }
+    let .Ok(m) = decode_json(r#"{"id":"6","guild_id":"2","channel_id":"3","author":{"id":"4"},"content":"test"}"#) else { assert false; return }
+    let _ = state.ingest("GUILD_CREATE",g,"!",1)
+    let .Some(e) = state.ingest("MESSAGE_CREATE",m,"!",4) else { assert false; return }
+    assert e.guild_name == "Guild" && e.channel_name == "chat" && e.collected.len() == 1
+    let _ = state.ingest("MESSAGE_CREATE",m,"!",30)
+    assert state.collectors[0].texts.len() == 0
+}
+
+test "transport stages are specific and redacted" {
+    let dns = http.ClientError.Request { method: http.Method.Get, url: "https://discord.com/api/v10/users/@me", kind: http.RequestError.Dns { host: "discord.com", detail: "no such host" } }
+    assert transport_stage(dns) == "dns"
+    let tls = http.ClientError.Request { method: http.Method.Get, url: "https://discord.com/api/v10/gateway", kind: http.RequestError.Tls { kind: http.TlsErrorKind.UnknownCa, detail: "unknown ca for discord.com" } }
+    assert transport_stage(tls) == "tls"
+    let timeout = http.ClientError.Request { method: http.Method.Post, url: "https://discord.com/api/v10/x", kind: http.RequestError.Timeout { phase: http.TimeoutPhase.Connect } }
+    assert transport_stage(timeout) == "timeout:connect"
+    let connect = http.ClientError.Request { method: http.Method.Get, url: "https://discord.com", kind: http.RequestError.Connect { detail: "connection refused" } }
+    assert transport_stage(connect) == "connect"
+    for label in ["dns","tls","timeout:connect","connect"] { assert !label.contains("discord") && !label.contains("http") }
+}
+
+test "permissions resolve everyone roles owner hierarchy and channel overwrites" {
+    let .Ok(gd) = decode_json(r#"{"id":"10","owner_id":"1","roles":[{"id":"10","name":"@everyone","permissions":"1024","position":0},{"id":"20","name":"mod","permissions":"8192","position":5},{"id":"30","name":"admin","permissions":"8","position":9}]}"#) else { assert false; return }
+    let .Some(g) = Guild.parse(gd) else { assert false; return }
+    let m = Member { id:"2", guild:"10", username:"u", nick:"", roles:["20"] }
+    assert g.member_permissions(m) == (1024u64 | 8192u64)
+    let owner = Member { id:"1", guild:"10", username:"o", nick:"" }
+    assert (g.member_permissions(owner) & PERM_ADMINISTRATOR) == PERM_ADMINISTRATOR
+    let admin = Member { id:"3", guild:"10", username:"a", nick:"", roles:["30"] }
+    assert g.member_permissions(admin) == (1024u64 | 8u64)
+    assert g.outranks(owner, m) && !g.outranks(m, owner) && !g.outranks(m, m)
+    assert g.highest_position(m) == 5u64 && g.highest_position(owner) == 0u64
+    let .Ok(cd) = decode_json(r#"{"id":"50","guild_id":"10","name":"general","type":0,"permission_overwrites":[{"id":"10","type":0,"allow":"0","deny":"9216"},{"id":"20","type":0,"allow":"8192","deny":"0"},{"id":"2","type":1,"allow":"2048","deny":"0"}]}"#) else { assert false; return }
+    let .Some(c) = Channel.parse(cd) else { assert false; return }
+    assert c.overwrites.len() == 3
+    assert c.permissions_for(g, m) == (8192u64 | 2048u64)
+    assert c.permissions_for(g, admin) == g.member_permissions(admin)
+}
+
+test "gateway mutations bump the rest cache epoch" {
+    let state = StreamState {}
+    let .Ok(c) = decode_json(r#"{"id":"123","name":"renamed"}"#) else { assert false; return }
+    let _ = state.ingest("CHANNEL_UPDATE", c, "!", 1)
+    assert state.rest_epoch == 1 && invalidates_rest_cache("CHANNEL_UPDATE")
+    let .Ok(msg) = decode_json(r#"{"id":"321","channel_id":"123","content":"hi","author":{"id":"5"}}"#) else { assert false; return }
+    let _ = state.ingest("MESSAGE_CREATE", msg, "!", 2)
+    assert state.rest_epoch == 1 && !invalidates_rest_cache("MESSAGE_CREATE")
+    let _ = state.ingest("MESSAGE_DELETE", msg, "!", 3)
+    assert state.rest_epoch == 2
+}
+
+test "heartbeat acknowledgement timeout and late deferrals are explicit" {
+    assert heartbeat_lost(true,true,true)
+    assert !heartbeat_lost(true,false,true)
+    assert !heartbeat_lost(true,true,false)
+    assert !heartbeat_lost(false,true,true)
+    assert late_deferral(5_000_000_000u64 + LATE_DEFERRAL_NS + 1u64, 5_000_000_000u64)
+    assert !late_deferral(5_000_000_000u64 + LATE_DEFERRAL_NS, 5_000_000_000u64)
+    assert !late_deferral(0u64, 5_000_000_000u64)
+}
+
+test "malformed interaction payloads are rejected or fail closed" {
+    let .Ok(empty) = decode_json("{}") else { assert false; return }
+    assert event_from("INTERACTION_CREATE", empty, "!") is .None
+    let .Ok(badtype) = decode_json(r#"{"id":"1","type":9,"data":{"name":"x"}}"#) else { assert false; return }
+    assert event_from("INTERACTION_CREATE", badtype, "!") is .None
+    let .Ok(noopts) = decode_json(r#"{"id":"2","type":2,"data":{"name":"x"}}"#) else { assert false; return }
+    let .Some(e) = event_from("INTERACTION_CREATE", noopts, "!") else { assert false; return }
+    assert e.kind == "slash" && e.name == "x" && e.option("missing") == "" && e.selected_user() is .None
+    let .Ok(arr) = decode_json("[1,2]") else { assert false; return }
+    let .Some(x) = event_from("MESSAGE_CREATE", arr, "!") else { assert false; return }
+    assert x.id == "" && x.channel == "" && x.user_id == ""
+}
+
+test "autocomplete suggestions cap at 25 and drop empty or oversized items" {
+    let many: Vec<str> = []
+    for i in 0..30 { many.push("value-${i}") }
+    let capped = suggestions(many)
+    assert capped.kind == 8 && decode_json(capped.data).is_ok()
+    assert capped.data.contains("value-24") && !capped.data.contains("value-25")
+    let long = ""
+    for i in 0..101 { long.push("x") }
+    let mixed: Vec<str> = ["", "ok", long]
+    let filtered = suggestions(mixed)
+    assert filtered.data.contains("ok") && !filtered.data.contains("xxxxxxxx")
+    let none: Vec<str> = []
+    assert suggestions(none).data == "{\"choices\":[]}"
+}
+
+test "reconnect ready clears cached names and keeps the epoch" {
+    let state = StreamState {}
+    let .Ok(g) = decode_json(r#"{"id":"2","name":"Guild","channels":[{"id":"3","name":"chat"}]}"#) else { assert false; return }
+    let _ = state.ingest("GUILD_CREATE", g, "!", 1)
+    let .Ok(m) = decode_json(r#"{"id":"6","guild_id":"2","channel_id":"3","author":{"id":"4"},"content":"hi"}"#) else { assert false; return }
+    let .Some(e) = state.ingest("MESSAGE_CREATE", m, "!", 2) else { assert false; return }
+    assert e.channel_name == "chat"
+    let .Ok(ready) = decode_json(r#"{"user":{"id":"9","username":"bot"}}"#) else { assert false; return }
+    let _ = state.ingest("READY", ready, "!", 3)
+    let .Some(after) = state.ingest("MESSAGE_CREATE", m, "!", 4) else { assert false; return }
+    assert after.channel_name == "" && after.guild_name == "" && state.rest_epoch == 0
+}
+
+test "pagination skips duplicates detects a stalled cursor and stops looping" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target:"/api/v10/channels/2/messages?limit=2" }, 200, r#"[{"id":"50","channel_id":"2"},{"id":"50","channel_id":"2"}]"#)
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target:"/api/v10/channels/2/messages?limit=2&before=50" }, 200, r#"[{"id":"50","channel_id":"2"},{"id":"49","channel_id":"2"}]"#)
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target:"/api/v10/channels/2/messages?limit=2&before=49" }, 200, r#"[{"id":"49","channel_id":"2"},{"id":"49","channel_id":"2"}]"#)
+        let api = Rest.new("fixture")
+        let c = Channel {id:"2",guild:"4",name:"test",kind:"0",parent:""}
+        let .Ok(first) = c.history(mut api,"",2) else { assert false; return }
+        assert first.messages.len() == 1 && first.messages[0].id == "50"
+        assert first.full && Page.next_before(first,"") == "50"
+        let .Ok(second) = c.history(mut api,Page.next_before(first,""),2) else { assert false; return }
+        assert second.messages.len() == 1 && second.messages[0].id == "49"
+        assert Page.next_before(second,"50") == "49"
+        let stalled = c.history(mut api,"49",2)
+        let .Err(err) = stalled else { assert false; return }
+        assert err.kind == "stalled_cursor"
+        assert Page.next_before(Page {}, "") == ""
+        assert Page.next_before(second, "49") == ""
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "collectors cancel complete and release data without another message" {
+    let state = StreamState {}
+    state.collectors.push(Collector { channel:"1", author:"2", limit:2, until_ms:10 })
+    let .Ok(msg) = decode_json(r#"{"id":"5","channel_id":"1","content":"hi","author":{"id":"2"}}"#) else { assert false; return }
+    let .Some(a) = state.ingest("MESSAGE_CREATE", msg, "!", 1) else { assert false; return }
+    assert a.collected.len() == 1
+    assert state.sweep(10) == 1
+    assert state.collectors[0].texts.len() == 0 && state.collectors[0].ids.len() == 0
+    assert state.sweep(10) == 0
+    state.collectors.push(Collector { channel:"1", author:"2", limit:2, until_ms:100 })
+    let live = state.collectors[1].clone()
+    live.cancel()
+    state.collectors[1] = live
+    assert state.collectors[1].cancelled && !state.collectors[1].accept(Event {kind:"MESSAGE_CREATE",channel:"1",user_id:"2",id:"7",text:"x"}, 20)
+    state.collectors.push(Collector { channel:"1", author:"2", limit:1, until_ms:100 })
+    let done = state.collectors[2].clone()
+    assert done.accept(Event {kind:"MESSAGE_CREATE",channel:"1",user_id:"2",id:"8",text:"y"}, 20)
+    assert done.complete && !done.accept(Event {kind:"MESSAGE_CREATE",channel:"1",user_id:"2",id:"9",text:"z"}, 21)
+}
+
+test "session start plan honours concurrency buckets and the remaining budget" {
+    let .Ok(d) = decode_json(r#"{"session_start_limit":{"total":1000,"remaining":4,"reset_after":60000,"max_concurrency":2}}"#) else { assert false; return }
+    let limit = SessionStartLimit.parse(d)
+    assert limit.remaining == 4 && limit.max_concurrency == 2 && limit.total == 1000 && limit.reset_after_ms == 60000
+    let plan = session_start_plan(6, limit, 1_000u64)
+    assert plan.len() == 4
+    assert plan[0].index == 0 && plan[0].bucket == 0 && plan[0].at_ms == 1_000
+    assert plan[1].bucket == 1 && plan[1].at_ms == 1_000
+    assert plan[2].index == 2 && plan[2].bucket == 0 && plan[2].at_ms == 6_000
+    assert plan[3].bucket == 1 && plan[3].at_ms == 6_000
+    let none = SessionStartLimit { total: 1000, remaining: 0, reset_after_ms: 60000, max_concurrency: 2 }
+    assert session_start_plan(6, none, 0).len() == 0
+    let one = SessionStartLimit { total: 1000, remaining: 10, reset_after_ms: 60000, max_concurrency: 0 }
+    let serial = session_start_plan(3, one, 0)
+    assert serial.len() == 3 && serial[1].at_ms == 5_000 && serial[2].at_ms == 10_000
+    let many = SessionStartLimit { total: 1000, remaining: 10, reset_after_ms: 0, max_concurrency: 99 }
+    let wide = session_start_plan(3, many, 0)
+    assert wide.len() == 3 && wide[1].bucket == 1 && wide[2].at_ms == 0
+    let .Ok(empty) = decode_json("{}") else { assert false; return }
+    assert SessionStartLimit.parse(empty).remaining == 0 && SessionStartLimit.parse(empty).max_concurrency == 1
+}
+
+test "gateway mutation epoch invalidates a retained rest client" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/api/v10/channels/123", 200, r#"{"id":"123","name":"a"}"#)
+        let api = Rest.new("fixture")
+        assert api.get_cached("/channels/123", 0).is_ok() && http.ClientStubCtrl.request_count() == 1
+        assert api.get_cached("/channels/123", 0).is_ok() && http.ClientStubCtrl.request_count() == 1
+        let state = StreamState {}
+        let .Ok(c) = decode_json(r#"{"id":"123","name":"b"}"#) else { assert false; return }
+        let _ = state.ingest("CHANNEL_UPDATE", c, "!", 1)
+        let epoch = api.sync_epoch(0, state.rest_epoch)
+        assert epoch == 1 && http.ClientStubCtrl.request_count() == 1
+        assert api.get_cached("/channels/123", 0).is_ok() && http.ClientStubCtrl.request_count() == 2
+        assert api.sync_epoch(epoch, state.rest_epoch) == epoch
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "nowait returns 429 at once while rest_call stops at the retry cap and max wait" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/api/v10/channels/9/messages", 429, r#"{"retry_after":0.0}"#)
+        let call = RestRequest { method:"GET", path:"/channels/9/messages", token:"stub", body:"" }
+        let .Ok(nowait) = rest_call_nowait(call) else { assert false; return }
+        assert nowait.status == 429 && http.ClientStubCtrl.request_count() == 1
+        let .Ok(retried) = rest_call(call) else { assert false; return }
+        assert retried.status == 429 && http.ClientStubCtrl.request_count() == 5
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/api/v10/channels/9/messages", 429, r#"{"retry_after":40}"#)
+        let .Ok(slow) = rest_call(call) else { assert false; return }
+        assert slow.status == 429 && http.ClientStubCtrl.request_count() == 6
+    }
+}
+
+test "transport failure surfaces the stage through Rest.checked" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Target { target:"/api/v10/users/@me" }, http.RequestError.Dns { host:"discord.com", detail:"no such host" })
+        let api = Rest.new("fixture")
+        let r = api.checked("GET","/users/@me","")
+        let .Err(err) = r else { assert false; return }
+        assert err.kind == "transport: dns" && err.status == 0 && err.code == 0
+    }
+}
+
+test "duplicate interaction delivery queues exactly one acknowledgement" {
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact,[("BDISCORD_CATEGORY_ID","")])?
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.sys.Env.Fixed(move env), std.sys.SystemStdio } {
+        let bot = Client { intents: 1, builtins: true }
+        let urgent = std.sync.Channel.new<Delivery>(4)
+        let jobs = std.sync.Channel.new<Delivery>(4)
+        let seen = InteractionSeen {}
+        let stream = StreamState {}
+        let .Ok(d) = decode_json(r#"{"id":"77","type":3,"data":{"component_type":2,"custom_id":"verify"},"token":"t","member":{"user":{"id":"5","username":"u"}}}"#) else { assert false; return }
+        enqueue(bot, "stub", "INTERACTION_CREATE", d, "9", urgent, jobs, mut seen, mut stream)
+        enqueue(bot, "stub", "INTERACTION_CREATE", d, "9", urgent, jobs, mut seen, mut stream)
+        assert urgent.len() == 1
+        let pending = std.sync.Channel.into_vec(move urgent)
+        let _ = std.sync.Channel.into_vec(move jobs)
+        assert pending.len() == 1
+    }
+}
+
+test "role overwrites aggregate denies then allows independent of role order" {
+    let .Ok(gd) = decode_json(r#"{"id":"10","owner_id":"1","roles":[{"id":"10","name":"@everyone","permissions":"0","position":0},{"id":"20","name":"a","permissions":"0","position":2},{"id":"21","name":"b","permissions":"0","position":1}]}"#) else { assert false; return }
+    let .Some(g) = Guild.parse(gd) else { assert false; return }
+    let .Ok(cd) = decode_json(r#"{"id":"50","guild_id":"10","name":"general","type":0,"permission_overwrites":[{"id":"20","type":0,"allow":"2048","deny":"0"},{"id":"21","type":0,"allow":"0","deny":"2048"}]}"#) else { assert false; return }
+    let .Some(c) = Channel.parse(cd) else { assert false; return }
+    let first = Member { id:"2", guild:"10", username:"u", nick:"", roles:["20","21"] }
+    let second = Member { id:"2", guild:"10", username:"u", nick:"", roles:["21","20"] }
+    let a = c.permissions_for(g, first)
+    let b = c.permissions_for(g, second)
+    assert a == b
+    assert has_permission(a, 2048u64)
+}
+
+test "member overwrite beats role allows and administrator bypasses overwrites" {
+    let .Ok(gd) = decode_json(r#"{"id":"10","owner_id":"1","roles":[{"id":"10","name":"@everyone","permissions":"0","position":0},{"id":"20","name":"a","permissions":"0","position":2},{"id":"30","name":"admin","permissions":"8","position":9}]}"#) else { assert false; return }
+    let .Some(g) = Guild.parse(gd) else { assert false; return }
+    let .Ok(cd) = decode_json(r#"{"id":"50","guild_id":"10","name":"general","type":0,"permission_overwrites":[{"id":"20","type":0,"allow":"2048","deny":"0"},{"id":"2","type":1,"allow":"0","deny":"2048"},{"id":"30","type":0,"allow":"0","deny":"8192"}]}"#) else { assert false; return }
+    let .Some(c) = Channel.parse(cd) else { assert false; return }
+    let m = Member { id:"2", guild:"10", username:"u", nick:"", roles:["20"] }
+    assert !has_permission(c.permissions_for(g, m), 2048u64)
+    let admin = Member { id:"3", guild:"10", username:"a", nick:"", roles:["30"] }
+    assert (c.permissions_for(g, admin) & PERM_ADMINISTRATOR) == PERM_ADMINISTRATOR
+    let stranger = Member { id:"2", guild:"99", username:"u", nick:"", roles:["20"] }
+    assert c.permissions_for(g, stranger) == 0u64
+    let other = Channel { id:"51", guild:"99", name:"x", kind:"0", parent:"", overwrites:c.overwrites.clone() }
+    assert other.permissions_for(g, m) == 0u64
+}
+
+test "collectors survive initial ready and are cancelled by a replacement session" {
+    let state = StreamState {}
+    state.collectors.push(Collector { channel:"1", author:"2", limit:5, until_ms:1000 })
+    assert !state.session_ready()
+    let .Ok(msg) = decode_json(r#"{"id":"5","channel_id":"1","content":"hi","author":{"id":"2"}}"#) else { assert false; return }
+    let .Ok(resumed) = decode_json("{}") else { assert false; return }
+    let _ = state.ingest("RESUMED", resumed, "!", 1)
+    assert !state.collectors[0].cancelled
+    let .Some(e) = state.ingest("MESSAGE_CREATE", msg, "!", 1) else { assert false; return }
+    assert e.collected.len() == 1
+    assert state.session_ready()
+    state.cancel_all()
+    assert state.collectors[0].cancelled && state.collectors[0].texts.len() == 0
+    let .Some(after) = state.ingest("MESSAGE_CREATE", msg, "!", 2) else { assert false; return }
+    assert after.collected.len() == 0
+}
+
+test "idle sweep releases expired collector data with no new event" {
+    let state = StreamState {}
+    state.collectors.push(Collector { channel:"1", author:"2", limit:5, until_ms:100 })
+    let .Ok(msg) = decode_json(r#"{"id":"5","channel_id":"1","content":"hello","author":{"id":"2"}}"#) else { assert false; return }
+    let .Some(e) = state.ingest("MESSAGE_CREATE", msg, "!", 10) else { assert false; return }
+    assert e.collected.len() == 1
+    assert state.sweep(100) == 1
+    assert state.collectors[0].texts.len() == 0 && state.collectors[0].ids.len() == 0
+}

@@ -17,6 +17,13 @@ pub fn accepted(result: Result<RestReply, str>) -> bool {
     }
 }
 
+/// How long after its deadline a deferred command still runs: past it the answer is replaced
+/// with a short timeout notice and the command is never executed.
+pub const LATE_DEFERRAL_NS: u64 = 10_000_000_000u64
+
+/// Whether a deferred command is so late that executing it is no longer acceptable.
+pub fn late_deferral(now: u64, expires: u64) -> bool { now > expires + LATE_DEFERRAL_NS }
+
 priv fn respond(token: str, job: Delivery, jobs: std.sync.Channel<Delivery>) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
     if std.sys.Clock.now() >= job.expires {
         std.sys.Stdio.eprintln("interaction expired in queue")
@@ -37,7 +44,7 @@ priv fn respond(token: str, job: Delivery, jobs: std.sync.Channel<Delivery>) nee
 priv fn work(token: str, job: Delivery) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
     if job.edit.len() == 0 && job.expires != 0 && std.sys.Clock.now() >= job.expires { return }
     if job.edit.len() > 0 {
-        let result = if std.sys.Clock.now() > job.expires + 10_000_000_000u64 {
+        let result = if late_deferral(std.sys.Clock.now(), job.expires) {
             message_data_text("Queue timeout. No action taken.")
         } else {
             match execute_command(token, job.call) {
@@ -73,6 +80,7 @@ pub fn Client.run(bot: Client, token: str, seconds: u64) -> Result<str,str> need
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
     std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks
 } {
+    if bot.shard_count == 0 || bot.shard_id >= bot.shard_count { return .Err("invalid shard configuration") }
     if token.len() == 0 || seconds == 0 || seconds > 315_360_000 { return .Err("invalid token or duration") }
     if bot.commands() is .Err(reason) { return .Err(reason) }
     let urgent = std.sync.Channel.new<Delivery>(64)
@@ -101,7 +109,7 @@ pub fn gateway_run(token: str, seconds: u64) -> Result<str, str> needs {
     bot.run(token,seconds)
 }
 
-priv fn enqueue(bot: Client, token: str, t: str, d: std.json.Value, app: str, urgent: std.sync.Channel<Delivery>, jobs: std.sync.Channel<Delivery>, mut seen: InteractionSeen) needs { std.sys.Clock, std.sys.Env, http.Client, std.sys.Stdio } {
+priv fn enqueue(bot: Client, token: str, t: str, d: std.json.Value, app: str, urgent: std.sync.Channel<Delivery>, jobs: std.sync.Channel<Delivery>, mut seen: InteractionSeen, mut stream: StreamState) needs { std.sys.Clock, std.sys.Env, http.Client, std.sys.Stdio } {
     let now = std.sys.Clock.now()
     let interaction = t == "INTERACTION_CREATE"
     if interaction {
@@ -109,7 +117,7 @@ priv fn enqueue(bot: Client, token: str, t: str, d: std.json.Value, app: str, ur
         if !valid_id(id) || seen.has(id,now / 1_000_000) { return }
         seen.add(id,now / 1_000_000)
     }
-    let .Some(e) = event_from(t,d,bot.prefix) else { return }
+    let .Some(e) = stream.ingest(t,d,bot.prefix,now / 1_000_000) else { return }
     let custom = bot.dispatch(e)
     if !interaction {
         let msg = match custom {

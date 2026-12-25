@@ -1,12 +1,39 @@
 # Changelog
 
+## 0.6.0 preview
+
+- Native transport: stage-specific redacted failures (`transport_stage`) and read-only `--probe`
+  (unauthenticated GET of the public Gateway endpoint, certificate validation on).
+- Typed permissions: @everyone + roles + owner, `Guild.outranks`/`highest_position` and
+  `Channel.permissions_for` with channel overwrites.
+- Session-start coordination: `SessionStartLimit`, `session_start_plan` (max_concurrency buckets,
+  5 s per-bucket IDENTIFY cooldown, remaining session budget) and `--plan`.
+- Pagination: `Page.full`, `Page.next_before`, duplicate skipping and `stalled_cursor` detection.
+- Collectors: `Collector.cancel`, `ended`, `complete`, `StreamState.sweep` and `cancel_all`.
+- Cache bridge: `invalidates_rest_cache`, `StreamState.rest_epoch` and `Rest.sync_epoch`.
+- Gateway: `heartbeat_lost` guard, `late_deferral`, nowait 429 path and retry-cap tests.
+- Docs reorganised under docs/ (API, ARCHITECTURE, MIGRATION, TESTING); 89 native tests, 0 lint.
+- Permissions: `Channel.permissions_for` aggregates all matching role overwrites (denies, then
+  allows) so the result no longer depends on role order; member overwrites apply last, owner and
+  Administrator bypass overwrites, and mismatched guild contexts fail closed.
+- Gateway: the initial READY keeps collectors registered before startup; a replacement session
+  (second READY) cancels them; RESUMED keeps them; the idle loop sweeps expired collectors so
+  retained text is released without another event.
+
+## 0.5.0 preview
+
+- Fix source message IDs for components. Make prefix intent selection explicit.
+- Add model snapshots, structured REST errors, cursor pagination, scoped collectors and Gateway name snapshots.
+- Add subcommands, string autocomplete, manual Gateway sharding and isolated live checks.
+
+
 ## 0.4.0 preview maintenance pass
 
 - SlashBuilder rejects a required option placed after an optional one (Discord orders required options first); `Client.slash` therefore refuses it too.
 - Added typed references: `Event.guild_ref()`, `Event.channel_ref()`, `Event.message_ref()` returning `Option<GuildRef|ChannelRef|MessageRef>` with `valid_id` snowflake checks (invalid ids give `.None`).
 - Example: `/verify` reports the guild or channel ref, new prefix command `!quote` uses `MessageRef` + `ChannelRef`.
 - Tests: 55 native (was 51) - option ordering, multiple/malformed/empty user selections through wire JSON, typed refs, per-instance cache and TTL expiry.
-- See MAINTENANCE.md for the verification record.
+- See [TESTING.md](docs/TESTING.md) for the verification record.
 
 
 ## 0.4.0 preview (local candidate)
@@ -43,4 +70,4 @@
 ### Not done in this candidate
 - Gateway sharding, voice, presence, autocomplete, subcommand groups, per-bucket REST
   scheduler, event-driven cache invalidation, benchmarks, extra example apps and docs site.
-  See `REVIEW.md` for the remaining boundaries.
+  See `ARCHITECTURE.md` for the remaining boundaries.

@@ -1,3 +1,7 @@
+# 0.4.0 to 0.6.0
+
+Use Event.id for acknowledgement and Event.message_ref() for the source message. Expect None for slash commands without source messages. The example now requires --prefix for !quote. The default keeps privileged intents disabled. Re-register the example in a test guild to use /guide. See API.md for standalone shard processes and live testing.
+
 # Migrating from 0.3.0 to 0.4.0 preview
 
 ## 0.4.0 maintenance pass (additive)
