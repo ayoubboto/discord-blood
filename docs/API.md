@@ -285,3 +285,22 @@ establishment, two heartbeat acknowledgements in 120 seconds, graceful shutdown 
 the time budget) and `RunReport` `completion=completed`. Still unverified live: reconnection and
 RESUME, live multi-sharding, uploads, moderation, `--sync`, `--upload-demo`, `--audit-count` and
 `--auto-shards`.
+
+## 0.8.0 review fixes
+
+- Interaction callback compatibility (`dispatch_at`, `reply_valid_for`): an interaction reply is
+  validated against the interaction that produced it before any cooldown slot is written.
+  Slash commands may answer with 4 (message), 5 (deferred message) or 9 (modal). Update callbacks
+  6 and 7 edit the source message, so they are valid only for button/select components and for
+  modal submissions that carry a source message; a modal submission cannot open another modal (9).
+  Autocomplete answers only 8 with a `choices` array of at most 25 entries, each with a non-empty
+  name and a string or number value. Callback data must be one JSON object; malformed JSON is
+  rejected. Deferred callbacks 5 and 6 may omit `data`. An invalid interaction reply becomes one
+  safe ephemeral fallback through the failure hook (`handler`/`empty_reply`), consumes no cooldown
+  and is acknowledged at most once per interaction id. Silent non-interaction handlers are
+  unchanged.
+- `RunReport.close`: how the last Gateway socket was released — `CLOSE_NONE`, `CLOSE_ABORTED` (no
+  close frame, so the session stays resumable) or `CLOSE_REQUESTED` (a 1000 close frame was sent
+  through `http.WsConn.close`). That call returns no status, so a graceful run records only that
+  the close was requested: `completion=completed` never implies a confirmed close handshake.
+  `merge_worker_failure` preserves `close`.

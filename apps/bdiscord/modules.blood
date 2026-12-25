@@ -127,24 +127,72 @@ priv fn permitted(r: Route,e: Event) -> bool {
     true
 }
 
+/// Event kinds that carry an interaction callback token.
+priv fn interaction_event(kind: str) -> bool {
+    kind == "slash" || kind == "autocomplete" || kind == "button" || kind == "select" || kind == "modal"
+}
+
 /// Interaction callback types whose `data` field may be omitted (deferred acknowledgements).
 priv fn reply_allows_no_data(kind: u64) -> bool { kind == 5u64 || kind == 6u64 }
 
 /// Interaction callback types that carry message or modal data (data is required).
 priv fn reply_needs_data(kind: u64) -> bool { kind == 4u64 || kind == 7u64 || kind == 9u64 }
 
-/// Whether `r` is a usable reply for `e`. Non-interaction events may stay silent (empty data);
-/// an interaction must answer with a valid callback type, and data is required unless the
-/// callback type is a deferred acknowledgement. Autocomplete always answers with choices.
-priv fn reply_valid_for(e: Event,r: Reply) -> bool {
-    if e.kind == "autocomplete" { return r.kind == 8u64 && r.data.len() > 0 }
-    if e.kind == "slash" || e.kind == "button" || e.kind == "select" || e.kind == "modal" {
-        if r.kind == 8u64 { return false }
-        if reply_allows_no_data(r.kind) { return true }
-        if reply_needs_data(r.kind) { return r.data.len() > 0 }
+/// Discord callback compatibility. 4 and 5 answer any interaction. 6 and 7 edit the source
+/// message, so they need a component-based interaction or a modal submitted from a component.
+/// 8 answers only autocomplete. 9 opens a modal, so it cannot answer a modal submission.
+priv fn callback_kind_valid(e: Event, kind: u64) -> bool {
+    if e.kind == "autocomplete" { return kind == 8u64 }
+    if e.kind == "slash" { return kind == 4u64 || kind == 5u64 || kind == 9u64 }
+    if e.kind == "button" || e.kind == "select" {
+        return kind == 4u64 || kind == 5u64 || kind == 6u64 || kind == 7u64 || kind == 9u64
+    }
+    if e.kind == "modal" {
+        if kind == 4u64 || kind == 5u64 { return true }
+        if kind == 6u64 || kind == 7u64 { return valid_id(e.source_message) }
         return false
     }
-    true
+    false
+}
+
+/// Callback data must be one JSON object. Autocomplete data must carry a `choices` array of at
+/// most 25 entries, each an object with a non-empty string `name` and a string or number `value`.
+priv fn callback_data_valid(kind: u64, data: str) -> bool {
+    let .Ok(v) = decode_json(data) else { return false }
+    if !(v is .Object) { return false }
+    if kind != 8u64 { return true }
+    let .Some(choices) = json_field(v,"choices") else { return false }
+    match choices {
+        std.json.Value.List { items } => {
+            if items.len() > 25u64 { return false }
+            for i in 0..items.len() {
+                let item = items.get(i).clone()
+                if !(item is .Object) { return false }
+                let name = json_str(item,"name")
+                if name.len() == 0 || name.len() > 100 { return false }
+                let .Some(value) = json_field(item,"value") else { return false }
+                match value {
+                    std.json.Value.Str { value } => {
+                        if value.len() > 100 { return false }
+                    },
+                    std.json.Value.Number { .. } => (),
+                    _ => return false,
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Whether `r` is a usable reply for `e`. Non-interaction events may stay silent (empty data).
+/// An interaction reply must use a callback type Discord accepts for that interaction and valid
+/// JSON data; deferred acknowledgements may omit data. Autocomplete always answers with choices.
+priv fn reply_valid_for(e: Event,r: Reply) -> bool {
+    if !interaction_event(e.kind) { return true }
+    if !callback_kind_valid(e,r.kind) { return false }
+    if r.data.len() == 0 { return reply_allows_no_data(r.kind) && !reply_needs_data(r.kind) }
+    callback_data_valid(r.kind,r.data)
 }
 
 /// Order is permission, guards, cooldown, observers, responder. Only success consumes a slot.
@@ -187,9 +235,9 @@ pub fn Client.dispatch_at(bot: Client,mut state: DispatchState,e: Event,now_ms: 
             let run = r.handle
             run(observed).clone()
         }
-        if e.kind == "autocomplete" && (result.kind != 8 || result.data.len() == 0) { return .Some(suggestions([])) }
         // Validate the reply before committing a cooldown slot: an unusable interaction reply
-        // gets one safe ephemeral fallback and must not consume the cooldown.
+        // gets one safe ephemeral fallback and must not consume the cooldown. Autocomplete
+        // failures become an empty choice list through `rejected`.
         if !reply_valid_for(e,result) { return rejected(bot,e,"handler","empty_reply",0) }
         if duration > 0 {
             let slot = CacheEntry {key:key,expires_ms:now_ms+duration}

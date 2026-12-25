@@ -274,3 +274,17 @@ test "identify cooldown exhaustion classifies startup established exhaustion and
     let done = outcome_report(done_sig, run_completion(done_sig), 0u16, "")
     assert done.completion == RUN_COMPLETED && done.ok && done.established && !done.retryable()
 }
+
+test "run completion never implies a confirmed close handshake" {
+    let done = outcome_report(RunSignals { established: true }, RUN_COMPLETED, 0u16, "")
+    assert done.close == CLOSE_NONE
+    // A graceful close only records that a 1000 close frame was requested: http.WsConn.close
+    // reports no handshake result, so there is no confirmed-handshake value at all.
+    let requested = RunReport { ok: true, established: true, completion: RUN_COMPLETED, close: CLOSE_REQUESTED, transcript: "" }
+    assert requested.ok && requested.completion == RUN_COMPLETED && requested.close == CLOSE_REQUESTED
+    let aborted = RunReport { ok: true, established: true, completion: RUN_COMPLETED, close: CLOSE_ABORTED }
+    assert aborted.close == CLOSE_ABORTED
+    let failed = merge_worker_failure(requested, WorkerStatus { sends_failed: true })
+    assert failed.close == CLOSE_REQUESTED && !failed.ok && failed.completion == RUN_WORKER_FAILED
+    assert RunReport.cancelled().close == CLOSE_NONE
+}

@@ -49,6 +49,15 @@ pub const RUN_FATAL: str = "fatal"
 /// The Gateway run completed, but a delivery worker (callbacks or message sending) failed.
 pub const RUN_WORKER_FAILED: str = "worker_failed"
 
+/// How the last Gateway socket of a run was released. `none`: no socket was opened.
+/// `aborted`: the socket was closed without a close frame so the session stays resumable.
+/// `close_requested`: a 1000 close frame was sent through `http.WsConn.close`, which reports no
+/// handshake result. That is a request, not a confirmed handshake: [[RunReport.completion]]
+/// reaching [[RUN_COMPLETED]] never implies the peer acknowledged the close.
+pub const CLOSE_NONE: str = "none"
+pub const CLOSE_ABORTED: str = "aborted"
+pub const CLOSE_REQUESTED: str = "close_requested"
+
 /// Outcome of one managed gateway run. `fatal` marks a fatal Gateway close (4004, 4010-4014:
 /// bad token, intents or shard) that a launcher must never retry automatically. `established`
 /// records whether a usable Gateway session (READY or RESUMED) was ever reached during the run.
@@ -60,8 +69,11 @@ pub struct RunReport {
     pub invalid: bool = false,
     pub fatal_code: u16 = 0,
     pub completion: str = "",
+    /// How the last socket was released ([[CLOSE_NONE]], [[CLOSE_ABORTED]], [[CLOSE_REQUESTED]]).
+    pub close: str = "none",
     pub transcript: str = "",
 }
+
 
 /// Whether a run result is worth retrying: a successful run, a fatal Gateway close, invalid
 /// configuration and a cancelled launch are not.
@@ -125,6 +137,7 @@ pub fn merge_worker_failure(move outcome: RunReport, workers: WorkerStatus) -> R
         invalid: outcome.invalid,
         fatal_code: outcome.fatal_code,
         completion: completion,
+        close: outcome.close.clone(),
         transcript: transcript,
     }
 }

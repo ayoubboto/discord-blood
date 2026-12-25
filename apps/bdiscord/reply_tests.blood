@@ -1,5 +1,7 @@
 namespace bdiscord;
 
+// Handlers used by the interaction-reply validation tests.
+
 priv fn rp_post(e: Event) -> Result<Reply,str> {
     if e.text == "empty" { return .Ok(Reply {}) }
     if e.text == "bad" { return .Err("private diagnostics") }
@@ -15,11 +17,97 @@ priv fn rp_button_empty(e: Event) -> Reply { Reply {} }
 priv fn rp_render(f: CommandFailure) -> str { "${f.kind}/${f.detail}/${f.retry_ms}" }
 priv fn rp_button(e: Event) -> Reply { ephemeral("handled") }
 
+/// A minimal, well-formed modal callback payload.
+priv fn rp_modal() -> str {
+    "{\"custom_id\":\"form\",\"title\":\"Form\",\"components\":[{\"type\":1,\"components\":[{\"type\":4,\"custom_id\":\"answer\",\"label\":\"Answer\",\"style\":1}]}]}"
+}
+
+priv fn rp_choices(n: u64) -> str {
+    let out = std.text.with_capacity(512u64)
+    out.push("{\"choices\":[")
+    for i in 0..n {
+        if i > 0 { out.push(",") }
+        out.push("{\"name\":\"n${i}\",\"value\":\"v${i}\"}")
+    }
+    out.push("]}")
+    out
+}
+
+// Slash handlers (`Result<Reply,str>` routes).
+priv fn rp_slash_ok(e: Event) -> Result<Reply,str> {
+    if e.text == "four" { return .Ok(reply("posted")) }
+    if e.text == "five" { return .Ok(Reply { kind: 5 }) }
+    if e.text == "nine" { return .Ok(Reply { kind: 9, data: rp_modal() }) }
+    .Ok(reply("posted"))
+}
+priv fn rp_slash_updates(e: Event) -> Result<Reply,str> {
+    if e.text == "six" { return .Ok(Reply { kind: 6 }) }
+    if e.text == "sixdata" { return .Ok(Reply { kind: 6, data: "{\"content\":\"later\"}" }) }
+    if e.text == "seven" { return .Ok(Reply { kind: 7, data: "{\"content\":\"updated\"}" }) }
+    if e.text == "sevenempty" { return .Ok(Reply { kind: 7 }) }
+    .Ok(reply("posted"))
+}
+priv fn rp_slash_malformed(e: Event) -> Result<Reply,str> {
+    if e.text == "obj" { return .Ok(Reply { kind: 4, data: "{not json" }) }
+    if e.text == "array" { return .Ok(Reply { kind: 4, data: "[]" }) }
+    if e.text == "scalar" { return .Ok(Reply { kind: 4, data: "\"text\"" }) }
+    if e.text == "modal" { return .Ok(Reply { kind: 9, data: "nope" }) }
+    if e.text == "defer" { return .Ok(Reply { kind: 5, data: "{bad" }) }
+    if e.text == "deferok" { return .Ok(Reply { kind: 5, data: "{\"flags\":64}" }) }
+    .Ok(reply("posted"))
+}
+priv fn rp_slash_unknown(e: Event) -> Result<Reply,str> {
+    if e.text == "one" { return .Ok(Reply { kind: 1 }) }
+    if e.text == "twelve" { return .Ok(Reply { kind: 12 }) }
+    if e.text == "huge" { return .Ok(Reply { kind: 99, data: "{\"content\":\"x\"}" }) }
+    if e.text == "eight" { return .Ok(suggestions(["a"])) }
+    .Ok(reply("posted"))
+}
+
+// Component handlers (`fn(Event) -> Reply` routes).
+priv fn rp_c4(e: Event) -> Reply { reply("posted") }
+priv fn rp_c5(e: Event) -> Reply { Reply { kind: 5 } }
+priv fn rp_c6(e: Event) -> Reply { Reply { kind: 6 } }
+priv fn rp_c7(e: Event) -> Reply { Reply { kind: 7, data: "{\"content\":\"updated\"}" } }
+priv fn rp_c7_empty(e: Event) -> Reply { Reply { kind: 7 } }
+priv fn rp_c9(e: Event) -> Reply { Reply { kind: 9, data: rp_modal() } }
+priv fn rp_c8(e: Event) -> Reply { suggestions(["a"]) }
+
+priv fn rp_ac_ok(e: Event) -> Reply { suggestions(["alpha","beta"]) }
+priv fn rp_ac_25(e: Event) -> Reply { Reply { kind: 8, data: rp_choices(25) } }
+priv fn rp_ac_26(e: Event) -> Reply { Reply { kind: 8, data: rp_choices(26) } }
+priv fn rp_ac_object(e: Event) -> Reply { Reply { kind: 8, data: "{\"choices\":{}}" } }
+priv fn rp_ac_badjson(e: Event) -> Reply { Reply { kind: 8, data: "{oops" } }
+priv fn rp_ac_no_value(e: Event) -> Reply { Reply { kind: 8, data: "{\"choices\":[{\"name\":\"x\"}]}" } }
+priv fn rp_ac_empty_name(e: Event) -> Reply { Reply { kind: 8, data: "{\"choices\":[{\"name\":\"\",\"value\":\"v\"}]}" } }
+priv fn rp_ac_bad_value(e: Event) -> Reply { Reply { kind: 8, data: "{\"choices\":[{\"name\":\"x\",\"value\":true}]}" } }
+priv fn rp_ac_k4(e: Event) -> Reply { reply("not choices") }
+
+priv fn rp_is_fallback(r: Reply) -> bool {
+    r.kind == 4u64 && r.data.contains("\"flags\":64") && r.data.contains("unavailable")
+}
+
 priv fn rp_client(handler: fn(Event) -> Result<Reply,str>) -> Client {
     let m = CommandModule.new("team")
     let bot = Client {}
     let _ = m.command(SlashBuilder.new("post","Publish"),Cooldown {ms:500,scope:"user"},handler)
     let _ = bot.mount(m)
+    bot
+}
+
+priv fn rp_slash(handler: fn(Event) -> Result<Reply,str>) -> Client {
+    let m = CommandModule.new("team")
+    let bot = Client {}
+    let _ = m.command(SlashBuilder.new("post","Publish"),Cooldown {},handler)
+    assert bot.mount(m).is_ok()
+    bot
+}
+
+priv fn rp_component(kind: str, key: str, handler: fn(Event) -> Reply) -> Client {
+    let m = CommandModule.new("team")
+    let bot = Client {}
+    m.component(kind,key,handler)
+    assert bot.mount(m).is_ok()
     bot
 }
 
@@ -59,24 +147,206 @@ test "empty interaction reply uses the failure hook without leaking details" {
     assert b.data.contains("handler/empty_reply/0") && b.data.contains("\"flags\":64")
 }
 
-test "modal and unknown callback kinds with omitted data fall back" {
+test "slash accepts message, deferred message and modal callbacks" {
+    let bot = rp_slash(rp_slash_ok)
+    let e = Event {kind:"slash",name:"post",user_id:"2",guild:"7",text:"four"}
+    let .Some(r4) = bot.dispatch(e) else {assert false;return}
+    assert r4.kind == 4 && r4.data.contains("posted")
+    e.text = "five"
+    let .Some(r5) = bot.dispatch(e) else {assert false;return}
+    assert r5.kind == 5 && r5.data.len() == 0
+    e.text = "nine"
+    let .Some(r9) = bot.dispatch(e) else {assert false;return}
+    assert r9.kind == 9 && r9.data.contains("custom_id")
+}
+
+test "slash rejects update callbacks with or without data" {
+    let bot = rp_slash(rp_slash_updates)
+    let e = Event {kind:"slash",name:"post",user_id:"2",guild:"7",text:"six"}
+    let .Some(six) = bot.dispatch(e) else {assert false;return}
+    assert rp_is_fallback(six)
+    e.text = "sixdata"
+    let .Some(sixd) = bot.dispatch(e) else {assert false;return}
+    assert rp_is_fallback(sixd)
+    e.text = "seven"
+    let .Some(seven) = bot.dispatch(e) else {assert false;return}
+    assert rp_is_fallback(seven)
+    e.text = "sevenempty"
+    let .Some(sevene) = bot.dispatch(e) else {assert false;return}
+    assert rp_is_fallback(sevene)
+}
+
+test "slash rejects modal callbacks without data and unknown callback kinds" {
     let bot = rp_client(rp_modal_empty)
     let s = DispatchState.new()
     let e = Event {kind:"slash",name:"post",user_id:"2",guild:"7"}
     let .Some(r) = bot.dispatch_at(mut s,e,0) else {assert false;return}
-    assert r.data.contains("\"flags\":64") && r.data.contains("unavailable")
+    assert rp_is_fallback(r)
+    let unknown = rp_slash(rp_slash_unknown)
+    let k = Event {kind:"slash",name:"post",user_id:"2",guild:"7",text:"one"}
+    let .Some(one) = unknown.dispatch(k) else {assert false;return}
+    assert rp_is_fallback(one)
+    k.text = "twelve"
+    let .Some(twelve) = unknown.dispatch(k) else {assert false;return}
+    assert rp_is_fallback(twelve)
+    k.text = "huge"
+    let .Some(huge) = unknown.dispatch(k) else {assert false;return}
+    assert rp_is_fallback(huge)
+    k.text = "eight"
+    let .Some(eight) = unknown.dispatch(k) else {assert false;return}
+    assert rp_is_fallback(eight)
 }
 
-test "deferred interaction callbacks may omit data and keep their callback type" {
-    let a = rp_client(rp_defer5)
-    let b = rp_client(rp_defer6)
-    let s = DispatchState.new()
-    let e = Event {kind:"slash",name:"post",user_id:"2",guild:"7"}
-    let .Some(r5) = a.dispatch_at(mut s,e,0) else {assert false;return}
+test "component interactions support update callbacks" {
+    for kind in ["button","select"] {
+        let e = Event {kind:kind.clone(),name:"press",user_id:"2",guild:"7"}
+        let b4 = rp_component(kind,"press",rp_c4)
+        let .Some(r4) = b4.dispatch(e) else {assert false;return}
+        assert r4.kind == 4 && r4.data.contains("posted")
+        let b5 = rp_component(kind,"press",rp_c5)
+        let .Some(r5) = b5.dispatch(e) else {assert false;return}
+        assert r5.kind == 5 && r5.data.len() == 0
+        let b6 = rp_component(kind,"press",rp_c6)
+        let .Some(r6) = b6.dispatch(e) else {assert false;return}
+        assert r6.kind == 6 && r6.data.len() == 0
+        let b7 = rp_component(kind,"press",rp_c7)
+        let .Some(r7) = b7.dispatch(e) else {assert false;return}
+        assert r7.kind == 7 && r7.data.contains("updated")
+        let b9 = rp_component(kind,"press",rp_c9)
+        let .Some(r9) = b9.dispatch(e) else {assert false;return}
+        assert r9.kind == 9 && r9.data.contains("custom_id")
+        let b8 = rp_component(kind,"press",rp_c8)
+        let .Some(r8) = b8.dispatch(e) else {assert false;return}
+        assert rp_is_fallback(r8)
+        let b7e = rp_component(kind,"press",rp_c7_empty)
+        let .Some(r7e) = b7e.dispatch(e) else {assert false;return}
+        assert rp_is_fallback(r7e)
+    }
+}
+
+test "modal submissions cannot open another modal" {
+    let bot = rp_component("modal","form",rp_c9)
+    let e = Event {kind:"modal",name:"form",user_id:"2",guild:"7",source_message:"55"}
+    let .Some(r) = bot.dispatch(e) else {assert false;return}
+    assert rp_is_fallback(r)
+}
+
+test "modal submission updates require a source message" {
+    let plain = Event {kind:"modal",name:"form",user_id:"2",guild:"7"}
+    let sourced = Event {kind:"modal",name:"form",user_id:"2",guild:"7",source_message:"55"}
+    let b4 = rp_component("modal","form",rp_c4)
+    let .Some(r4) = b4.dispatch(plain) else {assert false;return}
+    assert r4.kind == 4 && r4.data.contains("posted")
+    let b5 = rp_component("modal","form",rp_c5)
+    let .Some(r5) = b5.dispatch(plain) else {assert false;return}
+    assert r5.kind == 5
+    let b6 = rp_component("modal","form",rp_c6)
+    let .Some(r6bad) = b6.dispatch(plain) else {assert false;return}
+    assert rp_is_fallback(r6bad)
+    let .Some(r6ok) = b6.dispatch(sourced) else {assert false;return}
+    assert r6ok.kind == 6 && r6ok.data.len() == 0
+    let b7 = rp_component("modal","form",rp_c7)
+    let .Some(r7bad) = b7.dispatch(plain) else {assert false;return}
+    assert rp_is_fallback(r7bad)
+    let .Some(r7ok) = b7.dispatch(sourced) else {assert false;return}
+    assert r7ok.kind == 7 && r7ok.data.contains("updated")
+    let b7e = rp_component("modal","form",rp_c7_empty)
+    let .Some(r7e) = b7e.dispatch(sourced) else {assert false;return}
+    assert rp_is_fallback(r7e)
+}
+
+test "autocomplete requires type 8 with a valid choices array of at most 25 entries" {
+    let e = Event {kind:"autocomplete",name:"post"}
+    let ok = rp_component("autocomplete","post",rp_ac_ok)
+    let .Some(r) = ok.dispatch(e) else {assert false;return}
+    assert r.kind == 8 && r.data.contains("alpha") && r.data.contains("beta")
+    let full = rp_component("autocomplete","post",rp_ac_25)
+    let .Some(r25) = full.dispatch(e) else {assert false;return}
+    assert r25.kind == 8 && r25.data.contains("\"n24\"")
+    let over = rp_component("autocomplete","post",rp_ac_26)
+    let .Some(r26) = over.dispatch(e) else {assert false;return}
+    assert r26.kind == 8 && r26.data == "{\"choices\":[]}"
+    let wrong = rp_component("autocomplete","post",rp_ac_k4)
+    let .Some(rk) = wrong.dispatch(e) else {assert false;return}
+    assert rk.kind == 8 && rk.data == "{\"choices\":[]}"
+}
+
+test "autocomplete rejects malformed choices entries" {
+    let e = Event {kind:"autocomplete",name:"post"}
+    let obj = rp_component("autocomplete","post",rp_ac_object)
+    let .Some(r1) = obj.dispatch(e) else {assert false;return}
+    assert r1.kind == 8 && r1.data == "{\"choices\":[]}"
+    let bad = rp_component("autocomplete","post",rp_ac_badjson)
+    let .Some(r2) = bad.dispatch(e) else {assert false;return}
+    assert r2.kind == 8 && r2.data == "{\"choices\":[]}"
+    let novalue = rp_component("autocomplete","post",rp_ac_no_value)
+    let .Some(r3) = novalue.dispatch(e) else {assert false;return}
+    assert r3.kind == 8 && r3.data == "{\"choices\":[]}"
+    let noname = rp_component("autocomplete","post",rp_ac_empty_name)
+    let .Some(r4) = noname.dispatch(e) else {assert false;return}
+    assert r4.kind == 8 && r4.data == "{\"choices\":[]}"
+    let badvalue = rp_component("autocomplete","post",rp_ac_bad_value)
+    let .Some(r5) = badvalue.dispatch(e) else {assert false;return}
+    assert r5.kind == 8 && r5.data == "{\"choices\":[]}"
+    let empty = rp_component("autocomplete","post",rp_auto_empty)
+    let .Some(r6) = empty.dispatch(e) else {assert false;return}
+    assert r6.kind == 8 && r6.data == "{\"choices\":[]}"
+    let quiet = rp_component("autocomplete","post",rp_auto_bad)
+    let .Some(r7) = quiet.dispatch(e) else {assert false;return}
+    assert r7.kind == 8 && r7.data == "{\"choices\":[]}"
+}
+
+test "malformed JSON callback data is rejected" {
+    let bot = rp_slash(rp_slash_malformed)
+    let e = Event {kind:"slash",name:"post",user_id:"2",guild:"7",text:"obj"}
+    let .Some(obj) = bot.dispatch(e) else {assert false;return}
+    assert rp_is_fallback(obj)
+    e.text = "array"
+    let .Some(arr) = bot.dispatch(e) else {assert false;return}
+    assert rp_is_fallback(arr)
+    e.text = "scalar"
+    let .Some(sc) = bot.dispatch(e) else {assert false;return}
+    assert rp_is_fallback(sc)
+    e.text = "modal"
+    let .Some(mod) = bot.dispatch(e) else {assert false;return}
+    assert rp_is_fallback(mod)
+    e.text = "defer"
+    let .Some(def) = bot.dispatch(e) else {assert false;return}
+    assert rp_is_fallback(def)
+    e.text = "deferok"
+    let .Some(ok) = bot.dispatch(e) else {assert false;return}
+    assert ok.kind == 5 && ok.data.contains("64")
+}
+
+test "deferred callbacks omit data only where the interaction context allows it" {
+    let slash = rp_slash(rp_defer5)
+    let .Some(r5) = slash.dispatch(Event {kind:"slash",name:"post",user_id:"2",guild:"7"}) else {assert false;return}
     assert r5.kind == 5 && r5.data.len() == 0
-    let s2 = DispatchState.new()
-    let .Some(r6) = b.dispatch_at(mut s2,e,0) else {assert false;return}
+    let slash6 = rp_slash(rp_defer6)
+    let .Some(bad) = slash6.dispatch(Event {kind:"slash",name:"post",user_id:"2",guild:"7"}) else {assert false;return}
+    assert rp_is_fallback(bad)
+    let button = rp_component("button","press",rp_c6)
+    let .Some(r6) = button.dispatch(Event {kind:"button",name:"press",user_id:"2",guild:"7"}) else {assert false;return}
     assert r6.kind == 6 && r6.data.len() == 0
+}
+
+test "invalid callback kind does not consume a cooldown" {
+    let bot = rp_client(rp_slash_updates)
+    let s = DispatchState.new()
+    let e = Event {kind:"slash",name:"post",user_id:"2",guild:"7",text:"six"}
+    let .Some(bad) = bot.dispatch_at(mut s,e,0) else {assert false;return}
+    assert rp_is_fallback(bad)
+    e.text = "ok"
+    let .Some(ok) = bot.dispatch_at(mut s,e,1) else {assert false;return}
+    assert ok.data.contains("posted")
+    let .Some(wait) = bot.dispatch_at(mut s,e,2) else {assert false;return}
+    assert wait.data.contains("\"flags\":64") && !wait.data.contains("posted")
+    e.text = "seven"
+    let .Some(bad2) = bot.dispatch_at(mut s,e,501) else {assert false;return}
+    assert rp_is_fallback(bad2)
+    e.text = "ok"
+    let .Some(ok2) = bot.dispatch_at(mut s,e,502) else {assert false;return}
+    assert ok2.data.contains("posted")
 }
 
 test "deferred interaction acknowledgement is queued without a data field" {
@@ -96,6 +366,47 @@ test "deferred interaction acknowledgement is queued without a data field" {
         let pending = std.sync.Channel.into_vec(move urgent)
         let _ = std.sync.Channel.into_vec(move jobs)
         assert pending.len() == 1 && pending[0].body == "{\"type\":5}"
+    }
+}
+
+test "deferred component acknowledgement is queued without a data field" {
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact,[("BDISCORD_CATEGORY_ID","")])?
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.sys.Env.Fixed(move env), std.sys.SystemStdio } {
+        let bot = Client {}
+        let m = CommandModule.new("team")
+        m.component("button","press",rp_c6)
+        assert bot.mount(m).is_ok()
+        let urgent = std.sync.Channel.new<Delivery>(4)
+        let jobs = std.sync.Channel.new<Delivery>(4)
+        let seen = InteractionSeen {}
+        let stream = StreamState {}
+        let .Ok(d) = decode_json("{\"id\":\"11\",\"type\":3,\"data\":{\"custom_id\":\"press\",\"component_type\":2},\"token\":\"t\",\"member\":{\"user\":{\"id\":\"6\"}}}") else {assert false;return}
+        enqueue(bot,"fixture","INTERACTION_CREATE",d,"9",urgent,jobs,mut seen,mut stream)
+        let pending = std.sync.Channel.into_vec(move urgent)
+        let _ = std.sync.Channel.into_vec(move jobs)
+        assert pending.len() == 1 && pending[0].body == "{\"type\":6}"
+    }
+}
+
+test "invalid slash update callback is queued as a private fallback" {
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact,[("BDISCORD_CATEGORY_ID","")])?
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.sys.Env.Fixed(move env), std.sys.SystemStdio } {
+        let bot = Client {}
+        let m = CommandModule.new("team")
+        assert m.command(SlashBuilder.new("six","Six"),Cooldown {},rp_defer6).is_ok()
+        assert bot.mount(m).is_ok()
+        let urgent = std.sync.Channel.new<Delivery>(4)
+        let jobs = std.sync.Channel.new<Delivery>(4)
+        let seen = InteractionSeen {}
+        let stream = StreamState {}
+        let .Ok(d) = decode_json("{\"id\":\"12\",\"type\":2,\"data\":{\"name\":\"six\"},\"token\":\"t\",\"member\":{\"user\":{\"id\":\"6\"}}}") else {assert false;return}
+        enqueue(bot,"fixture","INTERACTION_CREATE",d,"9",urgent,jobs,mut seen,mut stream)
+        let pending = std.sync.Channel.into_vec(move urgent)
+        let _ = std.sync.Channel.into_vec(move jobs)
+        assert pending.len() == 1
+        assert pending[0].body.contains("\"flags\":64") && !pending[0].body.contains("\"type\":6")
     }
 }
 

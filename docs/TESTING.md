@@ -2,18 +2,18 @@
 
 ## 0.8.0 preview candidate · Windows x86-64 (review verification)
 
-Blood 0.0.22, Windows x64, branch `review/0.8.0`. Check passed, zero lint findings, 194 native
+Blood 0.0.22, Windows x64, branch `review/0.8.0`. Check passed, zero lint findings, 206 native
 tests passed with zero failed, skipped or refused (150 from 0.7.0, 21 from the 0.8.0 candidate,
-12 review regression tests, 3 independent-review regression tests and 8 reply-validation
-regression tests). Both development builds succeeded.
+12 review regression tests, 3 independent-review regression tests, 19 interaction-callback
+regression tests and 1 close-reporting regression test). Both development builds succeeded.
 
 | Command | Result |
 | --- | --- |
 | `blood check apps/bdiscord apps/hello` | `ok: check` |
 | `blood lint apps/bdiscord apps/hello` | `ok: 0 lint findings` |
-| `blood test --engine native apps/bdiscord apps/hello` | `picked=194 executed=194 passed=194 failed=0 skipped=0 refused=0` |
-| `blood build --dev apps/bdiscord -o bdiscord` | ok (`bdiscord.exe` 4938240 B) |
-| `blood build --dev apps/hello -o showcase` | ok (`showcase.exe` 4234752 B) |
+| `blood test --engine native apps/bdiscord apps/hello` | `picked=206 executed=206 passed=206 failed=0 skipped=0 refused=0` |
+| `blood build --dev apps/bdiscord -o bdiscord` | ok (`bdiscord.exe` 4943872 B) |
+| `blood build --dev apps/hello -o showcase` | ok (`showcase.exe` 4240384 B) |
 | `./bdiscord.exe --help` | usage text, exit 0 |
 | `./showcase.exe --demo` | valid Components V2 JSON (`flags` 32768), exit 0 |
 | `./showcase.exe --workshop-schema` | one command `notice` with `default_member_permissions` `8192` and a required `message` option (type 3, `max_length` 1500) |
@@ -46,14 +46,22 @@ Defects found during review and fixed:
   transport error for unscripted requests in `open` and `execute_all` (test fixture only).
 - An interaction handler returning an empty `Reply {}` reached the empty-data early return in
   `enqueue`: the interaction got no acknowledgement while the cooldown slot had already been
-  written. `dispatch_at` now validates interaction replies before committing a cooldown slot
-  (`reply_valid_for`): a callback type that requires data (4, 7, 9) with empty data, an unknown
-  callback type or kind 8 outside autocomplete returns one safe ephemeral fallback through the
-  failure hook (`handler`/`empty_reply`) and consumes no cooldown. Deferred callback types 5 and 6
-  keep working without a `data` field; intentional silent non-interaction handlers still send
-  nothing; autocomplete still always answers with choices.
+  written. `dispatch_at` now validates an interaction reply against the interaction that produced
+  it before committing a cooldown slot (`reply_valid_for`). Discord callback compatibility:
+  callback types 4 and 5 answer any interaction; update callbacks 6 and 7 edit the source message,
+  so they need a component interaction or a modal submission that carries a source message; 9
+  opens a modal and cannot answer a modal submission; autocomplete answers only 8 with a valid
+  `choices` array of at most 25 entries (each with a name and a string or number value); callback
+  data must be one JSON object, so malformed JSON is rejected. An invalid reply returns one safe
+  ephemeral fallback through the failure hook (`handler`/`empty_reply`) and consumes no cooldown;
+  deferred 5 and 6 may omit `data`; intentional silent non-interaction handlers still send
+  nothing; an invalid reply is acknowledged once across duplicate deliveries.
+- `RunReport` gained `close` (`CLOSE_NONE`, `CLOSE_ABORTED`, `CLOSE_REQUESTED`) so a completed run
+  is never confused with a confirmed WebSocket close handshake: `http.WsConn.close` returns no
+  status, so a graceful run records only that a 1000 close frame was requested. `merge_worker_failure`
+  preserves it.
 
-Review regression tests (23): far-future reminder survives another reminder firing; the default
+Review regression tests (43): far-future reminder survives another reminder firing; the default
 dispatch table bounds at 4,096 active keys and recovers at expiry; a backwards timestamp cannot
 bypass an active cooldown; slash and component routes may share a key; parent command permission
 denies autocomplete until granted; the gateway queue denies a module command before the handler
@@ -67,7 +75,15 @@ answers with a transport error instead of replaying success; a malformed nested 
 blocks every pending write; empty interaction replies get one safe ephemeral fallback without
 consuming a cooldown; deferred callbacks 5 and 6 may omit data; silent non-interaction handlers
 stay silent; autocomplete keeps its choices requirement; an invalid reply is acknowledged once
-across duplicate deliveries.
+across duplicate deliveries; slash accepts 4, 5 and 9 but rejects 6 and 7 with or without data;
+slash rejects modal callbacks without data and unknown callback kinds; component interactions
+accept 4, 5, 6, 7 and 9 and reject 8; modal submissions cannot open another modal; modal
+submission updates need a source message (4 and 5 always allowed); autocomplete accepts 8 with
+choices up to 25 entries and rejects 26 entries, non-array choices and malformed entries;
+malformed JSON callback data is rejected; deferred callbacks omit data only where the context
+allows it; an invalid callback kind consumes no cooldown; a deferred component acknowledgement is
+queued without a data field; an invalid slash update callback is queued as a private fallback;
+a completed run never implies a confirmed close handshake (close field, worker merge).
 
 Sequential HTTP responses for the sync tests come from a project-local, test-only provider in the
 test batch (`apps/bdiscord/seq_http_tests.blood`: the `SeqHttpCtrl` queue plus `SeqHttpClient`, a
