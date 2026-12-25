@@ -1,0 +1,6 @@
+.blood/
+.blood-db/
+bdiscord
+bdiscord.exe
+*.pdb
+*.log
