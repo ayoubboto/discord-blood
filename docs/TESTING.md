@@ -43,9 +43,11 @@ failure after a confirmed write stops sync and reports it; a stable button route
 after the client is recreated; channel cooldown is shared by the channel and isolated across
 channels and guilds.
 
-Sequential HTTP responses for the sync tests come from a project-local, test-only provider
-(`apps/bdiscord/seq_http.blood`: the `SeqHttpCtrl` queue plus `SeqHttpClient`, a one-hop
-`http.Client` layer over `http.Client.Stub`). The vendored `pkg/http` is unchanged.
+Sequential HTTP responses for the sync tests come from a project-local, test-only provider in the
+test batch (`apps/bdiscord/seq_http_tests.blood`: the `SeqHttpCtrl` queue plus `SeqHttpClient`, a
+one-hop `http.Client` layer over `http.Client.Stub`, every declaration `priv`). `*_tests.blood`
+files are not part of a production build: `blood build` ignores them while `blood check` and
+`blood test` cover them. The vendored `pkg/http` is unchanged.
 
 Not verified on this host: authenticated Discord operations, live guild writes, reconnect/RESUME
 and multi-sharding (no credentials used).

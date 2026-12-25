@@ -1,7 +1,8 @@
-/// Test-only sequential HTTP provider. Wraps `http.Client.Stub` and installs the next queued
-/// `http.StubReply` as the stub's default reply before every `http.Client.open` (and before each
-/// item of `execute_all`), so one test can drive a sequence of responses such as 201 then 403 or
-/// a transport failure after a successful write. Never used by the SDK runtime; the vendored
+/// Test-only sequential HTTP provider, in the test batch (`*_tests.blood`) so it is never part of
+/// a production build. Wraps `http.Client.Stub` and installs the next queued `http.StubReply` as
+/// the stub's default reply before every `http.Client.open` (and before each item of
+/// `execute_all`), so one test can drive a sequence of responses such as 201 then 403 or a
+/// transport failure after a successful write. Every declaration is `priv`; the vendored
 /// `pkg/http` implementation is not modified.
 namespace bdiscord;
 
