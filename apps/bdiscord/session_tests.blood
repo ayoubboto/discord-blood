@@ -122,3 +122,49 @@ test "session begin resets timers but keeps the resume session" {
     assert s.next_beat == 1_000u64 + 41_250_000_000u64 && s.hello_deadline == 1_000u64 + 15_000_000_000u64
     assert s.session_id == "keep" && s.got_seq && s.seq == 9i64 && s.backoff_ms == 4_000u64
 }
+
+test "disconnect reasons close normally only on intentional graceful shutdown" {
+    assert closes_normally(GW_DISCONNECT_GRACEFUL)
+    assert !closes_normally(GW_DISCONNECT_MISSED_ACK) && !closes_normally(GW_DISCONNECT_RECONNECT)
+    assert !closes_normally(GW_DISCONNECT_TRANSPORT) && !closes_normally(GW_DISCONNECT_INVALID_SESSION)
+    assert !closes_normally(GW_DISCONNECT_FATAL) && !closes_normally("")
+    let d = GatewaySession.new(0,1,0)
+    d.begin(0)
+    let .Ok(hello) = decode_json(r#"{"op":10,"d":{"heartbeat_interval":41250}}"#) else { assert false; return }
+    assert d.on_frame(hello, 1) == "identify"
+    let _ = d.hello("tok", 2)
+    assert d.on_frame(hello, 3) == "reconnect" && d.close_reason == GW_DISCONNECT_TRANSPORT
+    let x = GatewaySession.new(0,1,0)
+    x.begin(0)
+    x.session_id = "keep"
+    let .Ok(rec) = decode_json(r#"{"op":7}"#) else { assert false; return }
+    assert x.on_frame(rec, 1) == "reconnect" && x.close_reason == GW_DISCONNECT_RECONNECT
+    let .Ok(inv) = decode_json(r#"{"op":9,"d":true}"#) else { assert false; return }
+    assert x.on_frame(inv, 2) == "reconnect" && x.close_reason == GW_DISCONNECT_INVALID_SESSION && x.session_id == "keep"
+    assert x.on_close(1000u16) == "reconnect" && x.session_id == ""
+    x.session_id = "keep"
+    assert x.on_close(1001u16) == "reconnect" && x.session_id == ""
+    assert x.on_close(4000u16) == "reconnect" && x.close_reason == GW_DISCONNECT_TRANSPORT
+}
+
+test "fatal close codes are classified and never marked retryable" {
+    for code in [4004u16, 4010u16, 4011u16, 4012u16, 4013u16, 4014u16] {
+        assert is_fatal_close(code)
+        let s = GatewaySession.new(0,1,0)
+        s.begin(0)
+        assert s.on_close(code) == "fatal" && s.fatal && s.fatal_code == code && s.stopping
+        assert s.close_reason == GW_DISCONNECT_FATAL
+        let rep = RunReport { fatal: true, fatal_code: code }
+        assert !rep.retryable()
+    }
+    for code in [4000u16, 4007u16, 4009u16, 1000u16, 1001u16, 1006u16] {
+        assert !is_fatal_close(code)
+        let s = GatewaySession.new(0,1,0)
+        s.begin(0)
+        assert s.on_close(code) == "reconnect" && !s.fatal && !s.stopping
+        assert s.close_reason == GW_DISCONNECT_TRANSPORT
+    }
+    assert !RunReport { ok: true }.retryable()
+    assert RunReport { transcript: "transport" }.retryable()
+    assert !RunReport { invalid: true, transcript: "invalid token or duration" }.retryable()
+}

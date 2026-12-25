@@ -117,7 +117,7 @@ pub fn live(post: bool) -> u8 needs { http.Client,std.sys.Clock,std.sys.Env,std.
             // A separate retained writer client shares the reader's observed rate-limit book.
             let writer = bdiscord.Rest.new(token)
             let book = bdiscord.Rest.book(api)
-            book.absorb(bdiscord.Rest.book(writer))
+            book.absorb(bdiscord.Rest.book(writer), std.sys.Clock.now() / 1_000_000)
             writer.adopt(book)
             let .Ok(edit) = msg.edit(mut writer,final) else { return 1 }
             if edit.status == 200 {

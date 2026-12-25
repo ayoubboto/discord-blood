@@ -6,6 +6,13 @@ discovery). A failed `--auto-shards` shard is refreshed and retried at most once
 limits between retained `Rest` clients, merge books with `Rest.book` / `RateBook.absorb` and
 install them with `Rest.adopt`.
 
+This pass changes three 0.7.0-candidate signatures (none were in 0.6.x): `StartGate.refresh` now
+takes the expected generation (read `gate_generation(gate)` or `gate.generation` before requesting
+discovery); `RateBook.absorb` takes `now_ms` (route mappings are stamped at that time); `Rest.adopt`
+merges into the client's book and needs `std.sys.Clock` instead of replacing it. `Client.run_managed`
+keeps its signature; `Client.run_report` returns a structured `RunReport` (fatal/invalid flags) and
+`listen_loop` aborts the socket instead of closing 1000 on recoverable disconnects.
+
 Keep existing single-shard launch commands. Re-register the example once to use the new /guide sdk group. Use --sync only if repeated command upserts on startup are intentional. Registration stops on failure and earlier writes can remain. Avoid running manual shards alongside --auto-shards.
 
 Existing collectors default to messages. For components set kind, custom_id and source_message as well as channel, author, limit and until_ms. A retained Rest may now wait before requests to a limited bucket. Check for HTTP 429 even when transport succeeds. Existing sync_epoch callers can continue unchanged.

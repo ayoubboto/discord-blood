@@ -72,14 +72,22 @@ pub fn RateBook.observe(mut book: RateBook,method: str,path: str,r: RestReply,no
 /// the later one. Coordination is by snapshot merge: read [[Rest.book]] from each retained client
 /// or worker, absorb the books into one, then install it with [[Rest.adopt]]. No lock is held
 /// across I/O and no shared pointer is needed, so `Rest` keeps its value semantics.
-pub fn RateBook.absorb(mut a: RateBook, b: RateBook) {
+pub fn RateBook.absorb(mut a: RateBook, b: RateBook, now_ms: u64) {
+    // A stale snapshot can never shorten a cooldown: global and per-bucket deadlines keep the
+    // later value. Route assignments are only filled in where this book has none that is still
+    // live, so a newer local bucket assignment survives an older snapshot; filled-in route
+    // mappings are stamped at `now_ms` so they live for the normal route lifetime.
     if b.global_until > a.global_until { a.global_until = b.global_until }
     for e in b.routes.entries.view_of() {
-        a.routes.put(e.key, e.value, 0u64)
+        // Fill only a missing mapping, and never one that would shadow a local direct cooldown
+        // recorded under the route key itself (makes the merge unable to shorten a wait).
+        if a.routes.get(e.key, now_ms) is .None && a.deadlines.get(e.key, now_ms) is .None {
+            a.routes.put(e.key, e.value, now_ms)
+        }
     }
     for e in b.deadlines.entries.view_of() {
-        let have = strict_decimal(a.deadlines.get(e.key, 0u64) ?? "0")
-        if strict_decimal(e.value) > have { a.deadlines.put(e.key, e.value, 0u64) }
+        let have = strict_decimal(a.deadlines.get(e.key, now_ms) ?? "0")
+        if strict_decimal(e.value) > have { a.deadlines.put(e.key, e.value, now_ms) }
     }
 }
 

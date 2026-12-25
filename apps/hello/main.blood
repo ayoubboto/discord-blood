@@ -355,16 +355,23 @@ priv fn auto_shards(seconds: u64) -> Result<u64,str> needs {
                 let done = false
                 let attempts: u64 = 0u64
                 while ready && !done {
-                    let result: Result<str,str> = shard.run_managed(token,seconds,gate)
-                    if result.is_ok() { done = true; break }
+                    let report = shard.run_report(token,seconds,gate)
+                    if report.ok { done = true; break }
                     std.sys.Stdio.eprintln("Gateway shard ${i} stopped with an error")
+                    // A fatal Gateway close (4004, 4010-4014) is never retried automatically.
+                    if !report.retryable() {
+                        std.sys.Stdio.eprintln("Fatal Gateway close ${report.fatal_code}: not retrying shard ${i}")
+                        break
+                    }
                     attempts += 1u64
                     if attempts >= bdiscord.MAX_SHARD_ATTEMPTS { break }
-                    // Refresh the shared session budget before a bounded recovery attempt.
+                    // Capture the budget generation before asking Discord, so a stale discovery
+                    // response cannot restore permits consumed while it was in flight.
+                    let .Some(gen) = bdiscord.gate_generation(gate) else { break }
                     let api2 = bdiscord.Rest.new(token)
                     let .Ok(r2) = api2.request("GET","/gateway/bot","") else { break }
-                    if r2.status != 200 || !bdiscord.refresh_gate(gate, config.count, r2.body) { break }
-                    if !bdiscord.gate_may_retry(gate, attempts) { break }
+                    if r2.status != 200 || !bdiscord.refresh_gate(gate, config.count, r2.body, gen) { break }
+                    if !bdiscord.gate_should_retry(gate, report, ready, attempts) { break }
                 }
                 done
             }

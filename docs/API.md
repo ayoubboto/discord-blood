@@ -184,3 +184,31 @@ Known limitations:
   the Gateway display-name cache at most 256, the interaction dedupe window at most `cap` ids, and
   `try_send` on the worker queues reports saturation without blocking. `StreamState.sweep(now)`
   releases expired collector data without another event.
+
+## 0.7.0 review fixes
+
+- Disconnect semantics: `GW_DISCONNECT_GRACEFUL`, `GW_DISCONNECT_MISSED_ACK`,
+  `GW_DISCONNECT_RECONNECT`, `GW_DISCONNECT_TRANSPORT`, `GW_DISCONNECT_INVALID_SESSION`,
+  `GW_DISCONNECT_FATAL`; `GatewaySession.close_reason` records why the connection ended and
+  `closes_normally(reason)` is true only for a graceful shutdown. The loop sends a normal (1000)
+  Close frame only then; every other exit aborts the socket (`WsConn.abort`, peer sees 1006), so
+  Discord keeps the session resumable. A 1000/1001 close from the server drops the resumable state
+  like 4007/4009.
+- Structured run outcome: `RunReport { ok, fatal, invalid, fatal_code, transcript }` and
+  `RunReport.retryable()` (false for ok, fatal or invalid); `Client.run_report` returns it while
+  `Client.run_managed` keeps its `Result<str, str>` shape. `should_retry(report, ready, gate,
+  attempts)` and `gate_should_retry(...)` are the launcher decision: a fatal close (4004,
+  4010-4014), invalid configuration, a cancelled delayed launch or an exhausted budget is never
+  retried. Classification uses these flags, never the log text.
+- Race-safe budget refresh: `StartGate.generation` is bumped by every reservation and accepted
+  refresh; `StartGate.refresh(shard_count, body, expected_generation)` applies a discovery payload
+  only when the generation captured before the request (`gate_generation(gate)`) is unchanged, so a
+  stale or out-of-order response cannot restore consumed permits. Bucket cooldowns are kept; a
+  reset-window renewal is accepted at the current generation.
+- Rate book merge: `RateBook.absorb(a, b, now_ms)` keeps the later global and per-bucket
+  deadlines, never overwrites a live local route mapping, and fills a missing route mapping only
+  when no local direct cooldown sits under that key (so a merge can never shorten a wait).
+  `Rest.adopt(api, book)` merges the book into the client's own limits and needs `std.sys.Clock`.
+  Coordinated across merged books: global 429 deadline, per-bucket deadlines, missing route-bucket
+  mappings. Independent per client until merged: everything else; merging is a snapshot, not a
+  lock, and gateway worker REST calls (`rest_call_nowait`) keep no book.

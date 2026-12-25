@@ -11,7 +11,7 @@ test "merged rate books carry global and per-route cooldowns to another client" 
         assert first.status == 429 && http.ClientStubCtrl.request_count() == 1
         let merged = a.book()
         assert merged.global_waiting(0u64)
-        merged.absorb(b.book())
+        merged.absorb(b.book(), 0u64)
         b.adopt(merged)
         let .Ok(second) = b.request("GET","/channels/4/messages","") else { assert false; return }
         assert second.status == 429 && second.global && second.retry_after_ms == 65000u64
@@ -33,7 +33,51 @@ test "rate book bucket reassignment expires deadlines and merges the later value
     x.observe("GET","/channels/2/messages",RestReply {status:200,bucket:"A",remaining:0,reset_after_ms:900},100)
     let y = RateBook {}
     y.observe("GET","/channels/2/messages",RestReply {status:200,bucket:"A",remaining:0,reset_after_ms:300},100)
-    x.absorb(y)
+    x.absorb(y, 0u64)
     assert x.wait_ms("GET","/channels/2/messages",150) == 850
     assert !x.global_waiting(0u64)
+}
+
+test "absorb never overrides a newer local bucket assignment" {
+    let local = RateBook {}
+    local.observe("GET","/channels/5/messages",RestReply {status:200,bucket:"LOCAL",remaining:0,reset_after_ms:1_000},100)
+    let stale = RateBook {}
+    stale.observe("GET","/channels/5/messages",RestReply {status:200,bucket:"OLD",remaining:0,reset_after_ms:200},100)
+    local.absorb(stale, 100)
+    assert local.wait_ms("GET","/channels/5/messages",200) == 900
+    assert local.wait_ms("GET","/channels/5/messages",1_100) == 0
+}
+
+test "absorb fills a missing route mapping and keeps the later global deadline" {
+    let a = RateBook {}
+    let src = RateBook {}
+    src.observe("GET","/channels/6/messages",RestReply {status:200,bucket:"B",remaining:0,reset_after_ms:500_000},1_000_000)
+    a.absorb(src, 1_000_000)
+    assert a.wait_ms("GET","/channels/6/messages",1_400_000) == 100_000
+    assert a.wait_ms("GET","/channels/6/messages",1_500_000) == 0
+    let g1 = RateBook {}
+    g1.observe("GET","/users/@me",RestReply {status:429,body:r#"{"global":true,"retry_after":2}"#},100)
+    let g2 = RateBook {}
+    g2.observe("GET","/users/@me",RestReply {status:429,body:r#"{"global":true,"retry_after":1}"#},100)
+    g1.absorb(g2, 100)
+    assert g1.global_waiting(2_099) && !g1.global_waiting(2_100)
+    assert g1.wait_ms("GET","/channels/99",200) == 1_900
+}
+
+test "adopt merges without shortening local cooldowns" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/api/v10/channels/7/messages", 429, r#"{"retry_after":40}"#)
+        let api = Rest.new("fixture")
+        let .Ok(first) = api.request("GET","/channels/7/messages","") else { assert false; return }
+        assert first.status == 429 && http.ClientStubCtrl.request_count() == 1
+        let before = api.book()
+        assert before.wait_ms("GET","/channels/7/messages",0) == 40000u64
+        let stale = RateBook {}
+        stale.observe("GET","/channels/7/messages",RestReply {status:200,bucket:"X",remaining:0,reset_after_ms:500},0)
+        api.adopt(stale)
+        let after = api.book()
+        assert after.wait_ms("GET","/channels/7/messages",0) >= before.wait_ms("GET","/channels/7/messages",0)
+        assert after.wait_ms("GET","/channels/7/messages",0) > 0u64
+    }
 }

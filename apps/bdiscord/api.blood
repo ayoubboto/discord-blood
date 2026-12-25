@@ -12,8 +12,12 @@ pub fn Rest.new(token: str) -> Rest { Rest { token: token.clone(), cache: Cache.
 /// A copy of this client's rate book, for shared coordination with [[RateBook.absorb]].
 pub fn Rest.book(api: Rest) -> RateBook { api.limits.clone() }
 
-/// Installs a merged rate book (built with [[RateBook.absorb]]) as this client's own.
-pub fn Rest.adopt(mut api: Rest, book: RateBook) { api.limits = book.clone() }
+/// Merges a shared book into this client's own limits with [[RateBook.absorb]]. Existing local
+/// cooldowns are never shortened and live local route assignments are never overwritten, so
+/// adopting a stale snapshot cannot widen or shorten what the client already observed.
+pub fn Rest.adopt(mut api: Rest, book: RateBook) needs { std.sys.Clock } {
+    api.limits.absorb(book, std.sys.Clock.now() / 1_000_000)
+}
 
 pub fn Rest.request(mut api: Rest, method: str, path: str, body: str) -> Result<RestReply,str> needs { http.Client, std.sys.Clock } {
     api.perform(method,path,body,[])

@@ -1,5 +1,32 @@
 # Testing
 
+## 0.7.0 preview candidate · Windows x86-64 (review fixes)
+
+Blood 0.0.22, Windows x64. `blood check` passed, `blood lint` reported 0 findings, `blood test
+--engine native` executed 140 tests with 140 passed and zero failed, skipped or refused (131 from
+the maintenance pass plus 9 review regression tests). Both development builds succeeded; `--help`,
+JSON `--demo`, `--plan 4 2 2` (2 rows), `--plan 4 2 4` (4 rows) and `--probe` HTTP 200 ran.
+
+Review fixes covered by new tests (9):
+
+- Disconnect semantics: `conn.close(normal)` (1000) is used only for an intentional graceful
+  shutdown; missed heartbeat ACK, server-requested reconnect, transport failure, invalid session
+  and fatal close all abort the socket without a Close frame (`WsConn.abort`, peer sees 1006), so
+  Discord keeps the session resumable. `GatewaySession.close_reason` records the reason and
+  `closes_normally(reason)` is the production decision. A 1000/1001 close from the server now
+  invalidates the resumable session like 4007/4009.
+- Fatal shard retry classification: fatal close codes (4004, 4010-4014) set `fatal`/`fatal_code`
+  on `GatewaySession` and `RunReport`; `RunReport.retryable()`, `should_retry` and
+  `gate_should_retry` decide retries from structured flags (never from log text); local
+  configuration errors are `invalid` and not retried.
+- Budget refresh race: `StartGate.generation` is bumped by every reservation and accepted refresh;
+  `refresh(shard_count, body, expected_generation)` refuses stale or out-of-order responses;
+  `gate_generation(gate)` captures the generation before the discovery request.
+- Rate book merge: `RateBook.absorb(a, b, now_ms)` keeps the later global and per-bucket
+  deadlines, never overwrites a live local route mapping, and only fills a missing route mapping
+  when no local direct deadline would be shadowed; `Rest.adopt` merges instead of replacing and
+  needs the clock.
+
 ## 0.7.0 preview candidate · Windows x86-64 (maintenance pass)
 
 Blood 0.0.22, Windows x64. `blood check` passed, `blood lint` reported 0 findings, `blood test

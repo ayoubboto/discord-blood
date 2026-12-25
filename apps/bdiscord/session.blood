@@ -3,6 +3,35 @@
 /// the returned step requires, and follows the step to reconnect or stop.
 namespace bdiscord;
 
+/// Disconnect reasons recorded by [[GatewaySession.close_reason]] and the gateway loop.
+pub const GW_DISCONNECT_GRACEFUL: str = "graceful"
+pub const GW_DISCONNECT_MISSED_ACK: str = "missed_ack"
+pub const GW_DISCONNECT_RECONNECT: str = "server_reconnect"
+pub const GW_DISCONNECT_TRANSPORT: str = "transport"
+pub const GW_DISCONNECT_INVALID_SESSION: str = "invalid_session"
+pub const GW_DISCONNECT_FATAL: str = "fatal"
+
+/// Whether the socket may be closed with a normal (1000) Close frame. Discord invalidates a
+/// session whose connection is closed with 1000 or 1001, so only an intentional graceful
+/// shutdown closes normally. Every other reason aborts the socket without a Close frame (the
+/// peer observes an abnormal 1006 closure), which keeps the session resumable where Discord
+/// permits it. A fatal Gateway close needs no Close frame either.
+pub fn closes_normally(reason: str) -> bool { reason == GW_DISCONNECT_GRACEFUL }
+
+/// Outcome of one managed gateway run. `fatal` marks a fatal Gateway close (4004, 4010-4014:
+/// bad token, intents or shard) that a launcher must never retry automatically.
+pub struct RunReport {
+    pub ok: bool = false,
+    pub fatal: bool = false,
+    /// Set for locally detected invalid configuration; never worth retrying either.
+    pub invalid: bool = false,
+    pub fatal_code: u16 = 0,
+    pub transcript: str = "",
+}
+
+/// Whether a run result is worth retrying: a successful run or a fatal Gateway close is not.
+pub fn RunReport.retryable(r: RunReport) -> bool { !r.ok && !r.fatal && !r.invalid }
+
 /// Gateway session state that survives socket reconnects inside one process run.
 pub struct GatewaySession {
     pub shard_id: u64 = 0,
@@ -20,6 +49,10 @@ pub struct GatewaySession {
     pub app_id: str = "",
     pub backoff_ms: u64 = 1_000u64,
     pub stopping: bool = false,
+    pub fatal: bool = false,
+    pub fatal_code: u16 = 0,
+    /// Why the current connection ended ([[GW_DISCONNECT_GRACEFUL]] and friends).
+    pub close_reason: str = "",
     pub dispatch_t: str = "",
     /// Outgoing text produced by the last step (`send` step, or the HELLO frame via [[hello]]).
     pub frame: str = "",
@@ -42,6 +75,7 @@ pub fn GatewaySession.begin(mut s: GatewaySession, now: u64) {
     s.dispatch_t = ""
     s.frame = ""
     s.reason = ""
+    s.close_reason = ""
 }
 
 /// Drops the resumable session state so the next HELLO identifies from scratch.
@@ -91,8 +125,8 @@ pub fn GatewaySession.on_frame(mut s: GatewaySession, root: std.json.Value, now:
     s.reason = ""
     let .Some(op) = gateway_opcode(root) else { return "ignore" }
     if op == 10u64 {
-        if s.identified { s.reason = "Duplicate HELLO"; return "reconnect" }
-        let .Some(ms) = hello_interval(root) else { s.reason = "Invalid HELLO"; return "reconnect" }
+        if s.identified { s.reason = "Duplicate HELLO"; s.close_reason = GW_DISCONNECT_TRANSPORT; return "reconnect" }
+        let .Some(ms) = hello_interval(root) else { s.reason = "Invalid HELLO"; s.close_reason = GW_DISCONNECT_TRANSPORT; return "reconnect" }
         s.interval_ns = ms * 1_000_000u64
         if s.session_id.len() > 0u64 {
             s.reason = "gateway hello - resume sent"
@@ -139,6 +173,7 @@ pub fn GatewaySession.on_frame(mut s: GatewaySession, root: std.json.Value, now:
     }
     if op == 7u64 {
         s.reason = "gateway reconnect requested"
+        s.close_reason = GW_DISCONNECT_RECONNECT
         return "reconnect"
     }
     if op == 9u64 {
@@ -148,6 +183,7 @@ pub fn GatewaySession.on_frame(mut s: GatewaySession, root: std.json.Value, now:
         }
         if !resumable { s.clear_session() }
         s.reason = "gateway invalid session"
+        s.close_reason = GW_DISCONNECT_INVALID_SESSION
         return "reconnect"
     }
     "ignore"
@@ -156,11 +192,16 @@ pub fn GatewaySession.on_frame(mut s: GatewaySession, root: std.json.Value, now:
 /// Applies a close frame. A fresh-session code (4007/4009) drops the resumable state; a fatal
 /// code stops the run and returns "fatal", otherwise "reconnect".
 pub fn GatewaySession.on_close(mut s: GatewaySession, code: u16) -> str {
-    if fresh_session(code) { s.clear_session() }
+    // 1000/1001 close codes invalidate a Discord session just like 4007/4009.
+    if fresh_session(code) || code == 1000u16 || code == 1001u16 { s.clear_session() }
     if is_fatal_close(code) {
         s.stopping = true
+        s.fatal = true
+        s.fatal_code = code
+        s.close_reason = GW_DISCONNECT_FATAL
         return "fatal"
     }
+    s.close_reason = GW_DISCONNECT_TRANSPORT
     "reconnect"
 }
 

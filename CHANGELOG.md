@@ -18,6 +18,13 @@
   `Rest.adopt`, `RateBook.global_waiting`); `Rest` keeps its value semantics.
 - Stability tests for bounded caches, collector sweep, interaction window cap, queue saturation
   and rest epoch under load. 131 native tests on Windows x86-64, 0 lint findings.
+- Review fixes: `closes_normally(reason)` and `GatewaySession.close_reason` — only a graceful
+  shutdown sends a 1000 Close frame; other disconnects abort the socket to keep the session
+  resumable; 1000/1001 invalidation handled. `RunReport`/`Client.run_report`/`should_retry`
+  classify fatal Gateway closes (4004, 4010-4014) as non-retryable without parsing logs.
+  `StartGate.generation` + `refresh(..., expected_generation)` + `gate_generation` make budget
+  refresh race-safe. `RateBook.absorb(a, b, now_ms)` and merging `Rest.adopt` never shorten a
+  cooldown or overwrite a live route mapping. 140 native tests on Windows x86-64.
 - Verified on Windows x86-64 (Blood 0.0.22): check passed, 0 lint findings, 111 native tests passed, both builds, `--help`, JSON `--demo`, `--plan 4 2 2` (2 rows), `--plan 4 2 4` (4 rows) and `--probe` HTTP 200.
 - Fix: `StartGate.new` treats `max_concurrency` 0 as one bucket (it previously built zero slots, so no shard could acquire an IDENTIFY permit).
 
