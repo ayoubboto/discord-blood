@@ -195,3 +195,78 @@ test "repeated expiry reuses capacity without overriding a later active key" {
     e.user_id = "3"
     assert attempt(bot,mut s,e,700).contains("posted")
 }
+test "default dispatch table bounds 4096 active keys and recovers at expiry" {
+    let bot = limited("user")
+    bot.on_failure(test_render)
+    let s = DispatchState.new()
+    let e = Event {kind:"slash",name:"post",user_id:"1",guild:"7"}
+    for i in 1..4097 {
+        e.user_id = "${i}"
+        assert attempt(bot,mut s,e,0).contains("posted")
+    }
+    e.user_id = "99999"
+    assert attempt(bot,mut s,e,1).contains("capacity")
+    e.user_id = "1"
+    assert attempt(bot,mut s,e,500).contains("posted")
+}
+
+test "a backwards timestamp cannot bypass an active cooldown" {
+    let bot = limited("user")
+    bot.on_failure(test_render)
+    let s = DispatchState.new()
+    let e = Event {kind:"slash",name:"post",user_id:"2",guild:"7"}
+    assert attempt(bot,mut s,e,1000).contains("posted")
+    assert attempt(bot,mut s,e,999).contains("cooldown/501")
+    assert attempt(bot,mut s,e,1500).contains("posted")
+}
+
+test "slash and component routes may share a key without colliding" {
+    let bot = Client {}
+    let m = CommandModule.new("team")
+    assert m.command(SlashBuilder.new("notice","Publish"),Cooldown {},test_post).is_ok()
+    m.component("button","notice",test_button)
+    assert bot.mount(m).is_ok() && bot.routes.len() == 2
+    let .Some(s) = bot.dispatch(Event {kind:"slash",name:"notice"}) else {assert false;return}
+    assert s.data.contains("posted")
+    let .Some(b) = bot.dispatch(Event {kind:"button",name:"notice"}) else {assert false;return}
+    assert b.data.contains("handled")
+}
+
+test "parent command permission denies autocomplete until granted" {
+    let bot = Client {}
+    let m = CommandModule.new("team")
+    let spec = SlashBuilder.new("notice","Publish")
+    spec.permission(PERM_MANAGE_MESSAGES)
+    spec.suggest_text("topic","Topic",true)
+    assert m.command(spec,Cooldown {},test_post).is_ok()
+    m.component("autocomplete","notice",test_choices)
+    assert bot.mount(m).is_ok()
+    let .Some(denied) = bot.dispatch(Event {kind:"autocomplete",name:"notice"}) else {assert false;return}
+    assert denied.kind == 8 && !denied.data.contains("staff")
+    let .Some(allowed) = bot.dispatch(Event {kind:"autocomplete",name:"notice",permissions:PERM_MANAGE_MESSAGES}) else {assert false;return}
+    assert allowed.kind == 8 && allowed.data.contains("staff")
+}
+
+test "gateway queue denies a module command before the handler and replies privately" {
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact,[("BDISCORD_CATEGORY_ID","")])?
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.sys.Env.Fixed(move env), std.sys.SystemStdio } {
+        let bot = Client {}
+        let m = CommandModule.new("team")
+        let spec = SlashBuilder.new("notice","Publish")
+        spec.permission(PERM_MANAGE_MESSAGES)
+        assert m.command(spec,Cooldown {},test_post).is_ok()
+        assert bot.mount(m).is_ok()
+        let urgent = std.sync.Channel.new<Delivery>(4)
+        let jobs = std.sync.Channel.new<Delivery>(4)
+        let seen = InteractionSeen {}
+        let stream = StreamState {}
+        let .Ok(d) = decode_json("{\"id\":\"5\",\"type\":2,\"data\":{\"name\":\"notice\"},\"token\":\"t\",\"member\":{\"user\":{\"id\":\"6\"}}}") else {assert false;return}
+        enqueue(bot,"fixture","INTERACTION_CREATE",d,"9",urgent,jobs,mut seen,mut stream)
+        let pending = std.sync.Channel.into_vec(move urgent)
+        let _ = std.sync.Channel.into_vec(move jobs)
+        assert pending.len() == 1
+        assert pending[0].body.contains("Missing permission") && !pending[0].body.contains("posted")
+        assert pending[0].body.contains("\"flags\":64")
+    }
+}

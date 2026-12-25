@@ -1,5 +1,50 @@
 # Testing
 
+## 0.8.0 preview candidate · Windows x86-64 (review verification)
+
+Blood 0.0.22, Windows x64, branch `review/0.8.0`. Check passed, zero lint findings, 179 native
+tests passed with zero failed, skipped or refused (150 from 0.7.0, 21 from the 0.8.0 candidate and
+8 review regression tests). Both development builds succeeded.
+
+| Command | Result |
+| --- | --- |
+| `blood check apps/bdiscord apps/hello` | `ok: check` |
+| `blood lint apps/bdiscord apps/hello` | `ok: 0 lint findings` |
+| `blood test --engine native apps/bdiscord apps/hello` | `picked=179 executed=179 passed=179 failed=0 skipped=0 refused=0` |
+| `blood build --dev apps/bdiscord -o bdiscord` | ok (`bdiscord.exe` 4935680 B) |
+| `blood build --dev apps/hello -o showcase` | ok (`showcase.exe` 4227584 B) |
+| `./bdiscord.exe --help` | usage text, exit 0 |
+| `./showcase.exe --demo` | valid Components V2 JSON (`flags` 32768), exit 0 |
+| `./showcase.exe --workshop-schema` | one command `notice` with `default_member_permissions` `8192` and a required `message` option (type 3, `max_length` 1500) |
+| `./showcase.exe --workshop-demo` | five keys: private denial, embed with author and `notice:read:v1` button, 25-second private wait, private acknowledgement, reopened payload equal to the published one, mentions suppressed |
+| `./showcase.exe --schedule-demo` | reminder message data with `allowed_mentions` `{"parse":[]}`, exit 0 |
+| `./showcase.exe --plan 4 2 2` | 2 rows on stderr, exit 0 |
+| `./showcase.exe --plan 4 2 4` | 4 rows on stderr, exit 0 |
+| `./showcase.exe --plan 2 1 1` | 1 row on stderr, exit 0 |
+| `./showcase.exe --probe` | `Gateway probe HTTP 200`, exit 0 |
+| `./showcase.exe --sync-plan` and `--sync-changes` without credentials | exit 2 |
+| `./showcase.exe --workshop` and `--workshop-register` without credentials | exit 2 |
+| `./showcase.exe --smoke` without credentials | exit 2 |
+
+Defect found during review and fixed: `Schedule.tick` used `due_ms == std.u64.MAX` as the removal
+marker for a fired one-shot reminder and then dropped every reminder carrying that value. A
+reminder configured with a deadline of `u64.MAX` was therefore deleted as soon as any other
+reminder fired. The tick now records the finished indices in a list and rebuilds the schedule
+without them, so a configured deadline is never used as a sentinel.
+
+Review regression tests (8): far-future reminder survives another reminder firing; the default
+dispatch table bounds at 4,096 active keys and recovers at expiry; a backwards timestamp cannot
+bypass an active cooldown; slash and component routes may share a key; parent command permission
+denies autocomplete until granted; the gateway queue denies a module command before the handler
+and replies privately once; sync detects reordered options; a re-plan after a failed apply lists
+only the remaining differences.
+
+Not verified on this host: authenticated Discord operations, live guild writes, reconnect/RESUME
+and multi-sharding (no credentials used). The vendored HTTP stub returns the first matching route
+and never consumes it, so a successful write followed by a failed write inside one `sync_guild`
+call cannot be expressed; the confirmed-write error path is covered by a first-write HTTP 403 and
+the second plan by re-planning after a failed apply.
+
 ## 0.8.0 preview candidate · Linux x86-64
 
 Blood 0.0.22, Clang 19. Check passed, zero lint findings, 171 native tests passed including the original 150. Both development builds succeeded. CLI help and the JSON output from --demo, --workshop-schema, --workshop-demo and --schedule-demo were checked. Shard plans 4 2 2, 4 2 4 and 2 1 1 produced two, four and one row respectively. Without credentials --sync-plan, --sync-changes, --workshop, --workshop-register and --smoke exited with code 2.

@@ -76,3 +76,40 @@ test "sync stops on first HTTP failure and reports confirmed count" {
         assert reason.contains("403") && reason.contains("0 confirmed") && http.ClientStubCtrl.request_count() == 2
     }
 }
+test "sync detects reordered options as a change" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg),std.sys.Clock.Fixed } {
+        let api = Rest.new("fixture")
+        let bot = Client {}
+        let root = SlashBuilder.new("guide","Help")
+        root.text_option("a","A",true,100)
+        root.text_option("b","B",true,100)
+        assert bot.slash(root,sync_reply).is_ok()
+        http.ClientStubCtrl.on_get("/api/v10/applications/1/guilds/2/commands",200,r#"[{"name":"guide","description":"Help","type":1,"options":[{"name":"b","description":"B","type":3,"required":true,"max_length":100},{"name":"a","description":"A","type":3,"required":true,"max_length":100}]}]"#)
+        let .Ok(plan) = bot.sync_guild(mut api,"1","2",false) else {assert false;return}
+        assert plan.update.len() == 1 && plan.update[0] == "guide" && plan.unchanged == 0
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "sync replan after a failed apply lists only the remaining differences" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg),std.sys.Clock.Fixed } {
+        let api = Rest.new("fixture")
+        let bot = Client {}
+        bot.command("one","One",sync_reply)
+        bot.command("two","Two",sync_reply)
+        http.ClientStubCtrl.on_get("/api/v10/applications/1/guilds/2/commands",200,"[]")
+        http.ClientStubCtrl.on_post("/api/v10/applications/1/guilds/2/commands",200,"{}")
+        let .Ok(first) = bot.sync_guild(mut api,"1","2",true) else {assert false;return}
+        assert first.create.len() == 2 && first.written == 2 && first.unchanged == 0
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on_get("/api/v10/applications/1/guilds/2/commands",200,r#"[{"name":"one","description":"One","type":1}]"#)
+        http.ClientStubCtrl.on_post("/api/v10/applications/1/guilds/2/commands",403,"{}")
+        let .Err(reason) = bot.sync_guild(mut api,"1","2",true) else {assert false;return}
+        assert reason.contains("403") && reason.contains("0 confirmed")
+        let .Ok(second) = bot.sync_guild(mut api,"1","2",false) else {assert false;return}
+        assert second.create.len() == 1 && second.create[0] == "two" && second.unchanged == 1 && second.update.len() == 0
+    }
+}
