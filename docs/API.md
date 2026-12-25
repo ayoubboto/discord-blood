@@ -322,5 +322,13 @@ Blood-only harness outside the repository): 16 PASS, 0 FAIL, 1 UNVERIFIED, exit 
 - UNVERIFIED: the WebSocket close handshake. `http.WsConn.close` returns no status, so a graceful
   run records only `RunReport.close = close_requested`.
 
-Still unverified live: production-loop reconnection and RESUME, multi-sharding, interactive
-`/notice` registration and flows, moderation and upload paths.
+Interactive workshop run on the same day (temporary launcher outside the repository, hidden token
+input, ids not recorded): 12 PASS, 0 FAIL. Preflight identity and scope, single-command
+registration of `/notice` only, live `/notice` publication, embed rendering, the **Got it** button,
+the private acknowledgement, the 30 s channel cooldown and its expiry, a listener restart, the
+previously created button answering after the restart, mention suppression and cleanup of only the
+created command. Interactions outside the authorised guild and channel were dropped before
+dispatch.
+
+Still unverified live: production-loop reconnection and RESUME, multi-sharding, the repository
+showcase registration path (`--workshop-register`), moderation and upload paths.

@@ -58,6 +58,11 @@ every regression test remain Blood; there is no new runtime dependency.
   interaction-callback tests and 1 close-reporting test. Both development builds succeed.
 - Automated live run against Discord (dedicated test bot and guild, temporary Blood-only harness
   outside the repository): 16 PASS, 0 FAIL, 1 UNVERIFIED, exit code 0.
+  - Interactive workshop run on the same day through the temporary launcher: 12 PASS, 0 FAIL —
+    preflight identity/scope, single-command `/notice` registration, live `/notice` publication,
+    embed rendering, **Got it** button, private acknowledgement, 30 s cooldown and expiry, listener
+    restart, the old button still answering after the restart, mention suppression and cleanup of
+    only the created command.
   - Production Gateway loop (`Client.run_report`, shipped `listen_loop`): HELLO, IDENTIFY, READY,
     3 heartbeat acknowledgements in 110 s, `RunReport` `ok=true` `established=true`
     `completion=completed`.
@@ -79,6 +84,7 @@ offline session for throttled commands.
 
 ## Still unverified
 
-Production-loop reconnection and RESUME, live multi-sharding, interactive `/notice` flows through
-`--workshop-register`, moderation and upload paths. `pkg/tls` remains unaudited. GitHub Actions
-does not run for these commits (account billing lock); the same commands pass locally.
+Production-loop reconnection and RESUME, live multi-sharding, the repository showcase registration
+path (`--workshop-register`), moderation and upload paths, and the WebSocket close handshake
+(`http.WsConn.close` returns no status). `pkg/tls` remains unaudited. GitHub Actions does not run
+for these commits (account billing lock); the same commands pass locally.

@@ -125,8 +125,33 @@ Distinctions that matter:
   only that a 1000 close frame was requested (`RunReport.close = close_requested`). Exit code 0
   covers the required checks; the UNVERIFIED line is an optional diagnostic.
 
-Not verified live: production-loop reconnection and RESUME, multi-sharding, `--workshop-register`
-command registration, interactive `/notice` flows and moderation paths.
+## 0.8.0 preview candidate · Windows x86-64 interactive workshop verification
+
+Run 2026-12-25 after the automated run, with the same dedicated test bot and guild, through the
+temporary workshop launcher kept outside the repository (hidden token input, token never stored;
+ids, usernames and message content not recorded here). Sanitized report: 12 PASS, 0 FAIL, 0 SKIP.
+
+| Check | Result |
+| --- | --- |
+| Preflight: bot identity and application id, guild/category/channel membership, existing guild commands, `/notice` absent | PASS |
+| Single-command registration (`POST` for `/notice` only, no other command touched) | PASS |
+| Publish a notice with `/notice message:<text>` | PASS |
+| Embed appearance (red Server notice, author, **Got it** button) | PASS |
+| Click **Got it** | PASS |
+| Private acknowledgement shown only to the clicking user | PASS |
+| Second `/notice` inside 30 s answered with the cooldown wait message | PASS |
+| `/notice` after the 30 s cooldown publishes | PASS |
+| Listener restart | PASS |
+| Previously created **Got it** button still answers after the restart | PASS |
+| Mentions remain suppressed in the published notice | PASS |
+| Cleanup: only the `/notice` command created by the launcher was removed | PASS |
+
+The harness listener dropped interactions outside the authorised guild and channel before
+dispatch, so nothing was sent outside the test scope. The harness copies of the workshop guard and
+the pre-dispatch filter are not part of the repository.
+
+Not verified live: production-loop reconnection and RESUME, multi-sharding, the repository
+showcase registration path (`--workshop-register`), moderation and upload paths.
 
 ## 0.8.0 preview candidate · Linux x86-64 (independent review)
 

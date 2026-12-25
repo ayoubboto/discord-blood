@@ -21,7 +21,7 @@ blood build --dev apps/hello -o showcase
 
 The preview adds command modules, removable observers, permission guards, rate-limited commands, private errors, linked embeds, scheduled reminders and a guild sync preview. The original showcase remains available. Read the [0.8.0-preview release notes](docs/release-notes-0.8.0-preview.md).
 
-Windows x86-64 verification is recorded in [Testing](docs/TESTING.md): 206 native tests, both development builds and an automated live run against Discord with 16 PASS, 0 FAIL and 1 UNVERIFIED. Production Gateway loop results (HELLO, IDENTIFY, READY, 3 heartbeat acknowledgements, `RunReport` completed) are kept separate from a separate reconnection test loop (controlled interruption and RESUMED). Production-loop reconnection was not verified live, and the WebSocket close handshake stays UNVERIFIED because `http.WsConn.close` returns no status. The Windows binaries and live observations in the 0.7.0 section below belong to 0.7.0.
+Windows x86-64 verification is recorded in [Testing](docs/TESTING.md): 206 native tests, both development builds, an automated live run against Discord (16 PASS, 0 FAIL, 1 UNVERIFIED) and an interactive workshop run (12 PASS, 0 FAIL). Production Gateway loop results (HELLO, IDENTIFY, READY, 3 heartbeat acknowledgements, `RunReport` completed) are kept separate from a separate reconnection test loop (controlled interruption and RESUMED). Production-loop reconnection was not verified live, and the WebSocket close handshake stays UNVERIFIED because `http.WsConn.close` returns no status. The Windows binaries and live observations in the 0.7.0 section below belong to 0.7.0.
 
 ## Previous release 0.7.0
 
