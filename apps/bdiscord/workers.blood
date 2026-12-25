@@ -114,10 +114,10 @@ priv fn enqueue(bot: Client, token: str, t: str, d: std.json.Value, app: str, ur
     let interaction = t == "INTERACTION_CREATE"
     if interaction {
         let id = json_str(d,"id")
-        if !valid_id(id) || seen.has(id,now / 1_000_000) { return }
-        seen.add(id,now / 1_000_000)
+        if !valid_id(id) || json_str(d,"token").len() == 0 || seen.has(id,now / 1_000_000) { return }
     }
     let .Some(e) = stream.ingest(t,d,bot.prefix,now / 1_000_000) else { return }
+    if interaction { seen.add(e.id,now / 1_000_000) }
     let custom = bot.dispatch(e)
     if !interaction {
         let msg = match custom {

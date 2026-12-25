@@ -99,7 +99,7 @@ pub fn live(post: bool) -> u8 needs { http.Client,std.sys.Clock,std.sys.Env,std.
     let .Some(v) = fetch_json(mut api,"GET","/channels/${channel}","") else { return 1 }
     let .Some(room) = bdiscord.Channel.parse(v) else { return 1 }
     if room.guild != gid || room.parent != parent || room.id != channel || room.kind != "0" || room.name != "discord-blood-sdk-tests" { return 1 }
-    let body = "**Discord Blood 0.6.0 • Live REST check**\nBot identity, guild membership and test channel verified. Checking message history next."
+    let body = "**Discord Blood ${bdiscord.VERSION_TRIPLE} • Live REST check**\nBot identity, guild membership and test channel verified. Checking message history next."
     if g.owner.len() > 0 {
         let owner = bdiscord.Member { id: g.owner.clone(), guild: gid.clone(), username: "", nick: "" }
         if g.outranks(member, owner) { std.sys.Stdio.eprintln("Role hierarchy is inconsistent: a member outranks the owner"); return 1 }
@@ -113,7 +113,7 @@ pub fn live(post: bool) -> u8 needs { http.Client,std.sys.Clock,std.sys.Env,std.
     if more.len() > 0 { std.sys.Stdio.eprintln("Older messages exist before ${more}") }
     for m in page.messages.view_of() {
         if m.id == msg.id && m.author == id {
-            let final = "✅ Discord Blood 0.6.0 • Live REST checks passed\nBot identity, membership, test channel, message creation and history readback confirmed. No moderation actions."
+            let final = "✅ Discord Blood ${bdiscord.VERSION_TRIPLE} • Live REST checks passed\nBot identity, membership, test channel, message creation and history readback confirmed. No moderation actions."
             let .Ok(edit) = msg.edit(mut api,final) else { return 1 }
             if edit.status == 200 { return 0 }
         }

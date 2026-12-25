@@ -93,6 +93,7 @@ pub fn Channel.parse(d: std.json.Value) -> Option<Channel> {
 /// the owner's implicit Administrator. Channel overwrites are applied by
 /// [[Channel.permissions_for]].
 pub fn Guild.member_permissions(g: Guild, m: Member) -> u64 {
+    if !valid_id(g.id) || m.guild != g.id || !valid_id(m.id) { return 0u64 }
     let bits: u64 = 0u64
     if m.id.len() > 0 && m.id == g.owner { return bits | PERM_ADMINISTRATOR }
     if g.role(g.id) is .Some(everyone) { bits = bits | everyone.bits }
@@ -104,6 +105,7 @@ pub fn Guild.member_permissions(g: Guild, m: Member) -> u64 {
 
 /// Highest role position a member holds (0 when they hold no positioned role).
 pub fn Guild.highest_position(g: Guild, m: Member) -> u64 {
+    if !valid_id(g.id) || m.guild != g.id || !valid_id(m.id) { return 0u64 }
     let top: u64 = 0u64
     for key in m.roles.view_of() {
         if g.role(key) is .Some(role) {
@@ -118,7 +120,8 @@ pub fn Guild.highest_position(g: Guild, m: Member) -> u64 {
 /// nobody outranks the owner, and otherwise the higher top role position wins. Equal positions
 /// never outrank each other.
 pub fn Guild.outranks(g: Guild, actor: Member, target: Member) -> bool {
-    if actor.id.len() == 0 || actor.id == target.id { return false }
+    if !valid_id(g.id) || actor.guild != g.id || target.guild != g.id { return false }
+    if !valid_id(actor.id) || !valid_id(target.id) || actor.id == target.id { return false }
     if target.id == g.owner { return false }
     if actor.id == g.owner { return true }
     g.highest_position(actor) > g.highest_position(target)
@@ -129,8 +132,8 @@ pub fn Guild.outranks(g: Guild, actor: Member, target: Member) -> bool {
 /// allow). Administrator bypasses every overwrite.
 pub fn Channel.permissions_for(c: Channel, g: Guild, m: Member) -> u64 {
     // Mismatched contexts fail closed: a member or channel from another guild holds nothing.
-    if m.guild.len() > 0 && m.guild != g.id { return 0u64 }
-    if c.guild.len() > 0 && c.guild != g.id { return 0u64 }
+    if !valid_id(g.id) || !valid_id(m.id) || !valid_id(c.id) { return 0u64 }
+    if m.guild != g.id || c.guild != g.id { return 0u64 }
     let bits = g.member_permissions(m)
     if (bits & PERM_ADMINISTRATOR) == PERM_ADMINISTRATOR { return bits }
     for ow in c.overwrites.view_of() {

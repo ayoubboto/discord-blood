@@ -13,6 +13,8 @@ pub struct Event {
     pub permissions: u64 = 0,
     pub values: Vec<str> = [],
     pub keys: Vec<str> = [],
+    /// Discord component type, empty on events constructed without wire metadata.
+    pub component_type: str = "",
     pub source_message: str = "",
     pub subcommand: str = "",
     pub focused: str = "",
@@ -216,7 +218,10 @@ pub fn event_from(t: str, d: std.json.Value, prefix: str) -> Option<Event> {
             e.name = json_str(data,"name")
             read_fields(mut e, data, "options")
         } else if k == "3" {
-            e.kind = if json_number(data, "component_type") == "2" { "button" } else { "select" }
+            let ct = json_number(data,"component_type")
+            if ct != "2" && ct != "3" && ct != "5" && ct != "6" && ct != "7" && ct != "8" { return .None }
+            e.component_type = ct.clone()
+            e.kind = if ct == "2" { "button" } else { "select" }
             e.name = component_custom_id(d)
             read_fields(mut e, data, "values")
         } else if k == "5" {
@@ -224,6 +229,7 @@ pub fn event_from(t: str, d: std.json.Value, prefix: str) -> Option<Event> {
             e.name = component_custom_id(d)
             read_fields(mut e, data, "components")
         } else { return .None }
+        if e.name.len() == 0 { return .None }
         e.text = if k == "2" && e.values.len() == 0 { option_text(data) } else { e.values.get(0) ?? "" }
     } else if t == "READY" {
         e.user = ready_username(d)

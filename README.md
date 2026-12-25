@@ -2,13 +2,15 @@
 
 # Discord Blood
 
-**0.6.0 preview · Made with ♥ by Ayouboto**
-[API guide](docs/API.md) · [Test results](docs/TESTING.md)
-
-New in this preview — [API guide](docs/API.md) · [Migration](docs/MIGRATION.md) · [Test results](docs/TESTING.md)
+**0.6.1 preview · Made with ♥ by Ayouboto**
+[API guide](docs/API.md) · [Migration](docs/MIGRATION.md) · [Test results](docs/TESTING.md)
 
 
 Build a Discord bot in Blood. Start with [the sample bot](apps/hello/main.blood), then read the [client and CLI guide](apps/bdiscord/README.md). The [Architecture](docs/ARCHITECTURE.md) covers what changed and what still needs testing.
+
+## What changed in 0.6.1
+
+Guild permission helpers now require matching guild IDs. The interaction parser distinguishes numeric string choices from user selections. Applications using `Rest.sync_epoch` also refresh snapshots after new messages and reconnects. Read the [migration notes](docs/MIGRATION.md) before upgrading.
 
 ## Choose a layout
 
@@ -30,7 +32,7 @@ blood build --dev apps/bdiscord -o bdiscord
 ./showcase --demo
 ```
 
-On Windows name the outputs showcase.exe and bdiscord.exe and invoke them with .\showcase.exe and .\bdiscord.exe. Windows x86-64 is verified with Blood 0.0.22 (89 native tests, check and lint clean, `--demo`, `--probe` and `--plan` run). If your editor cannot find a package, open the workspace root instead of a single app directory.
+On Windows name the outputs showcase.exe and bdiscord.exe and invoke them with .\showcase.exe and .\bdiscord.exe. Windows x86-64 is verified with Blood 0.0.22 for 0.6.1 (98 native tests, check and lint clean, `--demo`, `--probe` and `--plan` run); 0.6.0 passed 89 there. If your editor cannot find a package, open the workspace root instead of a single app directory.
 
 ### Windows runtime requirements
 

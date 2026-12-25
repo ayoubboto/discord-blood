@@ -1,0 +1,90 @@
+namespace bdiscord;
+
+test "patch invalid interaction route types do not dispatch" {
+    let .Ok(bad) = decode_json(r#"{"type":3,"data":{"component_type":999,"custom_id":"who","values":["7"]}}"#) else {assert false; return}
+    assert event_from("INTERACTION_CREATE",bad,"!") is .None
+    let .Ok(empty) = decode_json(r#"{"type":2,"data":{}}"#) else {assert false; return}
+    assert event_from("INTERACTION_CREATE",empty,"!") is .None
+}
+
+test "patch numeric string menus are not user selectors" {
+    let .Ok(menu) = decode_json(r#"{"type":3,"data":{"component_type":3,"custom_id":"price","values":["123"]}}"#) else {assert false;return}
+    let .Some(e) = event_from("INTERACTION_CREATE",menu,"!") else {assert false;return}
+    assert e.text == "123" && e.selected_user() is .None
+}
+
+test "patch foreign guild cannot inherit administrator or hierarchy" {
+    let g = Guild {id:"1",owner:"7",name:"here"}
+    let m = Member {id:"7",guild:"2",username:"foreign",nick:""}
+    let t = Member {id:"8",guild:"1",username:"target",nick:""}
+    assert g.member_permissions(m) == 0
+    assert !g.outranks(m,t)
+}
+
+test "patch missing channel guild fails closed even for a guild owner" {
+    let g = Guild {id:"1",owner:"7",name:"here"}
+    let m = Member {id:"7",guild:"1",username:"owner",nick:""}
+    let c = Channel {id:"8",guild:"",name:"unknown",kind:"0",parent:""}
+    assert c.permissions_for(g,m) == 0
+}
+
+test "patch new message invalidates cached channel history" {
+    let s = StreamState {}
+    let .Ok(m) = decode_json(r#"{"id":"4","channel_id":"3","author":{"id":"7","bot":true},"content":"hi"}"#) else {assert false;return}
+    let _ = s.ingest("MESSAGE_CREATE",m,"!",1)
+    assert s.rest_epoch == 1
+}
+
+test "patch ready invalidates snapshots after a connection gap" {
+    let s = StreamState {}
+    let .Ok(d) = decode_json("{}") else {assert false;return}
+    let _ = s.ingest("READY",d,"!",0)
+    let epoch = s.rest_epoch
+    let _ = s.ingest("READY",d,"!",1)
+    assert s.rest_epoch > epoch
+}
+
+test "patch TTL expires at the exact boundary" {
+    let cache = Cache.new(2,10)
+    cache.put("id","name",5)
+    assert cache.get("id",14) is .Some(_)
+    assert cache.get("id",15) is .None
+}
+
+test "patch malformed delivery does not consume the valid retry" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.SystemStdio } {
+        let bot = Client {builtins:true}
+        let urgent = std.sync.Channel.new<Delivery>(4)
+        let jobs = std.sync.Channel.new<Delivery>(4)
+        let seen = InteractionSeen {}
+        let state = StreamState {}
+        let .Ok(bad) = decode_json(r#"{"id":"77","type":3,"data":{"component_type":2,"custom_id":"test"}}"#) else {assert false;return}
+        let .Ok(good) = decode_json(r#"{"id":"77","type":3,"token":"fixture","data":{"component_type":2,"custom_id":"test"}}"#) else {assert false;return}
+        enqueue(bot,"fixture","INTERACTION_CREATE",bad,"9",urgent,jobs,mut seen,mut state)
+        enqueue(bot,"fixture","INTERACTION_CREATE",good,"9",urgent,jobs,mut seen,mut state)
+        let pending = std.sync.Channel.into_vec(move urgent)
+        let _ = std.sync.Channel.into_vec(move jobs)
+        assert pending.len() == 1
+    }
+}
+
+test "patch sync refetches history once after two events" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        let api = Rest.new("fixture")
+        http.ClientStubCtrl.on_get("/api/v10/channels/3/messages",200,"[]")
+        let path = "/channels/3/messages"
+        assert api.get_cached(path,1).is_ok()
+        let state = StreamState {}
+        let .Ok(m) = decode_json(r#"{"id":"4","channel_id":"3","author":{"id":"7"},"content":"hi"}"#) else {assert false;return}
+        let _ = state.ingest("MESSAGE_CREATE",m,"!",2)
+        let _ = state.ingest("MESSAGE_REACTION_ADD",m,"!",3)
+        let epoch = api.sync_epoch(0,state.rest_epoch)
+        assert epoch == 2
+        assert api.get_cached(path,4).is_ok()
+        assert api.sync_epoch(epoch,state.rest_epoch) == epoch
+        assert api.get_cached(path,5).is_ok()
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}

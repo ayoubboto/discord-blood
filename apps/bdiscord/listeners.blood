@@ -42,6 +42,7 @@ pub fn Event.actor(e: Event) -> Option<UserRef> {
 
 /// For a user-select menu, read the selection separately from the actor.
 pub fn Event.selected_user(e: Event) -> Option<UserRef> {
+    if e.component_type.len() > 0 && e.component_type != "5" { return .None }
     if e.kind != "select" || e.values.len() != 1 { return .None }
     let id = e.values[0].clone()
     if !valid_id(id) { return .None }

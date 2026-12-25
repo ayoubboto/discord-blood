@@ -1,4 +1,28 @@
 # Testing
+## 0.6.1 preview candidate · Linux x86-64
+
+Blood 0.0.22 and Clang 19. Type check passed, lint reported zero findings, and all 98 native tests passed with none skipped or refused. Both development builds succeeded. CLI help, the offline Components V2 demo and the 4/2/2 shard plan ran. The previous source passed 89 tests. Nine new tests cover interaction validation, permission context, expiration, cache refresh and retry behavior. Two previous tests now expect cache invalidation on new messages and READY.
+
+The native public Gateway probe reported a DNS failure. Host name resolution also failed in the test environment. A separate REST client verified bot identity, channel scope, cursor pagination and sending, editing and reading back a version of the demo panel with disabled buttons. This does not establish live native Gateway or interaction behavior. ### 0.6.1 preview candidate · Windows x86-64
+
+Blood 0.0.22, Windows x64. `blood check apps/bdiscord apps/hello` passed, `blood lint` reported zero
+findings, `blood test --engine native apps/bdiscord apps/hello` executed 98 tests with 98 passed and
+zero failed, skipped or refused (89 from 0.6.0 plus the nine 0.6.1 tests). Both development builds
+succeeded (`bdiscord.exe`, `showcase.exe`).
+
+| Command | Result |
+| --- | --- |
+| `./showcase.exe --demo` | Components V2 panel JSON, exit 0 |
+| `./showcase.exe --probe` | `Gateway probe HTTP 200`, exit 0 (native DNS, TLS with certificate validation, HTTP) |
+| `./showcase.exe --plan 4 2 2` | `shard 0 bucket 0 at 0 ms` / `shard 1 bucket 1 at 0 ms`, exit 0 |
+
+Cache invalidation cost on this host: `invalidates_rest_cache` is a short string comparison chain; a
+100M-call loop took about 0.8 s more than an empty loop (~8 ns per event), and the epoch bump is one
+integer increment. `Rest.sync_epoch` clears the local cache only when the epoch changed, so any
+number of gateway events between two syncs costs one clear (at most 128 entries). The tradeoff is
+cache lifetime, not CPU: a client that syncs before each cached read in a busy channel will miss more
+often (documented in MIGRATION.md).
+
 
 ## 0.6.0 preview · Windows x86-64
 

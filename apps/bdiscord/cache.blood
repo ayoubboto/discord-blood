@@ -29,7 +29,7 @@ pub fn Cache.new(cap: u64, ttl_ms: u64) -> Cache {
 pub fn Cache.get(c: Cache, key: str, now_ms: u64) -> Option<str> {
     for e in c.entries.view_of() {
         if e.key == key {
-            if e.expires_ms == 0u64 || now_ms <= e.expires_ms { return .Some(e.value.clone()) }
+            if e.expires_ms == 0u64 || now_ms < e.expires_ms { return .Some(e.value.clone()) }
             return .None
         }
     }
@@ -44,7 +44,7 @@ pub fn Cache.put(mut c: Cache, key: str, value: str, now_ms: u64) {
     let next: Vec<CacheEntry> = Vec.with_capacity(c.entries.len() + 1u64)
     for e in c.entries.view_of() {
         if e.key == key { continue }
-        if e.expires_ms != 0u64 && now_ms > e.expires_ms { continue }
+        if e.expires_ms != 0u64 && now_ms >= e.expires_ms { continue }
         next.push(CacheEntry { key: e.key.clone(), value: e.value.clone(), expires_ms: e.expires_ms })
     }
     next.push(CacheEntry { key: key.clone(), value: value.clone(), expires_ms: expires })
