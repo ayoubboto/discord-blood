@@ -69,7 +69,10 @@ pub fn StreamState.sweep(mut state: StreamState, now: u64) -> u64 {
 /// compares [[StreamState.rest_epoch]] with the epoch it last saw and drops its cache when it
 /// changed: the explicit bridge between the Gateway name cache and the REST cache.
 pub fn invalidates_rest_cache(t: str) -> bool {
-    t == "CHANNEL_CREATE" || t == "CHANNEL_UPDATE" || t == "CHANNEL_DELETE"
+    t == "READY" || t == "MESSAGE_CREATE" || t == "GUILD_MEMBER_ADD"
+        || t == "MESSAGE_REACTION_ADD" || t == "MESSAGE_REACTION_REMOVE"
+        || t == "MESSAGE_REACTION_REMOVE_ALL" || t == "MESSAGE_REACTION_REMOVE_EMOJI"
+        || t == "CHANNEL_CREATE" || t == "CHANNEL_UPDATE" || t == "CHANNEL_DELETE"
         || t == "GUILD_UPDATE" || t == "GUILD_DELETE"
         || t == "GUILD_ROLE_CREATE" || t == "GUILD_ROLE_UPDATE" || t == "GUILD_ROLE_DELETE"
         || t == "GUILD_MEMBER_UPDATE" || t == "GUILD_MEMBER_REMOVE"

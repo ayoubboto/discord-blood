@@ -1,3 +1,10 @@
+# 0.6.0 to 0.6.1 preview
+
+- Supply valid IDs for the guild, member and channel when computing permissions. A channel missing guild_id can occur in nested responses. When the parent guild is known, set the channel guild field from that trusted context. Unknown and conflicting guild contexts return zero permissions or false for hierarchy checks.
+- For wire events, use a User Select for selected_user(). Use values for string, role, channel and mentionable menus. Unnamed interactions and unsupported component types are ignored. A tokenless payload no longer reserves its ID in the live deduplication window.
+- Cache entries expire when the supplied clock reaches their deadline. READY, new messages, member joins and reaction changes now advance the cache epoch. Keep the last value returned by Rest.sync_epoch per client and synchronize before a cached read. A changed epoch clears that client's complete cache. High-traffic channels may see more cache misses. The cache is local to the process.
+- The example now uses the SDK version constant in its live report. No new intents or commands are required.
+
 # 0.4.0 to 0.6.0
 
 Use Event.id for acknowledgement and Event.message_ref() for the source message. Expect None for slash commands without source messages. The example now requires --prefix for !quote. The default keeps privileged intents disabled. Re-register the example in a test guild to use /guide. See API.md for standalone shard processes and live testing.

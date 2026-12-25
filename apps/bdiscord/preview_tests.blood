@@ -150,9 +150,9 @@ test "gateway mutations bump the rest cache epoch" {
     assert state.rest_epoch == 1 && invalidates_rest_cache("CHANNEL_UPDATE")
     let .Ok(msg) = decode_json(r#"{"id":"321","channel_id":"123","content":"hi","author":{"id":"5"}}"#) else { assert false; return }
     let _ = state.ingest("MESSAGE_CREATE", msg, "!", 2)
-    assert state.rest_epoch == 1 && !invalidates_rest_cache("MESSAGE_CREATE")
+    assert state.rest_epoch == 2 && invalidates_rest_cache("MESSAGE_CREATE")
     let _ = state.ingest("MESSAGE_DELETE", msg, "!", 3)
-    assert state.rest_epoch == 2
+    assert state.rest_epoch == 3
 }
 
 test "heartbeat acknowledgement timeout and late deferrals are explicit" {
@@ -193,7 +193,7 @@ test "autocomplete suggestions cap at 25 and drop empty or oversized items" {
     assert suggestions(none).data == "{\"choices\":[]}"
 }
 
-test "reconnect ready clears cached names and keeps the epoch" {
+test "reconnect ready clears cached names and advances the epoch" {
     let state = StreamState {}
     let .Ok(g) = decode_json(r#"{"id":"2","name":"Guild","channels":[{"id":"3","name":"chat"}]}"#) else { assert false; return }
     let _ = state.ingest("GUILD_CREATE", g, "!", 1)
@@ -203,7 +203,7 @@ test "reconnect ready clears cached names and keeps the epoch" {
     let .Ok(ready) = decode_json(r#"{"user":{"id":"9","username":"bot"}}"#) else { assert false; return }
     let _ = state.ingest("READY", ready, "!", 3)
     let .Some(after) = state.ingest("MESSAGE_CREATE", m, "!", 4) else { assert false; return }
-    assert after.channel_name == "" && after.guild_name == "" && state.rest_epoch == 0
+    assert after.channel_name == "" && after.guild_name == "" && state.rest_epoch == 3
 }
 
 test "pagination skips duplicates detects a stalled cursor and stops looping" {

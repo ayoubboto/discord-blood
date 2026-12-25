@@ -1,4 +1,4 @@
-# API reference (0.6.0)
+# API reference (0.6.1)
 
 
 - `Client.slash(spec, handler) -> Result<(),str>` accepts a SlashBuilder and binds its responder.
@@ -73,7 +73,7 @@ This example echoes a number privately. It does not connect to a ticket database
 
 Use one responding route per key. The first matching responder wins. Multiple Client.listen observers can inspect the same event in registration order. Each takes one Event and returns a string. Nonempty strings append to Event.notes in order, so the next listener and the responder can use them. The Verify example labels the context as server or private. They run synchronously, cannot reply, and must stay fast. A denied route returns a private error before observers run. Unmatched events can still reach observers. These callbacks are pure Blood functions with no network provider.
 
-Event.actor() identifies the person interacting. Event.selected_user() accepts exactly one valid snowflake for a select event. Event.guild_ref(), Event.channel_ref() and Event.message_ref() return typed refs (GuildRef, ChannelRef, MessageRef) or None for a missing or malformed snowflake. Use it only for a known user-select route. The helper does not fetch a Discord member or verify guild membership. Verify is a private acknowledgement demo and grants no role.
+Event.actor() identifies the person interacting. Event.selected_user() requires one valid snowflake. For events decoded from Discord, it also checks that Event.component_type is "5" (User Select). Manually constructed events with no component type preserve the previous behavior. Event.guild_ref(), Event.channel_ref() and Event.message_ref() return typed refs (GuildRef, ChannelRef, MessageRef) or None for a missing or malformed snowflake. Use it only for a known user-select route. The helper does not fetch a Discord member or verify guild membership. Verify is a private acknowledgement demo and grants no role.
 
 ## Boundaries
 
@@ -127,7 +127,9 @@ heartbeat/identify/resume payloads with a missing-ACK guard, session-start plann
 (`SessionStartLimit`, `session_start_plan`), typed models (guild, channel with overwrites, member,
 role, message, permissions and role hierarchy), cursor pagination (`Channel.history`,
 `Page.next_before`), collectors with cancel/complete/sweep, display-name stream cache with a
-`rest_epoch` bridge to the REST cache, slash/autocomplete builders and subcommands, and purge
+`rest_epoch` bridge to the REST cache (`READY`, new messages, reactions, member joins and the
+structural events bump it; the clear is local and happens only when `Rest.sync_epoch` sees a changed
+epoch), slash/autocomplete builders and subcommands, and purge
 planning.
 
 Known limitations:

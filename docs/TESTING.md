@@ -1,5 +1,32 @@
 # Testing
 
+## 0.6.1 preview candidate · Linux x86-64
+
+Blood 0.0.22 and Clang 19. Type check passed, lint reported zero findings, and all 98 native tests passed with none skipped or refused. Both development builds succeeded. CLI help, the offline Components V2 demo and the 4/2/2 shard plan ran. The previous source passed 89 tests. Nine new tests cover interaction validation, permission context, expiration, cache refresh and retry behavior. Two previous tests now expect cache invalidation on new messages and READY.
+
+The native public Gateway probe reported a DNS failure. Host name resolution also failed in the test environment. A separate REST client verified bot identity, channel scope, cursor pagination and sending, editing and reading back a version of the demo panel with disabled buttons. This does not establish live native Gateway or interaction behavior.
+
+## 0.6.1 preview candidate · Windows x86-64
+
+Blood 0.0.22, Windows x64. `blood check apps/bdiscord apps/hello` passed, `blood lint` reported zero
+findings, `blood test --engine native apps/bdiscord apps/hello` executed 98 tests with 98 passed and
+zero failed, skipped or refused (89 from 0.6.0 plus the nine 0.6.1 tests). Both development builds
+succeeded (`bdiscord.exe`, `showcase.exe`).
+
+| Command | Result |
+| --- | --- |
+| `./showcase.exe --demo` | Components V2 panel JSON, exit 0 |
+| `./showcase.exe --probe` | `Gateway probe HTTP 200`, exit 0 (native DNS, TLS with certificate validation, HTTP) |
+| `./showcase.exe --plan 4 2 2` | `shard 0 bucket 0 at 0 ms` / `shard 1 bucket 1 at 0 ms`, exit 0 |
+
+Cache invalidation cost on this host: `invalidates_rest_cache` is a short string comparison chain; a
+100M-call loop took about 0.8 s more than an empty loop (~8 ns per event), and the epoch bump is one
+integer increment. `Rest.sync_epoch` clears the local cache only when the epoch changed, so any
+number of gateway events between two syncs costs one clear (at most 128 entries). The tradeoff is
+cache lifetime, not CPU: a client that syncs before each cached read in a busy channel will miss more
+often (documented in MIGRATION.md).
+
+
 ## 0.6.0 preview · Windows x86-64
 
 Blood 0.0.22, Windows x64. `blood check apps/bdiscord apps/hello` passed, `blood lint` reported
@@ -63,11 +90,11 @@ Tests that touch workers/channels need the native engine (`--engine native`).
 
 ## Earlier maintenance record
 
-# Maintenance record - 0.4.0 preview
+### Maintenance record - 0.4.0 preview
 
 Compiler: Blood 0.0.22 (blood.exe), Windows x86-64 (Git Bash). Date: 2026-12-25.
 
-## Baseline reproduced before changes
+### Baseline reproduced before changes
 
     blood check apps/bdiscord apps/hello                          -> ok: check
     blood lint apps/bdiscord apps/hello                           -> ok: 0 lint findings
@@ -76,7 +103,7 @@ Compiler: Blood 0.0.22 (blood.exe), Windows x86-64 (Git Bash). Date: 2026-12-25.
     blood build --dev apps/hello -o showcase                      -> ok
     ./showcase --demo                                             -> Components V2 panel JSON, exit 0
 
-## Reviewed against the handoff list
+### Reviewed against the handoff list
 
 1. Verify / Who / selections: `verify_click` returns one private acknowledgement (`flags: 64`) and
    changes no roles; `selected_member` reports the selected snowflake separately from `actor()`;
@@ -107,7 +134,7 @@ Compiler: Blood 0.0.22 (blood.exe), Windows x86-64 (Git Bash). Date: 2026-12-25.
    `Option<GuildRef | ChannelRef | MessageRef>` (listeners.blood), used by `/verify` and the new
    prefix command `!quote` in apps/hello, with invalid-id tests.
 
-## Files changed
+### Files changed
 
 - apps/bdiscord/builders.blood - required-before-optional validation
 - apps/bdiscord/listeners.blood - GuildRef, ChannelRef, MessageRef and accessors
@@ -115,7 +142,7 @@ Compiler: Blood 0.0.22 (blood.exe), Windows x86-64 (Git Bash). Date: 2026-12-25.
 - apps/hello/main.blood - refs in verify_click, new `quote` prefix handler and test
 - CHANGELOG.md, MIGRATION.md, API.md, API.md, TESTING.md
 
-## Final verification (after changes)
+### Final verification (after changes)
 
     blood check apps/bdiscord apps/hello                          -> ok: check
     blood lint apps/bdiscord apps/hello                           -> ok: 0 lint findings
@@ -124,7 +151,7 @@ Compiler: Blood 0.0.22 (blood.exe), Windows x86-64 (Git Bash). Date: 2026-12-25.
     blood build --dev apps/hello -o showcase                      -> ok
     ./showcase --demo                                             -> exit 0
 
-## Untested / remaining
+### Untested / remaining
 
 - No live Discord connection (no tokens used, no network calls made).
 - Windows only; Linux/macOS not run here.

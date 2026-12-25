@@ -699,6 +699,7 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
             backoff_ms = if backoff_ms < 8_000u64 { backoff_ms * 2u64 } else { 10_000u64 }
         }
     }
+    stream.cancel_all()
     if stopping { return .Err(out) }
     .Ok(out)
 }

@@ -2,7 +2,7 @@
 /// and a gateway WebSocket loop that identifies, heartbeats and answers messages.
 namespace bdiscord;
 
-pub const VERSION_TRIPLE: str = "0.6.0"
+pub const VERSION_TRIPLE: str = "0.6.1"
 priv const BDISCORD_VERSION: str = "bdiscord ${VERSION_TRIPLE}"
 
 /// `bdiscord`: control a Discord bot from the command line.

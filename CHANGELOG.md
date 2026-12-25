@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.1 preview candidate
+
+- Validate guild context in permission and hierarchy helpers.
+- Preserve component types and reject malformed interaction routes before dispatch.
+- Keep malformed deliveries out of the deduplication window and clear collectors on shutdown.
+- Refresh REST cache epochs on READY, message creation, reactions and member joins. Enforce expiration at the exact TTL boundary.
+- Add nine focused tests. The cache expectations for READY and new messages changed.
+- Verified on Windows x86-64 (Blood 0.0.22): check passed, 0 lint findings, 98 native tests passed, both builds, `--demo`, `--probe` HTTP 200 and `--plan 4 2 2`.
+
 ## 0.6.0 preview
 
 - Native transport: stage-specific redacted failures (`transport_stage`) and read-only `--probe`
