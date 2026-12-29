@@ -1,0 +1,922 @@
+﻿/// Deterministic M1/M2 tests using fake voice transports, fake UDP and the real Gateway bridge
+/// state machine. No sockets, tokens or Discord services are contacted.
+namespace bdiscord_voice;
+
+// ---------------------------------------------------------------------------------------------
+// Deterministic voice WebSocket fake
+// ---------------------------------------------------------------------------------------------
+
+priv enum FakeStep {
+    Text { text: str },
+    Binary { bytes: Vec<u8> },
+    Closed { code: u16 },
+    TransportError,
+    ProtocolError,
+    ClosedError,
+}
+
+priv struct FakeTransportState {
+    next_id: u64 = 1u64,
+    connects: u64 = 0u64,
+    active: u64 = 0u64,
+    sent_text: Vec<str> = [],
+    sent_binary: Vec<Vec<u8>> = [],
+    closed: Vec<u16> = [],
+    aborted: u64 = 0u64,
+    steps: Vec<FakeStep> = [],
+    pos: u64 = 0u64,
+    urls: Vec<str> = [],
+    send_error: bool = false,
+    connect_error: bool = false,
+}
+
+priv fn fake_transport_shutdown(move state: std.sync.Mutex<FakeTransportState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv service FakeVoiceCtl {
+    fn push_text(text: str);
+    fn push_binary(bytes: Vec<u8>);
+    fn push_closed(code: u16);
+    fn push_transport_error();
+    fn push_protocol_error();
+    fn push_closed_error();
+    fn sent_text() -> Vec<str>;
+    fn sent_binary() -> Vec<Vec<u8>>;
+    fn sent_text_count() -> u64;
+    fn last_sent_text() -> str;
+    fn closed_codes() -> Vec<u16>;
+    fn aborted() -> u64;
+    fn connects() -> u64;
+    fn active() -> u64;
+    fn urls() -> Vec<str>;
+    fn set_send_error(on: bool);
+    fn set_connect_error(on: bool);
+    fn clear_logs();
+}
+
+priv layer FakeVoiceTransport: VoiceTransport, FakeVoiceCtl {
+    let state: std.sync.Mutex<FakeTransportState> = std.sync.Mutex.new(FakeTransportState {})
+    defer fake_transport_shutdown(move state)
+
+    fn connect(url: str, now_ms: u64) -> Result<u64, VoiceTransportError> {
+        let _ = now_ms
+        std.sync.Mutex.with<FakeTransportState, Result<u64, VoiceTransportError>>(state, |mut s: FakeTransportState| -> Result<u64, VoiceTransportError> {
+            if s.connect_error {
+                return .Err(VoiceTransportError { kind: .Transport, detail: "fake connect failure" })
+            }
+            let id = s.next_id
+            s.next_id += 1u64
+            s.connects += 1u64
+            s.active += 1u64
+            s.urls.push(url.clone())
+            .Ok(id)
+        })
+    }
+
+    fn send_text(id: u64, text: str, deadline_ms: u64) -> Result<(), VoiceTransportError> {
+        let _ = id
+        let _ = deadline_ms
+        std.sync.Mutex.with<FakeTransportState, Result<(), VoiceTransportError>>(state, |mut s: FakeTransportState| -> Result<(), VoiceTransportError> {
+            if s.send_error { return .Err(VoiceTransportError { kind: .Transport, detail: "fake send failure" }) }
+            if s.active == 0u64 { return .Err(VoiceTransportError { kind: .Closed, detail: "fake closed" }) }
+            s.sent_text.push(text.clone())
+            .Ok(())
+        })
+    }
+
+    fn send_binary(id: u64, bytes: [u8], deadline_ms: u64) -> Result<(), VoiceTransportError> {
+        let _ = id
+        let _ = deadline_ms
+        std.sync.Mutex.with<FakeTransportState, Result<(), VoiceTransportError>>(state, |mut s: FakeTransportState| -> Result<(), VoiceTransportError> {
+            if s.send_error { return .Err(VoiceTransportError { kind: .Transport, detail: "fake send failure" }) }
+            if s.active == 0u64 { return .Err(VoiceTransportError { kind: .Closed, detail: "fake closed" }) }
+            s.sent_binary.push(std.slice.to_vec(bytes))
+            .Ok(())
+        })
+    }
+
+    fn next_event(id: u64, deadline_ms: u64) -> Result<Option<VoiceEvent>, VoiceTransportError> {
+        let _ = id
+        let _ = deadline_ms
+        std.sync.Mutex.with<FakeTransportState, Result<Option<VoiceEvent>, VoiceTransportError>>(state, |mut s: FakeTransportState| -> Result<Option<VoiceEvent>, VoiceTransportError> {
+            if s.active == 0u64 { return .Err(VoiceTransportError { kind: .Closed, detail: "fake closed" }) }
+            let .Some(step) = s.steps.try_remove(0u64) else { return .Err(VoiceTransportError { kind: .Timeout, detail: "fake timeout" }) }
+            match move step {
+                .Text { text } => .Ok(Option.Some(VoiceEvent.Text { text })),
+                .Binary { bytes } => .Ok(Option.Some(VoiceEvent.Binary { bytes })),
+                .Closed { code } => .Ok(Option.Some(VoiceEvent.Closed { code })),
+                .TransportError => .Err(VoiceTransportError { kind: .Transport, detail: "fake transport error" }),
+                .ProtocolError => .Err(VoiceTransportError { kind: .Protocol, detail: "fake protocol error" }),
+                .ClosedError => .Err(VoiceTransportError { kind: .Closed, detail: "fake closed" }),
+            }
+        })
+    }
+
+    fn close(id: u64, code: u16, timeout_ms: u64) {
+        let _ = id
+        let _ = timeout_ms
+        std.sync.Mutex.with<FakeTransportState, ()>(state, |mut s: FakeTransportState| {
+            s.closed.push(code)
+            if s.active > 0u64 { s.active -= 1u64 }
+        })
+    }
+
+    fn abort(id: u64) {
+        let _ = id
+        std.sync.Mutex.with<FakeTransportState, ()>(state, |mut s: FakeTransportState| {
+            s.aborted += 1u64
+            if s.active > 0u64 { s.active -= 1u64 }
+        })
+    }
+
+    fn push_text(text: str) {
+        std.sync.Mutex.with<FakeTransportState, ()>(state, |mut s: FakeTransportState| { s.steps.push(FakeStep.Text { text: text.clone() }) })
+    }
+    fn push_binary(bytes: Vec<u8>) {
+        std.sync.Mutex.with<FakeTransportState, ()>(state, |mut s: FakeTransportState| { s.steps.push(FakeStep.Binary { bytes: bytes.clone() }) })
+    }
+    fn push_closed(code: u16) {
+        std.sync.Mutex.with<FakeTransportState, ()>(state, |mut s: FakeTransportState| { s.steps.push(FakeStep.Closed { code }) })
+    }
+    fn push_transport_error() {
+        std.sync.Mutex.with<FakeTransportState, ()>(state, |mut s: FakeTransportState| { s.steps.push(FakeStep.TransportError) })
+    }
+    fn push_protocol_error() {
+        std.sync.Mutex.with<FakeTransportState, ()>(state, |mut s: FakeTransportState| { s.steps.push(FakeStep.ProtocolError) })
+    }
+    fn push_closed_error() {
+        std.sync.Mutex.with<FakeTransportState, ()>(state, |mut s: FakeTransportState| { s.steps.push(FakeStep.ClosedError) })
+    }
+    fn sent_text() -> Vec<str> {
+        std.sync.Mutex.with<FakeTransportState, Vec<str>>(state, |mut s: FakeTransportState| -> Vec<str> { s.sent_text.clone() })
+    }
+    fn sent_binary() -> Vec<Vec<u8>> {
+        std.sync.Mutex.with<FakeTransportState, Vec<Vec<u8>>>(state, |mut s: FakeTransportState| -> Vec<Vec<u8>> { s.sent_binary.clone() })
+    }
+    fn sent_text_count() -> u64 {
+        std.sync.Mutex.with<FakeTransportState, u64>(state, |mut s: FakeTransportState| -> u64 { s.sent_text.len() })
+    }
+    fn last_sent_text() -> str {
+        std.sync.Mutex.with<FakeTransportState, str>(state, |mut s: FakeTransportState| -> str {
+            if s.sent_text.len() == 0u64 { return "" }
+            s.sent_text[s.sent_text.len() - 1u64].clone()
+        })
+    }
+    fn closed_codes() -> Vec<u16> {
+        std.sync.Mutex.with<FakeTransportState, Vec<u16>>(state, |mut s: FakeTransportState| -> Vec<u16> { s.closed.clone() })
+    }
+    fn aborted() -> u64 {
+        std.sync.Mutex.with<FakeTransportState, u64>(state, |mut s: FakeTransportState| -> u64 { s.aborted })
+    }
+    fn connects() -> u64 {
+        std.sync.Mutex.with<FakeTransportState, u64>(state, |mut s: FakeTransportState| -> u64 { s.connects })
+    }
+    fn active() -> u64 {
+        std.sync.Mutex.with<FakeTransportState, u64>(state, |mut s: FakeTransportState| -> u64 { s.active })
+    }
+    fn urls() -> Vec<str> {
+        std.sync.Mutex.with<FakeTransportState, Vec<str>>(state, |mut s: FakeTransportState| -> Vec<str> { s.urls.clone() })
+    }
+    fn set_send_error(on: bool) {
+        std.sync.Mutex.with<FakeTransportState, ()>(state, |mut s: FakeTransportState| { s.send_error = on })
+    }
+    fn set_connect_error(on: bool) {
+        std.sync.Mutex.with<FakeTransportState, ()>(state, |mut s: FakeTransportState| { s.connect_error = on })
+    }
+    fn clear_logs() {
+        std.sync.Mutex.with<FakeTransportState, ()>(state, |mut s: FakeTransportState| {
+            s.sent_text.clear()
+            s.sent_binary.clear()
+            s.closed.clear()
+            s.urls.clear()
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deterministic UDP fake
+// ---------------------------------------------------------------------------------------------
+
+priv struct FakeUdpState {
+    next_id: u64 = 1u64,
+    opened: u64 = 0u64,
+    closed: u64 = 0u64,
+    active: u64 = 0u64,
+    sent: Vec<Vec<u8>> = [],
+    destinations: Vec<(str, u16)> = [],
+    recv_queue: Vec<Vec<u8>> = [],
+    auto_discovery: bool = true,
+    external_address: str = "203.0.113.9",
+    external_port: u16 = 40000u16,
+    fail_open: bool = false,
+}
+
+priv fn fake_udp_shutdown(move state: std.sync.Mutex<FakeUdpState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv service FakeUdpCtl {
+    fn push_response(bytes: Vec<u8>);
+    fn set_auto_discovery(on: bool);
+    fn set_external(address: str, port: u16);
+    fn set_fail_open(on: bool);
+    fn sent() -> Vec<Vec<u8>>;
+    fn sent_count() -> u64;
+    fn destinations() -> Vec<(str, u16)>;
+    fn opened() -> u64;
+    fn closed() -> u64;
+    fn active() -> u64;
+    fn clear_logs();
+}
+
+priv layer FakeVoiceUdp: VoiceUdp, FakeUdpCtl {
+    let state: std.sync.Mutex<FakeUdpState> = std.sync.Mutex.new(FakeUdpState {})
+    defer fake_udp_shutdown(move state)
+
+    fn open() -> Result<u64, VoiceUdpError> {
+        std.sync.Mutex.with<FakeUdpState, Result<u64, VoiceUdpError>>(state, |mut s: FakeUdpState| -> Result<u64, VoiceUdpError> {
+            if s.fail_open { return .Err(VoiceUdpError { kind: .Io, detail: "fake open failure" }) }
+            let id = s.next_id
+            s.next_id += 1u64
+            s.opened += 1u64
+            s.active += 1u64
+            .Ok(id)
+        })
+    }
+
+    fn send_to(id: u64, address: str, port: u16, bytes: [u8]) -> Result<(), VoiceUdpError> {
+        let _ = id
+        std.sync.Mutex.with<FakeUdpState, Result<(), VoiceUdpError>>(state, |mut s: FakeUdpState| -> Result<(), VoiceUdpError> {
+            if s.active == 0u64 { return .Err(VoiceUdpError { kind: .Closed, detail: "fake udp closed" }) }
+            s.sent.push(std.slice.to_vec(bytes))
+            s.destinations.push((address.clone(), port))
+            if s.auto_discovery {
+                let parsed = parse_discovery_request(bytes) catch { e => { let _ = e.kind; return .Ok(()) } }
+                let response = build_discovery_response(parsed, s.external_address, s.external_port) catch { e => { let _ = e.kind; return .Ok(()) } }
+                s.recv_queue.push(response)
+            }
+            .Ok(())
+        })
+    }
+
+    fn recv_from(id: u64, max_bytes: u64, timeout_ms: u64) -> Result<Option<Vec<u8>>, VoiceUdpError> {
+        let _ = id
+        let _ = max_bytes
+        let _ = timeout_ms
+        std.sync.Mutex.with<FakeUdpState, Result<Option<Vec<u8>>, VoiceUdpError>>(state, |mut s: FakeUdpState| -> Result<Option<Vec<u8>>, VoiceUdpError> {
+            if s.active == 0u64 { return .Err(VoiceUdpError { kind: .Closed, detail: "fake udp closed" }) }
+            let .Some(item) = s.recv_queue.try_remove(0u64) else { return .Ok(Option.None) }
+            .Ok(Option.Some(item))
+        })
+    }
+
+    fn close(id: u64) {
+        let _ = id
+        std.sync.Mutex.with<FakeUdpState, ()>(state, |mut s: FakeUdpState| {
+            if s.active > 0u64 { s.active -= 1u64 }
+            s.closed += 1u64
+        })
+    }
+
+    fn push_response(bytes: Vec<u8>) {
+        std.sync.Mutex.with<FakeUdpState, ()>(state, |mut s: FakeUdpState| { s.recv_queue.push(bytes.clone()) })
+    }
+    fn set_auto_discovery(on: bool) {
+        std.sync.Mutex.with<FakeUdpState, ()>(state, |mut s: FakeUdpState| { s.auto_discovery = on })
+    }
+    fn set_external(address: str, port: u16) {
+        std.sync.Mutex.with<FakeUdpState, ()>(state, |mut s: FakeUdpState| {
+            s.external_address = address.clone()
+            s.external_port = port
+        })
+    }
+    fn set_fail_open(on: bool) {
+        std.sync.Mutex.with<FakeUdpState, ()>(state, |mut s: FakeUdpState| { s.fail_open = on })
+    }
+    fn sent() -> Vec<Vec<u8>> {
+        std.sync.Mutex.with<FakeUdpState, Vec<Vec<u8>>>(state, |mut s: FakeUdpState| -> Vec<Vec<u8>> { s.sent.clone() })
+    }
+    fn sent_count() -> u64 {
+        std.sync.Mutex.with<FakeUdpState, u64>(state, |mut s: FakeUdpState| -> u64 { s.sent.len() })
+    }
+    fn destinations() -> Vec<(str, u16)> {
+        std.sync.Mutex.with<FakeUdpState, Vec<(str, u16)>>(state, |mut s: FakeUdpState| -> Vec<(str, u16)> { s.destinations.clone() })
+    }
+    fn opened() -> u64 {
+        std.sync.Mutex.with<FakeUdpState, u64>(state, |mut s: FakeUdpState| -> u64 { s.opened })
+    }
+    fn closed() -> u64 {
+        std.sync.Mutex.with<FakeUdpState, u64>(state, |mut s: FakeUdpState| -> u64 { s.closed })
+    }
+    fn active() -> u64 {
+        std.sync.Mutex.with<FakeUdpState, u64>(state, |mut s: FakeUdpState| -> u64 { s.active })
+    }
+    fn clear_logs() {
+        std.sync.Mutex.with<FakeUdpState, ()>(state, |mut s: FakeUdpState| {
+            s.sent.clear()
+            s.destinations.clear()
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fixtures and helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn hello_text(interval_ms: u64) -> str {
+    "{\"op\":8,\"d\":{\"heartbeat_interval\":${interval_ms},\"v\":8}}"
+}
+
+priv fn ready_text(ssrc: u32, modes: str) -> str {
+    "{\"op\":2,\"d\":{\"ssrc\":${ssrc},\"ip\":\"127.0.0.1\",\"port\":5000,\"modes\":${modes}}}"
+}
+
+priv fn session_text(mode: str, dave_version: u16) -> str {
+    let key = "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32]"
+    "{\"op\":4,\"d\":{\"mode\":\"${mode}\",\"secret_key\":${key},\"dave_protocol_version\":${dave_version}}}"
+}
+
+priv fn ack_text(t: u64) -> str {
+    "{\"op\":6,\"d\":{\"t\":${t}}}"
+}
+
+priv fn voice_state_event(guild: str, channel: str, user: str, session: str) -> bdiscord.GatewayVoiceEvent {
+    bdiscord.GatewayVoiceEvent.VoiceState { guild: guild.clone(), channel: channel.clone(), user_id: user.clone(), session_id: session.clone(), self_mute: false, self_deaf: false }
+}
+
+priv fn voice_server_event(guild: str, token: str, endpoint: str) -> bdiscord.GatewayVoiceEvent {
+    bdiscord.GatewayVoiceEvent.VoiceServer { guild: guild.clone(), token: token.clone(), endpoint: endpoint.clone() }
+}
+
+priv fn hello_ready_steps(interval_ms: u64, ssrc: u32) -> Vec<FakeStep> {
+    [
+        FakeStep.Text { text: hello_text(interval_ms) },
+        FakeStep.Text { text: ready_text(ssrc, "[\"aead_xchacha20_poly1305_rtpsize\",\"aead_aes256_gcm_rtpsize\"]") },
+    ]
+}
+
+priv fn push_steps(steps: Vec<FakeStep>) needs { FakeVoiceCtl } {
+    for step in steps {
+        match step {
+            .Text { text } => FakeVoiceCtl.push_text(text),
+            .Binary { bytes } => FakeVoiceCtl.push_binary(bytes),
+            .Closed { code } => FakeVoiceCtl.push_closed(code),
+            .TransportError => FakeVoiceCtl.push_transport_error(),
+            .ProtocolError => FakeVoiceCtl.push_protocol_error(),
+            .ClosedError => FakeVoiceCtl.push_closed_error(),
+        }
+    }
+}
+
+priv fn count_selects() -> u64 needs { FakeVoiceCtl } {
+    let count = 0u64
+    for text in FakeVoiceCtl.sent_text() {
+        if text.contains("\"op\":1,") { count += 1u64 }
+    }
+    count
+}
+
+priv fn connect_ready(mut m: VoiceManager, guild: str, channel: str, ssrc: u32, now_ms: u64) needs { FakeVoiceCtl, VoiceTransport, VoiceUdp } {
+    let _ = m.join_at(guild, channel, JoinOptions {}, now_ms)
+    push_steps(hello_ready_steps(1_000u64, ssrc))
+    m.on_gateway_event(voice_state_event(guild, channel, "1000", "sess-${guild}"), now_ms)
+    m.on_gateway_event(voice_server_event(guild, "voice-token-${guild}", "voice-${guild}.example.test:443"), now_ms)
+    m.pump_at(now_ms + 10u64)
+    FakeVoiceCtl.push_text(session_text("aead_aes256_gcm_rtpsize", 1u16))
+    m.pump_at(now_ms + 20u64)
+}
+
+// ---------------------------------------------------------------------------------------------
+// M1 lifecycle tests
+// ---------------------------------------------------------------------------------------------
+
+test "join validates guild, channel, intent, permission and duplicates" {
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        let cfg = VoiceConfig.default()
+        let m = VoiceManager.new(cfg)
+        assert (m.join_at("bad", "2", JoinOptions {}, 0u64)) is .Err(VoiceError.InvalidGuild)
+        assert (m.join_at("1", "bad", JoinOptions {}, 0u64)) is .Err(VoiceError.InvalidChannel)
+        assert (m.join_at("1", "2", JoinOptions { intents: .Some(0u64) }, 0u64)) is .Err(VoiceError.MissingVoiceIntent)
+        assert (m.join_at("1", "2", JoinOptions { permissions: .Some(0u64) }, 0u64)) is .Err(VoiceError.MissingPermission)
+        let ok = m.join_at("1", "2", JoinOptions { self_mute: true, self_deaf: true, permissions: .Some(PERMISSION_CONNECT) }, 0u64)
+        assert ok is .Ok(_)
+        let st = m.status("1")
+        assert st is .Some(s) && s.phase == .AwaitingGateway && s.self_mute && s.self_deaf && !s.readiness.transport_ready
+        assert (m.join_at("1", "3", JoinOptions {}, 1u64)) is .Err(VoiceError.AlreadyInVoice)
+        assert m.gateway_request_count() == 1u64
+        let reqs = m.take_gateway_requests()
+        assert reqs.len() == 1u64 && reqs[0] == ("1", "2")
+        let _ = m.shutdown(2u64)
+    }
+}
+
+test "gateway event order is irrelevant and missing one side never connects" {
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        let m = VoiceManager.new(VoiceConfig.default())
+        let _ = m.join_at("10", "20", JoinOptions {}, 0u64)
+        m.on_gateway_event(voice_state_event("10", "20", "1000", "sess-a"), 1u64)
+        assert m.status("10") is .Some(s) && s.phase == .AwaitingGateway
+        assert FakeVoiceCtl.connects() == 0u64
+        m.on_gateway_event(voice_server_event("10", "tok", "edge.example.test:443"), 2u64)
+        assert FakeVoiceCtl.connects() == 1u64
+        assert m.status("10") is .Some(s) && s.phase == .AwaitingHello
+
+        // Reverse order on a second guild.
+        let _ = m.join_at("11", "21", JoinOptions {}, 3u64)
+        m.on_gateway_event(voice_server_event("11", "tok2", "edge2.example.test:443"), 4u64)
+        assert m.status("11") is .Some(s) && s.phase == .AwaitingGateway
+        m.on_gateway_event(voice_state_event("11", "21", "1000", "sess-b"), 5u64)
+        assert m.status("11") is .Some(s) && s.phase == .AwaitingHello
+        assert FakeVoiceCtl.connects() == 2u64
+        let _ = m.shutdown(6u64)
+    }
+}
+
+test "full handshake reaches transport ready but never encrypted media ready" {
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        let m = VoiceManager.new(VoiceConfig.default())
+        let _ = m.join_at("20", "200", JoinOptions {}, 0u64)
+        m.on_gateway_event(voice_state_event("20", "200", "1000", "sess-20"), 1u64)
+        m.on_gateway_event(voice_server_event("20", "tok-20", "voice.example.test:443"), 2u64)
+        assert FakeVoiceCtl.urls().len() == 1u64 && FakeVoiceCtl.urls()[0] == "wss://voice.example.test:443/?v=8"
+        push_steps(hello_ready_steps(1_000u64, 77u32))
+        m.pump_at(10u64)
+        FakeVoiceCtl.push_text(session_text("aead_aes256_gcm_rtpsize", 1u16))
+        m.pump_at(20u64)
+        let .Some(s) = m.status("20") else { assert false; return }
+        assert s.phase == .Ready && s.readiness.transport_ready
+        assert s.readiness.dave_required && !s.readiness.dave_ready && !s.readiness.media_ready
+        assert s.selected_mode == "aead_aes256_gcm_rtpsize" && s.ssrc == 77u32 && s.dave_protocol_version == 1u16
+        let sent = FakeVoiceCtl.sent_text()
+        assert sent.len() >= 2u64
+        assert sent[0].contains("\"op\":0") && sent[0].contains("\"max_dave_protocol_version\":1")
+        assert sent[0].contains("tok-20")
+        assert sent[1].contains("\"op\":1") && sent[1].contains("aead_aes256_gcm_rtpsize")
+        assert sent[1].contains("203.0.113.9") && sent[1].contains("40000")
+        // Audio transmission is refused and counted; transport readiness is not media readiness.
+        assert (m.send_audio("20", [1u8, 2u8, 3u8])) is .Err(VoiceError.DAVEUnavailable)
+        assert m.diagnostics().media_sends_blocked == 1u64
+        let _ = m.shutdown(20u64)
+    }
+}
+
+test "stale duplicate and wrong-guild events are ignored or rejected" {
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        let cfg = VoiceConfig { self_user_id: "1000", ..VoiceConfig.default() }
+        let m = VoiceManager.with_bridge(cfg, bdiscord.GatewayBridge.new())
+        let _ = m.join_at("30", "300", JoinOptions {}, 0u64)
+        m.on_gateway_event(voice_server_event("99", "other", "edge.example.test:443"), 1u64)
+        m.on_gateway_event(voice_state_event("30", "999", "1000", "wrong-channel"), 1u64)
+        m.on_gateway_event(voice_state_event("30", "300", "9999", "other-user"), 1u64)
+        assert m.status("30") is .Some(s) && s.phase == .AwaitingGateway
+        m.on_gateway_event(voice_state_event("30", "300", "1000", "sess-30"), 2u64)
+        m.on_gateway_event(voice_server_event("30", "tok", "bad endpoint/with/path"), 3u64)
+        let st = m.status("30")
+        assert st is .Some(s) && s.phase == .Failed && s.last_error == "invalid_endpoint"
+        let d = m.diagnostics()
+        assert d.events_ignored >= 2u64 && d.events_stale >= 1u64
+        assert d.open_ws == 0u64 && d.open_udp == 0u64
+        let _ = m.shutdown(4u64)
+    }
+}
+
+test "duplicate and stale server updates are ignored while endpoint changes reconnect" {
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        let m = VoiceManager.new(VoiceConfig.default())
+        let _ = m.join_at("40", "400", JoinOptions {}, 0u64)
+        m.on_gateway_event(voice_state_event("40", "400", "1000", "sess-40"), 1u64)
+        m.on_gateway_event(voice_server_event("40", "tok-a", "voice-a.example.test:443"), 2u64)
+        push_steps(hello_ready_steps(1_000u64, 40u32))
+        m.pump_at(3u64)
+        FakeVoiceCtl.push_text(session_text("aead_aes256_gcm_rtpsize", 1u16))
+        m.pump_at(4u64)
+        assert m.status("40") is .Some(s) && s.phase == .Ready
+        assert FakeVoiceCtl.connects() == 1u64 && FakeUdpCtl.opened() == 1u64
+        // Duplicate server update: stale, no new connection.
+        m.on_gateway_event(voice_server_event("40", "tok-a", "voice-a.example.test:443"), 4u64)
+        assert FakeVoiceCtl.connects() == 1u64
+        // New endpoint/token: old transport is cleaned up and a fresh handshake starts.
+        m.on_gateway_event(voice_server_event("40", "tok-b", "voice-b.example.test:443"), 5u64)
+        assert FakeVoiceCtl.active() == 1u64 && FakeUdpCtl.active() == 0u64
+        assert m.status("40") is .Some(s) && s.phase == .AwaitingHello
+        assert FakeVoiceCtl.connects() == 2u64
+        assert FakeVoiceCtl.urls()[1] == "wss://voice-b.example.test:443/?v=8"
+        assert m.diagnostics().events_stale >= 1u64
+        let _ = m.shutdown(6u64)
+    }
+}
+
+test "leave and disconnect during establishment clean up and repeated cycles do not leak" {
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        let m = VoiceManager.new(VoiceConfig.default())
+        for i in 0..50u64 {
+            let guild = "${1000u64 + i}"
+            let channel = "${2000u64 + i}"
+            let _ = m.join_at(guild, channel, JoinOptions {}, i * 10u64)
+            m.on_gateway_event(voice_state_event(guild, channel, "1000", "s-${i}"), i * 10u64 + 1u64)
+            m.on_gateway_event(voice_server_event(guild, "t-${i}", "voice.example.test:443"), i * 10u64 + 2u64)
+            assert FakeVoiceCtl.active() == 1u64
+            if i % 2u64 == 0u64 { m.leave_at(guild, i * 10u64 + 3u64) } else { m.disconnect_at(guild, i * 10u64 + 3u64) }
+            let _ = m.take_gateway_requests()
+            assert m.status(guild) is .None
+            assert FakeVoiceCtl.active() == 0u64 && FakeUdpCtl.active() == 0u64
+        }
+        let d = m.diagnostics()
+        assert d.active_sessions == 0u64 && d.open_ws == 0u64 && d.open_udp == 0u64
+        assert d.joins == 50u64 && d.leaves == 50u64
+        assert (m.leave_at("1000", 1000u64)) is .Err(VoiceError.NotInVoice)
+        let _ = m.shutdown(2000u64)
+    }
+}
+
+test "concurrent join move leave requests keep one session per guild" {
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        let m = VoiceManager.new(VoiceConfig.default())
+        let _ = m.join_at("50", "500", JoinOptions {}, 0u64)
+        assert (m.join_at("50", "501", JoinOptions {}, 1u64)) is .Err(VoiceError.AlreadyInVoice)
+        m.on_gateway_event(voice_state_event("50", "500", "1000", "sess-50"), 2u64)
+        m.on_gateway_event(voice_server_event("50", "tok", "voice.example.test:443"), 3u64)
+        // Move while connection establishment is still in flight.
+        let moved = m.move_channel_at("50", "501", JoinOptions { self_mute: true }, 4u64)
+        assert moved is .Ok(s) && s.channel_id == "501" && s.phase == .AwaitingGateway && s.self_mute
+        assert FakeVoiceCtl.active() == 0u64 && FakeUdpCtl.active() == 0u64
+        // Stale server update for the old channel/session must not complete the move.
+        m.on_gateway_event(voice_server_event("50", "tok", "voice.example.test:443"), 5u64)
+        assert m.status("50") is .Some(s) && s.phase == .AwaitingGateway
+        m.on_gateway_event(voice_state_event("50", "501", "1000", "sess-50b"), 6u64)
+        assert m.status("50") is .Some(s) && s.phase == .AwaitingHello
+        // Leave during establishment cancels and cleans up.
+        m.leave_at("50", 7u64)
+        assert FakeVoiceCtl.active() == 0u64 && FakeUdpCtl.active() == 0u64
+        assert m.diagnostics().active_sessions == 0u64
+        let _ = m.shutdown(8u64)
+    }
+}
+
+test "connection and discovery timeouts fail closed and clean resources" {
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        let cfg = VoiceConfig { connect_timeout_ms: 100u64, discovery_timeout_ms: 50u64, ..VoiceConfig.default() }
+        let m = VoiceManager.new(cfg)
+        let _ = m.join_at("60", "600", JoinOptions {}, 0u64)
+        m.pump_at(101u64)
+        assert m.status("60") is .Some(s) && s.phase == .Failed && s.last_error == "connection_timeout"
+        assert m.diagnostics().timeouts == 1u64
+        assert FakeVoiceCtl.active() == 0u64
+
+        // Discovery timeout: server never answers IP Discovery.
+        FakeUdpCtl.set_auto_discovery(false)
+        let _ = m.join_at("61", "601", JoinOptions {}, 200u64)
+        m.on_gateway_event(voice_state_event("61", "601", "1000", "sess-61"), 201u64)
+        m.on_gateway_event(voice_server_event("61", "tok61", "voice.example.test:443"), 202u64)
+        FakeVoiceCtl.push_text(hello_text(1_000u64))
+        FakeVoiceCtl.push_text(ready_text(61u32, "[\"aead_aes256_gcm_rtpsize\"]"))
+        m.pump_at(203u64)
+        assert m.status("61") is .Some(s) && s.phase == .AwaitingDiscovery
+        m.pump_at(253u64)
+        assert m.status("61") is .Some(s) && s.phase == .Failed && s.last_error == "discovery_timeout"
+        assert FakeVoiceCtl.active() == 0u64 && FakeUdpCtl.active() == 0u64
+        let _ = m.shutdown(300u64)
+    }
+}
+
+test "multiple guilds stay isolated and one failure does not disturb the other" {
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        let m = VoiceManager.new(VoiceConfig.default())
+        let _ = m.join_at("70", "700", JoinOptions {}, 0u64)
+        let _ = m.join_at("71", "710", JoinOptions {}, 0u64)
+        m.on_gateway_event(voice_state_event("70", "700", "1000", "s70"), 1u64)
+        m.on_gateway_event(voice_state_event("71", "710", "1000", "s71"), 1u64)
+        m.on_gateway_event(voice_server_event("70", "t70", "v70.example.test:443"), 2u64)
+        m.on_gateway_event(voice_server_event("71", "t71", "v71.example.test:443"), 2u64)
+        push_steps(hello_ready_steps(1_000u64, 70u32))
+        // Only guild 70 has events queued; guild 71 remains waiting for Hello.
+        m.pump_at(3u64)
+        FakeVoiceCtl.push_text(session_text("aead_aes256_gcm_rtpsize", 1u16))
+        m.pump_at(4u64)
+        assert m.status("70") is .Some(s) && s.phase == .Ready
+        assert m.status("71") is .Some(s) && s.phase == .AwaitingHello
+        // Fatal close on the first session fails only that guild; the other stays active.
+        FakeVoiceCtl.push_closed(4004u16)
+        m.pump_at(4u64)
+        assert m.status("70") is .Some(s) && s.phase == .Failed
+        assert m.status("71") is .Some(s) && s.phase == .AwaitingHello
+        assert m.diagnostics().active_sessions == 1u64
+        let _ = m.shutdown(5u64)
+        assert FakeVoiceCtl.active() == 0u64 && FakeUdpCtl.active() == 0u64
+    }
+}
+
+test "credential-safe show and diagnostics never expose voice tokens or sessions" {
+    let ev = voice_server_event("1", "super-secret-voice-token", "voice.example.test:443")
+    let shown = "${ev}"
+    assert shown.contains("<redacted>") && !shown.contains("super-secret-voice-token")
+    let frame = VoiceOutboundFrame.Text { text: "{\"token\":\"super-secret-voice-token\"}" }
+    let fshown = "${frame}"
+    assert fshown.contains("<redacted>") && !fshown.contains("super-secret-voice-token")
+    let d = VoiceDiagnostics { joins: 1u64, failures: 2u64 }
+    let j = VoiceDiagnostics.json(d)
+    assert j.contains("\"joins\":1") && !j.contains("secret")
+    let r = VoiceLogRecord { event: "join", guild_id: "1", phase: "awaiting_gateway", detail: "token=super-secret-voice-token" }
+    let safe = r.redacted()
+    assert safe.guild_id == "1" && safe.detail.len() <= 160u64
+}
+
+// ---------------------------------------------------------------------------------------------
+// M2 transport tests
+// ---------------------------------------------------------------------------------------------
+
+test "heartbeat carries seq_ack, accepts matching ACK and updates sequence" {
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        let m = VoiceManager.new(VoiceConfig.default())
+        connect_ready(mut m, "80", "800", 80u32, 0u64)
+        let sent_before = FakeVoiceCtl.sent_text_count()
+        m.pump_at(1_010u64)
+        let sent = FakeVoiceCtl.sent_text()
+        assert FakeVoiceCtl.sent_text_count() == sent_before + 1u64
+        let hb = sent[sent.len() - 1u64]
+        assert hb.contains("\"op\":3") && hb.contains("\"t\":1010") && hb.contains("\"seq_ack\":-1")
+        // Wrong ACK nonce triggers heartbeat reconnect.
+        FakeVoiceCtl.push_text(ack_text(999u64))
+        m.pump_at(1_020u64)
+        assert m.status("80") is .Some(s) && s.phase == .Reconnecting
+        assert m.diagnostics().timeouts == 1u64
+        let _ = m.shutdown(1_030u64)
+    }
+}
+
+test "heartbeat acknowledgement and sequence tracking resume correctly" {
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        let m = VoiceManager.new(VoiceConfig.default())
+        connect_ready(mut m, "81", "810", 81u32, 0u64)
+        FakeVoiceCtl.push_text("{\"op\":5,\"d\":{\"speaking\":1,\"delay\":0,\"ssrc\":9},\"seq\":12}")
+        FakeVoiceCtl.push_text(ack_text(1_010u64))
+        m.pump_at(1_010u64)
+        assert m.diagnostics().heartbeats_sent == 1u64 && m.diagnostics().heartbeats_acked == 1u64
+        // Next heartbeat includes seq_ack 12.
+        m.pump_at(2_010u64)
+        let sent = FakeVoiceCtl.sent_text()
+        assert sent[sent.len() - 1u64].contains("\"seq_ack\":12")
+        let _ = m.shutdown(2_020u64)
+    }
+}
+
+test "successful resume preserves Select Protocol and UDP socket" {
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        let m = VoiceManager.new(VoiceConfig { reconnect_base_ms: 10u64, reconnect_max_ms: 50u64, ..VoiceConfig.default() })
+        connect_ready(mut m, "90", "900", 90u32, 0u64)
+        let udp_opened = FakeUdpCtl.opened()
+        let selects_before = count_selects()
+        assert selects_before == 1u64
+        FakeVoiceCtl.push_closed(4015u16)
+        m.pump_at(20u64)
+        assert m.status("90") is .Some(s) && s.phase == .Reconnecting
+        // Backoff elapsed: reconnect, then process Hello and send Resume.
+        FakeVoiceCtl.push_text(hello_text(1_000u64))
+        m.pump_at(40u64)
+        m.pump_at(41u64)
+        let sent = FakeVoiceCtl.sent_text()
+        let resume = sent[sent.len() - 1u64]
+        assert resume.contains("\"op\":7") && resume.contains("sess-90") && resume.contains("\"seq_ack\":-1")
+        assert m.status("90") is .Some(s) && s.phase == .AwaitingResumed
+        assert FakeUdpCtl.opened() == udp_opened
+        FakeVoiceCtl.push_text("{\"op\":9,\"d\":null}")
+        m.pump_at(50u64)
+        assert m.status("90") is .Some(s) && s.phase == .Ready
+        assert m.diagnostics().resumes_sent == 1u64 && m.diagnostics().resumes_succeeded == 1u64
+        assert count_selects() == 1u64
+        let _ = m.shutdown(60u64)
+    }
+}
+
+test "unsuccessful resume falls back to the Gateway connecting flow" {
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        let m = VoiceManager.new(VoiceConfig { reconnect_base_ms: 10u64, reconnect_max_ms: 50u64, ..VoiceConfig.default() })
+        connect_ready(mut m, "91", "910", 91u32, 0u64)
+        FakeVoiceCtl.push_closed(4006u16)
+        m.pump_at(10u64)
+        let st = m.status("91")
+        assert st is .Some(s) && s.phase == .AwaitingGateway && s.last_close_code == 4006u16
+        assert FakeVoiceCtl.active() == 0u64 && FakeUdpCtl.active() == 0u64
+        assert m.gateway_request_count() >= 1u64
+        // New gateway events are required to reconnect.
+        m.on_gateway_event(voice_state_event("91", "910", "1000", "sess-91-new"), 20u64)
+        m.on_gateway_event(voice_server_event("91", "tok-new", "voice-new.example.test:443"), 21u64)
+        assert m.status("91") is .Some(s) && s.phase == .AwaitingHello
+        assert FakeVoiceCtl.connects() == 2u64
+        let _ = m.shutdown(30u64)
+    }
+}
+
+test "network interruption uses bounded backoff and eventually exhausts" {
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        let cfg = VoiceConfig { max_reconnect_attempts: 2u64, reconnect_base_ms: 100u64, reconnect_max_ms: 200u64, ..VoiceConfig.default() }
+        let m = VoiceManager.new(cfg)
+        connect_ready(mut m, "92", "920", 92u32, 0u64)
+        FakeVoiceCtl.push_transport_error()
+        m.pump_at(10u64)
+        let st = m.status("92")
+        assert st is .Some(s) && s.phase == .Reconnecting && s.reconnect_attempts == 1u64
+        // First retry connects, then fails again on the next pump.
+        FakeVoiceCtl.push_transport_error()
+        m.pump_at(110u64)
+        m.pump_at(111u64)
+        assert m.status("92") is .Some(s) && s.phase == .Reconnecting && s.reconnect_attempts == 2u64
+        // Second retry connects, then fails; attempts are exhausted.
+        FakeVoiceCtl.push_transport_error()
+        m.pump_at(311u64)
+        m.pump_at(312u64)
+        let st2 = m.status("92")
+        assert st2 is .Some(s) && s.phase == .Failed && s.last_error == "reconnect_exhausted"
+        assert m.diagnostics().failures == 1u64
+        assert FakeVoiceCtl.active() == 0u64 && FakeUdpCtl.active() == 0u64
+        let _ = m.shutdown(400u64)
+    }
+}
+
+test "heartbeat timeout triggers resume and no audio is sent" {
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        let m = VoiceManager.new(VoiceConfig { reconnect_base_ms: 10u64, reconnect_max_ms: 20u64, ..VoiceConfig.default() })
+        connect_ready(mut m, "93", "930", 93u32, 0u64)
+        m.pump_at(1_010u64)
+        assert m.diagnostics().heartbeats_sent == 1u64
+        m.pump_at(3_010u64)
+        assert m.status("93") is .Some(s) && s.phase == .Reconnecting
+        assert m.diagnostics().timeouts == 1u64
+        assert m.diagnostics().media_sends_blocked == 0u64
+        let _ = m.shutdown(3_020u64)
+    }
+}
+
+test "speaking state requires transport readiness and is idempotent" {
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        let m = VoiceManager.new(VoiceConfig.default())
+        let _ = m.join_at("94", "940", JoinOptions {}, 0u64)
+        assert (m.request_speaking_at("94", true, 1u64)) is .Err(VoiceError.NotReady)
+        m.on_gateway_event(voice_state_event("94", "940", "1000", "s94"), 1u64)
+        m.on_gateway_event(voice_server_event("94", "t94", "v94.example.test:443"), 2u64)
+        push_steps(hello_ready_steps(1_000u64, 94u32))
+        m.pump_at(3u64)
+        FakeVoiceCtl.push_text(session_text("aead_aes256_gcm_rtpsize", 1u16))
+        m.pump_at(4u64)
+        let before = FakeVoiceCtl.sent_text_count()
+        assert m.request_speaking_at("94", true, 4u64) is .Ok(_)
+        assert m.request_speaking_at("94", true, 5u64) is .Ok(_)
+        m.pump_at(6u64)
+        assert FakeVoiceCtl.sent_text_count() == before + 1u64
+        let sent = FakeVoiceCtl.sent_text()
+        assert sent[sent.len() - 1u64].contains("\"op\":5") && sent[sent.len() - 1u64].contains("\"speaking\":1")
+        assert m.request_speaking_at("94", false, 7u64) is .Ok(_)
+        m.pump_at(8u64)
+        let sent2 = FakeVoiceCtl.sent_text()
+        assert sent2[sent2.len() - 1u64].contains("\"speaking\":0")
+        let _ = m.shutdown(9u64)
+    }
+}
+
+test "invalid discovery response and wrong SSRC fail closed with cleanup" {
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        FakeUdpCtl.set_auto_discovery(false)
+        let m = VoiceManager.new(VoiceConfig.default())
+        let _ = m.join_at("95", "950", JoinOptions {}, 0u64)
+        m.on_gateway_event(voice_state_event("95", "950", "1000", "s95"), 1u64)
+        m.on_gateway_event(voice_server_event("95", "t95", "v95.example.test:443"), 2u64)
+        FakeVoiceCtl.push_text(hello_text(1_000u64))
+        FakeVoiceCtl.push_text(ready_text(95u32, "[\"aead_xchacha20_poly1305_rtpsize\"]"))
+        m.pump_at(3u64)
+        assert m.status("95") is .Some(s) && s.phase == .AwaitingDiscovery
+        // Wrong SSRC response.
+        let bad_ssrc = build_discovery_response(999u32, "203.0.113.9", 40000u16) catch { e => { let _ = e.kind; [] } }
+        FakeUdpCtl.push_response(bad_ssrc)
+        m.pump_at(4u64)
+        assert m.status("95") is .Some(s) && s.phase == .Failed && s.last_error == "protocol_error"
+        assert FakeVoiceCtl.active() == 0u64 && FakeUdpCtl.active() == 0u64
+        let _ = m.shutdown(5u64)
+    }
+}
+
+test "deprecated-only encryption modes and invalid endpoints fail closed" {
+    assert is_valid_voice_endpoint("voice.example.test:443")
+    assert !is_valid_voice_endpoint("wss://voice.example.test")
+    assert !is_valid_voice_endpoint("voice.example.test/path")
+    assert !is_valid_voice_endpoint("voice.example.test:0")
+    assert voice_ws_url("voice.example.test:443") is .Ok("wss://voice.example.test:443/?v=8")
+    assert (voice_ws_url("bad endpoint")) is .Err(VoiceError.InvalidEndpoint)
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        let m = VoiceManager.new(VoiceConfig.default())
+        let _ = m.join_at("96", "960", JoinOptions {}, 0u64)
+        m.on_gateway_event(voice_state_event("96", "960", "1000", "s96"), 1u64)
+        m.on_gateway_event(voice_server_event("96", "t96", "v96.example.test:443"), 2u64)
+        FakeVoiceCtl.push_text(hello_text(1_000u64))
+        FakeVoiceCtl.push_text(ready_text(96u32, "[\"xsalsa20_poly1305\"]"))
+        m.pump_at(3u64)
+        assert m.status("96") is .Some(s) && s.phase == .Failed && s.last_error == "unsupported_encryption_mode"
+        assert FakeVoiceCtl.active() == 0u64 && FakeUdpCtl.active() == 0u64
+        let _ = m.shutdown(4u64)
+    }
+}
+
+test "outbound queue is bounded and reports backpressure without overwriting" {
+    let q = VoiceOutboundQueue.new(2u64)
+    assert VoiceOutboundQueue.push_text(mut q, "a")
+    assert VoiceOutboundQueue.push_text(mut q, "b")
+    assert !VoiceOutboundQueue.push_text(mut q, "c")
+    assert VoiceOutboundQueue.len(q) == 2u64 && VoiceOutboundQueue.backpressure(q) == 1u64
+    let first = VoiceOutboundQueue.pop(mut q)
+    assert first is .Some(VoiceOutboundFrame.Text { text: "a" })
+    assert VoiceOutboundQueue.push_binary(mut q, [1u8, 2u8])
+    assert VoiceOutboundQueue.total_pushed(q) == 3u64
+}
+
+test "shutdown closes active sessions and releases the bridge handle" {
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        let bridge = bdiscord.GatewayBridge.new()
+        let shared = bdiscord.GatewayBridge.share(bridge)
+        let m = VoiceManager.with_bridge(VoiceConfig.default(), move shared)
+        let _ = m.join_at("97", "970", JoinOptions {}, 0u64)
+        let _ = m.join_at("98", "980", JoinOptions {}, 0u64)
+        m.on_gateway_event(voice_state_event("97", "970", "1000", "s97"), 1u64)
+        m.on_gateway_event(voice_server_event("97", "t97", "v97.example.test:443"), 2u64)
+        m.on_gateway_event(voice_state_event("98", "980", "1000", "s98"), 1u64)
+        m.on_gateway_event(voice_server_event("98", "t98", "v98.example.test:443"), 2u64)
+        assert FakeVoiceCtl.active() == 2u64
+        let d = m.shutdown(3u64)
+        assert d.active_sessions == 0u64 && d.open_ws == 0u64 && d.open_udp == 0u64
+        assert FakeVoiceCtl.active() == 0u64 && FakeUdpCtl.active() == 0u64
+        // The bridge handle given to the test still works independently.
+        assert bdiscord.GatewayBridge.enqueue_voice_state(bridge, "97", "", bdiscord.GatewayVoiceFlags {}) is .Ok(_)
+        let frames = bdiscord.GatewayBridge.take_outbound(bridge)
+        assert frames.len() >= 1u64
+        bdiscord.GatewayBridge.close(move bridge)
+    }
+}
+
+test "fatal close codes 4017 and 4016 fail closed without media fallback" {
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        let m = VoiceManager.new(VoiceConfig.default())
+        connect_ready(mut m, "99", "990", 99u32, 0u64)
+        FakeVoiceCtl.push_closed(4017u16)
+        m.pump_at(20u64)
+        assert m.status("99") is .Some(s) && s.phase == .Failed && s.last_error == "dave_unavailable"
+        assert FakeVoiceCtl.active() == 0u64 && FakeUdpCtl.active() == 0u64
+        assert m.diagnostics().media_sends_blocked == 0u64
+        let _ = m.shutdown(30u64)
+    }
+}
+
+test "null voice server endpoint disconnects and waits for a new allocation" {
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        let m = VoiceManager.new(VoiceConfig.default())
+        connect_ready(mut m, "101", "1010", 101u32, 0u64)
+        assert m.status("101") is .Some(s) && s.phase == .Ready
+        m.on_gateway_event(voice_server_event("101", "", ""), 30u64)
+        assert m.status("101") is .Some(s) && s.phase == .AwaitingGateway && s.readiness.transport_ready == false
+        assert FakeVoiceCtl.active() == 0u64 && FakeUdpCtl.active() == 0u64
+        // A new server update plus state update reconnects cleanly.
+        m.on_gateway_event(voice_server_event("101", "tok-2", "voice2.example.test:443"), 31u64)
+        assert m.status("101") is .Some(s) && s.phase == .AwaitingGateway
+        m.on_gateway_event(voice_state_event("101", "1010", "1000", "sess-101b"), 32u64)
+        assert m.status("101") is .Some(s) && s.phase == .AwaitingHello
+        let _ = m.shutdown(33u64)
+    }
+}
+
+test "bounded offline stress: repeated lifecycle cycles leave no leaks" {
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        let m = VoiceManager.new(VoiceConfig { outbound_queue_capacity: 16u64, ..VoiceConfig.default() })
+        let cycles = 200u64
+        let heap_before = std.perf.heap_bytes()
+        let alloc_before = std.perf.heap_allocs()
+        for i in 0..cycles {
+            let guild = "${5000u64 + i}"
+            let channel = "${6000u64 + i}"
+            let t = i * 100u64
+            let _ = m.join_at(guild, channel, JoinOptions {}, t)
+            m.on_gateway_event(voice_state_event(guild, channel, "1000", "stress-${i}"), t + 1u64)
+            m.on_gateway_event(voice_server_event(guild, "stress-token-${i}", "voice.example.test:443"), t + 2u64)
+            FakeVoiceCtl.push_text(hello_text(1_000u64))
+            FakeVoiceCtl.push_text(ready_text(100u32, "[\"aead_xchacha20_poly1305_rtpsize\"]"))
+            m.pump_at(t + 3u64)
+            FakeVoiceCtl.push_text(session_text("aead_xchacha20_poly1305_rtpsize", 1u16))
+            m.pump_at(t + 4u64)
+            assert m.request_speaking_at(guild, true, t + 5u64) is .Ok(_)
+            m.pump_at(t + 6u64)
+            let _ = m.leave_at(guild, t + 7u64)
+            let _ = m.take_gateway_requests()
+            FakeVoiceCtl.clear_logs()
+            FakeUdpCtl.clear_logs()
+        }
+        let d = m.diagnostics()
+        assert d.joins == cycles && d.leaves == cycles
+        assert d.active_sessions == 0u64 && d.open_ws == 0u64 && d.open_udp == 0u64 && d.queued_outbound == 0u64
+        assert FakeVoiceCtl.active() == 0u64 && FakeUdpCtl.active() == 0u64
+        assert FakeUdpCtl.opened() == cycles && FakeUdpCtl.closed() == cycles
+        let heap_after = std.perf.heap_bytes()
+        let alloc_after = std.perf.heap_allocs()
+        // Manager state is bounded to zero sessions after each leave; allow allocator noise.
+        assert heap_after <= heap_before + 4_194_304u64
+        let _ = alloc_before
+        let _ = alloc_after
+        let _ = m.shutdown(cycles * 100u64 + 10u64)
+    }
+}

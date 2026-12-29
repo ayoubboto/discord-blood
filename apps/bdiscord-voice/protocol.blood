@@ -1,0 +1,111 @@
+/// Pure voice-gateway protocol helpers: payload builders, encryption-mode selection, close-code
+/// classification and DAVE binary framing. No I/O and no secret logging.
+namespace bdiscord_voice;
+
+@derive(Copy, Eq, Show)
+pub enum CloseAction { Fatal, Resume, Reconnect }
+
+@derive(Copy, Eq, Show)
+pub struct CloseDecision {
+    pub action: CloseAction = CloseAction.Fatal,
+    pub retryable: bool = false,
+}
+
+pub fn classify_voice_close(code: u16) -> CloseDecision {
+    match code {
+        4001u16 | 4002u16 | 4003u16 | 4004u16 | 4005u16 | 4011u16 | 4012u16 | 4014u16 | 4016u16 | 4017u16 | 4020u16 | 4021u16 | 4022u16 => CloseDecision { action: .Fatal, retryable: false },
+        4006u16 | 4009u16 => CloseDecision { action: .Reconnect, retryable: true },
+        4015u16 => CloseDecision { action: .Resume, retryable: true },
+        _ => CloseDecision { action: .Resume, retryable: true },
+    }
+}
+
+pub fn mode_rank(mode: str) -> u8 {
+    if mode == "aead_aes256_gcm_rtpsize" { 2u8 }
+    else if mode == "aead_xchacha20_poly1305_rtpsize" { 1u8 }
+    else { 0u8 }
+}
+
+pub fn choose_transport_mode(modes: std.json.Value) -> Result<str, VoiceError> {
+    if !modes.is_array() { return .Err(.UnsupportedEncryptionMode) }
+    let best = ""
+    let best_rank = 0u8
+    let i = 0u64
+    while i < modes.len() {
+        if modes.at_view(i) is .Some(item) {
+            if item.as_str() is .Some(mode) {
+                let rank = mode_rank(mode)
+                if rank > best_rank {
+                    best_rank = rank
+                    best = mode.clone()
+                }
+            }
+        }
+        i += 1u64
+    }
+    if best_rank == 0u8 { return .Err(.UnsupportedEncryptionMode) }
+    .Ok(best)
+}
+
+@derive(Eq)
+pub struct IdentifyParams {
+    pub server_id: str = "",
+    pub user_id: str = "",
+    pub session_id: str = "",
+    pub token: str = "",
+    pub max_dave_protocol_version: u16 = MAX_DAVE_PROTOCOL_VERSION,
+}
+
+impl std.Show for IdentifyParams {
+    fn show(p: IdentifyParams, mut s: str) {
+        s.push("IdentifyParams { server_id: ${p.server_id}, user_id: ${p.user_id}, session_id: <redacted>, token: <redacted>, max_dave_protocol_version: ${p.max_dave_protocol_version} }")
+    }
+}
+
+pub fn identify_payload(p: IdentifyParams) -> str {
+    "{\"op\":0,\"d\":{\"server_id\":\"${p.server_id}\",\"user_id\":\"${p.user_id}\",\"session_id\":${bdiscord.json_string(p.session_id)},\"token\":${bdiscord.json_string(p.token)},\"max_dave_protocol_version\":${p.max_dave_protocol_version}}}"
+}
+
+pub fn resume_payload(server_id: str, session_id: str, token: str, seq_ack: i64) -> str {
+    "{\"op\":7,\"d\":{\"server_id\":\"${server_id}\",\"session_id\":${bdiscord.json_string(session_id)},\"token\":${bdiscord.json_string(token)},\"seq_ack\":${seq_ack}}}"
+}
+
+pub fn select_protocol_payload(address: str, port: u16, mode: str) -> str {
+    "{\"op\":1,\"d\":{\"protocol\":\"udp\",\"data\":{\"address\":${bdiscord.json_string(address)},\"port\":${port},\"mode\":${bdiscord.json_string(mode)}}}}"
+}
+
+pub fn heartbeat_payload(now_ms: u64, seq_ack: i64) -> str {
+    "{\"op\":3,\"d\":{\"t\":${now_ms},\"seq_ack\":${seq_ack}}}"
+}
+
+pub fn speaking_payload(ssrc: u32, speaking: u8) -> str {
+    "{\"op\":5,\"d\":{\"speaking\":${speaking},\"delay\":0,\"ssrc\":${ssrc}}}"
+}
+
+/// DAVE binary server frame: optional big-endian u16 sequence (always present server -> client in
+/// v8 DAVE binary messages), one-byte opcode (25..=30), then payload.
+@derive(Eq, Show)
+pub struct DaveBinaryFrame {
+    pub seq: u16 = 0u16,
+    pub opcode: u8 = 0u8,
+    pub payload: Vec<u8> = [],
+}
+
+pub fn parse_dave_server_binary(bytes: [u8]) -> DaveBinaryFrame fails { VoiceError } {
+    if bytes.len() < 3u64 { fail .ProtocolError }
+    let seq = std.bytes.load_u16_be(bytes, 0u64)
+    let opcode = bytes[2u64]
+    if opcode < 25u8 || opcode > 30u8 { fail .ProtocolError }
+    let payload: Vec<u8> = []
+    for i in 3..bytes.len() { payload.push_byte(bytes[i]) }
+    DaveBinaryFrame { seq, opcode, payload }
+}
+
+/// Build a DAVE client binary frame (no sequence prefix; client -> server).
+pub fn dave_client_binary(opcode: u8, payload: [u8]) -> Vec<u8> fails { VoiceError } {
+    if opcode != 26u8 && opcode != 28u8 { fail .ProtocolError }
+    let out: Vec<u8> = []
+    out.push_byte(opcode)
+    out.push_bytes(payload)
+    out
+}

@@ -1,0 +1,19 @@
+/// `bdiscord_voice_bench`: native benchmarks for optional voice protocol, queue and lifecycle
+/// hot paths. Kept in its own package so bdiscord_voice does not expose `std.perf.Bencher`.
+Package {
+    name: "bdiscord_voice_bench"
+    version: "0.17.0"
+    src: "."
+    deps: [
+        Dep {
+            name: "bdiscord"
+            source: .Path { path: "../bdiscord" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "bdiscord_voice"
+            source: .Path { path: "../bdiscord-voice" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+    ]
+}

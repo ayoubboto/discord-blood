@@ -24,6 +24,8 @@ Gateway deliveries are routed through `Client.dispatch_at` with a `DispatchState
 | `cluster.blood` | `StartGate`, `Discovery`, bounded shard discovery/retry helpers and `ShardSupervisorReport` diagnostics |
 | `supervisor.blood` | Single-process shard supervisor, `ShardClientFactory`, per-shard reports and aggregate diagnostics |
 | `transport.blood` | Injectable `GatewayTransport` service and `GatewayTransport.Live` (`http.WsConn`); mutex held only around connection slots; closed slots removed; structured redacted errors |
+| `gateway_bridge.blood` | Optional linear `GatewayBridge` / `GatewayBridgeService` seam delivering raw voice state/server signals (credentials redacted in `Show`) and bounded outbound Opcode 4 frames through the existing Gateway loop; existing run entry points provide `None`, bridge-aware entry points consume a caller handle |
+| `../bdiscord-voice/` (optional package) | `bdiscord_voice`: `VoiceManager`, per-guild lifecycle, injectable `VoiceTransport`/`VoiceUdp` services with live `http.WsConn`/`std.sys.Net` layers, voice handshake/heartbeat/resume/backoff, IP Discovery, bounded outbound queue, redacted diagnostics and fail-closed M3/M4 media boundary |
 | `workers.blood` | Bounded acknowledgement and delivery workers (channels) |
 | `delivery.blood` | Thread-safe delivery counters and unfinished-work accounting |
 | `ack_metrics.blood` | Acknowledgement queue-wait/HTTP-duration metrics, optional HTTP pool metrics and credential-free diagnostics |

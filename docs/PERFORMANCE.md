@@ -2,6 +2,26 @@
 
 This document records reproducible native Blood measurements for the SDK hot paths. It is a baseline, not a cross-machine comparison. Re-run on the same machine and compiler before comparing changes.
 
+## 0.17.0 M1–M2 voice checkpoint (57 existing benchmarks preserved + 11 voice benchmarks)
+
+Raw voice run: `blood bench apps/bdiscord-voice-bench --samples 10 --min-ms 200 --json` on Windows x86-64, Blood 0.0.26. Existing suite: `blood bench apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler --samples 5 --min-ms 50 --json` exited 0 with all **57** preserved entries. No existing benchmark path was rewritten. Single-run voice medians (host variance applies; no improvement claim):
+
+| Benchmark | Median ns/iter | Allocs/iter |
+| --- | ---: | ---: |
+| `bench_voice_close_classify` | 0.54 | 0 |
+| `bench_voice_diagnostics_json` | 259.37 | 14 |
+| `bench_voice_discovery_packet` | 65.48 | 4 |
+| `bench_voice_endpoint_validate` | 19.49 | 0 |
+| `bench_voice_heartbeat_payload` | 33.50 | 1 |
+| `bench_voice_identify_payload` | 101.00 | 5 |
+| `bench_voice_lifecycle_transition` | 0.28 | 0 |
+| `bench_voice_log_redacted_json` | 179.93 | 7 |
+| `bench_voice_outbound_queue` | 15.11 | 1 |
+| `bench_voice_resume_payload` | 66.48 | 3 |
+| `bench_voice_select_protocol_payload` | 79.48 | 4 |
+
+Offline stress: `examples/voice-recovery` (100 cycles) ended with zero active transport/UDP handles, zero sessions, zero queued frames, one thread (no voice threads), RSS ~4.07 MB -> ~4.76 MB and heap ~1.16 MB. The package stress test runs 200 cycles and asserts cleanup and bounded heap growth. These are bounded offline measurements, not live voice performance claims.
+
 ## 0.16.0-preview (M7-A/M7-B) checkpoint (57 benchmarks preserved)
 
 M7-A changes are limited to REST path validation, command-permission documentation, standalone bot integration and packaging; no benchmark path was rewritten. All **57** benchmarks remain present and the final offline baseline remains [`performance-baseline-0.16.0-m6.json`](performance-baseline-0.16.0-m6.json) (M6-vs-M5.2 three-run median +2.34% with host variance; M5.2-vs-pre-M5.2 median +0.06%; allocations unchanged except prior logging floating rounding). M7-A did not claim a performance improvement. The final M7-A full-suite run completed all 57 benchmarks: derived registration **2,193.12 ns/iter** (39 allocs; 12,264 heap bytes), derived dispatch **1,823.43 ns/iter** (12 allocs; 1,288 heap bytes), `bench_log_redacted_json` **372.33 ns/iter** (2 allocs; 464 heap bytes); benchmark median RSS **4,423,680** bytes, max RSS **12,038,144**, max peak RSS **25,964,544**. Host-load caveats from M6 still apply. No authenticated live latency measurement was performed.

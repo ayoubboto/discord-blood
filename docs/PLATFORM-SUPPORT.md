@@ -11,6 +11,8 @@
 
 The SDK is Blood-native and has no external language runtime. Package installation, file modes, signals, sockets and paths must still be verified on each claimed platform.
 
+**Unreleased 0.17.0 M1–M2 voice checkpoint:** Windows x86-64 offline verification passed for the optional `bdiscord_voice` package, its examples and its 11 benchmarks (767 native tests total including 736 preserved baseline tests). The voice transport/UDP live layers were compiled but only exercised through deterministic fake layers; no live Discord voice, DAVE or Linux/macOS execution was performed. Linux/macOS voice support is assessment-only until executed on those hosts.
+
 ## Exact Linux blocker at v0.16.0-preview
 
 Host: Windows 11 Professionnel 10.0.26300 x86-64. Investigation found:
@@ -33,12 +35,12 @@ Run on a real Linux x86-64 host or an authorized Linux VM/container. Do not run 
 
    ```sh
    blood pkg lock
-   blood check apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler examples/commands-tour examples/m52-ping examples/m52-user-info examples/m52-options examples/m52-moderation examples/m52-panel examples/m52-workflow examples/m52-groups examples/m52-help
-   blood lint apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler examples/commands-tour examples/m52-ping examples/m52-user-info examples/m52-options examples/m52-moderation examples/m52-panel examples/m52-workflow examples/m52-groups examples/m52-help
-   blood test --engine native apps/bdiscord apps/bdiscord-cli apps/hello
+   blood check apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-bench apps/bdiscord-cli apps/hello apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler examples/commands-tour examples/m52-ping examples/m52-user-info examples/m52-options examples/m52-moderation examples/m52-panel examples/m52-workflow examples/m52-groups examples/m52-help examples/voice-commands examples/voice-recovery
+   blood lint apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-bench apps/bdiscord-cli apps/hello apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler examples/commands-tour examples/m52-ping examples/m52-user-info examples/m52-options examples/m52-moderation examples/m52-panel examples/m52-workflow examples/m52-groups examples/m52-help examples/voice-commands examples/voice-recovery
+   blood test --engine native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice examples/voice-commands examples/voice-recovery
    ```
 
-   Expected at this checkpoint: `ok: check`, `0 lint findings`, and `picked=736 executed=736 passed=736 failed=0 skipped=0 refused=0`.
+   Expected at the 0.17.0 M1–M2 checkpoint: `ok: check`, `0 lint findings`, and `picked=767 executed=767 passed=767 failed=0 skipped=0 refused=0` (736 baseline preserved).
 
 4. Run the benchmark suite and preserve the raw JSON:
 

@@ -34,9 +34,9 @@ Run commands from the workspace root (the directory containing `workspace.blood`
 ## Build and verify
 
 ```sh
-blood check apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-bench
-blood lint apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-bench
-blood test --engine native apps/bdiscord apps/bdiscord-cli apps/hello
+blood check apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-bench apps/bdiscord-cli apps/hello apps/bdiscord-bench examples/voice-commands examples/voice-recovery
+blood lint apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-bench apps/bdiscord-cli apps/hello apps/bdiscord-bench examples/voice-commands examples/voice-recovery
+blood test --engine native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice examples/voice-commands examples/voice-recovery
 blood build --dev apps/bdiscord-cli -o bdiscord
 blood build --dev apps/hello -o showcase
 ./bdiscord --version
@@ -47,6 +47,7 @@ On Windows use `.\bdiscord.exe` and `.\showcase.exe`. Benchmarks can be run with
 
 ```sh
 blood bench apps/bdiscord-bench --samples 10 --min-ms 200 --json
+blood bench apps/bdiscord-voice-bench --samples 10 --min-ms 200 --json
 ```
 
 ## Tests and security fixes

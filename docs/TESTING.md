@@ -33,6 +33,28 @@ Live checks are optional and must use a dedicated test application, a dedicated 
 
 Internal live tooling and runbooks are kept outside the public repository; public source and platform archives contain only the public tree (`.releaseignore` is enforced by `tools/package-public.ps1`, and `.gitattributes export-ignore` omits non-distribution metadata from `git archive` packages).
 
+## 0.17.0 M1–M2 voice lifecycle/transport checkpoint (Windows x86-64, Blood 0.0.26)
+
+Branch `develop/0.17.0` from verified baseline `f5b42071`; M1 (optional voice connection lifecycle) and M2 (voice transport/session management) offline implementation. See [VOICE.md](VOICE.md) for architecture, API, M3/M4 boundaries and limitations. No DAVE implementation, audio playback, authenticated Discord operation or live voice connection was performed.
+
+| Check | Result |
+| --- | --- |
+| `blood check` core/voice/voice-bench/CLI/hello + voice examples | `ok: check` |
+| `blood lint` same set | `0 lint findings` |
+| `blood test --engine native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice examples/voice-commands examples/voice-recovery` | `picked=767 executed=767 passed=767 failed=0 skipped=0 refused=0` (736 baseline tests preserved + 4 Gateway bridge + 24 voice + 2 voice-command + 1 voice-recovery) |
+| Existing benchmarks | **57/57** preserved; `blood bench apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler --samples 5 --min-ms 50 --json` exit 0 |
+| New voice benchmarks | **11/11**; `blood bench apps/bdiscord-voice-bench --samples 10 --min-ms 200 --json` exit 0; medians recorded in [VOICE.md](VOICE.md) and [PERFORMANCE.md](PERFORMANCE.md) |
+| Voice examples | `examples/voice-commands` 2/2 tests; `examples/voice-recovery` 1/1 test and offline executable prints `ok=true` summary; both check/lint/build/run offline |
+| Stress/resource cleanup | 200-cycle package stress test and 100-cycle recovery example; active sessions/open WS/open UDP/unfinished frames all 0; fake transport/UDP active counts 0; 100-cycle example reported RSS ~4.07 MB -> 4.76 MB, heap ~1.16 MB, single-threaded (no voice threads) |
+| Independent basic consumer | Fresh consumer depending only on `bdiscord`: lock/check/lint/1 test/build pass; run exits 2 without token; no voice dependency/native library |
+| Independent optional voice consumer | Fresh consumer depending on `bdiscord_voice`: lock/check/lint/1 test/build/run pass (`voice-consumer-ok=true`); transitive `bdiscord` grant documented |
+| Standalone bot | Available older private copy: check/lint/67 bot-owned tests/build pass against a snapshot of this tree; the separate 76-test bot branch referenced by 0.16 was not present in this workspace and was not re-executed |
+| CLI/showcase | Builds pass; `bdiscord --version` reports `0.16.0`; `showcase --demo` exit 0 |
+| Linux/macOS offline | Not performed: no Linux/macOS host, WSL or Docker; GitHub Actions remains blocked by the existing billing restriction |
+| Live voice/DAVE | Not performed; media remains blocked until M3 DAVE and M4 audio/transport-encryption prerequisites are implemented |
+
+**M1–M2 scope delivered:** optional `bdiscord_voice` package; `VoiceManager`/per-guild connection lifecycle with validation, timeouts, cancellation, multi-guild isolation, cleanup and diagnostics; additive core `GatewayBridge`/bridge-aware run entry points; injectable `VoiceTransport`/`VoiceUdp` seams with live `http.WsConn`/`std.sys.Net` layers; voice WebSocket handshake, heartbeats/ACK/sequence tracking, resume, bounded backoff/reconnect, close-code handling, endpoint changes, once-only Select Protocol, IP Discovery, Speaking state, bounded outbound queue and DAVE/media fail-closed boundary; derived-command and recovery examples; 11 voice benchmarks.
+
 ## 0.16.0 M7-A/M7-B release-candidate checkpoint (Windows x86-64, Blood 0.0.26)
 
 Branch `develop/0.16.0` from M6 `fec450e`; M7-A/M7-B commits include REST path consistency, command-permission/CI/badge reconciliation, release notes/live plan/harness, live harness fixes, private deferred acknowledgement support, and standalone bot runtime dispatch/privacy fixes. Full notes: [release-notes-0.16.0-preview.md](release-notes-0.16.0-preview.md), [LIVE-VERIFICATION-0.16.0.md](LIVE-VERIFICATION-0.16.0.md), [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md). M7-B focused live verification was executed on 2026-12-29; live defects were fixed and re-verified offline, followed by a final focused guided retest against corrected candidate `e5cabf5` (supervised counters/latency captured for runtime-status, public/private echo and cooldown; remaining interactive steps confirmed in the earlier guided attempt). The release was subsequently published as `v0.16.0-preview`; no v0.17.0 work is included.

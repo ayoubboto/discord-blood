@@ -1,0 +1,106 @@
+﻿/// Native benchmarks for optional voice protocol/queue/lifecycle hot paths.
+/// Run with: `blood bench apps/bdiscord-voice-bench`.
+namespace bdiscord_voice_bench;
+
+pub fn bench_voice_identify_payload(mut b: std.perf.Bencher) -> u64 {
+    let acc = 0u64
+    while b.step() {
+        let s = bdiscord_voice.identify_payload(bdiscord_voice.IdentifyParams { server_id: "10", user_id: "1000", session_id: "session-value", token: "voice-token", max_dave_protocol_version: 1u16 })
+        acc = acc.wrapping_add(s.len())
+    }
+    acc
+}
+
+pub fn bench_voice_select_protocol_payload(mut b: std.perf.Bencher) -> u64 {
+    let acc = 0u64
+    while b.step() {
+        let s = bdiscord_voice.select_protocol_payload("203.0.113.9", 40000u16, "aead_aes256_gcm_rtpsize")
+        acc = acc.wrapping_add(s.len())
+    }
+    acc
+}
+
+pub fn bench_voice_resume_payload(mut b: std.perf.Bencher) -> u64 {
+    let acc = 0u64
+    while b.step() {
+        let s = bdiscord_voice.resume_payload("10", "session-value", "voice-token", 42i64)
+        acc = acc.wrapping_add(s.len())
+    }
+    acc
+}
+
+pub fn bench_voice_heartbeat_payload(mut b: std.perf.Bencher) -> u64 {
+    let acc = 0u64
+    while b.step() {
+        let s = bdiscord_voice.heartbeat_payload(1_000u64, 42i64)
+        acc = acc.wrapping_add(s.len())
+    }
+    acc
+}
+
+pub fn bench_voice_close_classify(mut b: std.perf.Bencher) -> u64 {
+    let acc = 0u64
+    while b.step() {
+        let d = bdiscord_voice.classify_voice_close(4015u16)
+        if d.retryable { acc = acc.wrapping_add(1u64) }
+    }
+    acc
+}
+
+pub fn bench_voice_endpoint_validate(mut b: std.perf.Bencher) -> u64 {
+    let acc = 0u64
+    while b.step() {
+        if bdiscord_voice.is_valid_voice_endpoint("voice.example.test:443") { acc = acc.wrapping_add(1u64) }
+    }
+    acc
+}
+
+pub fn bench_voice_discovery_packet(mut b: std.perf.Bencher) -> u64 {
+    let acc = 0u64
+    while b.step() {
+        let packet = bdiscord_voice.build_discovery_request(0x11223344u32)
+        acc = acc.wrapping_add(packet.len())
+    }
+    acc
+}
+
+pub fn bench_voice_outbound_queue(mut b: std.perf.Bencher) -> u64 {
+    let acc = 0u64
+    while b.step() {
+        let q = bdiscord_voice.VoiceOutboundQueue.new(4u64)
+        let _ = bdiscord_voice.VoiceOutboundQueue.push_text(mut q, "{\"op\":3,\"d\":{\"t\":1,\"seq_ack\":-1}}")
+        let _ = bdiscord_voice.VoiceOutboundQueue.push_text(mut q, "{\"op\":5,\"d\":{\"speaking\":1,\"delay\":0,\"ssrc\":1}}")
+        if bdiscord_voice.VoiceOutboundQueue.pop(mut q) is .Some(_) { acc = acc.wrapping_add(1u64) }
+    }
+    acc
+}
+
+pub fn bench_voice_lifecycle_transition(mut b: std.perf.Bencher) -> u64 {
+    let acc = 0u64
+    while b.step() {
+        let p = bdiscord_voice.ConnectionPhase.Ready
+        let r = bdiscord_voice.MediaReadiness.evaluate(bdiscord_voice.MediaPrerequisites { transport_ready: p.is_transport_ready(), dave_required: true, dave_ready: false, audio_ready: false })
+        if p.is_active() && !r.media_ready { acc = acc.wrapping_add(1u64) }
+    }
+    acc
+}
+
+pub fn bench_voice_diagnostics_json(mut b: std.perf.Bencher) -> u64 {
+    let d = bdiscord_voice.VoiceDiagnostics { joins: 3u64, leaves: 2u64, active_sessions: 1u64, open_ws: 1u64, open_udp: 1u64 }
+    let acc = 0u64
+    while b.step() {
+        let j = bdiscord_voice.VoiceDiagnostics.json(d)
+        acc = acc.wrapping_add(j.len())
+    }
+    acc
+}
+
+pub fn bench_voice_log_redacted_json(mut b: std.perf.Bencher) -> u64 {
+    let r = bdiscord_voice.VoiceLogRecord { level: "info", event: "lifecycle", guild_id: "10", phase: "ready", detail: "transport_ready token=<redacted>" }
+    let acc = 0u64
+    while b.step() {
+        let j = bdiscord_voice.VoiceLogRecord.json(r)
+        acc = acc.wrapping_add(j.len())
+    }
+    acc
+}

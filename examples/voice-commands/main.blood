@@ -1,0 +1,171 @@
+/// Offline derived-command example for the optional voice lifecycle: join, leave, move, status
+/// and cancellation. Command handlers are thin, credential-free adapters over bdiscord's
+/// StateStore; the real transport lifecycle is exercised by `examples/voice-recovery`.
+namespace voice_commands;
+
+/// Join a voice channel (defaults to the current channel).
+@derive(bdiscord.Command)
+@bdiscord.Command(name: "voice-join", description: "Join a voice channel.")
+pub struct VoiceJoin {
+    /// Numeric channel id; defaults to the current channel.
+    pub channel: Option<str>,
+}
+
+/// Leave the current voice channel.
+@derive(Copy, bdiscord.Command)
+@bdiscord.Command(name: "voice-leave", description: "Leave the voice channel.")
+pub struct VoiceLeave {
+}
+
+/// Move to another voice channel.
+@derive(bdiscord.Command)
+@bdiscord.Command(name: "voice-move", description: "Move to another voice channel.")
+pub struct VoiceMove {
+    /// Numeric destination channel id.
+    pub channel: str,
+}
+
+/// Show the offline voice connection state.
+@derive(Copy, bdiscord.Command)
+@bdiscord.Command(name: "voice-status", description: "Show the voice connection status.")
+pub struct VoiceStatusCmd {
+}
+
+/// Cancel a pending or active voice connection.
+@derive(Copy, bdiscord.Command)
+@bdiscord.Command(name: "voice-cancel", description: "Cancel the voice connection.")
+pub struct VoiceCancel {
+}
+
+priv fn key(guild: str) -> str { "v:${guild}" }
+
+priv fn read_channel(raw: str) -> str {
+    let parts = std.text.split(raw, "|")
+    if parts.len() == 0u64 { return "" }
+    parts[0].clone()
+}
+
+priv fn read_phase(raw: str) -> str {
+    let parts = std.text.split(raw, "|")
+    if parts.len() < 2u64 { return "unknown" }
+    parts[1].clone()
+}
+
+priv fn voice_audit_mw(ctx: bdiscord.CommandContext, state: bdiscord.StateStore) -> Result<(), bdiscord.CommandError> {
+    let _ = state.increment("v:ops", ctx.now_ms, 1u64, 0u64)
+    .Ok(())
+}
+
+priv fn join_handler(ctx: bdiscord.CommandContext, state: bdiscord.StateStore) -> Result<bdiscord.Reply, bdiscord.CommandError> {
+    let args = VoiceJoin.from_context(ctx)?
+    let channel = args.channel ?? ctx.event.channel
+    let valid = match bdiscord_voice.validate_channel_id(channel) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(bdiscord.CommandError.validation("channel", bdiscord_voice.VoiceError.message(e))),
+    }
+    let k = key(ctx.event.guild)
+    if state.get(k, ctx.now_ms) is .Some(_) {
+        return .Ok(bdiscord.reply("voice already connected; use /voice-move or /voice-cancel"))
+    }
+    let _ = state.put(k, "${valid}|awaiting_gateway|media_ready=false", ctx.now_ms, 0u64)
+    .Ok(bdiscord.reply("voice join requested channel=${valid} phase=awaiting_gateway"))
+}
+
+priv fn leave_handler(ctx: bdiscord.CommandContext, state: bdiscord.StateStore) -> Result<bdiscord.Reply, bdiscord.CommandError> {
+    let _ = VoiceLeave.from_context(ctx)?
+    let k = key(ctx.event.guild)
+    let .Some(raw) = state.get(k, ctx.now_ms) else {
+        return .Ok(bdiscord.reply("voice leave: not connected"))
+    }
+    let channel = read_channel(raw)
+    let _ = state.remove(k)
+    .Ok(bdiscord.reply("voice leave requested channel=${channel}"))
+}
+
+priv fn move_handler(ctx: bdiscord.CommandContext, state: bdiscord.StateStore) -> Result<bdiscord.Reply, bdiscord.CommandError> {
+    let args = VoiceMove.from_context(ctx)?
+    let valid = match bdiscord_voice.validate_channel_id(args.channel) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(bdiscord.CommandError.validation("channel", bdiscord_voice.VoiceError.message(e))),
+    }
+    let k = key(ctx.event.guild)
+    let .Some(raw) = state.get(k, ctx.now_ms) else {
+        return .Err(bdiscord.CommandError.user("not connected to a voice channel"))
+    }
+    let old = read_channel(raw)
+    let _ = state.put(k, "${valid}|awaiting_gateway|media_ready=false", ctx.now_ms, 0u64)
+    .Ok(bdiscord.reply("voice move requested from=${old} to=${valid} phase=awaiting_gateway"))
+}
+
+priv fn status_handler(ctx: bdiscord.CommandContext, state: bdiscord.StateStore) -> Result<bdiscord.Reply, bdiscord.CommandError> {
+    let _ = VoiceStatusCmd.from_context(ctx)?
+    let k = key(ctx.event.guild)
+    let .Some(raw) = state.get(k, ctx.now_ms) else {
+        return .Ok(bdiscord.reply("voice status: disconnected"))
+    }
+    .Ok(bdiscord.reply("voice status: channel=${read_channel(raw)} phase=${read_phase(raw)} media_ready=false"))
+}
+
+priv fn cancel_handler(ctx: bdiscord.CommandContext, state: bdiscord.StateStore) -> Result<bdiscord.Reply, bdiscord.CommandError> {
+    let _ = VoiceCancel.from_context(ctx)?
+    let k = key(ctx.event.guild)
+    let .Some(raw) = state.get(k, ctx.now_ms) else {
+        return .Ok(bdiscord.reply("voice cancel: nothing to cancel"))
+    }
+    let channel = read_channel(raw)
+    let _ = state.remove(k)
+    .Ok(bdiscord.reply("voice connection cancelled channel=${channel}"))
+}
+
+pub fn app() -> bdiscord.Client {
+    let bot = bdiscord.Client {}
+    let connect_policy = bdiscord.CommandPolicy {
+        cooldown: bdiscord.Cooldown { ms: 1_000u64, scope: "user" },
+        checks: [bdiscord.Check.guild_only(), bdiscord.Check.permission_all(bdiscord_voice.PERMISSION_CONNECT)],
+        middleware: [bdiscord.Middleware { name: "voice-audit", run: voice_audit_mw }],
+    }
+    let guild_policy = bdiscord.CommandPolicy {
+        cooldown: bdiscord.Cooldown { ms: 500u64, scope: "user" },
+        checks: [bdiscord.Check.guild_only()],
+        middleware: [bdiscord.Middleware { name: "voice-audit", run: voice_audit_mw }],
+    }
+    let _ = bot.command_decl_policy<VoiceJoin>(connect_policy.clone(), join_handler)
+    let _ = bot.command_decl_policy<VoiceLeave>(guild_policy.clone(), leave_handler)
+    let _ = bot.command_decl_policy<VoiceMove>(connect_policy, move_handler)
+    let _ = bot.command_decl_policy<VoiceStatusCmd>(guild_policy.clone(), status_handler)
+    let _ = bot.command_decl_policy<VoiceCancel>(guild_policy, cancel_handler)
+    bot
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        bdiscord.simulator_main(app)
+    }
+}
+
+test "voice commands enforce permissions, move, status, cancel and per-guild isolation" {
+    let bot = app()
+    let help = bot.help_text()
+    assert help.contains("/voice-join") && help.contains("/voice-move") && help.contains("/voice-cancel")
+    let denied = bdiscord.simulate_slash(bot, "voice-join", [("channel", "123")], bdiscord.SimulatorOptions.new())
+    assert !denied.ok
+    let allowed = bdiscord.SimulatorOptions { permissions: bdiscord_voice.PERMISSION_CONNECT, guild: "10", channel: "20" }
+    let script = r#"[{"name":"voice-join","now_ms":0},{"name":"voice-status","now_ms":2000},{"name":"voice-move","now_ms":4000,"options":{"channel":"21"}},{"name":"voice-status","now_ms":6000,"guild":"11","channel":"30"},{"name":"voice-cancel","now_ms":8000},{"name":"voice-status","now_ms":10000}]"#
+    let report = bdiscord.simulate_script(bot, script, allowed)
+    assert report.ok && report.results.len() == 6u64
+    assert report.results[0].reply_data.contains("channel=20")
+    assert report.results[1].reply_data.contains("channel=20") && report.results[1].reply_data.contains("media_ready=false")
+    assert report.results[2].reply_data.contains("from=20 to=21")
+    assert report.results[3].reply_data.contains("disconnected")
+    assert report.results[4].reply_data.contains("cancelled channel=21")
+    assert report.results[5].reply_data.contains("disconnected")
+}
+
+test "invalid channel and not-connected errors are returned safely" {
+    let bot = app()
+    let allowed = bdiscord.SimulatorOptions { permissions: bdiscord_voice.PERMISSION_CONNECT, guild: "10", channel: "20" }
+    let bad = bdiscord.simulate_slash(bot, "voice-join", [("channel", "not-a-channel")], allowed)
+    assert bad.reply_data.contains("channel id must be a valid numeric snowflake")
+    let missing = bdiscord.simulate_slash(bot, "voice-move", [("channel", "21")], allowed)
+    assert missing.reply_data.contains("not connected")
+}

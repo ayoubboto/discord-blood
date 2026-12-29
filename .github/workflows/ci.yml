@@ -1,4 +1,4 @@
-name: ci
+﻿name: ci
 
 on:
   push:
@@ -25,11 +25,11 @@ jobs:
       - name: Install a native linker toolchain
         run: sudo apt-get update && sudo apt-get install -y clang lld
       - name: Check
-        run: blood check apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-bench
+        run: blood check apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-bench apps/bdiscord-cli apps/hello apps/bdiscord-bench examples/voice-commands examples/voice-recovery
       - name: Lint
-        run: blood lint apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-bench
+        run: blood lint apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-bench apps/bdiscord-cli apps/hello apps/bdiscord-bench examples/voice-commands examples/voice-recovery
       - name: Test (native engine)
-        run: blood test --engine native apps/bdiscord apps/bdiscord-cli apps/hello
+        run: blood test --engine native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice examples/voice-commands examples/voice-recovery
       - name: Build CLI
         run: blood build --dev apps/bdiscord-cli -o bdiscord
       - name: Build example
@@ -136,11 +136,11 @@ jobs:
           Expand-Archive -Path $zip -DestinationPath (Join-Path $env:RUNNER_TEMP "blood-sdk") -Force
           (Join-Path $env:RUNNER_TEMP "blood-sdk\bin") | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Check
-        run: blood check apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-bench
+        run: blood check apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-bench apps/bdiscord-cli apps/hello apps/bdiscord-bench examples/voice-commands examples/voice-recovery
       - name: Lint
-        run: blood lint apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-bench
+        run: blood lint apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-bench apps/bdiscord-cli apps/hello apps/bdiscord-bench examples/voice-commands examples/voice-recovery
       - name: Test (native engine)
-        run: blood test --engine native apps/bdiscord apps/bdiscord-cli apps/hello
+        run: blood test --engine native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice examples/voice-commands examples/voice-recovery
       - name: Build CLI
         run: blood build --dev apps/bdiscord-cli -o bdiscord
       - name: Build example

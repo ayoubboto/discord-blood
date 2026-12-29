@@ -13,6 +13,7 @@ This is a concise engineering threat model for the `v0.16.0-preview` release. It
 | Guild/channel/user data | Discord API -> models/cache/state | Bounded caches/collectors/rate books; partial update merge; private storage mode helpers; no automatic mention parsing in built-in builders | Caller-owned durable state and raw payloads need their own access controls |
 | Stored state and logs | Process -> filesystem | Bounded file/journal formats, checksum validation, fail-closed corruption handling, advisory lock, owner-only POSIX `0600` mode, redacted structured fields | Windows has no POSIX mode bits; cross-process coordination is advisory and not a distributed lock; log `message` text is unsanitized |
 | Command deployment | Bot configuration -> Discord command API | Read-only planning by default; writes require explicit `apply` and non-plan mode; prune/bulk replace require explicit opt-ins; Bearer required for permission edits; generated commands use the same typed path | An operator who explicitly enables writes/prune/bulk replace can still mutate remote commands; no automatic deployment occurs at startup |
+| Voice credentials / media (unreleased 0.17.0 M1–M2) | Gateway `VOICE_SERVER_UPDATE` -> in-process `GatewayBridge` -> optional `bdiscord_voice` | Bridge is opt-in and consumes a linear handle; voice token/session id never enter `Event`, status, diagnostics, logs or `Show`; bounded bridge/session queues; DAVE-required sessions fail closed and `send_audio` always refuses in M2 | Core memory and the host process remain trusted; DAVE/MLS and transport media encryption are not implemented yet, so no encrypted media readiness or live voice support is claimed |
 
 ## Storage
 
@@ -28,6 +29,7 @@ This is a concise engineering threat model for the `v0.16.0-preview` release. It
 - Gateway live transport accepts only trusted Discord `wss://` gateway URLs; non-Discord URLs fail closed. WebSocket compression is unsupported because `http.WsConn` exposes no negotiation.
 - REST requests have bounded connect/header/total/idle timeouts; interaction callbacks use a tighter deadline. Rate-limit reservations are atomic, bounded and isolate bot/interaction/webhook books.
 - HTTP and TLS implementation is supplied by Blood. The SDK does not claim audited TLS/crypto or live Linux networking verification.
+- The optional 0.17.0 voice package validates voice endpoints (`host[:port]` only, no scheme/path/query/userinfo), requires `wss://`, bounds bridge/session queues, validates gateway payloads and fails closed on invalid endpoints, deprecated encryption modes, `4017` DAVE-required closes and media sends. It does not implement custom cryptography, DAVE or media transport encryption; transport readiness is never treated as media readiness.
 
 ## Credentials and logging
 
@@ -61,7 +63,7 @@ This is a concise engineering threat model for the `v0.16.0-preview` release. It
 
 ## Out of scope and known limitations
 
-- No independent security audit, audited TLS/crypto, HTTP interaction signature verification or voice/DAVE support. Per-command guild application-command permission REST endpoints are implemented and offline-tested; the PUT requires a caller-supplied Bearer token with documented `applications.commands.permissions.update` scope. OAuth2 authorization flows, token acquisition/refresh and local scope verification are not implemented; the batch edit-permissions endpoint is disabled by Discord and not implemented; no live verification was performed.
+- No independent security audit, audited TLS/crypto, HTTP interaction signature verification, DAVE/MLS encryption, audio playback or live voice support. The unreleased 0.17.0 M1–M2 checkpoint covers optional connection lifecycle and transport/session management only, with media sends blocked. Per-command guild application-command permission REST endpoints are implemented and offline-tested; the PUT requires a caller-supplied Bearer token with documented `applications.commands.permissions.update` scope. OAuth2 authorization flows, token acquisition/refresh and local scope verification are not implemented; the batch edit-permissions endpoint is disabled by Discord and not implemented; no live verification was performed.
 - No cross-process shard coordination, leader election, shared IDENTIFY budget or exactly-once scheduled jobs.
 - No live Linux/macOS verification; GitHub Actions remains blocked by the existing billing restriction.
 - No production credentials or production guilds should be used with this pre-release.
