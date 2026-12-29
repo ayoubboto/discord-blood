@@ -1,0 +1,23 @@
+/// `bdiscord_voice`: optional, Blood-native voice connection and transport lifecycle package.
+///
+/// M1/M2 provide connection management, Gateway voice-state integration, voice WebSocket
+/// negotiation, heartbeats, resume, UDP/IP discovery, Select Protocol coordination and bounded
+/// outbound queues. DAVE/MLS encryption and audio playback are explicit later milestones: this
+/// package never claims encrypted media readiness and never transmits audio.
+Package {
+    name: "bdiscord_voice"
+    version: "0.17.0"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep {
+            name: "bdiscord"
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "http"
+            source: .Blood
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+    ]
+}

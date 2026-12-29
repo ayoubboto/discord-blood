@@ -386,6 +386,14 @@ pub fn Client.run_report(bot: Client, token: str, seconds: u64, gate: std.sync.C
 priv fn run_report_with_limits_transport_presence(bot: Client, token: str, seconds: u64, gate: std.sync.Channel<StartGate>, control: RunControl) -> RunReport needs {
     std.sys.Clock, std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks, RateLimits, GatewayTransport, GatewayPresence, HttpPoolMetrics
 } {
+    provide { GatewayBridgeService.None } {
+        run_report_with_limits_transport_presence_bridge(bot, token, seconds, gate, control)
+    }
+}
+
+priv fn run_report_with_limits_transport_presence_bridge(bot: Client, token: str, seconds: u64, gate: std.sync.Channel<StartGate>, control: RunControl) -> RunReport needs {
+    std.sys.Clock, std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks, RateLimits, GatewayTransport, GatewayPresence, HttpPoolMetrics, GatewayBridgeService
+} {
     if bot.shard_count == 0 || bot.shard_id >= bot.shard_count { return RunReport { invalid: true, transcript: "invalid shard configuration" } }
     if token.len() == 0 || seconds == 0 || seconds > 315_360_000 { return RunReport { invalid: true, transcript: "invalid token or duration" } }
     if bot.shutdown_grace_ms > 60_000u64 { return RunReport { invalid: true, transcript: "shutdown grace must be at most 60000 ms" } }
@@ -396,7 +404,7 @@ priv fn run_report_with_limits_transport_presence(bot: Client, token: str, secon
         let merged = scope {
             let sender = fork { deliveries_controlled(token,jobs,control) }
             let acker = fork { callbacks_measured(token,urgent,jobs) }
-            let outcome = listen_loop_controlled_presence(bot,token,seconds,urgent,jobs,gate,control)
+            let outcome = listen_loop_controlled_presence_bridge(bot,token,seconds,urgent,jobs,gate,control)
             urgent.close()
             let acks = std.tasks.Task.join(move acker)
             if acks.is_err() { DeliveryCount.unfinished_acks(urgent.len()) }
@@ -485,6 +493,26 @@ pub fn Client.run_report_controlled_shared_with_transport_presence(bot: Client, 
 } {
     provide { HttpPoolMetrics.Noop } {
         run_report_with_limits_transport_presence(bot, token, seconds, gate, control)
+    }
+}
+
+/// Pure run with caller-provided [[GatewayTransport]] and local run limits plus an optional
+/// [[GatewayBridge]] for voice integration. The supplied bridge handle is consumed by the run.
+pub fn Client.run_report_controlled_shared_with_transport_and_bridge(bot: Client, token: str, seconds: u64, gate: std.sync.Channel<StartGate>, control: RunControl, move bridge: GatewayBridge) -> RunReport needs {
+    std.sys.Clock, std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks, GatewayTransport
+} {
+    provide { RunLimits, HttpPoolMetrics.Noop, GatewayPresence.Noop, GatewayBridgeService.Shared(move bridge) } {
+        run_report_with_limits_transport_presence_bridge(bot, token, seconds, gate, control)
+    }
+}
+
+/// Live run with a [[GatewayBridge]] for voice integration. The supplied bridge handle is consumed.
+pub fn Client.run_report_controlled_with_bridge(bot: Client, token: str, seconds: u64, gate: std.sync.Channel<StartGate>, control: RunControl, move bridge: GatewayBridge) -> RunReport needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks
+} {
+    provide { RunLimits, HttpPoolMetrics.Noop, GatewayPresence.Noop, GatewayTransport.Live, GatewayBridgeService.Shared(move bridge) } {
+        run_report_with_limits_transport_presence_bridge(bot, token, seconds, gate, control)
     }
 }
 

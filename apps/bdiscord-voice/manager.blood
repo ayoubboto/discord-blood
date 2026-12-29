@@ -1,0 +1,396 @@
+﻿/// M1 voice connection lifecycle: per-guild sessions, Gateway voice-state integration,
+/// join/move/leave/disconnect/cancel, validation, timeouts, multi-guild isolation, cleanup and
+/// diagnostics. Transport/session handshake and media boundaries are added in M2.
+namespace bdiscord_voice;
+
+priv const MAX_GATEWAY_REQUESTS: u64 = 64u64;
+
+@derive(Eq, Show)
+priv struct GatewayRequest {
+    guild_id: str = "",
+    channel_id: str = "",
+    self_mute: bool = false,
+    self_deaf: bool = false,
+}
+
+priv struct Session {
+    guild_id: str = "",
+    channel_id: str = "",
+    phase: ConnectionPhase = .Idle,
+    generation: u64 = 0u64,
+    self_mute: bool = false,
+    self_deaf: bool = false,
+    self_user_id: str = "",
+    gateway_state_seen: bool = false,
+    gateway_server_seen: bool = false,
+    gateway_session_id: str = "",
+    gateway_user_id: str = "",
+    token: str = "",
+    endpoint: str = "",
+    connect_deadline_ms: u64 = 0u64,
+    last_close_code: u16 = 0u16,
+    last_error: Option<VoiceError> = .None,
+}
+
+pub struct VoiceManager {
+    priv config: VoiceConfig,
+    priv sessions: Vec<Session>,
+    priv gateway_requests: Vec<GatewayRequest>,
+    priv diagnostics: VoiceDiagnostics,
+    priv bridge: Option<bdiscord.GatewayBridge>,
+    priv next_generation: u64 = 1u64,
+}
+
+pub fn VoiceManager.new(config: VoiceConfig) -> VoiceManager {
+    VoiceManager { config: config.clone(), sessions: [], gateway_requests: [], diagnostics: VoiceDiagnostics {}, bridge: .None }
+}
+
+pub fn VoiceManager.with_bridge(config: VoiceConfig, move bridge: bdiscord.GatewayBridge) -> VoiceManager {
+    VoiceManager { config: config.clone(), sessions: [], gateway_requests: [], diagnostics: VoiceDiagnostics {}, bridge: .Some(bridge) }
+}
+
+pub fn VoiceManager.config(m: VoiceManager) -> VoiceConfig { m.config.clone() }
+
+priv fn find_session(m: VoiceManager, guild_id: str) -> Option<u64> {
+    for i in 0..m.sessions.len() {
+        if m.sessions[i].guild_id == guild_id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn VoiceManager.status(m: VoiceManager, guild_id: str) -> Option<VoiceStatus> {
+    let .Some(idx) = find_session(m, guild_id) else { return .None }
+    let s = m.sessions[idx]
+    let last_error = match s.last_error { .Some(e) => VoiceError.name(e), .None => "" }
+    .Some(VoiceStatus {
+        guild_id: s.guild_id.clone(),
+        channel_id: s.channel_id.clone(),
+        phase: s.phase,
+        readiness: MediaReadiness.blocked(),
+        self_mute: s.self_mute,
+        self_deaf: s.self_deaf,
+        selected_mode: "",
+        dave_protocol_version: 0u16,
+        ssrc: 0u32,
+        generation: s.generation,
+        reconnect_attempts: 0u64,
+        last_close_code: s.last_close_code,
+        last_error,
+        queue_len: 0u64,
+    })
+}
+
+pub fn VoiceManager.statuses(m: VoiceManager) -> Vec<VoiceStatus> {
+    let out: Vec<VoiceStatus> = []
+    for i in 0..m.sessions.len() {
+        if m.status(m.sessions[i].guild_id) is .Some(s) { out.push(s) }
+    }
+    out
+}
+
+pub fn VoiceManager.diagnostics(m: VoiceManager) -> VoiceDiagnostics {
+    let d = m.diagnostics.clone()
+    let active = 0u64
+    for i in 0..m.sessions.len() {
+        if m.sessions[i].phase.is_active() { active += 1u64 }
+    }
+    d.active_sessions = active
+    d
+}
+
+pub fn VoiceManager.gateway_request_count(m: VoiceManager) -> u64 { m.gateway_requests.len() }
+
+pub fn VoiceManager.take_gateway_requests(mut m: VoiceManager) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let old = std.mem.replace(mut m.gateway_requests, [])
+    for req in move old { out.push((req.guild_id.clone(), req.channel_id.clone())) }
+    out
+}
+
+priv fn queue_gateway_request(mut m: VoiceManager, guild_id: str, channel_id: str, self_mute: bool, self_deaf: bool) -> Result<(), VoiceError> {
+    if m.gateway_requests.len() >= MAX_GATEWAY_REQUESTS {
+        m.diagnostics.backpressure_events += 1u64
+        return .Err(.QueueFull)
+    }
+    m.gateway_requests.push(GatewayRequest { guild_id: guild_id.clone(), channel_id: channel_id.clone(), self_mute, self_deaf })
+    .Ok(())
+}
+
+priv fn flush_gateway_requests(mut m: VoiceManager) {
+    if m.bridge is .None { return }
+    let kept: Vec<GatewayRequest> = []
+    let old = std.mem.replace(mut m.gateway_requests, [])
+    let blocked = false
+    for req in move old {
+        if blocked { kept.push(req); continue }
+        if m.bridge is .Some(bridge) {
+            match bdiscord.GatewayBridge.enqueue_voice_state(bridge, req.guild_id, req.channel_id, bdiscord.GatewayVoiceFlags { self_mute: req.self_mute, self_deaf: req.self_deaf }) {
+                .Ok(_) => { m.diagnostics.gateway_requests += 1u64 },
+                .Err(_) => {
+                    m.diagnostics.backpressure_events += 1u64
+                    blocked = true
+                    kept.push(req)
+                },
+            }
+        }
+    }
+    if kept.len() > 0u64 {
+        let existing = std.mem.replace(mut m.gateway_requests, [])
+        for req in move existing { kept.push(req) }
+        m.gateway_requests = kept
+    }
+}
+
+priv fn validate_join(m: VoiceManager, guild_id: str, channel_id: str, opts: JoinOptions) -> Result<(), VoiceError> {
+    if !bdiscord.valid_id(guild_id) { return .Err(.InvalidGuild) }
+    if !bdiscord.valid_id(channel_id) { return .Err(.InvalidChannel) }
+    let intents = match opts.intents { .Some(v) => v, .None => m.config.intents }
+    if m.config.require_voice_intent && (intents & INTENT_GUILD_VOICE_STATES) == 0u64 { return .Err(.MissingVoiceIntent) }
+    if opts.permissions is .Some(perms) {
+        if (perms & PERMISSION_CONNECT) == 0u64 { return .Err(.MissingPermission) }
+    }
+    if opts.self_user_id.len() > 0u64 && !bdiscord.valid_id(opts.self_user_id) { return .Err(.InvalidUserId) }
+    .Ok(())
+}
+
+pub fn VoiceManager.join(mut m: VoiceManager, guild_id: str, channel_id: str, opts: JoinOptions) -> Result<VoiceStatus, VoiceError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now() / 1_000_000u64
+    m.join_at(guild_id, channel_id, opts, now)
+}
+
+pub fn VoiceManager.join_at(mut m: VoiceManager, guild_id: str, channel_id: str, opts: JoinOptions, now_ms: u64) -> Result<VoiceStatus, VoiceError> {
+    validate_join(m, guild_id, channel_id, opts)?
+    if find_session(m, guild_id) is .Some(idx) {
+        if m.sessions[idx].phase.is_active() { return .Err(.AlreadyInVoice) }
+        let _ = m.sessions.remove(idx) catch { std.NotFound { .. } => { return .Err(.Internal) } }
+    }
+    if m.sessions.len() >= m.config.max_sessions { return .Err(.SessionLimit) }
+    let self_id = if opts.self_user_id.len() > 0u64 { opts.self_user_id.clone() } else { m.config.self_user_id.clone() }
+    let generation = m.next_generation
+    m.next_generation += 1u64
+    m.sessions.push(Session {
+        guild_id: guild_id.clone(),
+        channel_id: channel_id.clone(),
+        phase: .AwaitingGateway,
+        generation,
+        self_mute: opts.self_mute,
+        self_deaf: opts.self_deaf,
+        self_user_id: self_id,
+        connect_deadline_ms: now_ms + m.config.connect_timeout_ms,
+    })
+    if queue_gateway_request(mut m, guild_id, channel_id, opts.self_mute, opts.self_deaf) is .Err(e) {
+        let _ = m.sessions.remove(m.sessions.len() - 1u64) catch { std.NotFound { .. } => { return .Err(.Internal) } }
+        return .Err(e)
+    }
+    flush_gateway_requests(mut m)
+    m.diagnostics.joins += 1u64
+    .Ok(m.status(guild_id) ?? VoiceStatus {})
+}
+
+pub fn VoiceManager.move_channel(mut m: VoiceManager, guild_id: str, channel_id: str, opts: JoinOptions) -> Result<VoiceStatus, VoiceError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now() / 1_000_000u64
+    m.move_channel_at(guild_id, channel_id, opts, now)
+}
+
+pub fn VoiceManager.move_channel_at(mut m: VoiceManager, guild_id: str, channel_id: str, opts: JoinOptions, now_ms: u64) -> Result<VoiceStatus, VoiceError> {
+    if !bdiscord.valid_id(guild_id) { return .Err(.InvalidGuild) }
+    if !bdiscord.valid_id(channel_id) { return .Err(.InvalidChannel) }
+    validate_join(m, guild_id, channel_id, opts)?
+    let .Some(idx) = find_session(m, guild_id) else { return .Err(.NotInVoice) }
+    if !m.sessions[idx].phase.is_active() { return .Err(.NotInVoice) }
+    m.sessions[idx].channel_id = channel_id.clone()
+    m.sessions[idx].phase = .AwaitingGateway
+    m.sessions[idx].generation += 1u64
+    m.sessions[idx].self_mute = opts.self_mute
+    m.sessions[idx].self_deaf = opts.self_deaf
+    m.sessions[idx].gateway_state_seen = false
+    m.sessions[idx].gateway_server_seen = false
+    m.sessions[idx].gateway_session_id = ""
+    m.sessions[idx].gateway_user_id = ""
+    m.sessions[idx].token = ""
+    m.sessions[idx].endpoint = ""
+    m.sessions[idx].last_close_code = 0u16
+    m.sessions[idx].last_error = .None
+    m.sessions[idx].connect_deadline_ms = now_ms + m.config.connect_timeout_ms
+    if queue_gateway_request(mut m, guild_id, channel_id, opts.self_mute, opts.self_deaf) is .Err(e) { return .Err(e) }
+    flush_gateway_requests(mut m)
+    m.diagnostics.moves += 1u64
+    .Ok(m.status(guild_id) ?? VoiceStatus {})
+}
+
+pub fn VoiceManager.leave(mut m: VoiceManager, guild_id: str) -> Result<(), VoiceError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now() / 1_000_000u64
+    m.leave_at(guild_id, now)
+}
+
+pub fn VoiceManager.disconnect(mut m: VoiceManager, guild_id: str) -> Result<(), VoiceError> needs { std.sys.Clock } {
+    m.leave(guild_id)
+}
+
+pub fn VoiceManager.cancel(mut m: VoiceManager, guild_id: str) -> Result<(), VoiceError> needs { std.sys.Clock } {
+    m.leave(guild_id)
+}
+
+pub fn VoiceManager.disconnect_at(mut m: VoiceManager, guild_id: str, now_ms: u64) -> Result<(), VoiceError> {
+    m.leave_at(guild_id, now_ms)
+}
+
+pub fn VoiceManager.leave_at(mut m: VoiceManager, guild_id: str, now_ms: u64) -> Result<(), VoiceError> {
+    let _ = now_ms
+    let .Some(idx) = find_session(m, guild_id) else { return .Err(.NotInVoice) }
+    if !m.sessions[idx].phase.is_active() {
+        let _ = m.sessions.remove(idx) catch { std.NotFound { .. } => { return .Err(.Internal) } }
+        return .Err(.NotInVoice)
+    }
+    let self_mute = m.sessions[idx].self_mute
+    let self_deaf = m.sessions[idx].self_deaf
+    m.sessions[idx].phase = .Closing
+    m.sessions[idx].last_error = .None
+    let queued = queue_gateway_request(mut m, guild_id, "", self_mute, self_deaf)
+    flush_gateway_requests(mut m)
+    let _ = m.sessions.remove(idx) catch { std.NotFound { .. } => { return .Err(.Internal) } }
+    m.diagnostics.leaves += 1u64
+    match queued { .Ok(_) => .Ok(()), .Err(e) => .Err(e) }
+}
+
+pub fn VoiceManager.shutdown(move m: VoiceManager, now_ms: u64) -> VoiceDiagnostics {
+    let guilds: Vec<str> = []
+    for i in 0..m.sessions.len() {
+        if m.sessions[i].phase.is_active() { guilds.push(m.sessions[i].guild_id.clone()) }
+    }
+    for g in guilds { let _ = m.leave_at(g, now_ms) }
+    flush_gateway_requests(mut m)
+    let bridge = std.mem.take(mut m.bridge)
+    match move bridge { .Some(b) => bdiscord.GatewayBridge.close(move b), .None => () }
+    let result = m.diagnostics.clone()
+    let VoiceManager { config: _cfg, sessions: _sessions, gateway_requests: _requests, diagnostics: _diag, bridge: remaining_bridge, next_generation: _gen } = move m
+    match move remaining_bridge { .Some(b) => bdiscord.GatewayBridge.close(move b), .None => () }
+    result
+}
+
+pub fn VoiceManager.close(move m: VoiceManager, now_ms: u64) -> VoiceDiagnostics { m.shutdown(now_ms) }
+
+pub fn VoiceManager.pump(mut m: VoiceManager, now_ms: u64) {
+    m.pump_at(now_ms)
+}
+
+pub fn VoiceManager.pump_at(mut m: VoiceManager, now_ms: u64) {
+    flush_gateway_requests(mut m)
+    if m.bridge is .Some(bridge) {
+        let events = bdiscord.GatewayBridge.take_voice_events(bridge)
+        for event in move events { process_gateway_event(mut m, event, now_ms) }
+    }
+    for i in 0..m.sessions.len() {
+        let phase = m.sessions[i].phase
+        if (phase is .AwaitingGateway || phase is .AwaitingHello) && m.sessions[i].connect_deadline_ms > 0u64 && now_ms >= m.sessions[i].connect_deadline_ms {
+            m.sessions[i].phase = .Failed
+            m.sessions[i].last_error = .Some(.ConnectionTimeout)
+            m.diagnostics.timeouts += 1u64
+            m.diagnostics.failures += 1u64
+        }
+    }
+    flush_gateway_requests(mut m)
+}
+
+pub fn VoiceManager.on_gateway_event(mut m: VoiceManager, event: bdiscord.GatewayVoiceEvent, now_ms: u64) {
+    process_gateway_event(mut m, event, now_ms)
+}
+
+pub fn VoiceManager.on_gateway_event_at(mut m: VoiceManager, event: bdiscord.GatewayVoiceEvent, now_ms: u64) {
+    process_gateway_event(mut m, event, now_ms)
+}
+
+priv fn m1_valid_endpoint(endpoint: str) -> bool {
+    if endpoint.len() == 0u64 || endpoint.len() > 255u64 { return false }
+    let colon_count = 0u64
+    let host_len = endpoint.len()
+    for i in 0..endpoint.len() {
+        let b = endpoint.byte(i)
+        if b <= 32u8 || b >= 127u8 { return false }
+        if b == 47u8 || b == 92u8 || b == 63u8 || b == 35u8 || b == 64u8 || b == 91u8 || b == 93u8 { return false }
+        if b == 58u8 {
+            colon_count += 1u64
+            if colon_count > 1u64 || i == 0u64 { return false }
+            host_len = i
+        } else if !(b == 46u8 || b == 45u8 || (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)) {
+            return false
+        }
+    }
+    if host_len == 0u64 { return false }
+    if colon_count == 1u64 {
+        if host_len + 1u64 >= endpoint.len() { return false }
+        let port = 0u64
+        for i in host_len + 1u64..endpoint.len() {
+            let b = endpoint.byte(i)
+            if b < 48u8 || b > 57u8 { return false }
+            port = port * 10u64 + (b - 48u8).to_u64()
+        }
+        if port == 0u64 || port > 65535u64 { return false }
+    }
+    true
+}
+
+priv fn process_gateway_event(mut m: VoiceManager, event: bdiscord.GatewayVoiceEvent, now_ms: u64) {
+    match event {
+        .VoiceState { guild, channel, user_id, session_id, .. } => {
+            let .Some(idx) = find_session(m, guild) else { m.diagnostics.events_ignored += 1u64; return }
+            let phase = m.sessions[idx].phase
+            if !phase.is_active() { m.diagnostics.events_stale += 1u64; return }
+            let expected = if m.sessions[idx].self_user_id.len() > 0u64 { m.sessions[idx].self_user_id.clone() } else { m.config.self_user_id.clone() }
+            if expected.len() > 0u64 && user_id != expected { m.diagnostics.events_ignored += 1u64; return }
+            if channel != m.sessions[idx].channel_id || channel.len() == 0u64 || session_id.len() == 0u64 {
+                m.diagnostics.events_stale += 1u64
+                return
+            }
+            if m.sessions[idx].gateway_state_seen && m.sessions[idx].gateway_session_id == session_id && phase != .AwaitingGateway {
+                m.diagnostics.events_stale += 1u64
+                return
+            }
+            m.sessions[idx].gateway_state_seen = true
+            m.sessions[idx].gateway_session_id = session_id.clone()
+            m.sessions[idx].gateway_user_id = user_id.clone()
+            if phase is .AwaitingGateway && m.sessions[idx].gateway_server_seen {
+                m.sessions[idx].phase = .AwaitingHello
+                m.sessions[idx].connect_deadline_ms = now_ms + m.config.connect_timeout_ms
+            }
+        },
+        .VoiceServer { guild, token, endpoint } => {
+            let .Some(idx) = find_session(m, guild) else { m.diagnostics.events_ignored += 1u64; return }
+            let phase = m.sessions[idx].phase
+            if !phase.is_active() { m.diagnostics.events_stale += 1u64; return }
+            if endpoint.len() == 0u64 {
+                m.sessions[idx].gateway_server_seen = false
+                m.sessions[idx].gateway_state_seen = false
+                m.sessions[idx].gateway_session_id = ""
+                m.sessions[idx].token = ""
+                m.sessions[idx].endpoint = ""
+                m.sessions[idx].phase = .AwaitingGateway
+                m.sessions[idx].connect_deadline_ms = now_ms + m.config.connect_timeout_ms
+                return
+            }
+            if !m1_valid_endpoint(endpoint) {
+                m.sessions[idx].phase = .Failed
+                m.sessions[idx].last_error = .Some(.InvalidEndpoint)
+                m.diagnostics.failures += 1u64
+                return
+            }
+            if m.sessions[idx].gateway_server_seen && m.sessions[idx].token == token && m.sessions[idx].endpoint == endpoint && phase != .AwaitingGateway {
+                m.diagnostics.events_stale += 1u64
+                return
+            }
+            if m.sessions[idx].gateway_server_seen && (m.sessions[idx].token != token || m.sessions[idx].endpoint != endpoint) {
+                m.sessions[idx].gateway_state_seen = false
+                m.sessions[idx].gateway_session_id = ""
+                m.sessions[idx].phase = .AwaitingGateway
+                m.sessions[idx].connect_deadline_ms = now_ms + m.config.connect_timeout_ms
+            }
+            m.sessions[idx].token = token.clone()
+            m.sessions[idx].endpoint = endpoint.clone()
+            m.sessions[idx].gateway_server_seen = true
+            if m.sessions[idx].gateway_state_seen {
+                m.sessions[idx].phase = .AwaitingHello
+                m.sessions[idx].connect_deadline_ms = now_ms + m.config.connect_timeout_ms
+            }
+        },
+    }
+}
