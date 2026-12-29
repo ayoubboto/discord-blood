@@ -130,6 +130,26 @@ pub fn ConnectionPhase.is_transport_ready(p: ConnectionPhase) -> bool {
     p is .Ready
 }
 
+/// Stable, credential-free phase name for status replies and diagnostics.
+pub fn ConnectionPhase.name(p: ConnectionPhase) -> str {
+    match p {
+        .Idle => "idle",
+        .AwaitingGateway => "awaiting_gateway",
+        .Connecting => "connecting",
+        .AwaitingHello => "awaiting_hello",
+        .AwaitingReady => "awaiting_ready",
+        .AwaitingDiscovery => "awaiting_discovery",
+        .AwaitingSession => "awaiting_session",
+        .Ready => "ready",
+        .Resuming => "resuming",
+        .AwaitingResumed => "awaiting_resumed",
+        .Reconnecting => "reconnecting",
+        .Closing => "closing",
+        .Closed => "closed",
+        .Failed => "failed",
+    }
+}
+
 /// Transport/media readiness split. M2 never sets `dave_ready` or `audio_ready`; media cannot be
 /// sent until M3 DAVE and M4 audio prerequisites are both satisfied.
 @derive(Copy, Eq, Show)

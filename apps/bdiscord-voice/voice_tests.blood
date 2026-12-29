@@ -1,4 +1,4 @@
-﻿/// Deterministic M1/M2 tests using fake voice transports, fake UDP and the real Gateway bridge
+/// Deterministic M1/M2 tests using fake voice transports, fake UDP and the real Gateway bridge
 /// state machine. No sockets, tokens or Discord services are contacted.
 namespace bdiscord_voice;
 
@@ -679,12 +679,12 @@ test "successful resume preserves Select Protocol and UDP socket" {
         let resume = sent[sent.len() - 1u64]
         assert resume.contains("\"op\":7") && resume.contains("sess-90") && resume.contains("\"seq_ack\":-1")
         assert m.status("90") is .Some(s) && s.phase == .AwaitingResumed
-        assert FakeUdpCtl.opened() == udp_opened
+        assert FakeUdpCtl.opened() == udp_opened && FakeUdpCtl.closed() == 0u64 && FakeUdpCtl.active() == 1u64
         FakeVoiceCtl.push_text("{\"op\":9,\"d\":null}")
         m.pump_at(50u64)
         assert m.status("90") is .Some(s) && s.phase == .Ready
         assert m.diagnostics().resumes_sent == 1u64 && m.diagnostics().resumes_succeeded == 1u64
-        assert count_selects() == 1u64
+        assert count_selects() == 1u64 && FakeUdpCtl.opened() == udp_opened && FakeUdpCtl.closed() == 0u64
         let _ = m.shutdown(60u64)
     }
 }
@@ -918,5 +918,293 @@ test "bounded offline stress: repeated lifecycle cycles leave no leaks" {
         let _ = alloc_before
         let _ = alloc_after
         let _ = m.shutdown(cycles * 100u64 + 10u64)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// M2 follow-up: bounded typed command runtime integration
+// ---------------------------------------------------------------------------------------------
+
+test "voice command runtime executes typed join move status cancel and leave per guild" {
+    provide { FakeVoiceTransport, FakeVoiceUdp, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let m = VoiceManager.new(VoiceConfig.default())
+        provide { VoiceCommandRuntime.Live(move m) } {
+            assert VoiceCommandRuntime.submit(VoiceCommand.Join { guild_id: "10", channel_id: "20", options: JoinOptions {} }, 0u64, .None) is .Ok(1u64)
+            assert VoiceCommandRuntime.submit(VoiceCommand.Join { guild_id: "11", channel_id: "21", options: JoinOptions {} }, 0u64, .None) is .Ok(2u64)
+            assert VoiceCommandRuntime.submit(VoiceCommand.Status { guild_id: "10" }, 0u64, .None) is .Ok(3u64)
+            let before = VoiceCommandRuntime.diagnostics()
+            assert before.metrics.accepted == 3u64 && before.metrics.queue_len == 3u64
+            assert FakeVoiceCtl.connects() == 0u64
+            let r1 = VoiceCommandRuntime.pump(10u64)
+            assert r1.processed == 3u64 && r1.applied == 3u64 && r1.status_reads == 1u64
+            assert VoiceCommandRuntime.status("10") is .Some(s) && s.phase == .AwaitingGateway && s.channel_id == "20"
+            assert VoiceCommandRuntime.status("11") is .Some(s) && s.phase == .AwaitingGateway && s.channel_id == "21"
+            let _ = VoiceCommandRuntime.submit(VoiceCommand.Move { guild_id: "10", channel_id: "22", options: JoinOptions { self_mute: true } }, 0u64, .None)
+            let _ = VoiceCommandRuntime.pump(20u64)
+            assert VoiceCommandRuntime.status("10") is .Some(s) && s.channel_id == "22" && s.self_mute
+            assert VoiceCommandRuntime.status("11") is .Some(s) && s.channel_id == "21"
+            let _ = VoiceCommandRuntime.submit(VoiceCommand.Cancel { guild_id: "10" }, 0u64, .None)
+            let r2 = VoiceCommandRuntime.pump(30u64)
+            assert r2.applied == 1u64
+            assert VoiceCommandRuntime.status("10") is .None
+            assert VoiceCommandRuntime.status("11") is .Some(_)
+            let _ = VoiceCommandRuntime.submit(VoiceCommand.Leave { guild_id: "11" }, 0u64, .None)
+            let _ = VoiceCommandRuntime.pump(40u64)
+            assert VoiceCommandRuntime.status("11") is .None
+            let diag = VoiceCommandRuntime.diagnostics()
+            assert diag.metrics.applied >= 6u64 && diag.manager.active_sessions == 0u64
+            let json = VoiceCommandDiagnostics.json(diag)
+            assert json.contains("submitted") && !json.contains("token") && !json.contains("secret")
+            let _ = VoiceCommandRuntime.shutdown(50u64)
+            assert VoiceCommandRuntime.submit(VoiceCommand.Status { guild_id: "10" }, 0u64, .None) is .Err(VoiceError.Internal)
+        }
+    }
+}
+
+test "voice command runtime is bounded per guild and globally without blocking handlers" {
+    provide { FakeVoiceTransport, FakeVoiceUdp, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let m = VoiceManager.new(VoiceConfig.default())
+        provide { VoiceCommandRuntime.Live(move m) } {
+            for i in 0..VOICE_COMMAND_PER_GUILD_CAPACITY {
+                assert VoiceCommandRuntime.submit(VoiceCommand.Join { guild_id: "100", channel_id: "${200u64 + i}", options: JoinOptions {} }, 0u64, .None) is .Ok(_)
+            }
+            assert VoiceCommandRuntime.submit(VoiceCommand.Join { guild_id: "100", channel_id: "299", options: JoinOptions {} }, 0u64, .None) is .Err(VoiceError.QueueFull)
+            assert VoiceCommandRuntime.submit(VoiceCommand.Join { guild_id: "101", channel_id: "300", options: JoinOptions {} }, 0u64, .None) is .Ok(_)
+            let d = VoiceCommandRuntime.diagnostics()
+            assert d.metrics.rejected_per_guild == 1u64 && d.metrics.max_queue_depth == VOICE_COMMAND_PER_GUILD_CAPACITY + 1u64
+            // Fill the remaining global capacity with other guilds; the queue never exceeds its bound.
+            let g = 102u64
+            while g < 109u64 {
+                for i in 0..VOICE_COMMAND_PER_GUILD_CAPACITY {
+                    let r = VoiceCommandRuntime.submit(VoiceCommand.Status { guild_id: "${g}" }, 0u64, .None)
+                    let _ = r
+                    let _ = i
+                }
+                g += 1u64
+            }
+            let over = VoiceCommandRuntime.submit(VoiceCommand.Status { guild_id: "200" }, 0u64, .None)
+            assert over is .Err(VoiceError.QueueFull)
+            let d2 = VoiceCommandRuntime.diagnostics()
+            assert d2.metrics.queue_len <= VOICE_COMMAND_QUEUE_CAPACITY && d2.metrics.rejected_full >= 1u64
+            // A bounded pump drains at most one batch and keeps the rest queued.
+            let p1 = VoiceCommandRuntime.pump(10u64)
+            assert p1.processed == VOICE_COMMAND_BATCH_PER_PUMP
+            let p2 = VoiceCommandRuntime.pump(20u64)
+            assert p2.processed == VOICE_COMMAND_BATCH_PER_PUMP
+            let _ = VoiceCommandRuntime.shutdown(30u64)
+        }
+    }
+}
+
+test "voice command runtime checks cancellation and deadlines and drops cancelled queued work" {
+    provide { FakeVoiceTransport, FakeVoiceUdp, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let m = VoiceManager.new(VoiceConfig.default())
+        provide { VoiceCommandRuntime.Live(move m) } {
+            let src = std.tasks.CancelSource.new()
+            src.cancel()
+            let cancelled = VoiceCommandRuntime.submit(VoiceCommand.Join { guild_id: "30", channel_id: "300", options: JoinOptions {} }, 0u64, .Some(src.token()))
+            assert cancelled is .Err(VoiceError.Cancelled)
+            std.tasks.CancelSource.close(move src)
+            let expired = VoiceCommandRuntime.submit(VoiceCommand.Join { guild_id: "30", channel_id: "300", options: JoinOptions {} }, 50u64, .None)
+            assert expired is .Ok(_)
+            let r0 = VoiceCommandRuntime.pump(100u64)
+            assert r0.expired == 1u64 && VoiceCommandRuntime.status("30") is .None
+            // A later Cancel request cancels a queued join for the same guild before it reaches the manager.
+            let _ = VoiceCommandRuntime.submit(VoiceCommand.Join { guild_id: "31", channel_id: "310", options: JoinOptions {} }, 0u64, .None)
+            let _ = VoiceCommandRuntime.submit(VoiceCommand.Cancel { guild_id: "31" }, 0u64, .None)
+            let r1 = VoiceCommandRuntime.pump(110u64)
+            assert r1.cancelled >= 1u64 && VoiceCommandRuntime.status("31") is .None
+            let outcomes = VoiceCommandRuntime.outcomes()
+            let saw_cancel = false
+            for o in outcomes { if o.guild_id == "31" && o.cancelled { saw_cancel = true } }
+            assert saw_cancel
+            let d = VoiceCommandRuntime.diagnostics()
+            assert d.metrics.cancelled_before_queue == 1u64 && d.metrics.expired_in_queue == 1u64 && d.metrics.cancelled_in_queue >= 1u64
+            let _ = VoiceCommandRuntime.shutdown(120u64)
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// M2 follow-up: real local socket adapter tests (clearly separate from fake-seam tests)
+// ---------------------------------------------------------------------------------------------
+
+priv fn loopback_ws_echo_server(listener: std.os.Fd, dl: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let accepted: Result<std.os.Fd, str> = try {
+        .Ok(std.sys.Net.accept(listener)?)
+    } catch {
+        e => { let _ = e; .Err("accept failed") },
+    }
+    let .Ok(s_fd) = accepted else { return "accept failed" }
+    let sock_res: Result<http.Socket, str> = try {
+        .Ok(http.Socket.from_fd(move s_fd)?)
+    } catch {
+        e => { let _ = e; .Err("socket failed") },
+    }
+    let .Ok(sock) = sock_res else { return "socket failed" }
+    defer sock.close_before(dl)
+    let client_key = ""
+    loop {
+        let line_res: Result<Option<str>, str> = try {
+            .Ok(sock.read_line_str(4096u64, dl)?)
+        } catch {
+            e => { let _ = e; .Err("read failed") },
+        }
+        let .Ok(line_opt) = line_res else { return "read failed" }
+        let .Some(line) = line_opt else { return "eof before upgrade" }
+        if line.len() == 0u64 { break }
+        if line.starts_with("Sec-WebSocket-Key: ") {
+            client_key = line[19u64..line.len()].clone()
+        }
+    }
+    if client_key.len() == 0u64 { return "missing key" }
+    let resp = std.bytes.Bytes.new()
+    resp.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    resp.push_str(http.websocket_accept_key(client_key))
+    resp.push_str("\r\n\r\n")
+    http.ws_encode_frame_into(mut resp, true, http.WS_OPCODE_TEXT, b"{\"op\":8,\"d\":{\"heartbeat_interval\":1000,\"v\":8}}", Option.None)
+    http.ws_encode_frame_into(mut resp, true, http.WS_OPCODE_TEXT, b"{\"op\":2,\"d\":{\"ssrc\":77,\"ip\":\"127.0.0.1\",\"port\":5000,\"modes\":[\"aead_aes256_gcm_rtpsize\"]}}", Option.None)
+    let write_res: Result<(), str> = try {
+        sock.write_all(resp.view_of(), dl)?
+        .Ok(())
+    } catch {
+        e => { let _ = e; .Err("write failed") },
+    }
+    if write_res is .Err(_) { return "write failed" }
+    let rx = std.bytes.Bytes.new()
+    let saw_identify = false
+    let saw_binary = false
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let read_res: Result<u64, str> = try {
+            .Ok(sock.read(mut chunk, 4096u64, dl)?)
+        } catch {
+            e => { let _ = e; .Err("read failed") },
+        }
+        let .Ok(n) = read_res else { return "read failed" }
+        if n == 0u64 { return "client eof without close" }
+        rx.push_bytes(chunk.view_of())
+        loop {
+            match http.ws_decode_frame(rx.view_of(), 65536u64) {
+                http.WsDecoded.Incomplete => break,
+                http.WsDecoded.Malformed | http.WsDecoded.TooLarge { .. } => return "bad client frame",
+                http.WsDecoded.Frame { frame, consumed } => {
+                    rx.consume(consumed)
+                    if !frame.masked { return "unmasked client frame" }
+                    if frame.opcode == http.WS_OPCODE_TEXT {
+                        let text_res: Result<str, std.Malformed> = try { .Ok(std.text.from_utf8_slice(frame.payload.view_of())?) } catch { e => .Err(e) }
+                        if text_res is .Ok(t) {
+                            let .Ok(text) = text_res else { return "bad text" }
+                            if text.contains("\"op\":0") && text.contains("max_dave_protocol_version") { saw_identify = true }
+                        }
+                    } else if frame.opcode == http.WS_OPCODE_BINARY {
+                        saw_binary = true
+                        let out = http.ws_encode_frame(true, http.WS_OPCODE_BINARY, frame.payload.view_of(), Option.None)
+                        let wres: Result<(), str> = try { sock.write_all(out.view_of(), dl)?; .Ok(()) } catch { e => { let _ = e; .Err("write failed") } }
+                        if wres is .Err(_) { return "write failed" }
+                    } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                        let out = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, frame.payload.view_of(), Option.None)
+                        let _ = try { sock.write_all(out.view_of(), dl)? } catch { e => { let _ = e } }
+                        if !saw_identify { return "missing identify" }
+                        if !saw_binary { return "missing binary" }
+                        return ""
+                    }
+                },
+            }
+        }
+    }
+}
+
+test "live UDP adapter performs IP discovery against a local UDP socket" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, VoiceUdp.Live } {
+        let srv_res: Result<std.os.Fd, str> = try { .Ok(std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?) } catch { e => { let _ = e; .Err("bind failed") } }
+        let .Ok(srv) = srv_res else { assert false; return }
+        defer std.sys.Net.close_quiet(move srv)
+        let port_res: Result<u16, str> = try { .Ok(std.sys.Net.local_port(srv)?) } catch { e => { let _ = e; .Err("port failed") } }
+        let .Ok(port) = port_res else { assert false; return }
+        let .Ok(id) = VoiceUdp.open() else { assert false; return }
+        let req = build_discovery_request(0x11223344u32)
+        assert VoiceUdp.send_to(id, "127.0.0.1", port, req.view_of()) is .Ok(_)
+        let buf = std.bytes.Bytes.new()
+        let recv_res: Result<std.sys.DatagramInfo, str> = try { .Ok(std.sys.Net.recv_from(srv, mut buf, 256u64)?) } catch { e => { let _ = e; .Err("recv failed") } }
+        let .Ok(info) = recv_res else { VoiceUdp.close(id); assert false; return }
+        assert info.len == DISCOVERY_PACKET_LEN
+        let parsed_req = parse_discovery_request(buf.view_of()) catch { e => { let _ = e.kind; 0u32 } }
+        assert parsed_req == 0x11223344u32
+        let resp = build_discovery_response(0x11223344u32, "203.0.113.9", 40000u16) catch { e => { let _ = e.kind; [] } }
+        let send_res: Result<u64, str> = try { .Ok(std.sys.Net.send_to(srv, info.addr, resp.view_of())?) } catch { e => { let _ = e; .Err("send failed") } }
+        let .Ok(_) = send_res else { VoiceUdp.close(id); assert false; return }
+        let got_res = VoiceUdp.recv_from(id, 256u64, 1_000u64)
+        VoiceUdp.close(id)
+        let .Ok(.Some(got)) = got_res else { assert false; return }
+        let parsed = parse_discovery_response(got.view_of()) catch { e => { let _ = e.kind; DiscoveredAddress {} } }
+        assert parsed.ssrc == 0x11223344u32 && parsed.address == "203.0.113.9" && parsed.port == 40000u16
+    }
+}
+
+test "live WebSocket loopback adapter exchanges text binary and close with a local server" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let listen_res: Result<std.os.Fd, str> = try {
+            .Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?)
+        } catch { e => { let _ = e; .Err("listen failed") } }
+        let .Ok(listener) = listen_res else { assert false; return }
+        defer std.sys.Net.close_quiet(move listener)
+        let port_res: Result<u16, str> = try { .Ok(std.sys.Net.local_port(listener)?) } catch { e => { let _ = e; .Err("port failed") } }
+        let .Ok(port) = port_res else { assert false; return }
+        let dl = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+        let url = "ws://127.0.0.1:${port}/?v=8"
+        let (cli_err, srv_err): (str, str) = scope {
+            let srv = fork { loopback_ws_echo_server(listener, dl) }
+            let ce: str = provide { VoiceTransport.LiveLoopback } {
+                match VoiceTransport.connect(url, 0u64) {
+                    .Ok(id) => {
+                        let result = ""
+                        match VoiceTransport.next_event(id, 2_000u64) {
+                            .Ok(.Some(VoiceEvent.Text { text })) => if !text.contains("\"op\":8") { result = "missing hello" },
+                            .Err(e) => { let _ = e.kind; result = "hello failed" },
+                            _ => result = "bad hello event",
+                        }
+                        if result.len() == 0u64 {
+                            match VoiceTransport.next_event(id, 2_000u64) {
+                                .Ok(.Some(VoiceEvent.Text { text })) => if !text.contains("\"op\":2") { result = "missing ready" },
+                                .Err(e) => { let _ = e.kind; result = "ready failed" },
+                                _ => result = "bad ready event",
+                            }
+                        }
+                        if result.len() == 0u64 {
+                            if VoiceTransport.send_text(id, "{\"op\":0,\"d\":{\"server_id\":\"10\",\"user_id\":\"1000\",\"session_id\":\"s\",\"token\":\"t\",\"max_dave_protocol_version\":1}}", 1_000u64) is .Err(_) { result = "send text failed" }
+                        }
+                        if result.len() == 0u64 {
+                            if VoiceTransport.send_binary(id, [1u8, 2u8, 3u8], 1_000u64) is .Err(_) { result = "send binary failed" }
+                        }
+                        if result.len() == 0u64 {
+                            match VoiceTransport.next_event(id, 2_000u64) {
+                                .Ok(.Some(VoiceEvent.Binary { bytes })) => if bytes.len() != 3u64 || bytes[0] != 1u8 || bytes[1] != 2u8 || bytes[2] != 3u8 { result = "bad binary echo" },
+                                .Err(e) => { let _ = e.kind; result = "binary failed" },
+                                _ => result = "bad binary event",
+                            }
+                        }
+                        VoiceTransport.close(id, 1000u16, 1_000u64)
+                        result
+                    },
+                    .Err(e) => { let _ = e.kind; "connect failed" },
+                }
+            }
+            let se: str = match std.tasks.Task.join<str, std.tasks.NoError>(move srv) {
+                .Ok(msg) => msg,
+                .Err { .. } => "server task failed",
+            }
+            (ce, se)
+        }
+        assert cli_err == "" && srv_err == ""
     }
 }

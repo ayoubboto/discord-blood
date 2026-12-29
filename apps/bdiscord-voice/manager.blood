@@ -1,4 +1,4 @@
-﻿/// VoiceManager: per-guild lifecycle, Gateway bridge integration and M2 transport/session state
+/// VoiceManager: per-guild lifecycle, Gateway bridge integration and M2 transport/session state
 /// machine. Deterministic tests drive the same state machine through injectable VoiceTransport
 /// and VoiceUdp services; no live Discord connection is required.
 namespace bdiscord_voice;
@@ -352,9 +352,8 @@ pub fn VoiceManager.cancel(mut m: VoiceManager, guild_id: str) -> Result<(), Voi
     m.leave(guild_id)
 }
 
-/// Cooperative shutdown: sends leave updates for active sessions (best effort), closes every
-/// WebSocket/UDP resource and releases the Gateway bridge handle.
-pub fn VoiceManager.shutdown(move m: VoiceManager, now_ms: u64) -> VoiceDiagnostics needs { VoiceTransport, VoiceUdp } {
+/// Cooperative shutdown helper shared by consuming and in-place shutdown.
+priv fn shutdown_resources(mut m: VoiceManager, now_ms: u64) -> VoiceDiagnostics needs { VoiceTransport, VoiceUdp } {
     let guilds: Vec<str> = []
     for i in 0..m.sessions.len() {
         if m.sessions[i].phase.is_active() { guilds.push(m.sessions[i].guild_id.clone()) }
@@ -373,7 +372,19 @@ pub fn VoiceManager.shutdown(move m: VoiceManager, now_ms: u64) -> VoiceDiagnost
         .Some(b) => bdiscord.GatewayBridge.close(move b),
         .None => (),
     }
-    let result = m.diagnostics.clone()
+    m.diagnostics.clone()
+}
+
+/// In-place shutdown used by runtime services that own the manager inside a mutex. Sends
+/// best-effort leave updates, closes all resources and releases the Gateway bridge handle.
+pub fn VoiceManager.shutdown_in_place(mut m: VoiceManager, now_ms: u64) -> VoiceDiagnostics needs { VoiceTransport, VoiceUdp } {
+    shutdown_resources(mut m, now_ms)
+}
+
+/// Cooperative shutdown: sends leave updates for active sessions (best effort), closes every
+/// WebSocket/UDP resource and releases the Gateway bridge handle.
+pub fn VoiceManager.shutdown(move m: VoiceManager, now_ms: u64) -> VoiceDiagnostics needs { VoiceTransport, VoiceUdp } {
+    let result = shutdown_resources(mut m, now_ms)
     let VoiceManager { config: _cfg, sessions: _sessions, gateway_requests: _requests, diagnostics: _diag, bridge: remaining_bridge, next_generation: _gen } = move m
     match move remaining_bridge {
         .Some(b) => bdiscord.GatewayBridge.close(move b),
@@ -563,9 +574,8 @@ priv fn reset_session_for_channel(mut s: Session, channel_id: str, self_mute: bo
     s.connect_deadline_ms = now_ms + timeout_ms
 }
 
-/// Close all sockets/resources for a session. `graceful` requests a normal WebSocket close frame;
-/// otherwise sockets are aborted immediately.
-priv fn cleanup_resources(mut m: VoiceManager, idx: u64, graceful: bool) needs { VoiceTransport, VoiceUdp } {
+/// Close only the voice WebSocket for a session; UDP/Select Protocol state is preserved for resume.
+priv fn cleanup_ws(mut m: VoiceManager, idx: u64, graceful: bool) needs { VoiceTransport } {
     let ws = std.mem.take(mut m.sessions[idx].ws_id)
     match move ws {
         .Some(id) => {
@@ -579,11 +589,22 @@ priv fn cleanup_resources(mut m: VoiceManager, idx: u64, graceful: bool) needs {
         },
         .None => (),
     }
+}
+
+/// Close the UDP socket for a session.
+priv fn cleanup_udp(mut m: VoiceManager, idx: u64) needs { VoiceUdp } {
     let udp = std.mem.take(mut m.sessions[idx].udp_id)
     match move udp {
         .Some(id) => VoiceUdp.close(id),
         .None => (),
     }
+}
+
+/// Close all sockets/resources for a session. `graceful` requests a normal WebSocket close frame;
+/// otherwise sockets are aborted immediately.
+priv fn cleanup_resources(mut m: VoiceManager, idx: u64, graceful: bool) needs { VoiceTransport, VoiceUdp } {
+    cleanup_ws(mut m, idx, graceful)
+    cleanup_udp(mut m, idx)
 }
 
 priv fn fail_session(mut m: VoiceManager, idx: u64, err: VoiceError, now_ms: u64) needs { VoiceTransport, VoiceUdp } {
@@ -604,14 +625,15 @@ priv fn compute_backoff(config: VoiceConfig, attempt: u64) -> u64 {
 
 /// Schedule a reconnect/resume with bounded attempts and exponential backoff.
 priv fn schedule_reconnect(mut m: VoiceManager, idx: u64, err: VoiceError, now_ms: u64, allow_resume: bool) needs { VoiceTransport, VoiceUdp } {
-    cleanup_resources(mut m, idx, false)
     let phase = m.sessions[idx].phase
     let can_resume = allow_resume && m.sessions[idx].select_protocol_sent && m.sessions[idx].gateway_session_id.len() > 0u64 && m.sessions[idx].token.len() > 0u64 && m.sessions[idx].endpoint.len() > 0u64 && phase != .AwaitingGateway && phase != .Connecting
-    if !can_resume {
+    if can_resume {
+        // Resume keeps the UDP socket and Select Protocol; only the WebSocket is replaced.
+        cleanup_ws(mut m, idx, false)
+    } else {
+        cleanup_resources(mut m, idx, false)
         // Full reconnect needs fresh UDP and Select Protocol, but can reuse current gateway
         // credentials if they are still present; otherwise wait for new gateway events.
-        let udp = std.mem.take(mut m.sessions[idx].udp_id)
-        match move udp { .Some(id) => VoiceUdp.close(id), .None => () }
         m.sessions[idx].select_protocol_sent = false
         m.sessions[idx].selected_mode = ""
         m.sessions[idx].dave_required = false
@@ -1075,3 +1097,4 @@ priv fn handle_transport_closed(mut m: VoiceManager, idx: u64, code: u16, now_ms
         },
     }
 }
+
