@@ -1506,6 +1506,16 @@ priv fn need_obj(v: view std.json.Value, key: str) -> view std.json.Value fails 
     n
 }
 
+/// Optional unsigned JSON field: absent or null returns `default`; a present non-integer fails
+/// closed as a protocol error. Used for `dave_protocol_version` when a voice server does not
+/// negotiate DAVE and omits/nullifies the field.
+priv fn optional_u64(v: view std.json.Value, key: str, default: u64) -> u64 fails { VoiceError } {
+    let .Some(n) = v.get_view(key) else { return default }
+    if n is .Null { return default }
+    let .Some(x) = n.as_u64() else { fail .ProtocolError }
+    x
+}
+
 priv fn handle_text_frame(mut m: VoiceManager, idx: u64, text: str, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider } {
     let v = parse_object(text) catch {
         e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .ProtocolError, now_ms); return },
@@ -1638,15 +1648,18 @@ priv fn on_hello(mut m: VoiceManager, idx: u64, v: std.json.Value, now_ms: u64) 
 }
 
 priv fn on_ready(mut m: VoiceManager, idx: u64, v: std.json.Value, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider } {
-    if m.sessions[idx].phase != .AwaitingReady { fail_session(mut m, idx, .ProtocolError, now_ms); return }
-    let d = need_obj(v, "d") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .ProtocolError, now_ms); return } }
-    let ssrc_raw = need_u64(d, "ssrc") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .ProtocolError, now_ms); return } }
+    // Ready parse/shape failures are reported as transport_protocol (distinct from the
+    // session-description/discovery protocol_error category) for sanitized diagnosis.
+    if m.sessions[idx].phase != .AwaitingReady { fail_session(mut m, idx, .TransportProtocol, now_ms); return }
+    let d = need_obj(v, "d") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .TransportProtocol, now_ms); return } }
+    let ssrc_raw = need_u64(d, "ssrc") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .TransportProtocol, now_ms); return } }
     let ssrc = ssrc_raw.to_u32()
-    let ip = need_str(d, "ip") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .ProtocolError, now_ms); return } }
-    let port_raw = need_u64(d, "port") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .ProtocolError, now_ms); return } }
+    let ip_raw = need_str(d, "ip") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .TransportProtocol, now_ms); return } }
+    let ip = if ip_raw.starts_with("[") && ip_raw.ends_with("]") && ip_raw.len() > 2u64 { ip_raw[1u64..ip_raw.len() - 1u64].clone() } else { ip_raw }
+    let port_raw = need_u64(d, "port") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .TransportProtocol, now_ms); return } }
     let port = port_raw.to_u16()
-    if !is_valid_ip_literal(ip) || port == 0u16 { fail_session(mut m, idx, .ProtocolError, now_ms); return }
-    let .Some(modes) = d.get_view("modes") else { fail_session(mut m, idx, .ProtocolError, now_ms); return }
+    if !is_valid_ip_literal(ip) || port == 0u16 { fail_session(mut m, idx, .TransportProtocol, now_ms); return }
+    let .Some(modes) = d.get_view("modes") else { fail_session(mut m, idx, .TransportProtocol, now_ms); return }
     let mode = match choose_transport_mode(modes) {
         .Ok(mode) => mode,
         .Err(e) => { fail_session(mut m, idx, e, now_ms); return },
@@ -1683,7 +1696,10 @@ priv fn on_session_description(mut m: VoiceManager, idx: u64, v: std.json.Value,
         if value > 255u64 { fail_session(mut m, idx, .ProtocolError, now_ms); return }
         key_bytes[i] = value.to_u8()
     }
-    let dave_raw = need_u64(d, "dave_protocol_version") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .ProtocolError, now_ms); return } }
+    // A voice server that does not negotiate DAVE may omit or null this optional field;
+    // treat that as version 0 (transport encryption only) while still failing closed on a
+    // present malformed value or an unsupported version.
+    let dave_raw = optional_u64(d, "dave_protocol_version", 0u64) catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .ProtocolError, now_ms); return } }
     let dave_version = dave_raw.to_u16()
     if dave_version > m.config.max_dave_protocol_version { fail_session(mut m, idx, .DAVEUnavailable, now_ms); return }
     let media_result = MediaTransport.new(mode, key_bytes, m.sessions[idx].ssrc, 0u16, 0u32)
@@ -1741,7 +1757,7 @@ priv fn on_resumed(mut m: VoiceManager, idx: u64, now_ms: u64) needs { VoiceTran
 
 priv fn handle_binary_frame(mut m: VoiceManager, idx: u64, bytes: [u8], now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider } {
     let frame = parse_dave_server_binary(bytes) catch {
-        e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .ProtocolError, now_ms); return },
+        e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .TransportProtocol, now_ms); return },
     }
     m.sessions[idx].seq_ack = frame.seq.to_i64()
     m.sessions[idx].dave_required = true

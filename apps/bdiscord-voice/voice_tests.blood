@@ -498,6 +498,25 @@ test "full handshake reaches transport ready but never encrypted media ready" {
     }
 }
 
+test "voice session description without dave_protocol_version reaches transport ready without DAVE" {
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        let m = VoiceManager.new(VoiceConfig.default())
+        let _ = m.join_at("21", "210", JoinOptions {}, 0u64)
+        m.on_gateway_event(voice_state_event("21", "210", "1000", "sess-21"), 1u64)
+        m.on_gateway_event(voice_server_event("21", "tok-21", "voice.example.test:443"), 2u64)
+        push_steps(hello_ready_steps(1_000u64, 78u32))
+        m.pump_at(10u64)
+        let key = "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32]"
+        FakeVoiceCtl.push_text("{\"op\":4,\"d\":{\"mode\":\"aead_aes256_gcm_rtpsize\",\"secret_key\":${key}}}")
+        m.pump_at(20u64)
+        let .Some(s) = m.status("21") else { assert false; return }
+        assert s.phase == .Ready && s.readiness.transport_ready
+        assert !s.readiness.dave_required && !s.readiness.dave_ready
+        assert s.dave_protocol_version == 0u16 && s.selected_mode == "aead_aes256_gcm_rtpsize"
+        let _ = m.shutdown(30u64)
+    }
+}
+
 test "stale duplicate and wrong-guild events are ignored or rejected" {
     provide { FakeVoiceTransport, FakeVoiceUdp } {
         let cfg = VoiceConfig { self_user_id: "1000", ..VoiceConfig.default() }
