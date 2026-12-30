@@ -1874,6 +1874,27 @@ priv fn establish_mock_dave(mut m: VoiceManager, guild: str, now_ms: u64) needs 
     m.pump_at_with_dave(now_ms + 10u64)
 }
 
+test "M3 initial transition_id 0 commit and welcome execute immediately without opcode 23" {
+    provide { FakeVoiceTransport, FakeVoiceUdp, MockDaveProvider, std.tasks.Tasks = std.tasks.PoolTasks } {
+        MockDaveCtl.reset()
+        let m = VoiceManager.new(VoiceConfig.default())
+        connect_ready_dave(mut m, "63", "630", 63u32, 0u64)
+        FakeVoiceCtl.push_binary(dave_server_frame(1u16, 29u8, [0u8, 0u8, 0xAAu8]))
+        m.pump_at_with_dave(30u64)
+        assert m.status("63") is .Some(s) && s.readiness.dave_ready
+        assert m.diagnostics().dave_transition_ready_sent == 0u64
+        assert m.diagnostics().dave_execute_transitions == 1u64
+        assert m.diagnostics().dave_ready_events == 1u64
+        // A subsequent welcome transition 0 also executes immediately.
+        FakeVoiceCtl.push_binary(dave_server_frame(2u16, 30u8, [0u8, 0u8, 0xBBu8]))
+        m.pump_at_with_dave(40u64)
+        assert m.status("63") is .Some(s) && s.readiness.dave_ready
+        assert m.diagnostics().dave_transition_ready_sent == 0u64
+        assert m.diagnostics().dave_execute_transitions == 2u64
+        let _ = m.shutdown_with_dave(50u64)
+    }
+}
+
 test "M4 media send fails closed until opt-in transport DAVE and audio playback are all ready" {
     provide { FakeVoiceTransport, FakeVoiceUdp, MockDaveProvider, std.tasks.Tasks = std.tasks.PoolTasks } {
         MockDaveCtl.reset()

@@ -391,7 +391,14 @@ priv fn update_dave_ready(mut m: VoiceManager, idx: u64) needs { DaveProvider } 
     }
 }
 
-priv fn dave_prepare_transition(mut m: VoiceManager, idx: u64, transition_id: u16, version: u16) {
+priv fn dave_prepare_transition(mut m: VoiceManager, idx: u64, transition_id: u16, version: u16) needs { DaveProvider } {
+    // transition_id 0 is the initialization/sole-member transition: execute immediately without
+    // opcode 23/22. Non-zero transitions are staged and acknowledged with opcode 23.
+    if transition_id == 0u16 {
+        m.sessions[idx].dave_ready = false
+        dave_execute_transition(mut m, idx, 0u16, version)
+        return
+    }
     let kept: Vec<DavePendingTransition> = []
     for i in 0..m.sessions[idx].dave_transitions.len() {
         if m.sessions[idx].dave_transitions[i].id != transition_id {
@@ -402,9 +409,7 @@ priv fn dave_prepare_transition(mut m: VoiceManager, idx: u64, transition_id: u1
     kept.push(DavePendingTransition { id: transition_id, protocol_version: version })
     m.sessions[idx].dave_transitions = kept
     m.sessions[idx].dave_ready = false
-    if transition_id != 0u16 {
-        let _ = dave_send_transition_ready(mut m, idx, transition_id)
-    }
+    let _ = dave_send_transition_ready(mut m, idx, transition_id)
 }
 
 priv fn dave_take_transition(mut m: VoiceManager, idx: u64, transition_id: u16) -> Option<u16> {
