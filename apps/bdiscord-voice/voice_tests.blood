@@ -1770,11 +1770,17 @@ test "M3 mock DAVE provider handles epoch reinit version change and client-only 
         MockDaveCtl.reset()
         let m = VoiceManager.new(VoiceConfig.default())
         connect_ready_dave(mut m, "61", "610", 61u32, 0u64)
+        // Known users and external sender must survive the epoch-1 re-create.
+        FakeVoiceCtl.push_text("{\"op\":11,\"d\":{\"user_ids\":[\"1000\",\"2000\"]}}")
+        FakeVoiceCtl.push_binary(dave_server_frame(1u16, 25u8, [9u8, 8u8, 7u8]))
+        m.pump_at_with_dave(25u64)
+        assert MockDaveCtl.external_sender_seen() && MockDaveCtl.recognized_count() == 2u64
         // Prepare epoch 1 re-creates the group and sends a fresh key package.
         let kp_before = MockDaveCtl.key_package_count()
         FakeVoiceCtl.push_text("{\"op\":24,\"d\":{\"protocol_version\":1,\"epoch\":1}}")
         m.pump_at_with_dave(30u64)
         assert MockDaveCtl.init_count() == 1u64 && MockDaveCtl.key_package_count() == kp_before + 1u64
+        assert MockDaveCtl.external_sender_seen() && MockDaveCtl.recognized_count() == 2u64
         assert m.status("61") is .Some(s) && s.readiness.dave_required && !s.readiness.dave_ready
         // Establish readiness then change version with retained group (epoch > 1).
         FakeVoiceCtl.push_binary(dave_server_frame(1u16, 29u8, [0u8, 20u8, 0xAAu8]))

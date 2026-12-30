@@ -231,12 +231,38 @@ priv fn dave_apply_external_sender(mut m: VoiceManager, idx: u64, bytes: [u8]) -
     match DaveProvider.set_external_sender(id, bytes) {
         .Ok(_) => {
             m.sessions[idx].dave_external_sender_seen = true
+            // Retain the latest external sender so a group re-create/recovery can re-apply it.
             m.sessions[idx].dave_external_sender_pending.clear()
+            m.sessions[idx].dave_external_sender_pending.push_bytes(bytes)
             m.diagnostics.dave_external_senders += 1u64
             true
         },
         .Err(e) => { dave_set_error(mut m, idx, e); false },
     }
+}
+
+/// Re-apply the stored external sender and recognized-user set after creating or resetting a
+/// provider session; libdave session init/recreate clears both from the native session.
+priv fn dave_restore_session_context(mut m: VoiceManager, idx: u64) -> bool needs { DaveProvider } {
+    let .Some(id) = m.sessions[idx].dave_session else { return false }
+    if m.sessions[idx].dave_external_sender_pending.len() > 0u64 {
+        let sender = m.sessions[idx].dave_external_sender_pending.clone()
+        match DaveProvider.set_external_sender(id, sender.view_of()) {
+            .Ok(_) => {
+                m.sessions[idx].dave_external_sender_seen = true
+                m.diagnostics.dave_external_senders += 1u64
+            },
+            .Err(e) => { dave_set_error(mut m, idx, e); return false },
+        }
+    }
+    let users = m.sessions[idx].dave_users.clone()
+    for u in users {
+        match DaveProvider.add_recognized_user(id, u) {
+            .Ok(_) => (),
+            .Err(e) => { dave_set_error(mut m, idx, e); return false },
+        }
+    }
+    true
 }
 
 priv fn dave_track_user(mut m: VoiceManager, idx: u64, user_id: str) needs { DaveProvider } {
@@ -306,27 +332,13 @@ priv fn dave_ensure_session(mut m: VoiceManager, idx: u64, version: u16, recreat
             .Ok(id) => {
                 m.sessions[idx].dave_session = .Some(id)
                 m.diagnostics.dave_sessions_created += 1u64
-                let users = m.sessions[idx].dave_users.clone()
-                for u in users {
-                    match DaveProvider.add_recognized_user(id, u) {
-                        .Ok(_) => (),
-                        .Err(e) => {
-                            cleanup_dave_session(mut m, idx)
-                            dave_set_error(mut m, idx, e)
-                            return false
-                        },
-                    }
-                }
             },
             .Err(e) => { dave_set_error(mut m, idx, e); return false },
         }
     }
-    if !m.sessions[idx].dave_external_sender_seen && m.sessions[idx].dave_external_sender_pending.len() > 0u64 {
-        let pending = m.sessions[idx].dave_external_sender_pending.clone()
-        if !dave_apply_external_sender(mut m, idx, pending.view_of()) {
-            cleanup_dave_session(mut m, idx)
-            return false
-        }
+    if !dave_restore_session_context(mut m, idx) {
+        cleanup_dave_session(mut m, idx)
+        return false
     }
     if !dave_send_key_package(mut m, idx) {
         cleanup_dave_session(mut m, idx)
@@ -453,13 +465,7 @@ priv fn dave_recover_invalid(mut m: VoiceManager, idx: u64, transition_id: u16) 
             return
         },
     }
-    let users = m.sessions[idx].dave_users.clone()
-    for u in users {
-        match DaveProvider.add_recognized_user(id, u) {
-            .Ok(_) => (),
-            .Err(e) => { dave_set_error(mut m, idx, e) },
-        }
-    }
+    if !dave_restore_session_context(mut m, idx) { return }
     let _ = dave_send_key_package(mut m, idx)
 }
 
