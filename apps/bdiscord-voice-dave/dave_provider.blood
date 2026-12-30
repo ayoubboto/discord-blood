@@ -63,7 +63,10 @@ pub fn LibDaveConfig.official(path: str) -> LibDaveConfig {
     LibDaveConfig { library_path: path.clone(), expected_sha256: libdave_official_sha256() }
 }
 
-extern service LibDaveShim {
+// Provider layers serialize all native calls through their Shared mutex; sharing the extern
+// service binding lets the provider cross cooperative worker boundaries (for example a pump
+// task) while keeping native access serialized.
+shareable extern service LibDaveShim {
     fn acquire(path: [u8]) -> i32 = "bdave_acquire";
     fn release() -> i32 = "bdave_release";
     fn is_loaded() -> i32 = "bdave_is_loaded";

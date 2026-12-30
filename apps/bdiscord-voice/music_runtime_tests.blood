@@ -236,3 +236,390 @@ test "M5.6 MusicRuntime join capacity leave while buffering and shutdown active 
 
 
 
+
+test "M5.7 music runtime capacity validation and provider-aware effective player limits" {
+    assert music_effective_max_players(16u64, 63u64) == 16u64
+    assert music_effective_max_players(64u64, 63u64) == 31u64
+    assert music_effective_max_players(64u64, 64u64) == 32u64
+    assert music_effective_max_players(64u64, 4u64) == 2u64
+    assert music_effective_max_players(64u64, 3u64) == 1u64
+    assert music_effective_max_players(64u64, 0u64) == 64u64
+    assert music_effective_max_players(0u64, 63u64) == 16u64
+    assert MusicRuntimeConfig.validate(MusicRuntimeConfig.default()) is .Ok(_)
+    assert MusicRuntimeConfig.validate(MusicRuntimeConfig { max_players: 0u64 }) is .Err(PlayerError.InvalidState)
+    assert MusicRuntimeConfig.validate(MusicRuntimeConfig { max_players: 65u64 }) is .Err(PlayerError.InvalidState)
+    assert MusicRuntimeConfig.validate(MusicRuntimeConfig { player: MusicPlayerConfig { queue_limit: 0u64 } }) is .Err(PlayerError.InvalidState)
+
+    provide { std.sys.SystemFs, FakeVoiceTransport, FakeVoiceUdp, bdiscord_voice.DaveProvider.Unavailable, TestAudioEncoder, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        TestCodecCtl.reset()
+        TestCodecCtl.set_capacity(4u64)
+        let vm = VoiceManager.new(VoiceConfig { media_transport_enabled: true })
+        provide { MusicRuntime.Live(move vm, MusicRuntimeConfig { max_players: 4u64 }) } {
+            let d0 = MusicRuntime.diagnostics()
+            assert d0.players.max_players == 2u64
+            assert MusicRuntime.join("930", "9300", JoinOptions {}, 0u64, .None) is .Ok(_)
+            assert MusicRuntime.join("931", "9310", JoinOptions {}, 1u64, .None) is .Ok(_)
+            assert MusicRuntime.join("932", "9320", JoinOptions {}, 2u64, .None) is .Err(PlayerError.Capacity)
+            assert MusicRuntime.voice_status("932") is .None
+            let _ = MusicRuntime.shutdown(10u64)
+        }
+        TestCodecCtl.reset()
+        assert FakeVoiceCtl.active() == 0u64 && FakeUdpCtl.active() == 0u64
+    }
+}
+
+test "M5.7 MusicRuntime full reconnect restores readiness and resumes exactly once" {
+    provide { std.sys.SystemFs, FakeVoiceTransport, FakeVoiceUdp, bdiscord_voice.DaveProvider.Unavailable, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        let bridge = bdiscord.GatewayBridge.new()
+        let shared = bdiscord.GatewayBridge.share(bridge)
+        let vm = VoiceManager.with_bridge(VoiceConfig { media_transport_enabled: true, reconnect_base_ms: 10u64, reconnect_max_ms: 20u64 }, move shared)
+        let cfg = MusicRuntimeConfig {
+            player: MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64, recovery_timeout_ms: 500u64 } },
+            max_players: 2u64,
+        }
+        provide { MusicRuntime.Live(move vm, cfg) } {
+            assert MusicRuntime.join("720", "7200", JoinOptions {}, 0u64, .None) is .Ok(_)
+            bdiscord.GatewayBridge.push_voice_event(bridge, bdiscord.GatewayVoiceEvent.VoiceState {
+                guild: "720", channel: "7200", user_id: "1000", session_id: "sess-720", self_mute: false, self_deaf: false,
+            })
+            bdiscord.GatewayBridge.push_voice_event(bridge, bdiscord.GatewayVoiceEvent.VoiceServer {
+                guild: "720", token: "voice-token-720", endpoint: "voice-720.example.test:443",
+            })
+            FakeVoiceCtl.push_text(hello_text(1_000u64))
+            FakeVoiceCtl.push_text(ready_text(720u32, "[\"aead_aes256_gcm_rtpsize\"]"))
+            let _ = MusicRuntime.pump(10u64)
+            FakeVoiceCtl.push_text(session_text("aead_aes256_gcm_rtpsize", 0u16))
+            let _ = MusicRuntime.pump(20u64)
+            assert MusicRuntime.voice_status("720") is .Some(s) && s.phase is ConnectionPhase.Ready
+            assert MusicRuntime.play("720", music_test_track("reconnect-runtime", 4800u64), 30u64, .None) is .Ok(_)
+            let _ = MusicRuntime.pump(30u64)
+            assert MusicRuntime.snapshot("720") is .Some(s) && s.state == PlaybackState.Playing && s.position_ms == 20u64
+            let _ = MusicRuntime.take_events()
+            // Full reconnect via fatal-session close (gateway reconnect path); readiness resets.
+            FakeVoiceCtl.push_closed(4006u16)
+            let _ = MusicRuntime.pump(40u64)
+            assert MusicRuntime.snapshot("720") is .Some(s) && s.state == PlaybackState.Paused
+            assert MusicRuntime.voice_status("720") is .Some(s) && s.phase is ConnectionPhase.AwaitingGateway
+            assert MusicRuntime.voice_status("720") is .Some(s) && !s.readiness.audio_ready && !s.readiness.playback_ready
+            // Gateway provides fresh credentials; handshake completes without any manual readiness setter.
+            bdiscord.GatewayBridge.push_voice_event(bridge, bdiscord.GatewayVoiceEvent.VoiceState {
+                guild: "720", channel: "7200", user_id: "1000", session_id: "sess-720-new", self_mute: false, self_deaf: false,
+            })
+            bdiscord.GatewayBridge.push_voice_event(bridge, bdiscord.GatewayVoiceEvent.VoiceServer {
+                guild: "720", token: "voice-token-720-new", endpoint: "voice-720-new.example.test:443",
+            })
+            FakeVoiceCtl.push_text(hello_text(1_000u64))
+            FakeVoiceCtl.push_text(ready_text(720u32, "[\"aead_aes256_gcm_rtpsize\"]"))
+            let _ = MusicRuntime.pump(50u64)
+            FakeVoiceCtl.push_text(session_text("aead_aes256_gcm_rtpsize", 0u16))
+            let _ = MusicRuntime.pump(60u64)
+            assert MusicRuntime.voice_status("720") is .Some(s) && s.phase is ConnectionPhase.Ready
+            assert MusicRuntime.voice_status("720") is .Some(s) && s.readiness.audio_ready && s.readiness.playback_ready && s.readiness.media_ready
+            assert MusicRuntime.snapshot("720") is .Some(s) && s.state == PlaybackState.Playing
+            let evs = MusicRuntime.take_events()
+            let kinds: Vec<str> = []
+            for e in evs { kinds.push(PlayerEvent.kind(e)) }
+            assert kinds.len() == 2u64 && kinds[0u64] == "player_disconnected" && kinds[1u64] == "playback_resumed"
+            // Subsequent pumps must not emit duplicate PlaybackResumed events.
+            let _ = MusicRuntime.pump(80u64)
+            let _ = MusicRuntime.pump(100u64)
+            let _ = MusicRuntime.pump(120u64)
+            let evs2 = MusicRuntime.take_events()
+            for e in evs2.view_of() { assert PlayerEvent.kind(e) != "playback_resumed" }
+            assert MusicRuntime.snapshot("720") is .Some(s) && s.state == PlaybackState.Completed
+            let d = MusicRuntime.shutdown(140u64)
+            assert d.closed && d.voice.active_sessions == 0u64
+        }
+        bdiscord.GatewayBridge.close(move bridge)
+        assert FakeVoiceCtl.active() == 0u64 && FakeUdpCtl.active() == 0u64
+    }
+}
+
+test "M5.7 MusicRuntime failed reconnect terminates playback without false resume" {
+    provide { std.sys.SystemFs, FakeVoiceTransport, FakeVoiceUdp, bdiscord_voice.DaveProvider.Unavailable, TestAudioEncoder, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        TestCodecCtl.reset()
+        let bridge = bdiscord.GatewayBridge.new()
+        let shared = bdiscord.GatewayBridge.share(bridge)
+        let vm = VoiceManager.with_bridge(VoiceConfig { media_transport_enabled: true, max_reconnect_attempts: 0u64, reconnect_base_ms: 10u64, reconnect_max_ms: 20u64 }, move shared)
+        let cfg = MusicRuntimeConfig {
+            player: MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64, recovery_timeout_ms: 500u64 } },
+            max_players: 2u64,
+        }
+        provide { MusicRuntime.Live(move vm, cfg) } {
+            assert MusicRuntime.join("740", "7400", JoinOptions {}, 0u64, .None) is .Ok(_)
+            bdiscord.GatewayBridge.push_voice_event(bridge, bdiscord.GatewayVoiceEvent.VoiceState {
+                guild: "740", channel: "7400", user_id: "1000", session_id: "sess-740", self_mute: false, self_deaf: false,
+            })
+            bdiscord.GatewayBridge.push_voice_event(bridge, bdiscord.GatewayVoiceEvent.VoiceServer {
+                guild: "740", token: "voice-token-740", endpoint: "voice-740.example.test:443",
+            })
+            FakeVoiceCtl.push_text(hello_text(1_000u64))
+            FakeVoiceCtl.push_text(ready_text(740u32, "[\"aead_aes256_gcm_rtpsize\"]"))
+            let _ = MusicRuntime.pump(10u64)
+            FakeVoiceCtl.push_text(session_text("aead_aes256_gcm_rtpsize", 0u16))
+            let _ = MusicRuntime.pump(20u64)
+            assert MusicRuntime.play("740", music_test_track("failed-reconnect", 4800u64), 30u64, .None) is .Ok(_)
+            let _ = MusicRuntime.pump(30u64)
+            let _ = MusicRuntime.take_events()
+            FakeUdpCtl.clear_logs()
+            FakeVoiceCtl.push_transport_error()
+            let _ = MusicRuntime.pump(40u64)
+            assert MusicRuntime.voice_status("740") is .Some(s) && s.phase is ConnectionPhase.Failed
+            assert MusicRuntime.snapshot("740") is .Some(s) && s.state == PlaybackState.Failed && s.error == "voice_failed"
+            let evs = MusicRuntime.take_events()
+            let kinds: Vec<str> = []
+            for e in evs { kinds.push(PlayerEvent.kind(e)) }
+            assert kinds.len() == 3u64 && kinds[0u64] == "player_disconnected" && kinds[1u64] == "track_failed" && kinds[2u64] == "playback_error"
+            assert MusicRuntime.resume("740", 50u64) is .Err(PlayerError.NotConnected)
+            assert FakeUdpCtl.sent_count() == 0u64
+            let _ = MusicRuntime.shutdown(60u64)
+        }
+        bdiscord.GatewayBridge.close(move bridge)
+        assert FakeVoiceCtl.active() == 0u64 && FakeUdpCtl.active() == 0u64
+    }
+}
+
+test "M5.7 MusicRuntime recovery timeout fails playback predictably" {
+    provide { std.sys.SystemFs, FakeVoiceTransport, FakeVoiceUdp, bdiscord_voice.DaveProvider.Unavailable, TestAudioEncoder, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        TestCodecCtl.reset()
+        let bridge = bdiscord.GatewayBridge.new()
+        let shared = bdiscord.GatewayBridge.share(bridge)
+        let vm = VoiceManager.with_bridge(VoiceConfig { media_transport_enabled: true, reconnect_base_ms: 1_000u64, reconnect_max_ms: 2_000u64 }, move shared)
+        let cfg = MusicRuntimeConfig {
+            player: MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64, recovery_timeout_ms: 50u64 } },
+            max_players: 2u64,
+        }
+        provide { MusicRuntime.Live(move vm, cfg) } {
+            assert MusicRuntime.join("741", "7410", JoinOptions {}, 0u64, .None) is .Ok(_)
+            bdiscord.GatewayBridge.push_voice_event(bridge, bdiscord.GatewayVoiceEvent.VoiceState {
+                guild: "741", channel: "7410", user_id: "1000", session_id: "sess-741", self_mute: false, self_deaf: false,
+            })
+            bdiscord.GatewayBridge.push_voice_event(bridge, bdiscord.GatewayVoiceEvent.VoiceServer {
+                guild: "741", token: "voice-token-741", endpoint: "voice-741.example.test:443",
+            })
+            FakeVoiceCtl.push_text(hello_text(1_000u64))
+            FakeVoiceCtl.push_text(ready_text(741u32, "[\"aead_aes256_gcm_rtpsize\"]"))
+            let _ = MusicRuntime.pump(10u64)
+            FakeVoiceCtl.push_text(session_text("aead_aes256_gcm_rtpsize", 0u16))
+            let _ = MusicRuntime.pump(20u64)
+            assert MusicRuntime.play("741", music_test_track("timeout-recovery", 4800u64), 30u64, .None) is .Ok(_)
+            let _ = MusicRuntime.pump(30u64)
+            let _ = MusicRuntime.take_events()
+            FakeVoiceCtl.push_transport_error()
+            let _ = MusicRuntime.pump(40u64)
+            assert MusicRuntime.voice_status("741") is .Some(s) && s.phase is ConnectionPhase.Reconnecting
+            assert MusicRuntime.snapshot("741") is .Some(s) && s.state == PlaybackState.Paused
+            let _ = MusicRuntime.pump(80u64)
+            assert MusicRuntime.snapshot("741") is .Some(s) && s.state == PlaybackState.Paused
+            let _ = MusicRuntime.pump(90u64)
+            assert MusicRuntime.snapshot("741") is .Some(s) && s.state == PlaybackState.Failed && s.error == "voice_recovery_timeout"
+            let evs = MusicRuntime.take_events()
+            let kinds: Vec<str> = []
+            for e in evs { kinds.push(PlayerEvent.kind(e)) }
+            assert kinds.len() == 3u64 && kinds[0u64] == "player_disconnected" && kinds[1u64] == "track_failed" && kinds[2u64] == "playback_error"
+            let _ = MusicRuntime.shutdown(100u64)
+        }
+        bdiscord.GatewayBridge.close(move bridge)
+        assert FakeVoiceCtl.active() == 0u64 && FakeUdpCtl.active() == 0u64
+    }
+}
+
+test "M5.7 session replacement never emits obsolete resume and explicit resume restores readiness" {
+    provide { std.sys.SystemFs, FakeVoiceTransport, FakeVoiceUdp, bdiscord_voice.DaveProvider.Unavailable, TestAudioEncoder, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        TestCodecCtl.reset()
+        let vm = VoiceManager.new(VoiceConfig { media_transport_enabled: true })
+        connect_ready_plain(mut vm, "830", "8300", 830u32, "aead_aes256_gcm_rtpsize", 0u16, 0u64)
+        let gen1 = match vm.status("830") { .Some(s) => s.generation, .None => 0u64 }
+        assert vm.set_audio_ready("830", true) is .Ok(_)
+        let pm = PlayerManager.new(MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64, recovery_timeout_ms: 500u64 } })
+        assert pm.play("830", music_test_track("replacement-order", 3840u64), 0u64) is .Ok(_)
+        pm.tick_voice(mut vm, 0u64)
+        assert pm.player_snapshot("830") is .Some(s) && s.state == PlaybackState.Playing && s.position_ms == 20u64
+        let _ = pm.take_events()
+        // Voice disappears; the player pauses and remembers it wanted to resume.
+        assert vm.leave_at_with_dave("830", 5u64) is .Ok(_)
+        pm.tick_voice(mut vm, 6u64)
+        assert pm.player_snapshot("830") is .Some(s) && s.state == PlaybackState.Paused
+        // New session (new generation) becomes Ready; readiness is restored automatically.
+        let _ = vm.join_at_with_dave("830", "8300", JoinOptions {}, 10u64)
+        FakeVoiceCtl.push_text(hello_text(1_000u64))
+        FakeVoiceCtl.push_text(ready_text(830u32, "[\"aead_aes256_gcm_rtpsize\"]"))
+        vm.on_gateway_event_with_dave(voice_state_event("830", "8300", "1000", "sess-new-830"), 11u64)
+        vm.on_gateway_event_with_dave(voice_server_event("830", "voice-token-830-new", "voice-830-new.example.test:443"), 12u64)
+        vm.pump_at_with_dave(13u64)
+        FakeVoiceCtl.push_text(session_text("aead_aes256_gcm_rtpsize", 0u16))
+        vm.pump_at_with_dave(14u64)
+        let gen2 = match vm.status("830") { .Some(s) => s.generation, .None => 0u64 }
+        assert gen2 > gen1
+        assert vm.status("830") is .Some(s) && s.phase == .Ready && !s.readiness.audio_ready
+        pm.restore_voice_readiness(mut vm)
+        assert vm.status("830") is .Some(s) && s.readiness.audio_ready && s.readiness.playback_ready && s.readiness.media_ready
+        pm.tick_voice(mut vm, 20u64)
+        assert pm.player_snapshot("830") is .Some(s) && s.state == PlaybackState.Stopped && s.session_generation == gen2
+        let evs = pm.take_events()
+        let kinds: Vec<str> = []
+        let reasons: Vec<str> = []
+        for e in evs {
+            kinds.push(PlayerEvent.kind(e))
+            match e {
+                .PlayerDisconnected { reason, .. } => reasons.push(reason.clone()),
+                _ => (),
+            }
+        }
+        assert kinds.len() == 2u64 && kinds[0u64] == "player_disconnected" && kinds[1u64] == "player_disconnected"
+        assert reasons.len() == 2u64 && reasons[0u64] == "voice_unavailable" && reasons[1u64] == "session_replaced"
+        // Explicit resume works without a manual readiness setter and starts a fresh track.
+        assert pm.resume("830", 30u64) is .Ok(_)
+        assert pm.player_snapshot("830") is .Some(s) && s.state == PlaybackState.Playing
+        let evs2 = pm.take_events()
+        let started = 0u64
+        for e in evs2 {
+            assert PlayerEvent.kind(e) != "playback_resumed"
+            if PlayerEvent.kind(e) == "track_started" { started += 1u64 }
+        }
+        assert started == 1u64
+        pm.tick_voice(mut vm, 30u64)
+        assert pm.player_snapshot("830") is .Some(s) && s.state == PlaybackState.Playing && s.position_ms == 20u64
+        pm.shutdown_voice(mut vm, 40u64)
+        let _ = vm.shutdown_with_dave(50u64)
+        assert FakeUdpCtl.active() == 0u64 && FakeVoiceCtl.active() == 0u64
+    }
+}
+
+test "M5.7 independent multi-guild recovery restores only the reconnecting guild" {
+    provide { std.sys.SystemFs, FakeVoiceTransport, FakeVoiceUdp, bdiscord_voice.DaveProvider.Unavailable, TestAudioEncoder, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        TestCodecCtl.reset()
+        let vm = VoiceManager.new(VoiceConfig { media_transport_enabled: true })
+        connect_ready_plain(mut vm, "840", "8400", 840u32, "aead_aes256_gcm_rtpsize", 0u16, 0u64)
+        let _ = vm.join_at_with_dave("841", "8410", JoinOptions {}, 0u64)
+        FakeVoiceCtl.push_text_for(2u64, hello_text(1_000u64))
+        FakeVoiceCtl.push_text_for(2u64, ready_text(841u32, "[\"aead_aes256_gcm_rtpsize\"]"))
+        vm.on_gateway_event_with_dave(voice_state_event("841", "8410", "1000", "sess-841"), 0u64)
+        vm.on_gateway_event_with_dave(voice_server_event("841", "voice-token-841", "voice-841.example.test:443"), 0u64)
+        vm.pump_at_with_dave(10u64)
+        FakeVoiceCtl.push_text_for(2u64, session_text("aead_aes256_gcm_rtpsize", 0u16))
+        vm.pump_at_with_dave(20u64)
+        assert vm.set_audio_ready("840", true) is .Ok(_)
+        assert vm.set_audio_ready("841", true) is .Ok(_)
+        let pm = PlayerManager.new(MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64, recovery_timeout_ms: 500u64 } })
+        assert pm.play("840", music_test_track("steady-guild", 4800u64), 0u64) is .Ok(_)
+        assert pm.play("841", music_test_track("recovering-guild", 4800u64), 0u64) is .Ok(_)
+        pm.tick_voice(mut vm, 0u64)
+        assert pm.player_snapshot("840") is .Some(s) && s.state == PlaybackState.Playing && s.position_ms == 20u64
+        assert pm.player_snapshot("841") is .Some(s) && s.state == PlaybackState.Playing && s.position_ms == 20u64
+        let _ = pm.take_events()
+        // Endpoint loss resets only guild 841's transport and readiness.
+        vm.on_gateway_event_with_dave(voice_server_event("841", "", ""), 5u64)
+        assert vm.status("841") is .Some(s) && s.phase == .AwaitingGateway && !s.readiness.audio_ready
+        assert vm.status("840") is .Some(s) && s.phase == .Ready && s.readiness.media_ready
+        pm.tick_voice(mut vm, 10u64)
+        assert pm.player_snapshot("841") is .Some(s) && s.state == PlaybackState.Paused
+        assert pm.player_snapshot("840") is .Some(s) && s.state == PlaybackState.Playing
+        // New connection (third fake socket) completes handshake; readiness restored automatically.
+        FakeVoiceCtl.push_text_for(3u64, hello_text(1_000u64))
+        FakeVoiceCtl.push_text_for(3u64, ready_text(841u32, "[\"aead_aes256_gcm_rtpsize\"]"))
+        vm.on_gateway_event_with_dave(voice_state_event("841", "8410", "1000", "sess-841-new"), 15u64)
+        vm.on_gateway_event_with_dave(voice_server_event("841", "voice-token-841-new", "voice-841-new.example.test:443"), 16u64)
+        vm.pump_at_with_dave(20u64)
+        FakeVoiceCtl.push_text_for(3u64, session_text("aead_aes256_gcm_rtpsize", 0u16))
+        vm.pump_at_with_dave(25u64)
+        assert vm.status("841") is .Some(s) && s.phase == .Ready && !s.readiness.audio_ready
+        pm.restore_voice_readiness(mut vm)
+        assert vm.status("841") is .Some(s) && s.readiness.audio_ready && s.readiness.playback_ready
+        pm.tick_voice(mut vm, 30u64)
+        assert pm.player_snapshot("841") is .Some(s) && s.state == PlaybackState.Playing
+        assert pm.player_snapshot("840") is .Some(s) && s.state == PlaybackState.Playing
+        let evs = pm.take_events()
+        let g841_disconnected = 0u64
+        let g841_resumed = 0u64
+        let g840_events = 0u64
+        for e in evs {
+            let g = PlayerEvent.guild_id(e)
+            if g == "841" {
+                let k = PlayerEvent.kind(e)
+                if k == "player_disconnected" { g841_disconnected += 1u64 }
+                if k == "playback_resumed" { g841_resumed += 1u64 }
+            } else if g == "840" {
+                g840_events += 1u64
+            }
+        }
+        assert g841_disconnected == 1u64 && g841_resumed == 1u64 && g840_events == 0u64
+        pm.shutdown_voice(mut vm, 40u64)
+        let _ = vm.shutdown_with_dave(50u64)
+        assert FakeUdpCtl.active() == 0u64 && FakeVoiceCtl.active() == 0u64
+    }
+}
+
+test "M5.7 temporary DAVE transition delays reconnect resume without false PlaybackResumed" {
+    provide { std.sys.SystemFs, FakeVoiceTransport, FakeVoiceUdp, MockDaveProvider, TestAudioEncoder, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        MockDaveCtl.reset()
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        TestCodecCtl.reset()
+        let vm = VoiceManager.new(VoiceConfig { media_transport_enabled: true, reconnect_base_ms: 10u64, reconnect_max_ms: 20u64 })
+        connect_ready_dave(mut vm, "850", "8500", 850u32, 0u64)
+        establish_mock_dave(mut vm, "850", 30u64)
+        assert vm.set_audio_ready("850", true) is .Ok(_)
+        let pm = PlayerManager.new(MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64, recovery_timeout_ms: 500u64 } })
+        assert pm.play("850", music_test_track("dave-transition", 4800u64), 40u64) is .Ok(_)
+        pm.tick_voice(mut vm, 40u64)
+        assert pm.player_snapshot("850") is .Some(s) && s.state == PlaybackState.Playing && s.position_ms == 20u64
+        let _ = pm.take_events()
+        // Interruption schedules a resume; the player pauses while voice is unavailable.
+        FakeVoiceCtl.push_transport_error()
+        vm.pump_at_with_dave(50u64)
+        pm.tick_voice(mut vm, 51u64)
+        assert pm.player_snapshot("850") is .Some(s) && s.state == PlaybackState.Paused
+        vm.pump_at_with_dave(60u64)
+        FakeVoiceCtl.push_text(hello_text(1_000u64))
+        vm.pump_at_with_dave(61u64)
+        FakeVoiceCtl.push_text("{\"op\":9,\"d\":null}")
+        vm.pump_at_with_dave(62u64)
+        assert vm.status("850") is .Some(s) && s.phase == .Ready
+        // A DAVE prepare transition makes media temporarily unready.
+        FakeVoiceCtl.push_text("{\"op\":21,\"d\":{\"protocol_version\":1,\"transition_id\":9}}")
+        vm.pump_at_with_dave(63u64)
+        assert vm.status("850") is .Some(s) && s.readiness.dave_required && !s.readiness.dave_ready
+        pm.restore_voice_readiness(mut vm)
+        pm.tick_voice(mut vm, 70u64)
+        assert pm.player_snapshot("850") is .Some(s) && s.state == PlaybackState.Paused
+        let evs = pm.take_events()
+        let resumed_during_transition = 0u64
+        for e in evs {
+            if PlayerEvent.kind(e) == "playback_resumed" { resumed_during_transition += 1u64 }
+        }
+        assert resumed_during_transition == 0u64
+        // Executing the transition restores readiness; playback resumes exactly once.
+        FakeVoiceCtl.push_text("{\"op\":22,\"d\":{\"transition_id\":9}}")
+        vm.pump_at_with_dave(80u64)
+        assert vm.status("850") is .Some(s) && s.readiness.dave_ready && s.readiness.media_ready
+        pm.tick_voice(mut vm, 80u64)
+        assert pm.player_snapshot("850") is .Some(s) && s.state == PlaybackState.Playing
+        let evs2 = pm.take_events()
+        let resumed = 0u64
+        for e in evs2 {
+            if PlayerEvent.kind(e) == "playback_resumed" { resumed += 1u64 }
+        }
+        assert resumed == 1u64
+        pm.tick_voice(mut vm, 100u64)
+        let evs3 = pm.take_events()
+        for e in evs3 { assert PlayerEvent.kind(e) != "playback_resumed" }
+        pm.shutdown_voice(mut vm, 120u64)
+        let _ = vm.shutdown_with_dave(130u64)
+        assert MockDaveCtl.session_count() == 0u64 && FakeUdpCtl.active() == 0u64
+    }
+}

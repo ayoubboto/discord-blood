@@ -89,7 +89,49 @@ pub struct MusicPlayer {
     priv destroyed: bool = false,
     priv last_error: str = "",
     priv resume_after_reconnect: bool = false,
+    priv voice_lost_at_ms: Option<u64> = .None,
     priv events: Vec<PlayerEvent> = [],
+}
+
+priv fn music_fail_voice(mut p: MusicPlayer, now_ms: u64, code: str) needs { AudioStreamProvider, AudioCodecContexts } {
+    if p.queue.current() is .Some(cur) {
+        p.last_error = code.clone()
+        music_emit(mut p, PlayerEvent.TrackFailed {
+            guild_id: p.guild_id.clone(), track_id: cur.id.clone(), title: cur.title.clone(), error: code.clone(),
+        })
+    }
+    p.last_error = code.clone()
+    p.state = .Failed
+    p.resume_after_reconnect = false
+    p.voice_lost_at_ms = .None
+    p.idle_since_ms = .Some(now_ms)
+    p.engine.stop(now_ms)
+    p.engine.destroy()
+    music_emit(mut p, PlayerEvent.PlaybackError { guild_id: p.guild_id.clone(), error: code.clone() })
+}
+
+priv fn music_voice_readiness_ready(manager: VoiceManager, guild_id: str) -> bool {
+    match VoiceManager.media_readiness(manager, guild_id) {
+        .Ok(r) => r.media_ready,
+        .Err(_) => false,
+    }
+}
+
+/// Restore audio-source and playback readiness for an active player whose voice session became
+/// `Ready` again after a full reconnect or session replacement. Returns true when restored.
+pub fn MusicPlayer.restore_voice_readiness(mut p: MusicPlayer, mut manager: VoiceManager) -> bool {
+    if p.destroyed { return false }
+    let active = p.queue.current() is .Some(_) && (p.state is .Playing || p.state is .Paused)
+    if !active { return false }
+    match VoiceManager.status(manager, p.guild_id) {
+        .Some(st) => if st.phase is .Ready {
+            match VoiceManager.set_audio_ready(mut manager, p.guild_id, true) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        } else { false },
+        .None => false,
+    }
 }
 
 pub fn MusicPlayer.new(config: MusicPlayerConfig, guild_id: str) -> MusicPlayer {
@@ -237,6 +279,7 @@ pub fn MusicPlayer.clear_queue(mut p: MusicPlayer, now_ms: u64) -> u64 needs { A
     p.queue.clear()
     p.state = .Stopped
     p.resume_after_reconnect = false
+    p.voice_lost_at_ms = .None
     p.idle_since_ms = .Some(now_ms)
     n
 }
@@ -268,6 +311,7 @@ priv fn music_map_audio_error(e: PlaybackError) -> PlayerError {
     if e is .MissingDependency { return .MissingDependency }
     if e is .UnsupportedFormat { return .UnsupportedSeek }
     if e is .InvalidVolume { return .InvalidVolume }
+    if e is .BufferFull { return .Capacity }
     if e is .Io { return .Io }
     .AudioFailure
 }
@@ -313,6 +357,7 @@ priv fn music_start_current(mut p: MusicPlayer, now_ms: u64) -> Result<MusicTrac
     p.consecutive_failures = 0u64
     p.idle_since_ms = .None
     p.resume_after_reconnect = false
+    p.voice_lost_at_ms = .None
     p.last_error = ""
     music_emit(mut p, PlayerEvent.TrackStarted {
         guild_id: p.guild_id.clone(), track_id: track.id.clone(), title: track.title.clone(), duration_ms: p.duration_ms(),
@@ -419,6 +464,7 @@ pub fn MusicPlayer.resume(mut p: MusicPlayer, now_ms: u64) -> Result<(), PlayerE
             .Ok(_) => {
                 p.state = .Playing
                 p.resume_after_reconnect = false
+                p.voice_lost_at_ms = .None
                 let id = p.queue.current_id()
                 music_emit(mut p, PlayerEvent.PlaybackResumed { guild_id: p.guild_id.clone(), track_id: id })
                 return .Ok(())
@@ -448,6 +494,7 @@ pub fn MusicPlayer.stop(mut p: MusicPlayer, now_ms: u64) -> Result<(), PlayerErr
     p.queue.clear()
     p.state = .Stopped
     p.resume_after_reconnect = false
+    p.voice_lost_at_ms = .None
     p.consecutive_failures = 0u64
     p.idle_since_ms = .Some(now_ms)
     if had_current { music_emit(mut p, PlayerEvent.QueueFinished { guild_id: p.guild_id.clone() }) }
@@ -514,6 +561,7 @@ priv fn music_finish_queue(mut p: MusicPlayer, now_ms: u64) {
     p.state = .Completed
     p.idle_since_ms = .Some(now_ms)
     p.resume_after_reconnect = false
+    p.voice_lost_at_ms = .None
     music_emit(mut p, PlayerEvent.QueueFinished { guild_id: p.guild_id.clone() })
 }
 
@@ -596,6 +644,20 @@ pub fn MusicPlayer.tick_voice(mut p: MusicPlayer, mut manager: VoiceManager, now
         .None => false,
     }
     if !voice_ready {
+        let terminal = match status {
+            .Some(st) => st.phase is .Failed || st.phase is .Closed,
+            .None => false,
+        }
+        let active = p.queue.current() is .Some(_) && (p.state is .Playing || p.state is .Paused || p.resume_after_reconnect)
+        if terminal && active {
+            if p.connected {
+                let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
+                p.connected = false
+                music_emit(mut p, PlayerEvent.PlayerDisconnected { guild_id: p.guild_id.clone(), reason: "voice_failed" })
+            }
+            music_fail_voice(mut p, now_ms, "voice_failed")
+            return PlaybackPumpReport { state: p.state, underruns: p.engine.metrics().underruns, overruns: p.engine.metrics().overruns }
+        }
         if p.connected {
             let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
             p.connected = false
@@ -606,39 +668,85 @@ pub fn MusicPlayer.tick_voice(mut p: MusicPlayer, mut manager: VoiceManager, now
             }
             music_emit(mut p, PlayerEvent.PlayerDisconnected { guild_id: p.guild_id.clone(), reason: "voice_unavailable" })
         }
+        if p.resume_after_reconnect && p.queue.current() is .Some(_) {
+            let started = match p.voice_lost_at_ms {
+                .Some(v) => v,
+                .None => {
+                    p.voice_lost_at_ms = .Some(now_ms)
+                    now_ms
+                },
+            }
+            if now_ms >= started && now_ms - started >= p.config.audio.recovery_timeout_ms {
+                music_fail_voice(mut p, now_ms, "voice_recovery_timeout")
+            }
+        }
         if p.queue.is_empty() && p.idle_since_ms is .None { p.idle_since_ms = .Some(now_ms) }
         return PlaybackPumpReport { state: p.state, underruns: p.engine.metrics().underruns, overruns: p.engine.metrics().overruns }
     }
     let .Some(st) = status else { return PlaybackPumpReport { state: p.state } }
     let gen = st.generation
-    if !p.connected {
-        p.connected = true
-        p.session_generation = gen
-        if p.last_generation == 0u64 { p.last_generation = gen }
-        if p.resume_after_reconnect && p.queue.current() is .Some(_) {
-            if p.engine.loaded() && p.engine.state() is .Paused {
-                let _ = p.engine.resume(now_ms)
-                p.state = .Playing
-                let id = p.queue.current_id()
-                music_emit(mut p, PlayerEvent.PlaybackResumed { guild_id: p.guild_id.clone(), track_id: id })
-            }
-            p.resume_after_reconnect = false
-        }
-    }
+    // Generation replacement must be handled before any reconnect-resume decision so an old
+    // engine/session can never emit PlaybackResumed against a newer voice session.
     if p.last_generation != 0u64 && gen != p.last_generation {
         let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
         p.engine.stop(now_ms)
         p.engine.destroy()
         p.state = .Stopped
+        p.connected = true
         p.session_generation = gen
         p.last_generation = gen
         p.resume_after_reconnect = false
+        p.voice_lost_at_ms = .None
         p.idle_since_ms = .Some(now_ms)
         music_emit(mut p, PlayerEvent.PlayerDisconnected { guild_id: p.guild_id.clone(), reason: "session_replaced" })
         return PlaybackPumpReport { state: p.state }
     }
+    if p.last_generation == 0u64 { p.last_generation = gen }
+    if !p.connected {
+        p.connected = true
+        p.session_generation = gen
+    }
     p.last_generation = gen
     p.session_generation = gen
+    // Resume only after the same generation is Ready and every media prerequisite is present.
+    // Waiting here avoids false PlaybackResumed events during voice loss or DAVE transitions.
+    if p.resume_after_reconnect {
+        if p.queue.current() is .Some(_) && p.engine.loaded() && p.engine.state() is .Paused {
+            if music_voice_readiness_ready(manager, p.guild_id) {
+                match p.engine.resume(now_ms) {
+                    .Ok(_) => {
+                        p.state = .Playing
+                        p.resume_after_reconnect = false
+                        p.voice_lost_at_ms = .None
+                        let id = p.queue.current_id()
+                        music_emit(mut p, PlayerEvent.PlaybackResumed { guild_id: p.guild_id.clone(), track_id: id })
+                    },
+                    .Err(_) => {
+                        music_fail_voice(mut p, now_ms, "voice_resume_failed")
+                    },
+                }
+            } else {
+                let started = match p.voice_lost_at_ms {
+                    .Some(v) => v,
+                    .None => {
+                        p.voice_lost_at_ms = .Some(now_ms)
+                        now_ms
+                    },
+                }
+                if now_ms >= started && now_ms - started >= p.config.audio.recovery_timeout_ms {
+                    music_fail_voice(mut p, now_ms, "voice_recovery_timeout")
+                }
+            }
+        } else if p.engine.loaded() && p.engine.state() is .Playing {
+            p.resume_after_reconnect = false
+            p.voice_lost_at_ms = .None
+        } else if p.queue.current() is .None || p.state is .Stopped {
+            p.resume_after_reconnect = false
+            p.voice_lost_at_ms = .None
+        }
+    } else {
+        p.voice_lost_at_ms = .None
+    }
     if p.queue.current() is .Some(_) && p.state is .Playing {
         let report = p.engine.pump_voice(mut manager, now_ms, .None)
         let es = p.engine.state()
@@ -676,6 +784,7 @@ pub fn MusicPlayer.destroy(mut p: MusicPlayer, now_ms: u64) needs { AudioStreamP
     p.connected = false
     p.destroyed = true
     p.resume_after_reconnect = false
+    p.voice_lost_at_ms = .None
     music_emit(mut p, PlayerEvent.PlayerDestroyed { guild_id: p.guild_id.clone() })
 }
 

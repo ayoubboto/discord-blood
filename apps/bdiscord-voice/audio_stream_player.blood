@@ -24,7 +24,32 @@ pub struct StreamingAudioPlayer {
     priv played_samples: u64 = 0u64,
     priv metrics: PlaybackMetrics = PlaybackMetrics {},
     priv codec: Option<u64> = .None,
+    priv recovery_started_ms: Option<u64> = .None,
     pub guild_id: str = "",
+}
+
+priv fn stream_player_fail_permanent(mut p: StreamingAudioPlayer) {
+    p.metrics.underruns += 1u64
+    p.metrics.frames_dropped += 1u64
+    p.state = .Failed
+    p.recovery_started_ms = .None
+}
+
+priv fn stream_player_recovery_wait(mut p: StreamingAudioPlayer, now_ms: u64) -> bool {
+    let started = match p.recovery_started_ms {
+        .Some(v) => v,
+        .None => {
+            p.recovery_started_ms = .Some(now_ms)
+            now_ms
+        },
+    }
+    if now_ms >= started && now_ms - started >= p.config.recovery_timeout_ms {
+        stream_player_fail_permanent(mut p)
+        return false
+    }
+    p.metrics.backpressure_events += 1u64
+    p.metrics.underruns += 1u64
+    true
 }
 
 pub fn StreamingAudioPlayer.new(config: AudioPlayerConfig) -> StreamingAudioPlayer {
@@ -112,6 +137,7 @@ pub fn StreamingAudioPlayer.load_source(mut p: StreamingAudioPlayer, move spec: 
     p.total_scheduled_ms = 0u64
     p.prev_drift_ms = 0i64
     p.played_samples = 0u64
+    p.recovery_started_ms = .None
     p.metrics = PlaybackMetrics {}
     p.metrics.frames_skipped = skipped_on_replace
     // Prefetch a bounded initial queue.
@@ -148,6 +174,7 @@ pub fn StreamingAudioPlayer.play(mut p: StreamingAudioPlayer, now_ms: u64) -> Re
             p.state = .Playing
             p.next_due_ms = now_ms
             p.last_now_ms = now_ms
+            p.recovery_started_ms = .None
             .Ok(())
         },
     }
@@ -157,7 +184,17 @@ pub fn StreamingAudioPlayer.pause(mut p: StreamingAudioPlayer, now_ms: u64) -> R
     if !(p.state is .Playing) { return .Err(.InvalidState) }
     p.state = .Paused
     p.last_now_ms = now_ms
+    p.recovery_started_ms = .None
     .Ok(())
+}
+
+/// Manager-backed pause: pauses streaming playback and clears Speaking best-effort.
+pub fn StreamingAudioPlayer.pause_voice(mut p: StreamingAudioPlayer, mut manager: VoiceManager, now_ms: u64) -> Result<(), PlaybackError> needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    let res = p.pause(now_ms)
+    if res is .Ok(_) {
+        let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
+    }
+    res
 }
 
 pub fn StreamingAudioPlayer.resume(mut p: StreamingAudioPlayer, now_ms: u64) -> Result<(), PlaybackError> {
@@ -165,6 +202,7 @@ pub fn StreamingAudioPlayer.resume(mut p: StreamingAudioPlayer, now_ms: u64) -> 
         p.state = .Playing
         p.next_due_ms = now_ms
         p.last_now_ms = now_ms
+        p.recovery_started_ms = .None
         return .Ok(())
     }
     p.play(now_ms)
@@ -178,7 +216,14 @@ pub fn StreamingAudioPlayer.stop(mut p: StreamingAudioPlayer, now_ms: u64) -> Pl
     p.stream = .None
     stream_player_close_codec(mut p)
     p.state = .Stopped
+    p.recovery_started_ms = .None
     p.metrics.clone()
+}
+
+/// Manager-backed stop: clears Speaking on the owning voice session before stopping playback.
+pub fn StreamingAudioPlayer.stop_voice(mut p: StreamingAudioPlayer, mut manager: VoiceManager, now_ms: u64) -> PlaybackMetrics needs { VoiceTransport, VoiceUdp, DaveProvider, AudioStreamProvider, AudioCodecContexts } {
+    let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
+    p.stop(now_ms)
 }
 
 pub fn StreamingAudioPlayer.cancel(mut p: StreamingAudioPlayer, now_ms: u64) -> PlaybackMetrics needs { AudioStreamProvider, AudioCodecContexts } {
@@ -190,7 +235,14 @@ pub fn StreamingAudioPlayer.cancel(mut p: StreamingAudioPlayer, now_ms: u64) -> 
     stream_player_close_codec(mut p)
     p.state = .Stopped
     p.metrics.cancellations += 1u64
+    p.recovery_started_ms = .None
     p.metrics.clone()
+}
+
+/// Manager-backed cancel: clears Speaking on the owning voice session before cancelling playback.
+pub fn StreamingAudioPlayer.cancel_voice(mut p: StreamingAudioPlayer, mut manager: VoiceManager, now_ms: u64) -> PlaybackMetrics needs { VoiceTransport, VoiceUdp, DaveProvider, AudioStreamProvider, AudioCodecContexts } {
+    let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
+    p.cancel(now_ms)
 }
 
 pub fn StreamingAudioPlayer.destroy(mut p: StreamingAudioPlayer) needs { AudioStreamProvider, AudioCodecContexts } {
@@ -200,6 +252,13 @@ pub fn StreamingAudioPlayer.destroy(mut p: StreamingAudioPlayer) needs { AudioSt
     p.stream = .None
     stream_player_close_codec(mut p)
     p.state = .Stopped
+    p.recovery_started_ms = .None
+}
+
+/// Manager-backed destroy: clears Speaking best-effort and closes stream/codec resources.
+pub fn StreamingAudioPlayer.destroy_voice(mut p: StreamingAudioPlayer, mut manager: VoiceManager, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider, AudioStreamProvider, AudioCodecContexts } {
+    let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
+    p.destroy()
 }
 
 pub fn StreamingAudioPlayer.seek(mut p: StreamingAudioPlayer, position_ms: u64, now_ms: u64) -> Result<(), PlaybackError> needs { AudioStreamProvider, AudioCodecContexts } {
@@ -289,6 +348,7 @@ pub fn StreamingAudioPlayer.pump(mut p: StreamingAudioPlayer, now_ms: u64, cance
         p.stream = .None
         stream_player_close_codec(mut p)
         p.state = .Stopped
+        p.recovery_started_ms = .None
         p.metrics.cancellations += 1u64
         stream_emit_state(p)
         return PlaybackPumpReport { state: p.state, frames_sent: 0u64, underruns: p.metrics.underruns, overruns: p.metrics.overruns, buffer_len: p.queue.len(), drift_ms: p.metrics.drift_ms }
@@ -393,6 +453,7 @@ pub fn StreamingAudioPlayer.pump(mut p: StreamingAudioPlayer, now_ms: u64, cance
             p.state = .Completed
         }
         if p.state is .Completed || p.state is .Failed {
+            p.recovery_started_ms = .None
             stream_player_close(p)
             p.stream = .None
             stream_player_close_codec(mut p)
@@ -415,6 +476,7 @@ pub fn StreamingAudioPlayer.pump_voice(mut p: StreamingAudioPlayer, mut manager:
         p.stream = .None
         stream_player_close_codec(mut p)
         p.state = .Stopped
+        p.recovery_started_ms = .None
         p.metrics.cancellations += 1u64
         return PlaybackPumpReport { state: p.state, frames_sent: 0u64, underruns: p.metrics.underruns, overruns: p.metrics.overruns, buffer_len: p.queue.len(), drift_ms: p.metrics.drift_ms }
     }
@@ -470,10 +532,25 @@ pub fn StreamingAudioPlayer.pump_voice(mut p: StreamingAudioPlayer, mut manager:
                 p.metrics.overruns += 1u64
                 p.next_due_ms = now_ms
             }
+            let gate = voice_send_gate(manager, p.guild_id)
+            if gate is .Transient {
+                let _ = stream_player_recovery_wait(mut p, now_ms)
+                // Clear Speaking only when transport/voice is actually down; DAVE transitions
+                // keep the existing Speaking state and retry without duplicate control frames.
+                match VoiceManager.media_readiness(manager, p.guild_id) {
+                    .Ok(r) => if !r.transport_ready { let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms) },
+                    .Err(_) => { let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms) },
+                }
+                break
+            }
+            if gate is .Permanent {
+                stream_player_fail_permanent(mut p)
+                break
+            }
             let raw_frame = p.queue[0u64].clone()
             let frame = match stream_volume_frame(move raw_frame, p.volume, codec_handle) {
                 .Ok(f) => f,
-                .Err(_) => { p.metrics.frames_dropped += 1u64; p.state = .Failed; break },
+                .Err(_) => { p.metrics.frames_dropped += 1u64; p.state = .Failed; p.recovery_started_ms = .None; break },
             }
             let due_ms = p.next_due_ms
             let send_res = VoiceManager.send_audio_frame_at_with_dave(mut manager, p.guild_id, frame.bytes.view_of(), frame.samples, now_ms)
@@ -481,6 +558,7 @@ pub fn StreamingAudioPlayer.pump_voice(mut p: StreamingAudioPlayer, mut manager:
                 .Ok(_) => {
                     let .Some(popped) = p.queue.try_remove(0u64) else { break }
                     let _ = popped
+                    p.recovery_started_ms = .None
                     p.metrics.frames_played += 1u64
                     p.metrics.bytes_sent += frame.bytes.len()
                     p.metrics.last_frame_at_ms = now_ms
@@ -501,13 +579,16 @@ pub fn StreamingAudioPlayer.pump_voice(mut p: StreamingAudioPlayer, mut manager:
                 },
                 .Err(e) => {
                     if e is .QueueFull || e is .DAVEUnavailable || e is .NotReady || e is .TransportUnavailable {
-                        // Retryable DAVE transition/epoch, reconnect or outbound backpressure.
-                        p.metrics.backpressure_events += 1u64
-                        p.metrics.underruns += 1u64
+                        // Transient DAVE transition/epoch, reconnect or outbound backpressure.
+                        // Keep the frame queued and retry on a later tick until the recovery deadline.
+                        let _ = stream_player_recovery_wait(mut p, now_ms)
+                        if e is .NotReady || e is .TransportUnavailable || e is .NotInVoice {
+                            let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
+                        }
                     } else {
-                        p.metrics.underruns += 1u64
-                        p.metrics.frames_dropped += 1u64
-                        p.state = .Failed
+                        // Permanent (invalid frame, seal failure, missing media or removed
+                        // readiness prerequisite while transport stayed ready).
+                        stream_player_fail_permanent(mut p)
                     }
                     break
                 },
@@ -518,6 +599,7 @@ pub fn StreamingAudioPlayer.pump_voice(mut p: StreamingAudioPlayer, mut manager:
         }
         if p.state is .Completed || p.state is .Failed {
             let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
+            p.recovery_started_ms = .None
             stream_player_close(p)
             p.stream = .None
             stream_player_close_codec(mut p)

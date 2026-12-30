@@ -1,6 +1,10 @@
 /// Bounded runtime service integrating the music player manager with a linear VoiceManager.
 namespace bdiscord_voice;
 
+/// Worst-case explicit codec contexts held by one active music player: one for the streaming
+/// player's volume conversion and one for its active stream slot (WAV/synthetic encoding).
+pub const MUSIC_PLAYER_WORST_CASE_CONTEXTS: u64 = 2u64;
+
 @derive(Eq, Show)
 pub struct MusicRuntimeConfig {
     pub player: MusicPlayerConfig = MusicPlayerConfig {},
@@ -8,6 +12,26 @@ pub struct MusicRuntimeConfig {
 }
 
 pub fn MusicRuntimeConfig.default() -> MusicRuntimeConfig { MusicRuntimeConfig {} }
+
+pub fn MusicRuntimeConfig.validate(c: MusicRuntimeConfig) -> Result<(), PlayerError> {
+    if c.max_players == 0u64 || c.max_players > MAX_MUSIC_PLAYERS_LIMIT { return .Err(.InvalidState) }
+    match MusicPlayerConfig.validate(c.player) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Provider-aware effective player limit. A codec provider that advertises a finite explicit
+/// context capacity limits the number of players to the worst-case two contexts per player
+/// (libopus: 63 explicit contexts -> at most 31 players). A provider that reports 0 capacity is
+/// unavailable and left uncapped here; operations fail predictably with MissingDependency.
+pub fn music_effective_max_players(configured: u64, contexts_capacity: u64) -> u64 {
+    let lim = if configured == 0u64 || configured > MAX_MUSIC_PLAYERS_LIMIT { DEFAULT_MAX_MUSIC_PLAYERS } else { configured }
+    if contexts_capacity == 0u64 { return lim }
+    let context_limit = contexts_capacity / MUSIC_PLAYER_WORST_CASE_CONTEXTS
+    let floor = if context_limit == 0u64 { 1u64 } else { context_limit }
+    if lim > floor { floor } else { lim }
+}
 
 @derive(Eq, Show)
 pub struct MusicRuntimeDiagnostics {
@@ -80,10 +104,12 @@ priv fn music_runtime_shutdown_state(move state: std.sync.Mutex<MusicRuntimeStat
     let _ = VoiceManager.shutdown_with_dave(move manager, 0u64)
 }
 
-priv fn music_runtime_state_new(move manager: VoiceManager, config: MusicRuntimeConfig) -> std.sync.Mutex<MusicRuntimeState> {
+priv fn music_runtime_state_new(move manager: VoiceManager, config: MusicRuntimeConfig) -> std.sync.Mutex<MusicRuntimeState> needs { AudioCodecContexts } {
+    let validated: MusicRuntimeConfig = if MusicRuntimeConfig.validate(config) is .Ok(_) { config } else { MusicRuntimeConfig.default() }
+    let effective_max: u64 = music_effective_max_players(validated.max_players, AudioCodecContexts.contexts_capacity())
     std.sync.Mutex.new(MusicRuntimeState {
         manager: move manager,
-        players: PlayerManager.new_with_limit(config.player, config.max_players),
+        players: PlayerManager.new_with_limit(validated.player, effective_max),
     })
 }
 
@@ -245,6 +271,14 @@ pub layer MusicRuntime.Live(move manager: VoiceManager, config: MusicRuntimeConf
     fn resume(guild_id: str, now_ms: u64) -> Result<(), PlayerError> {
         std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
             if s.closed { return .Err(.InvalidState) }
+            let ready = match VoiceManager.status(s.manager, guild_id) {
+                .Some(st) => st.phase is .Ready,
+                .None => false,
+            }
+            if !ready { return .Err(.NotConnected) }
+            // Restore readiness automatically so explicit resume works after a full reconnect or
+            // session replacement without callers toggling readiness manually.
+            let _ = VoiceManager.set_audio_ready(mut s.manager, guild_id, true)
             s.players.resume(guild_id, now_ms)
         })
     }
@@ -361,6 +395,7 @@ pub layer MusicRuntime.Live(move manager: VoiceManager, config: MusicRuntimeConf
         std.sync.Mutex.with<MusicRuntimeState, MusicRuntimeDiagnostics>(state, |mut s: MusicRuntimeState| -> MusicRuntimeDiagnostics {
             if !s.closed {
                 VoiceManager.pump_at_with_dave(mut s.manager, now_ms)
+                s.players.restore_voice_readiness(mut s.manager)
                 s.players.tick_voice(mut s.manager, now_ms)
             }
             MusicRuntimeDiagnostics { players: s.players.diagnostics(), voice: VoiceManager.diagnostics(s.manager), closed: s.closed }

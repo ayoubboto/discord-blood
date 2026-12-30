@@ -86,6 +86,7 @@ priv layer SoakEncoder: bdiscord_voice.AudioEncoder, bdiscord_voice.AudioCodecCo
         soak_decode(frame)
     }
     fn contexts_available() -> bool { true }
+    fn contexts_capacity() -> u64 { 63u64 }
     fn contexts_open() -> Result<u64, bdiscord_voice.PlaybackError> {
         std.sync.Mutex.with<SoakCodecState, Result<u64, bdiscord_voice.PlaybackError>>(state, |mut s: SoakCodecState| -> Result<u64, bdiscord_voice.PlaybackError> {
             let id = s.next_handle

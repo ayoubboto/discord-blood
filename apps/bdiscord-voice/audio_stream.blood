@@ -10,6 +10,9 @@ pub const STREAM_SOURCE_READ_FRAMES: u64 = 2048u64;
 pub const STREAM_WAV_HEADER_LIMIT: u64 = 65536u64;
 pub const STREAM_MAX_SOURCE_FRAMES: u64 = 48_000u64 * 3600u64; // 1 hour bound for streaming sources
 pub const STREAM_MAX_OGG_PACKET_BYTES: u64 = 1024u64 * 1024u64; // bounded reassembly for one Ogg packet
+/// Maximum simultaneously open built-in stream slots. Matches the official libopus explicit
+/// context table (63) so one provider slot can hold at most one isolated codec context.
+pub const MAX_STREAM_PROVIDER_SLOTS: u64 = 63u64;
 
 @derive(Eq, Show)
 pub enum AudioSourceSpec {
@@ -760,6 +763,7 @@ pub layer AudioStreamProvider.Builtin: AudioStreamProvider needs { std.sys.Fs, A
 
     fn open(move spec: AudioSourceSpec) -> Result<u64, PlaybackError> {
         std.sync.Mutex.with<StreamProviderState, Result<u64, PlaybackError>>(state, |mut s: StreamProviderState| -> Result<u64, PlaybackError> {
+            if s.slots.len() >= MAX_STREAM_PROVIDER_SLOTS { return .Err(.BufferFull) }
             let slot = StreamSlot {}
             match move spec {
                 .WavFile { path } => {

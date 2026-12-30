@@ -2174,3 +2174,291 @@ test "M4 multiple guilds deliver media independently and cleanup closes every re
 
 
 
+
+test "M5.7 AudioPlayer pump_voice transient recovery success timeout and cancellation" {
+    provide { FakeVoiceTransport, FakeVoiceUdp, DaveProvider.Unavailable, TestAudioEncoder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        TestCodecCtl.reset()
+        let m = VoiceManager.new(VoiceConfig { media_transport_enabled: true, reconnect_base_ms: 10u64, reconnect_max_ms: 20u64 })
+        connect_ready_plain(mut m, "742", "7420", 742u32, "aead_aes256_gcm_rtpsize", 0u16, 0u64)
+        assert m.set_audio_ready("742", true) is .Ok(_)
+        let .Ok(track) = frames_track(3u64) else { assert false; return }
+        let p = AudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64, recovery_timeout_ms: 500u64 })
+        p.bind_guild("742")
+        assert p.load(track) is .Ok(_)
+        assert p.play(0u64) is .Ok(_)
+        assert p.pump_voice(mut m, 0u64, .None).frames_sent == 1u64
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        // Transport becomes unavailable: pending frame is preserved, no UDP frame is sent.
+        FakeVoiceCtl.push_transport_error()
+        m.pump_at_with_dave(15u64)
+        let stalled = p.pump_voice(mut m, 20u64, .None)
+        assert stalled.frames_sent == 0u64 && stalled.state == PlaybackState.Playing
+        assert p.buffered_frames() == 2u64 && p.metrics().frames_dropped == 0u64
+        assert FakeUdpCtl.sent_count() == 0u64
+        // Resume handshake recovers within the deadline; the preserved frame is delivered.
+        m.pump_at_with_dave(25u64)
+        FakeVoiceCtl.push_text(hello_text(1_000u64))
+        m.pump_at_with_dave(26u64)
+        FakeVoiceCtl.push_text("{\"op\":9,\"d\":null}")
+        m.pump_at_with_dave(27u64)
+        assert m.status("742") is .Some(s) && s.phase == .Ready && s.readiness.media_ready
+        let resumed = p.pump_voice(mut m, 30u64, .None)
+        assert resumed.frames_sent == 1u64 && p.state() == PlaybackState.Playing && FakeUdpCtl.sent_count() == 1u64
+        let done = p.pump_voice(mut m, 50u64, .None)
+        assert done.state == PlaybackState.Completed && done.frames_sent == 1u64
+        // Recovery deadline expiry fails predictably and drops no other resources.
+        let .Ok(track2) = frames_track(3u64) else { assert false; return }
+        let p2 = AudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64, recovery_timeout_ms: 50u64 })
+        p2.bind_guild("742")
+        assert p2.load(track2) is .Ok(_)
+        assert p2.play(100u64) is .Ok(_)
+        assert p2.pump_voice(mut m, 100u64, .None).frames_sent == 1u64
+        FakeUdpCtl.clear_logs()
+        FakeVoiceCtl.push_transport_error()
+        m.pump_at_with_dave(105u64)
+        let wait1 = p2.pump_voice(mut m, 120u64, .None)
+        assert wait1.frames_sent == 0u64 && p2.state() == PlaybackState.Playing
+        let wait2 = p2.pump_voice(mut m, 160u64, .None)
+        assert wait2.frames_sent == 0u64 && p2.state() == PlaybackState.Playing
+        let failed = p2.pump_voice(mut m, 170u64, .None)
+        assert failed.state == PlaybackState.Failed && failed.frames_sent == 0u64
+        assert p2.metrics().frames_dropped >= 1u64 && FakeUdpCtl.sent_count() == 0u64
+        let _ = m.shutdown_with_dave(170u64)
+        assert FakeUdpCtl.active() == 0u64
+
+        // Cancellation during recovery stops cleanly without sending the pending frame.
+        let m2 = VoiceManager.new(VoiceConfig { media_transport_enabled: true, reconnect_base_ms: 100u64, reconnect_max_ms: 200u64 })
+        connect_ready_plain(mut m2, "743", "7430", 743u32, "aead_aes256_gcm_rtpsize", 0u16, 0u64)
+        assert m2.set_audio_ready("743", true) is .Ok(_)
+        let .Ok(track3) = frames_track(3u64) else { assert false; return }
+        let p3 = AudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64, recovery_timeout_ms: 500u64 })
+        p3.bind_guild("743")
+        assert p3.load(track3) is .Ok(_)
+        assert p3.play(0u64) is .Ok(_)
+        assert p3.pump_voice(mut m2, 0u64, .None).frames_sent == 1u64
+        FakeUdpCtl.clear_logs()
+        FakeVoiceCtl.push_transport_error()
+        m2.pump_at_with_dave(5u64)
+        let stalled2 = p3.pump_voice(mut m2, 20u64, .None)
+        assert stalled2.frames_sent == 0u64 && p3.state() == PlaybackState.Playing
+        let src = std.tasks.CancelSource.new()
+        let tok = src.token()
+        src.cancel()
+        let cancelled = p3.pump_voice(mut m2, 25u64, .Some(tok))
+        src.close()
+        assert cancelled.state == PlaybackState.Stopped && cancelled.frames_sent == 0u64
+        assert p3.state() == PlaybackState.Stopped && !p3.track_loaded() && p3.buffered_frames() == 0u64
+        assert p3.metrics().cancellations == 1u64 && FakeUdpCtl.sent_count() == 0u64
+        assert TestCodecCtl.active() == 0u64
+        let _ = m2.shutdown_with_dave(20u64)
+        assert FakeUdpCtl.active() == 0u64
+    }
+}
+
+test "M5.7 StreamingAudioPlayer pump_voice recovers cancels times out and preserves Speaking on DAVE transition" {
+    provide { std.sys.MemFs, FakeVoiceTransport, FakeVoiceUdp, MockDaveProvider, TestAudioEncoder, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        MockDaveCtl.reset()
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        TestCodecCtl.reset()
+        let m = VoiceManager.new(VoiceConfig { media_transport_enabled: true, reconnect_base_ms: 10u64, reconnect_max_ms: 20u64 })
+        connect_ready_dave(mut m, "744", "7440", 744u32, 0u64)
+        establish_mock_dave(mut m, "744", 30u64)
+        assert m.set_audio_ready("744", true) is .Ok(_)
+        let .Ok(tr) = frames_track(2u64) else { assert false; return }
+        let sp = StreamingAudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64, recovery_timeout_ms: 500u64 })
+        sp.bind_guild("744")
+        assert sp.load_source(AudioSourceSpec.OpusFrames { frames: tr.frames }) is .Ok(_)
+        assert sp.play(40u64) is .Ok(_)
+        assert sp.pump_voice(mut m, 40u64, .None).frames_sent == 1u64
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        // Temporary DAVE prepare transition keeps the queued frame and does not clear Speaking.
+        FakeVoiceCtl.push_text("{\"op\":21,\"d\":{\"protocol_version\":1,\"transition_id\":9}}")
+        m.pump_at_with_dave(45u64)
+        assert m.status("744") is .Some(s) && s.readiness.dave_required && !s.readiness.dave_ready
+        let stalled = sp.pump_voice(mut m, 60u64, .None)
+        assert stalled.frames_sent == 0u64 && sp.state() == PlaybackState.Playing && sp.buffered_frames() == 1u64
+        assert sp.metrics().frames_dropped == 0u64 && FakeUdpCtl.sent_count() == 0u64
+        let cleared_during_dave = 0u64
+        for t in FakeVoiceCtl.sent_text() { if t.contains("\"speaking\":0") { cleared_during_dave += 1u64 } }
+        assert cleared_during_dave == 0u64
+        FakeVoiceCtl.push_text("{\"op\":22,\"d\":{\"transition_id\":9}}")
+        m.pump_at_with_dave(65u64)
+        assert m.status("744") is .Some(s) && s.readiness.dave_ready && s.readiness.media_ready
+        let done = sp.pump_voice(mut m, 70u64, .None)
+        assert done.frames_sent == 1u64 && done.state == PlaybackState.Completed
+        let texts = FakeVoiceCtl.sent_text()
+        assert texts.len() >= 1u64 && texts[texts.len() - 1u64].contains("\"speaking\":0")
+        let _ = m.shutdown_with_dave(80u64)
+
+        // Transport unavailability preserves the frame; recovery deadline fails closed.
+        let m2 = VoiceManager.new(VoiceConfig { media_transport_enabled: true, reconnect_base_ms: 100u64, reconnect_max_ms: 200u64 })
+        connect_ready_plain(mut m2, "745", "7450", 745u32, "aead_aes256_gcm_rtpsize", 0u16, 0u64)
+        assert m2.set_audio_ready("745", true) is .Ok(_)
+        let .Ok(tr2) = frames_track(3u64) else { assert false; return }
+        let sp2 = StreamingAudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64, recovery_timeout_ms: 50u64 })
+        sp2.bind_guild("745")
+        assert sp2.load_source(AudioSourceSpec.OpusFrames { frames: tr2.frames }) is .Ok(_)
+        assert sp2.play(0u64) is .Ok(_)
+        assert sp2.pump_voice(mut m2, 0u64, .None).frames_sent == 1u64
+        FakeUdpCtl.clear_logs()
+        FakeVoiceCtl.push_transport_error()
+        m2.pump_at_with_dave(5u64)
+        let wait1 = sp2.pump_voice(mut m2, 20u64, .None)
+        assert wait1.frames_sent == 0u64 && sp2.state() == PlaybackState.Playing && sp2.buffered_frames() >= 1u64
+        assert sp2.metrics().frames_dropped == 0u64 && FakeUdpCtl.sent_count() == 0u64
+        let wait2 = sp2.pump_voice(mut m2, 60u64, .None)
+        assert wait2.frames_sent == 0u64 && sp2.state() == PlaybackState.Playing
+        let failed = sp2.pump_voice(mut m2, 70u64, .None)
+        assert failed.state == PlaybackState.Failed && failed.frames_sent == 0u64 && !sp2.loaded()
+        assert sp2.metrics().frames_dropped >= 1u64 && FakeUdpCtl.sent_count() == 0u64
+        let _ = m2.shutdown_with_dave(80u64)
+
+        // Cancellation during recovery stops cleanly with no pending frame sent.
+        let m3 = VoiceManager.new(VoiceConfig { media_transport_enabled: true, reconnect_base_ms: 100u64, reconnect_max_ms: 200u64 })
+        connect_ready_plain(mut m3, "746", "7460", 746u32, "aead_aes256_gcm_rtpsize", 0u16, 0u64)
+        assert m3.set_audio_ready("746", true) is .Ok(_)
+        let .Ok(tr3) = frames_track(3u64) else { assert false; return }
+        let sp3 = StreamingAudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64, recovery_timeout_ms: 500u64 })
+        sp3.bind_guild("746")
+        assert sp3.load_source(AudioSourceSpec.OpusFrames { frames: tr3.frames }) is .Ok(_)
+        assert sp3.play(0u64) is .Ok(_)
+        assert sp3.pump_voice(mut m3, 0u64, .None).frames_sent == 1u64
+        FakeUdpCtl.clear_logs()
+        FakeVoiceCtl.push_transport_error()
+        m3.pump_at_with_dave(5u64)
+        let wait3 = sp3.pump_voice(mut m3, 20u64, .None)
+        assert wait3.frames_sent == 0u64 && sp3.state() == PlaybackState.Playing
+        let src = std.tasks.CancelSource.new()
+        let tok = src.token()
+        src.cancel()
+        let cancelled = sp3.pump_voice(mut m3, 25u64, .Some(tok))
+        src.close()
+        assert cancelled.state == PlaybackState.Stopped && cancelled.frames_sent == 0u64
+        assert sp3.state() == PlaybackState.Stopped && !sp3.loaded() && sp3.buffered_frames() == 0u64
+        assert sp3.metrics().cancellations == 1u64 && FakeUdpCtl.sent_count() == 0u64
+        let _ = m3.shutdown_with_dave(20u64)
+        assert FakeUdpCtl.active() == 0u64
+    }
+}
+
+test "M5.7 StreamingAudioPlayer manager-backed pause stop cancel destroy completion failure and disconnect" {
+    provide { std.sys.MemFs, FakeVoiceTransport, FakeVoiceUdp, DaveProvider.Unavailable, TestAudioEncoder, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        TestCodecCtl.reset()
+        let m = VoiceManager.new(VoiceConfig { media_transport_enabled: true, reconnect_base_ms: 100u64, reconnect_max_ms: 200u64 })
+        connect_ready_plain(mut m, "747", "7470", 747u32, "aead_aes256_gcm_rtpsize", 0u16, 0u64)
+        assert m.set_audio_ready("747", true) is .Ok(_)
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+
+        let sp = StreamingAudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64, recovery_timeout_ms: 500u64 })
+        sp.bind_guild("747")
+        let .Ok(tr) = frames_track(3u64) else { assert false; return }
+        assert sp.load_source(AudioSourceSpec.OpusFrames { frames: tr.frames }) is .Ok(_)
+        assert sp.play(0u64) is .Ok(_)
+        assert sp.pump_voice(mut m, 0u64, .None).frames_sent == 1u64
+        FakeVoiceCtl.clear_logs()
+        assert sp.pause_voice(mut m, 10u64) is .Ok(_)
+        assert sp.state() == PlaybackState.Paused
+        let paused_texts = FakeVoiceCtl.sent_text()
+        assert paused_texts.len() == 1u64 && paused_texts[0u64].contains("\"speaking\":0")
+        assert sp.resume(10u64) is .Ok(_)
+        assert sp.pump_voice(mut m, 10u64, .None).frames_sent == 1u64
+        FakeVoiceCtl.clear_logs()
+        let _ = sp.stop_voice(mut m, 20u64)
+        assert sp.state() == PlaybackState.Stopped && !sp.loaded()
+        let stopped_texts = FakeVoiceCtl.sent_text()
+        assert stopped_texts.len() == 1u64 && stopped_texts[0u64].contains("\"speaking\":0")
+
+        let sp2 = StreamingAudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64, recovery_timeout_ms: 500u64 })
+        sp2.bind_guild("747")
+        let .Ok(tr2) = frames_track(2u64) else { assert false; return }
+        assert sp2.load_source(AudioSourceSpec.OpusFrames { frames: tr2.frames }) is .Ok(_)
+        assert sp2.play(30u64) is .Ok(_)
+        assert sp2.pump_voice(mut m, 30u64, .None).frames_sent == 1u64
+        FakeVoiceCtl.clear_logs()
+        let cancel_metrics = sp2.cancel_voice(mut m, 40u64)
+        assert cancel_metrics.cancellations == 1u64 && sp2.state() == PlaybackState.Stopped && !sp2.loaded()
+        let cancelled_texts = FakeVoiceCtl.sent_text()
+        assert cancelled_texts.len() == 1u64 && cancelled_texts[0u64].contains("\"speaking\":0")
+
+        let sp3 = StreamingAudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64, recovery_timeout_ms: 500u64 })
+        sp3.bind_guild("747")
+        let .Ok(tr3) = frames_track(2u64) else { assert false; return }
+        assert sp3.load_source(AudioSourceSpec.OpusFrames { frames: tr3.frames }) is .Ok(_)
+        assert sp3.play(50u64) is .Ok(_)
+        assert sp3.pump_voice(mut m, 50u64, .None).frames_sent == 1u64
+        FakeVoiceCtl.clear_logs()
+        sp3.destroy_voice(mut m, 60u64)
+        assert sp3.state() == PlaybackState.Stopped && !sp3.loaded()
+        let destroyed_texts = FakeVoiceCtl.sent_text()
+        assert destroyed_texts.len() == 1u64 && destroyed_texts[0u64].contains("\"speaking\":0")
+
+        // Natural completion clears Speaking and closes the stream.
+        let sp4 = StreamingAudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64, recovery_timeout_ms: 500u64 })
+        sp4.bind_guild("747")
+        let .Ok(tr4) = frames_track(2u64) else { assert false; return }
+        assert sp4.load_source(AudioSourceSpec.OpusFrames { frames: tr4.frames }) is .Ok(_)
+        assert sp4.play(70u64) is .Ok(_)
+        FakeVoiceCtl.clear_logs()
+        assert sp4.pump_voice(mut m, 70u64, .None).frames_sent == 1u64
+        let completed = sp4.pump_voice(mut m, 90u64, .None)
+        assert completed.state == PlaybackState.Completed && completed.frames_sent == 1u64 && !sp4.loaded()
+        let completion_texts = FakeVoiceCtl.sent_text()
+        assert completion_texts.len() >= 2u64
+        assert completion_texts[completion_texts.len() - 1u64].contains("\"speaking\":0")
+
+        // Permanent failure (readiness removed while transport is ready) clears Speaking.
+        let sp5 = StreamingAudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64, recovery_timeout_ms: 500u64 })
+        sp5.bind_guild("747")
+        let .Ok(tr5) = frames_track(2u64) else { assert false; return }
+        assert sp5.load_source(AudioSourceSpec.OpusFrames { frames: tr5.frames }) is .Ok(_)
+        assert sp5.play(100u64) is .Ok(_)
+        assert sp5.pump_voice(mut m, 100u64, .None).frames_sent == 1u64
+        FakeVoiceCtl.clear_logs()
+        assert m.set_audio_ready("747", false) is .Ok(_)
+        let failed = sp5.pump_voice(mut m, 120u64, .None)
+        assert failed.state == PlaybackState.Failed && failed.frames_sent == 0u64 && !sp5.loaded()
+        let failure_texts = FakeVoiceCtl.sent_text()
+        assert failure_texts.len() == 1u64 && failure_texts[0u64].contains("\"speaking\":0")
+
+        // Voice disconnect keeps pending frames queued transiently and never transmits.
+        assert m.set_audio_ready("747", true) is .Ok(_)
+        let sp6 = StreamingAudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64, recovery_timeout_ms: 500u64 })
+        sp6.bind_guild("747")
+        let .Ok(tr6) = frames_track(2u64) else { assert false; return }
+        assert sp6.load_source(AudioSourceSpec.OpusFrames { frames: tr6.frames }) is .Ok(_)
+        assert sp6.play(130u64) is .Ok(_)
+        assert sp6.pump_voice(mut m, 130u64, .None).frames_sent == 1u64
+        assert m.leave_at_with_dave("747", 135u64) is .Ok(_)
+        FakeUdpCtl.clear_logs()
+        let disconnected = sp6.pump_voice(mut m, 140u64, .None)
+        assert disconnected.frames_sent == 0u64 && sp6.state() == PlaybackState.Playing && sp6.buffered_frames() == 1u64
+        assert FakeUdpCtl.sent_count() == 0u64
+        // Low-level player has no generation awareness: after a replacement session becomes
+        // Ready without readiness restored, pump fails predictably instead of transmitting, and
+        // callers must stop/destroy it on session replacement.
+        let _ = m.join_at_with_dave("747", "7470", JoinOptions {}, 145u64)
+        FakeVoiceCtl.push_text(hello_text(1_000u64))
+        FakeVoiceCtl.push_text(ready_text(747u32, "[\"aead_aes256_gcm_rtpsize\"]"))
+        m.on_gateway_event_with_dave(voice_state_event("747", "7470", "1000", "sess-new-747"), 146u64)
+        m.on_gateway_event_with_dave(voice_server_event("747", "voice-token-747-new", "voice-747-new.example.test:443"), 147u64)
+        m.pump_at_with_dave(148u64)
+        FakeVoiceCtl.push_text(session_text("aead_aes256_gcm_rtpsize", 0u16))
+        m.pump_at_with_dave(149u64)
+        assert m.status("747") is .Some(s) && s.phase == .Ready && !s.readiness.audio_ready
+        FakeUdpCtl.clear_logs()
+        let replaced = sp6.pump_voice(mut m, 150u64, .None)
+        assert replaced.state == PlaybackState.Failed && replaced.frames_sent == 0u64 && !sp6.loaded()
+        assert FakeUdpCtl.sent_count() == 0u64
+        let _ = m.shutdown_with_dave(160u64)
+        assert FakeUdpCtl.active() == 0u64 && FakeVoiceCtl.active() == 0u64
+        assert TestCodecCtl.active() == 0u64
+    }
+}

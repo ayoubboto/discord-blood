@@ -165,6 +165,8 @@ pub service AudioEncoder default AudioEncoder.Unavailable {
 /// reset explicitly between unrelated tracks or seeks, and closed on stop/cancel/failure/destroy.
 pub service AudioCodecContexts default AudioCodecContexts.Unavailable {
     fn contexts_available() -> bool;
+    /// Maximum simultaneous explicit contexts the provider can support, or 0 when unavailable.
+    fn contexts_capacity() -> u64;
     fn contexts_open() -> Result<u64, PlaybackError>;
     fn contexts_close(handle: u64);
     fn contexts_reset(handle: u64) -> Result<(), PlaybackError>;
@@ -174,6 +176,7 @@ pub service AudioCodecContexts default AudioCodecContexts.Unavailable {
 
 pub layer AudioCodecContexts.Unavailable: AudioCodecContexts {
     fn contexts_available() -> bool { false }
+    fn contexts_capacity() -> u64 { 0u64 }
     fn contexts_open() -> Result<u64, PlaybackError> { .Err(.MissingDependency) }
     fn contexts_close(handle: u64) { let _ = handle }
     fn contexts_reset(handle: u64) -> Result<(), PlaybackError> { let _ = handle; .Err(.MissingDependency) }
@@ -199,6 +202,7 @@ pub layer AudioEncoder.Unavailable: AudioEncoder, AudioCodecContexts {
         .Err(.MissingDependency)
     }
     fn contexts_available() -> bool { false }
+    fn contexts_capacity() -> u64 { 0u64 }
     fn contexts_open() -> Result<u64, PlaybackError> { .Err(.MissingDependency) }
     fn contexts_close(handle: u64) { let _ = handle }
     fn contexts_reset(handle: u64) -> Result<(), PlaybackError> { let _ = handle; .Err(.MissingDependency) }

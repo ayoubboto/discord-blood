@@ -10,6 +10,9 @@ pub const LIBOPUS_ORIGIN: str = "xiph/opus";
 pub const LIBOPUS_SOURCE_SHA256: str = "6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1";
 pub const LIBOPUS_WINDOWS_X64_SHA256: str = "00fdbcf1b0397c0c56d92cda3df15e84f89644cdb777be75c9858c543b83b4be";
 pub const MAX_OPUS_PACKET_BYTES: u64 = 4096u64;
+/// Explicit caller-owned contexts supported alongside the legacy convenience context in the
+/// shim's fixed 64-slot table (one slot is reserved for the legacy context).
+pub const LIBOPUS_EXPLICIT_CONTEXT_CAPACITY: u64 = 63u64;
 
 @derive(Eq, Show)
 pub struct LibOpusConfig {
@@ -45,7 +48,10 @@ pub fn LibOpusConfig.official(path: str) -> LibOpusConfig {
     LibOpusConfig { library_path: path.clone(), expected_sha256: libopus_official_sha256() }
 }
 
-extern service LibOpusShim {
+// Provider layers serialize all native calls through their Shared mutex; sharing the extern
+// service binding lets the provider cross cooperative worker boundaries (for example a pump
+// task) while keeping native access serialized.
+shareable extern service LibOpusShim {
     fn acquire(path: [u8]) -> i32 = "bopus_acquire";
     fn release() -> i32 = "bopus_release";
     fn is_loaded() -> i32 = "bopus_is_loaded";
@@ -338,6 +344,12 @@ pub layer LibOpus.Live(config: LibOpusConfig): bdiscord_voice.AudioEncoder, bdis
     fn contexts_available() -> bool {
         std.sync.Shared.with_mutex<LibOpusState, bool>(state, |mut s: LibOpusState| -> bool {
             s.available && s.context_open && LibOpusShim.is_loaded() == 1i32
+        })
+    }
+
+    fn contexts_capacity() -> u64 {
+        std.sync.Shared.with_mutex<LibOpusState, u64>(state, |mut s: LibOpusState| -> u64 {
+            if s.available && s.context_open && LibOpusShim.is_loaded() == 1i32 { LIBOPUS_EXPLICIT_CONTEXT_CAPACITY } else { 0u64 }
         })
     }
 

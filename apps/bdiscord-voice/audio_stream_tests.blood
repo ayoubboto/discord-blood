@@ -336,3 +336,30 @@ test "M5.6 long synthetic streaming stays bounded and multi-handle cancellation 
 
 
 
+
+test "M5.7 stream provider slot limit and codec context exhaustion fail predictably" {
+    provide { std.sys.MemFs, TestAudioEncoder, AudioStreamProvider.Builtin } {
+        TestCodecCtl.reset()
+        let handles: Vec<u64> = []
+        for i in 0..MAX_STREAM_PROVIDER_SLOTS {
+            let .Ok(h) = AudioStreamProvider.open(AudioSourceSpec.synthetic(1920u64, 440u32 + i.to_u32(), 6000i16)) else { assert false; return }
+            let .Ok(c) = AudioStreamProvider.next_frames(h, 1u64) else { assert false; return }
+            assert c.frames.len() == 1u64
+            handles.push(h)
+        }
+        assert handles.len() == 63u64 && TestCodecCtl.active() == 63u64
+        assert AudioStreamProvider.open(AudioSourceSpec.synthetic(1920u64, 440u32, 6000i16)) is .Err(PlaybackError.BufferFull)
+        // Closing one slot frees both the slot and its isolated codec context for reuse.
+        let first = handles[0u64]
+        AudioStreamProvider.close(first)
+        assert TestCodecCtl.active() == 62u64
+        assert AudioStreamProvider.info(first) is .Err(PlaybackError.InvalidState)
+        let .Ok(hnew) = AudioStreamProvider.open(AudioSourceSpec.synthetic(1920u64, 880u32, 6000i16)) else { assert false; return }
+        assert hnew > handles[62u64]
+        let .Ok(cn) = AudioStreamProvider.next_frames(hnew, 1u64) else { assert false; return }
+        assert cn.frames.len() == 1u64 && TestCodecCtl.active() == 63u64
+        for i in 1..handles.len() { AudioStreamProvider.close(handles[i]) }
+        AudioStreamProvider.close(hnew)
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+    }
+}

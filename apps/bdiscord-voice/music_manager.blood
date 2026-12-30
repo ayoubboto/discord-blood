@@ -274,6 +274,14 @@ pub fn PlayerManager.tick(mut pm: PlayerManager, now_ms: u64) needs { AudioStrea
     }
 }
 
+pub fn PlayerManager.restore_voice_readiness(mut pm: PlayerManager, mut manager: VoiceManager) {
+    let i = 0u64
+    while i < pm.players.len() {
+        let _ = pm.players[i].restore_voice_readiness(mut manager)
+        i += 1u64
+    }
+}
+
 pub fn PlayerManager.tick_voice(mut pm: PlayerManager, mut manager: VoiceManager, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider, AudioStreamProvider, AudioCodecContexts, std.tasks.Tasks } {
     pm.diagnostics.ticks += 1u64
     let i = 0u64
