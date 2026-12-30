@@ -1,0 +1,66 @@
+/// Explicitly configured configuration validation and read-only command planning helpers.
+///
+/// Live execution is never automatic: `blood run examples/music-bot` and `blood test` only run
+/// the offline simulator. Live mode requires the explicit `live` subcommand plus
+/// `DISCORD_BOT_TOKEN`, `DISCORD_APPLICATION_ID` and `DISCORD_GUILD_ID`. `plan` performs a
+/// read-only command registration plan and never connects to the Gateway.
+namespace music_bot;
+
+priv fn live_state_cfg() -> bdiscord.StateBackendConfig {
+    bdiscord.StateBackendConfig {
+        max_entries: 256u64,
+        max_key_bytes: 128u64,
+        max_value_bytes: 4096u64,
+        max_total_bytes: 262_144u64,
+    }
+}
+
+priv fn live_read_required(name: str) -> Option<str> needs { std.sys.Env, std.sys.Stdio } {
+    match std.sys.Env.var_non_empty(name) {
+        .Some(v) => .Some(v),
+        .None => {
+            std.sys.Stdio.eprintln("music-bot: missing required environment variable ${name}")
+            .None
+        },
+    }
+}
+
+priv fn live_config_from_env() -> Option<MusicBotConfig> needs { std.sys.Env, std.sys.Stdio } {
+    let .Some(app_id) = live_read_required("DISCORD_APPLICATION_ID") else { return .None }
+    let .Some(guild_id) = live_read_required("DISCORD_GUILD_ID") else { return .None }
+    if !bdiscord.valid_id(app_id) || !bdiscord.valid_id(guild_id) {
+        std.sys.Stdio.eprintln("music-bot: DISCORD_APPLICATION_ID and DISCORD_GUILD_ID must be valid snowflake ids")
+        return .None
+    }
+    let config = MusicBotConfig.default()
+    config.handler.application_id = app_id
+    config.handler.guild_id = guild_id
+    match MusicBotConfig.validate(config) {
+        .Ok(_) => .Some(config),
+        .Err(e) => {
+            std.sys.Stdio.eprintln("music-bot: invalid configuration: ${e}")
+            .None
+        },
+    }
+}
+
+/// Read-only command registration plan for the configured guild. Uses the normal safe planning
+/// path (no writes) and never connects to the Gateway.
+pub fn run_plan_main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, http.Client } {
+    let .Some(token) = live_read_required("DISCORD_BOT_TOKEN") else { return 2 }
+    let .Some(config) = live_config_from_env() else { return 2 }
+    let bot = app()
+    let api = bdiscord.Rest.new(token)
+    match bot.plan_guild_commands(mut api, config.handler.application_id, config.handler.guild_id, bdiscord.CommandDeploymentConfig.new()) {
+        .Ok(report) => {
+            let out = std.text.with_capacity(256u64)
+            out.push("music-bot command plan (read-only): created=${report.created_count} updated=${report.updated_count} unchanged=${report.unchanged_count} preserved=${report.preserved.len()} planned_operations=${report.planned_operations}\n")
+            std.sys.Stdio.write_out(out) ?? return 1u8
+            0u8
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("music-bot: command plan failed: status=${e.status} kind=${e.kind}")
+            1u8
+        },
+    }
+}

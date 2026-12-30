@@ -1,8 +1,10 @@
-# Music bot example (offline simulator and effectful commands)
+# Music bot example (offline simulator, effectful commands and explicit live mode)
 
 This independently compiling example demonstrates the 0.17.0 M5 music player, bounded queue,
-controls, Components V2 control panel, policy/safety checks and extensible track catalog. It is
-fully offline: no token, live Discord connection, socket or native codec library is needed.
+controls, Components V2 control panel, policy/safety checks and extensible track catalog. The
+default and test paths are fully offline: no token, live Discord connection, socket or native
+codec library is needed. An explicit, opt-in live mode and a read-only command plan are also
+provided for an authorized bot application.
 
 ## Run it
 
@@ -22,16 +24,48 @@ blood run examples/music-bot -- doctor --json
 blood run examples/music-bot -- try play --option query=demo --json
 ```
 
+## Explicit live mode and read-only plan
+
+Live execution is never automatic. `blood run examples/music-bot` and `blood test` only run the
+offline demo/simulator; connecting requires the explicit `live` subcommand plus environment
+configuration:
+
+```sh
+DISCORD_BOT_TOKEN=... DISCORD_APPLICATION_ID=... DISCORD_GUILD_ID=... \
+  blood run examples/music-bot -- live
+```
+
+`live` validates `DISCORD_BOT_TOKEN`, `DISCORD_APPLICATION_ID` and `DISCORD_GUILD_ID`, starts the
+effectful Gateway/REST runtime with `VoiceTransport.Live`/`VoiceUdp.Live`, and pumps the music
+runtime on a background loop. It never logs the token. The demo uses the deterministic
+`MusicBotAudioEncoder` and synthetic catalog; for production media swap in the optional official
+`bdiscord_voice_opus.LibOpus.Live` and `bdiscord_voice_dave.LibDave.Live` providers. DAVE-required
+sessions fail closed with the unavailable default provider.
+
+`plan` is read-only command planning: it requires the same three environment variables (the token
+is used only for the read-only REST plan request) and never opens a Gateway connection or starts
+voice playback:
+
+```sh
+DISCORD_BOT_TOKEN=... DISCORD_APPLICATION_ID=... DISCORD_GUILD_ID=... \
+  blood run examples/music-bot -- plan
+```
+
+Only use live mode in a dedicated authorized test application/guild; no live Discord operation is
+part of the automated verification.
+
 ## Files
 
 | File | Purpose |
 | --- | --- |
-| `config.blood` | `MusicBotConfig`, `MusicCatalogEntry`, default synthetic catalog and bounded `MusicPresence` service |
+| `config.blood` | `MusicBotConfig`, `MusicCatalogEntry`, default synthetic catalog, `MusicBotConfig.validate` and bounded `MusicPresence` service |
 | `commands.blood` | 17 `@derive(bdiscord.Command)` slash commands |
 | `panel.blood` | Components V2 control panel and generation-bearing custom IDs |
 | `app.blood` | Effectful `MusicBotApp` (`bdiscord.AppHandlers`) with policy, cooldown, confirmation, stale-generation and refresh-throttle checks, plus `app()` registration |
-| `simulator.blood` | Deterministic fake voice transport/UDP, demo PCM encoder and independent offline simulator |
-| `tests.blood` | 5 tests covering registration, typed decode, simulator flow, policy/panel/presence and local WAV catalog/seek |
+| `live.blood` | Live environment/config validation and read-only command planning helpers |
+| `simulator.blood` | Deterministic fake voice transport/UDP, demo PCM encoder, offline simulator and explicit `live`/`plan` entry dispatch |
+| `tests.blood` | 5 offline tests covering registration, typed decode, simulator flow, policy/panel/presence and local WAV catalog/seek |
+| `integration_tests.blood` | 1 offline end-to-end test through the real effectful `Client` dispatch path with stubbed Gateway/REST/voice transports (join, ready, play, unauthorized control, queue, pause/resume/seek/skip/stop/leave, acks and cleanup) |
 
 ## Commands
 

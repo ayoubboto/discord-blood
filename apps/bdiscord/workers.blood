@@ -551,6 +551,14 @@ priv fn run_report_with_limits_effectful(bot: Client, token: str, seconds: u64, 
 priv fn run_report_with_limits_effectful_presence(bot: Client, token: str, seconds: u64, gate: std.sync.Channel<StartGate>, control: RunControl) -> RunReport needs {
     std.sys.Clock, std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks, RateLimits, AppHandlers, HandlerRuntime, GatewayTransport, GatewayPresence, BackgroundScheduler, HttpPoolMetrics
 } {
+    provide { GatewayBridgeService.None } {
+        run_report_with_limits_effectful_presence_bridge(bot, token, seconds, gate, control)
+    }
+}
+
+priv fn run_report_with_limits_effectful_presence_bridge(bot: Client, token: str, seconds: u64, gate: std.sync.Channel<StartGate>, control: RunControl) -> RunReport needs {
+    std.sys.Clock, std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks, RateLimits, AppHandlers, HandlerRuntime, GatewayTransport, GatewayPresence, GatewayBridgeService, BackgroundScheduler, HttpPoolMetrics
+} {
     if bot.shard_count == 0 || bot.shard_id >= bot.shard_count { return RunReport { invalid: true, transcript: "invalid shard configuration" } }
     if token.len() == 0 || seconds == 0 || seconds > 315_360_000 { return RunReport { invalid: true, transcript: "invalid token or duration" } }
     if bot.shutdown_grace_ms > 60_000u64 { return RunReport { invalid: true, transcript: "shutdown grace must be at most 60000 ms" } }
@@ -648,7 +656,7 @@ priv fn run_report_with_limits_effectful_presence(bot: Client, token: str, secon
             }
             scheduler_ready.close()
             let outcome = if scheduler_ok {
-                listen_loop_effectful_controlled_presence(bot, token, seconds, urgent, jobs, effect_jobs, autocomplete_jobs, effect_state, config, gate, control)
+                listen_loop_effectful_controlled_presence_bridge(bot, token, seconds, urgent, jobs, effect_jobs, autocomplete_jobs, effect_state, config, gate, control)
             } else if control.is_stopping() {
                 RunReport.stopped()
             } else {
@@ -743,6 +751,27 @@ pub fn Client.run_report_controlled_effectful_with_transport(bot: Client, token:
 } {
     provide { BackgroundScheduler.Noop, HttpPoolMetrics.Noop } {
         run_report_with_limits_effectful(bot, token, seconds, gate, control)
+    }
+}
+
+/// Effectful run with caller-provided [[RateLimits]], [[GatewayTransport]] and [[GatewayBridge]].
+/// The supplied bridge handle is consumed by the run.
+pub fn Client.run_report_controlled_effectful_with_transport_and_bridge(bot: Client, token: str, seconds: u64, gate: std.sync.Channel<StartGate>, control: RunControl, move bridge: GatewayBridge) -> RunReport needs {
+    std.sys.Clock, std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks, RateLimits, AppHandlers, HandlerRuntime, GatewayTransport
+} {
+    provide { GatewayPresence.Noop, BackgroundScheduler.Noop, HttpPoolMetrics.Noop, GatewayBridgeService.Shared(move bridge) } {
+        run_report_with_limits_effectful_presence_bridge(bot, token, seconds, gate, control)
+    }
+}
+
+/// Live effectful run with a [[GatewayBridge]] for voice integration. The supplied bridge handle
+/// is consumed. Uses live Gateway transport, local rate limits and no background scheduler.
+pub fn Client.run_report_controlled_effectful_with_bridge(bot: Client, token: str, seconds: u64, gate: std.sync.Channel<StartGate>, control: RunControl, move bridge: GatewayBridge) -> RunReport needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, AppHandlers, HandlerRuntime
+} {
+    provide { RunLimits, GatewayTransport.Live, GatewayPresence.Noop, BackgroundScheduler.Noop, HttpPoolMetrics.Noop, GatewayBridgeService.Shared(move bridge) } {
+        run_report_with_limits_effectful_presence_bridge(bot, token, seconds, gate, control)
     }
 }
 

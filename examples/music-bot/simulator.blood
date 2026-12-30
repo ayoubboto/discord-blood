@@ -185,42 +185,62 @@ priv fn sim_push_u16_le(mut out: Vec<u8>, v: u16) {
     out.push_byte(((v >> 8u16) & 0xffu16).to_u8())
 }
 
-priv layer MusicBotAudioEncoder: bdiscord_voice.AudioEncoder {
+priv fn sim_encode_pcm(pcm: [i16], frame_samples: u32) -> Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError> {
+    if pcm.len() == 0u64 || frame_samples == 0u32 || frame_samples > bdiscord_voice.MAX_OPUS_FRAME_SAMPLES { return .Err(.InvalidAudio) }
+    let frames: Vec<bdiscord_voice.OpusFrame> = []
+    let at = 0u64
+    let left = pcm.len()
+    while left > 0u64 {
+        let samples = if left < frame_samples.to_u64() * 2u64 { (left / 2u64).to_u32() } else { frame_samples }
+        let raw: Vec<u8> = []
+        raw.push_byte(0xAAu8)
+        raw.push_byte(0x55u8)
+        for i in 0..(samples.to_u64() * 2u64) {
+            sim_push_u16_le(mut raw, pcm[at + i].to_u16())
+        }
+        let .Ok(frame) = bdiscord_voice.OpusFrame.new(raw, samples) else { return .Err(.EncoderFailed) }
+        frames.push(frame)
+        let consumed = samples.to_u64() * 2u64
+        at += consumed
+        left -= consumed
+    }
+    .Ok(frames)
+}
+
+priv fn sim_decode_pcm(frame: [u8], frame_samples: u32) -> Result<Vec<i16>, bdiscord_voice.PlaybackError> {
+    let _ = frame_samples
+    if frame.len() < 4u64 || frame[0u64] != 0xAAu8 || frame[1u64] != 0x55u8 || (frame.len() - 2u64) % 4u64 != 0u64 {
+        return .Err(.DecoderFailed)
+    }
+    let pcm: Vec<i16> = []
+    let at = 2u64
+    while at < frame.len() {
+        pcm.push(std.bytes.load_i16_le(frame, at))
+        at += 2u64
+    }
+    .Ok(pcm)
+}
+
+priv layer MusicBotAudioEncoder: bdiscord_voice.AudioEncoder, bdiscord_voice.AudioCodecContexts {
     fn available() -> bool { true }
+    fn contexts_available() -> bool { true }
+    fn contexts_open() -> Result<u64, bdiscord_voice.PlaybackError> { .Ok(1u64) }
+    fn contexts_close(handle: u64) { let _ = handle }
+    fn contexts_reset(handle: u64) -> Result<(), bdiscord_voice.PlaybackError> { let _ = handle; .Ok(()) }
+    fn contexts_encode(handle: u64, pcm: [i16], frame_samples: u32) -> Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError> {
+        let _ = handle
+        sim_encode_pcm(pcm, frame_samples)
+    }
+    fn contexts_decode(handle: u64, frame: [u8], frame_samples: u32) -> Result<Vec<i16>, bdiscord_voice.PlaybackError> {
+        let _ = handle
+        sim_decode_pcm(frame, frame_samples)
+    }
     fn name() -> str { "music-bot-demo-pcm" }
     fn encode_pcm_48k_stereo(pcm: [i16], frame_samples: u32) -> Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError> {
-        if pcm.len() == 0u64 || frame_samples == 0u32 || frame_samples > bdiscord_voice.MAX_OPUS_FRAME_SAMPLES { return .Err(.InvalidAudio) }
-        let frames: Vec<bdiscord_voice.OpusFrame> = []
-        let at = 0u64
-        let left = pcm.len()
-        while left > 0u64 {
-            let samples = if left < frame_samples.to_u64() * 2u64 { (left / 2u64).to_u32() } else { frame_samples }
-            let raw: Vec<u8> = []
-            raw.push_byte(0xAAu8)
-            raw.push_byte(0x55u8)
-            for i in 0..(samples.to_u64() * 2u64) {
-                sim_push_u16_le(mut raw, pcm[at + i].to_u16())
-            }
-            let .Ok(frame) = bdiscord_voice.OpusFrame.new(raw, samples) else { return .Err(.EncoderFailed) }
-            frames.push(frame)
-            let consumed = samples.to_u64() * 2u64
-            at += consumed
-            left -= consumed
-        }
-        .Ok(frames)
+        sim_encode_pcm(pcm, frame_samples)
     }
     fn decode_opus_48k_stereo(frame: [u8], frame_samples: u32) -> Result<Vec<i16>, bdiscord_voice.PlaybackError> {
-        let _ = frame_samples
-        if frame.len() < 4u64 || frame[0u64] != 0xAAu8 || frame[1u64] != 0x55u8 || (frame.len() - 2u64) % 4u64 != 0u64 {
-            return .Err(.DecoderFailed)
-        }
-        let pcm: Vec<i16> = []
-        let at = 2u64
-        while at < frame.len() {
-            pcm.push(std.bytes.load_i16_le(frame, at))
-            at += 2u64
-        }
-        .Ok(pcm)
+        sim_decode_pcm(frame, frame_samples)
     }
 }
 
@@ -397,6 +417,7 @@ priv fn run_music_demo(config: MusicBotConfig) -> MusicDemoResult needs {
     bdiscord_voice.DaveProvider,
     bdiscord_voice.AudioStreamProvider,
     bdiscord_voice.AudioEncoder,
+    bdiscord_voice.AudioCodecContexts,
 } {
     let result = MusicDemoResult {}
     let bridge = bdiscord.GatewayBridge.new()
@@ -504,40 +525,105 @@ pub fn run_music_demo_with_config(config: MusicBotConfig) -> MusicDemoResult nee
     bdiscord_voice.DaveProvider,
     bdiscord_voice.AudioStreamProvider,
     bdiscord_voice.AudioEncoder,
+    bdiscord_voice.AudioCodecContexts,
 } {
     run_music_demo(config)
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
-    let args: Vec<std.bytes.Bytes> = std.os.args_bytes()
-    if args.len() > 0u64 {
-        let words: Vec<str> = Vec.with_capacity(args.len())
-        for a in args.view_of() {
-            words.push(std.text.from_utf8_lossy(a.view_of()))
-        }
-        return bdiscord.simulator_exec_words(words, app)
-    }
-    let result = provide {
-        std.sys.SystemFs,
-        MusicTransport,
-        MusicUdp,
-        bdiscord_voice.DaveProvider.Unavailable,
-        bdiscord_voice.AudioStreamProvider.Builtin,
-        MusicBotAudioEncoder,
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio,
+        std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()),
         std.tasks.Tasks = std.tasks.PoolTasks,
     } {
-        run_music_demo(MusicBotConfig.default())
-    }
-    std.sys.Stdio.write_out("${MusicDemoResult.json(result)}\n") ?? return 1u8
-    if result.joined && result.voice_ready && result.played && result.queued && result.queue_page
-        && result.paused && result.resumed && result.volume && result.repeat && result.shuffled
-        && result.seeked && result.moved && result.removed && result.skipped && result.nowplaying
-        && result.panel && result.panel_throttled && result.stale_rejected && result.cleared
-        && result.left && result.media_frames > 0u64 && result.udp_packets > 0u64
-        && result.active_udp == 0u64 && result.active_voice == 0u64 {
-        0u8
-    } else {
-        1u8
+        let args: Vec<std.bytes.Bytes> = std.os.args_bytes()
+        if args.len() > 0u64 {
+            let words: Vec<str> = Vec.with_capacity(args.len())
+            for a in args.view_of() {
+                words.push(std.text.from_utf8_lossy(a.view_of()))
+            }
+            if words[0u64] == "live" {
+                let .Some(token) = live_read_required("DISCORD_BOT_TOKEN") else { return 2 }
+                let .Some(config) = live_config_from_env() else { return 2 }
+                let handler_config = config.handler.clone()
+                let app_config = config.clone()
+                let runtime_config = config.runtime.clone()
+                let bridge = bdiscord.GatewayBridge.new()
+                let shared = bdiscord.GatewayBridge.share(bridge)
+                let manager = bdiscord_voice.VoiceManager.with_bridge(
+                    bdiscord_voice.VoiceConfig { media_transport_enabled: true, self_user_id: "" },
+                    move shared,
+                )
+                return provide {
+                    bdiscord_voice.MusicRuntime.Live(move manager, runtime_config),
+                    MusicPresence.Memory,
+                    MusicBotApp(app_config),
+                    bdiscord.HandlerRuntime.Live(token.clone(), handler_config),
+                    bdiscord.StateBackend.Memory(live_state_cfg()),
+                    bdiscord.RateLimits.Local,
+                    std.Log.Null,
+                    bdiscord_voice.VoiceTransport.Live,
+                    bdiscord_voice.VoiceUdp.Live,
+                    bdiscord_voice.DaveProvider.Unavailable,
+                    bdiscord_voice.AudioStreamProvider.Builtin,
+                    MusicBotAudioEncoder,
+                } {
+                    let .Ok(_) = bdiscord.StateBackend.hydrate(0u64) else {
+                        std.sys.Stdio.eprintln("music-bot: failed to initialize state backend")
+                        bdiscord.GatewayBridge.close(move bridge)
+                        return 1u8
+                    }
+                    let bot = app()
+                    let control = bdiscord.RunControl.new()
+                    let pump_stop = bdiscord.RunControl.new()
+                    let gate = std.sync.Channel.new<bdiscord.StartGate>(1u64)
+                    let _ = gate.send(bdiscord.StartGate.new(bdiscord.SessionStartLimit { remaining: 1u64, max_concurrency: 1u64 }))
+                    let report = scope {
+                        let pumper = fork {
+                            while !pump_stop.is_stopping() {
+                                let now = std.sys.Clock.now() / 1_000_000u64
+                                let _ = bdiscord_voice.MusicRuntime.pump(now)
+                                std.sys.Clock.sleep(std.time.millis(20i64))
+                            }
+                        }
+                        let r = bot.run_report_controlled_effectful_with_bridge(token, 86_400u64, gate, control, move bridge)
+                        pump_stop.stop()
+                        let _ = std.tasks.Task.join(move pumper)
+                        r
+                    }
+                    let _ = std.sync.Channel.into_vec(move gate)
+                    let _ = bdiscord_voice.MusicRuntime.shutdown(std.sys.Clock.now() / 1_000_000u64)
+                    let summary = std.text.with_capacity(256u64)
+                    summary.push("music-bot: live run completion=${report.completion} effect_jobs=${report.effect.jobs_completed}/${report.effect.jobs_enqueued} ack_deferred=${report.effect.ack_deferred} ack_failed=${report.effect.ack_failed}\n")
+                    std.sys.Stdio.write_out(summary) ?? return 1u8
+                    if report.ok { 0u8 } else { 1u8 }
+                }
+            }
+            if words[0u64] == "plan" { return run_plan_main() }
+            return bdiscord.simulator_exec_words(words, app)
+        }
+        let result = provide {
+            MusicTransport,
+            MusicUdp,
+            bdiscord_voice.DaveProvider.Unavailable,
+            bdiscord_voice.AudioStreamProvider.Builtin,
+            MusicBotAudioEncoder,
+        } {
+            run_music_demo(MusicBotConfig.default())
+        }
+        std.sys.Stdio.write_out("${MusicDemoResult.json(result)}\n") ?? return 1u8
+        if result.joined && result.voice_ready && result.played && result.queued && result.queue_page
+            && result.paused && result.resumed && result.volume && result.repeat && result.shuffled
+            && result.seeked && result.moved && result.removed && result.skipped && result.nowplaying
+            && result.panel && result.panel_throttled && result.stale_rejected && result.cleared
+            && result.left && result.media_frames > 0u64 && result.udp_packets > 0u64
+            && result.active_udp == 0u64 && result.active_voice == 0u64 {
+            0u8
+        } else {
+            1u8
+        }
     }
 }
 

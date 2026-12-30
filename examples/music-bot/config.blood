@@ -51,13 +51,66 @@ pub struct MusicBotConfig {
         audio: bdiscord_voice.AudioPlayerConfig { max_frames_per_pump: 1u64, max_catchup_ms: 200u64 },
     },
     pub runtime: bdiscord_voice.MusicRuntimeConfig = bdiscord_voice.MusicRuntimeConfig {},
+    pub handler: bdiscord.RuntimeConfig = default_handler_config(),
     pub catalog: Vec<MusicCatalogEntry> = [],
     pub panel_refresh_min_ms: u64 = 2000u64,
     pub queue_page_size: u64 = 5u64,
 }
 
+pub fn default_handler_config() -> bdiscord.RuntimeConfig {
+    bdiscord.RuntimeConfig {
+        intents: bdiscord.INTENT_GUILDS | bdiscord.INTENT_GUILD_VOICE_STATES,
+        effect_workers: 2u64,
+        ack_workers: 2u64,
+    }
+}
+
 pub fn MusicBotConfig.default() -> MusicBotConfig {
-    MusicBotConfig { catalog: default_music_catalog() }
+    MusicBotConfig { handler: default_handler_config(), catalog: default_music_catalog() }
+}
+
+/// Validate the complete reference application configuration before any live connection.
+pub fn MusicBotConfig.validate(c: MusicBotConfig) -> Result<(), str> {
+    if c.policy.command_cooldown_ms > 600_000u64 { return .Err("command_cooldown_ms must be at most 600000") }
+    if c.policy.max_queue_tracks > bdiscord_voice.MAX_MUSIC_QUEUE_LIMIT { return .Err("max_queue_tracks out of range") }
+    if c.policy.max_tracks_per_user > bdiscord_voice.MAX_MUSIC_QUEUE_LIMIT { return .Err("max_tracks_per_user out of range") }
+    if c.policy.dj_role_id.len() > 80u64 { return .Err("dj_role_id too long") }
+    if c.panel_refresh_min_ms == 0u64 || c.panel_refresh_min_ms > 60_000u64 { return .Err("panel_refresh_min_ms out of range") }
+    if c.queue_page_size == 0u64 || c.queue_page_size > bdiscord_voice.MAX_QUEUE_PAGE_SIZE { return .Err("queue_page_size out of range") }
+    if c.runtime.max_players == 0u64 || c.runtime.max_players > bdiscord_voice.MAX_MUSIC_PLAYERS_LIMIT { return .Err("max_players out of range") }
+    match bdiscord_voice.MusicPlayerConfig.validate(c.player) {
+        .Ok(_) => (),
+        .Err(_) => return .Err("invalid player configuration"),
+    }
+    match bdiscord.RuntimeConfig.validate(c.handler) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    if (c.handler.intents & bdiscord.INTENT_GUILDS) == 0u64 || (c.handler.intents & bdiscord.INTENT_GUILD_VOICE_STATES) == 0u64 {
+        return .Err("handler intents must include GUILDS and GUILD_VOICE_STATES")
+    }
+    if c.catalog.len() == 0u64 { return .Err("catalog must contain at least one entry") }
+    for i in 0..c.catalog.len() {
+        let e = c.catalog[i]
+        if e.key.len() == 0u64 || e.key.len() > 80u64 || e.title.len() == 0u64 || e.title.len() > 200u64 || e.artist.len() > 100u64 {
+            return .Err("catalog entry metadata is invalid")
+        }
+        for j in 0..i {
+            if c.catalog[j].key == e.key { return .Err("duplicate catalog key") }
+        }
+        let track = bdiscord_voice.MusicTrack {
+            title: e.title.clone(),
+            artist: e.artist.clone(),
+            source: e.source.clone(),
+            duration_ms: e.duration_ms,
+            seekable: e.seekable,
+        }
+        match bdiscord_voice.MusicTrack.validate(track) {
+            .Ok(_) => (),
+            .Err(_) => return .Err("catalog entry source is invalid"),
+        }
+    }
+    .Ok(())
 }
 
 pub fn MusicBotConfig.find_track(c: MusicBotConfig, query: str, requester_id: str) -> Result<bdiscord_voice.MusicTrack, bdiscord_voice.PlayerError> {

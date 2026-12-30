@@ -110,6 +110,12 @@ priv fn music_bot_current_requester(guild_id: str) -> str needs { bdiscord_voice
     }
 }
 
+priv fn music_bot_previous_requester(guild_id: str) -> str needs { bdiscord_voice.MusicRuntime } {
+    let history = bdiscord_voice.MusicRuntime.history(guild_id)
+    if history.len() == 0u64 { return "" }
+    history[history.len() - 1u64].requester_id.clone()
+}
+
 priv fn music_bot_policy_check(
     config: MusicBotConfig,
     actor: bdiscord_voice.MusicActor,
@@ -374,7 +380,7 @@ priv fn music_bot_handle_slash(
             },
             .None => return .Err(music_bot_error(bdiscord_voice.PlayerError.NotFound)),
         }
-        let target_id = if track.requester_id.len() > 0u64 { track.requester_id.clone() } else { actor.user_id.clone() }
+        let target_id = track.requester_id.clone()
         music_bot_policy_check(config, actor, bdiscord_voice.MusicAction.Remove, target_id, bot_channel, last, now, false)?
         match bdiscord_voice.MusicRuntime.remove(guild, args.id) {
             .Ok(removed) => {
@@ -389,8 +395,21 @@ priv fn music_bot_handle_slash(
         if args.from == 0u64 || args.to == 0u64 {
             return .Err(bdiscord.CommandError.validation("from", "Positions are one-based."))
         }
-        music_bot_policy_check(config, actor, bdiscord_voice.MusicAction.Move, target, bot_channel, last, now, false)?
-        match bdiscord_voice.MusicRuntime.move_track(guild, args.from - 1u64, args.to - 1u64) {
+        let q = match bdiscord_voice.MusicRuntime.queue(guild) {
+            .Some(v) => v,
+            .None => return .Err(music_bot_error(bdiscord_voice.PlayerError.NotFound)),
+        }
+        if args.from > q.upcoming_len() || args.to > q.upcoming_len() {
+            return .Err(music_bot_error(bdiscord_voice.PlayerError.NotFound))
+        }
+        let target_track = match q.upcoming_at(args.from - 1u64) {
+            .Some(t) => t,
+            .None => return .Err(music_bot_error(bdiscord_voice.PlayerError.NotFound)),
+        }
+        // Authorize the actual track being moved (not the currently playing track), then
+        // mutate with a stable-id check so a concurrent queue change cannot move a different track.
+        music_bot_policy_check(config, actor, bdiscord_voice.MusicAction.Move, target_track.requester_id, bot_channel, last, now, false)?
+        match bdiscord_voice.MusicRuntime.move_track_checked(guild, args.from - 1u64, args.to - 1u64, target_track.id) {
             .Ok(_) => (),
             .Err(e) => return .Err(music_bot_error(e)),
         }
@@ -481,10 +500,13 @@ priv fn music_bot_handle_component(
     let bot_channel = music_bot_bot_channel(guild)
     let current_requester = music_bot_current_requester(guild)
     let target = if current_requester.len() > 0u64 { current_requester.clone() } else { actor.user_id.clone() }
+    let previous_requester = music_bot_previous_requester(guild)
     let target_for_policy = if action is bdiscord_voice.MusicAction.Refresh
         || action is bdiscord_voice.MusicAction.Shuffle
         || action is bdiscord_voice.MusicAction.Repeat {
         ""
+    } else if action is bdiscord_voice.MusicAction.Previous {
+        previous_requester
     } else {
         target
     }

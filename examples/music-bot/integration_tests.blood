@@ -1,0 +1,333 @@
+/// Deterministic offline integration test through the real effectful Client dispatch path.
+/// Uses stubbed Gateway, REST and voice transports; no sockets or Discord services are contacted.
+namespace music_bot;
+
+priv fn ig_interaction(id: str, name: str, user_id: str, permissions: u64, options: str) -> str {
+    "{\"id\":\"${id}\",\"type\":2,\"data\":{\"name\":\"${name}\",\"options\":${options}},\"token\":\"tok${id}\",\"guild_id\":\"10\",\"channel_id\":\"30\",\"member\":{\"user\":{\"id\":\"${user_id}\"},\"permissions\":\"${permissions}\",\"roles\":[]}}"
+}
+
+priv fn ig_opt_str(name: str, value: str) -> str {
+    "[{\"name\":\"${name}\",\"type\":3,\"value\":\"${value}\"}]"
+}
+
+priv fn ig_opt_num(name: str, value: str) -> str {
+    "[{\"name\":\"${name}\",\"type\":10,\"value\":${value}}]"
+}
+
+priv fn ig_state_shutdown(move state: std.sync.Mutex<MusicClientGatewayState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv struct MusicClientGatewayState {
+    next_id: u64 = 1u64,
+    open: bool = false,
+    phase: u64 = 0u64,
+    voice_requested: bool = false,
+    voice_state_sent: bool = false,
+    voice_server_sent: bool = false,
+    session_pushed: bool = false,
+    wait_cycles: u64 = 0u64,
+    sent: Vec<str> = [],
+}
+
+priv service MusicClientGatewayCtl {
+    fn sent() -> Vec<str>;
+    fn phase() -> u64;
+}
+
+priv layer MusicClientGateway: bdiscord.GatewayTransport, MusicClientGatewayCtl needs { std.sys.Clock, bdiscord_voice.MusicRuntime, MusicTransportCtl } {
+    let state: std.sync.Mutex<MusicClientGatewayState> = std.sync.Mutex.new(MusicClientGatewayState {})
+    defer ig_state_shutdown(move state)
+
+    fn connect(url: str, now: u64) -> Result<u64, bdiscord.GatewayTransportError> {
+        let _ = url
+        let _ = now
+        std.sync.Mutex.with<MusicClientGatewayState, Result<u64, bdiscord.GatewayTransportError>>(state, |mut s: MusicClientGatewayState| -> Result<u64, bdiscord.GatewayTransportError> {
+            let id = s.next_id
+            s.next_id += 1u64
+            s.open = true
+            .Ok(id)
+        })
+    }
+
+    fn send_text(id: u64, text: str, deadline: u64) -> Result<(), bdiscord.GatewayTransportError> {
+        let _ = id
+        let _ = deadline
+        std.sync.Mutex.with<MusicClientGatewayState, Result<(), bdiscord.GatewayTransportError>>(state, |mut s: MusicClientGatewayState| -> Result<(), bdiscord.GatewayTransportError> {
+            if !s.open { return .Err(bdiscord.GatewayTransportError { detail: "closed", kind: .Closed }) }
+            s.sent.push(text.clone())
+            if text.contains("\"op\":4") { s.voice_requested = true }
+            .Ok(())
+        })
+    }
+
+    fn next_event(id: u64, deadline: u64) -> Result<Option<bdiscord.GatewayEvent>, bdiscord.GatewayTransportError> {
+        let _ = id
+        let _ = deadline
+        // Real wall-clock tick keeps effect workers, acknowledgements and voice pumping live
+        // while state gating keeps the command sequence deterministic.
+        std.sys.Clock.sleep(std.time.millis(2i64))
+        let now_ms = std.sys.Clock.now() / 1_000_000u64
+        let _ = bdiscord_voice.MusicRuntime.pump(now_ms)
+        let voice_status = bdiscord_voice.MusicRuntime.voice_status("10")
+        let voice_ready = match voice_status {
+            .Some(st) => st.phase is bdiscord_voice.ConnectionPhase.Ready,
+            .None => false,
+        }
+        let awaiting_session = match voice_status {
+            .Some(st) => st.phase is bdiscord_voice.ConnectionPhase.AwaitingSession,
+            .None => false,
+        }
+        if awaiting_session {
+            let need_push = std.sync.Mutex.with<MusicClientGatewayState, bool>(state, |mut s: MusicClientGatewayState| -> bool {
+                if s.session_pushed { return false }
+                s.session_pushed = true
+                true
+            })
+            if need_push { MusicTransportCtl.push_text(sim_session("aead_aes256_gcm_rtpsize", 0u16)) }
+        }
+        let voice_gone = voice_status is .None
+        let snap = bdiscord_voice.MusicRuntime.snapshot("10")
+        let queue_len = match snap {
+            .Some(s) => s.queue_len,
+            .None => 0u64,
+        }
+        let is_paused = match snap {
+            .Some(s) => s.state is bdiscord_voice.PlaybackState.Paused,
+            .None => false,
+        }
+        let is_playing = match snap {
+            .Some(s) => s.state is bdiscord_voice.PlaybackState.Playing,
+            .None => false,
+        }
+        let pos = match snap {
+            .Some(s) => s.position_ms,
+            .None => 0u64,
+        }
+        let current_title = match snap {
+            .Some(s) => match s.current {
+                .Some(t) => t.title.clone(),
+                .None => "",
+            },
+            .None => "",
+        }
+        std.sync.Mutex.with<MusicClientGatewayState, Result<Option<bdiscord.GatewayEvent>, bdiscord.GatewayTransportError>>(state, |mut s: MusicClientGatewayState| -> Result<Option<bdiscord.GatewayEvent>, bdiscord.GatewayTransportError> {
+            if !s.open { return .Err(bdiscord.GatewayTransportError { detail: "closed", kind: .Closed }) }
+            let perms = bdiscord_voice.PERMISSION_CONNECT | bdiscord_voice.PERMISSION_SPEAK | bdiscord.PERM_MANAGE_MESSAGES
+            let user_perms = bdiscord_voice.PERMISSION_CONNECT | bdiscord_voice.PERMISSION_SPEAK
+            if s.phase == 0u64 {
+                s.phase = 1u64
+                return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":10,\"d\":{\"heartbeat_interval\":60000}}" }))
+            }
+            if s.phase == 1u64 {
+                s.phase = 2u64
+                return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"sess\",\"resume_gateway_url\":\"wss://gateway.discord.gg/\",\"application\":{\"id\":\"9\"},\"user\":{\"username\":\"bot\",\"id\":\"1000\"}}}" }))
+            }
+            if s.phase == 2u64 {
+                s.phase = 3u64
+                return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":2,\"t\":\"INTERACTION_CREATE\",\"d\":${ig_interaction("1", "join", "1000", perms, "[]")}}" }))
+            }
+            if s.voice_requested && !s.voice_state_sent {
+                s.voice_state_sent = true
+                return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":3,\"t\":\"VOICE_STATE_UPDATE\",\"d\":{\"guild_id\":\"10\",\"channel_id\":\"20\",\"user_id\":\"1000\",\"session_id\":\"voice-session\",\"self_mute\":false,\"self_deaf\":false}}" }))
+            }
+            if s.voice_requested && s.voice_state_sent && !s.voice_server_sent {
+                s.voice_server_sent = true
+                return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":4,\"t\":\"VOICE_SERVER_UPDATE\",\"d\":{\"guild_id\":\"10\",\"token\":\"voice-token-10\",\"endpoint\":\"voice-10.example.test:443\"}}" }))
+            }
+            if s.phase == 3u64 {
+                if voice_ready {
+                    s.phase = 4u64
+                    return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":5,\"t\":\"INTERACTION_CREATE\",\"d\":${ig_interaction("2", "play", "1000", perms, ig_opt_str("query", "demo"))}}" }))
+                }
+                return .Err(bdiscord.GatewayTransportError { detail: "timeout", kind: .Timeout })
+            }
+            if s.phase == 4u64 {
+                if current_title == "Demo Tone" {
+                    s.phase = 5u64
+                    s.wait_cycles = 20u64
+                    return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":6,\"t\":\"INTERACTION_CREATE\",\"d\":${ig_interaction("20", "pause", "2000", user_perms, "[]")}}" }))
+                }
+                return .Err(bdiscord.GatewayTransportError { detail: "timeout", kind: .Timeout })
+            }
+            if s.phase == 5u64 {
+                if s.wait_cycles > 0u64 {
+                    s.wait_cycles -= 1u64
+                    return .Err(bdiscord.GatewayTransportError { detail: "timeout", kind: .Timeout })
+                }
+                s.phase = 6u64
+                return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":7,\"t\":\"INTERACTION_CREATE\",\"d\":${ig_interaction("3", "play", "1000", perms, ig_opt_str("query", "ambient"))}}" }))
+            }
+            if s.phase == 6u64 {
+                if queue_len >= 2u64 {
+                    s.phase = 7u64
+                    return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":8,\"t\":\"INTERACTION_CREATE\",\"d\":${ig_interaction("4", "play", "1000", perms, ig_opt_str("query", "pulse"))}}" }))
+                }
+                return .Err(bdiscord.GatewayTransportError { detail: "timeout", kind: .Timeout })
+            }
+            if s.phase == 7u64 {
+                if queue_len >= 3u64 {
+                    s.phase = 8u64
+                    return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":9,\"t\":\"INTERACTION_CREATE\",\"d\":${ig_interaction("5", "pause", "1000", perms, "[]")}}" }))
+                }
+                return .Err(bdiscord.GatewayTransportError { detail: "timeout", kind: .Timeout })
+            }
+            if s.phase == 8u64 {
+                if is_paused {
+                    s.phase = 9u64
+                    return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":10,\"t\":\"INTERACTION_CREATE\",\"d\":${ig_interaction("6", "resume", "1000", perms, "[]")}}" }))
+                }
+                return .Err(bdiscord.GatewayTransportError { detail: "timeout", kind: .Timeout })
+            }
+            if s.phase == 9u64 {
+                if is_playing {
+                    s.phase = 10u64
+                    return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":11,\"t\":\"INTERACTION_CREATE\",\"d\":${ig_interaction("7", "seek", "1000", perms, ig_opt_num("seconds", "1.5"))}}" }))
+                }
+                return .Err(bdiscord.GatewayTransportError { detail: "timeout", kind: .Timeout })
+            }
+            if s.phase == 10u64 {
+                if pos >= 1500u64 {
+                    s.phase = 11u64
+                    return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":12,\"t\":\"INTERACTION_CREATE\",\"d\":${ig_interaction("8", "skip", "1000", perms, "[]")}}" }))
+                }
+                return .Err(bdiscord.GatewayTransportError { detail: "timeout", kind: .Timeout })
+            }
+            if s.phase == 11u64 {
+                if current_title == "Ambient Pad" {
+                    s.phase = 12u64
+                    return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":13,\"t\":\"INTERACTION_CREATE\",\"d\":${ig_interaction("9", "stop", "1000", perms, "[]")}}" }))
+                }
+                return .Err(bdiscord.GatewayTransportError { detail: "timeout", kind: .Timeout })
+            }
+            if s.phase == 12u64 {
+                if queue_len == 0u64 {
+                    s.phase = 13u64
+                    return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":14,\"t\":\"INTERACTION_CREATE\",\"d\":${ig_interaction("10", "leave", "1000", perms, "[]")}}" }))
+                }
+                return .Err(bdiscord.GatewayTransportError { detail: "timeout", kind: .Timeout })
+            }
+            if s.phase == 13u64 {
+                if voice_gone { s.phase = 14u64 }
+                return .Err(bdiscord.GatewayTransportError { detail: "timeout", kind: .Timeout })
+            }
+            .Err(bdiscord.GatewayTransportError { detail: "timeout", kind: .Timeout })
+        })
+    }
+
+    fn close(id: u64, code: u16, timeout: u64) {
+        let _ = id
+        let _ = code
+        let _ = timeout
+        std.sync.Mutex.with<MusicClientGatewayState, ()>(state, |mut s: MusicClientGatewayState| { s.open = false })
+    }
+    fn abort(id: u64) {
+        let _ = id
+        std.sync.Mutex.with<MusicClientGatewayState, ()>(state, |mut s: MusicClientGatewayState| { s.open = false })
+    }
+    fn sent() -> Vec<str> {
+        std.sync.Mutex.with<MusicClientGatewayState, Vec<str>>(state, |mut s: MusicClientGatewayState| -> Vec<str> { s.sent.clone() })
+    }
+    fn phase() -> u64 {
+        std.sync.Mutex.with<MusicClientGatewayState, u64>(state, |mut s: MusicClientGatewayState| -> u64 { s.phase })
+    }
+}
+
+test "music bot complete offline integration through effectful client dispatch" {
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    let control = bdiscord.RunControl.new()
+    let handler_cfg = bdiscord.RuntimeConfig {
+        application_id: "9",
+        guild_id: "10",
+        intents: bdiscord.INTENT_GUILDS | bdiscord.INTENT_GUILD_VOICE_STATES,
+        effect_queue_capacity: 64u64,
+        effect_workers: 2u64,
+        ack_workers: 2u64,
+        effect_timeout_ms: 30_000u64,
+        autocomplete_timeout_ms: 2_500u64,
+        background_queue_capacity: 16u64,
+        background_workers: 1u64,
+    }
+    let state_cfg = bdiscord.StateBackendConfig { max_entries: 64u64, max_key_bytes: 128u64, max_value_bytes: 1024u64, max_total_bytes: 65_536u64 }
+    let config = MusicBotConfig.default()
+    let bridge = bdiscord.GatewayBridge.new()
+    let shared = bdiscord.GatewayBridge.share(bridge)
+    let manager = bdiscord_voice.VoiceManager.with_bridge(
+        bdiscord_voice.VoiceConfig { media_transport_enabled: true, self_user_id: "" },
+        move shared,
+    )
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Fixed,
+        std.sys.TlsRoots.Empty,
+        std.sys.Env.Fixed(move env),
+        std.sys.Stdio.Capture,
+        std.sys.SystemFs,
+        http.LiteralLookup,
+        http.Client.Stub(move cfg),
+        bdiscord.RateLimits.Local,
+        bdiscord.HandlerRuntime.Live("fixture", handler_cfg),
+        bdiscord.StateBackend.Memory(state_cfg),
+        std.Log.Null,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        MusicClientGateway,
+        MusicTransport,
+        MusicUdp,
+        bdiscord_voice.DaveProvider.Unavailable,
+        bdiscord_voice.AudioStreamProvider.Builtin,
+        MusicBotAudioEncoder,
+        MusicPresence.Memory,
+        MusicBotApp(config),
+        bdiscord_voice.MusicRuntime.Live(move manager, config.runtime.clone()),
+    } {
+        let _ = bdiscord.StateBackend.hydrate(0u64)
+        MusicTransportCtl.clear()
+        MusicUdpCtl.clear()
+        MusicTransportCtl.push_text(sim_hello(60_000u64))
+        MusicTransportCtl.push_text(sim_ready(10u32, "[\"aead_aes256_gcm_rtpsize\"]"))
+        MusicPresence.set_voice_channel("10", "1000", "20")
+        MusicPresence.set_voice_channel("10", "2000", "20")
+        // Register callback/edit routes for every interaction id used by the scripted gateway.
+        let ids: Vec<str> = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "20"]
+        for id in ids {
+            http.ClientStubCtrl.on_post("/api/v10/interactions/${id}/tok${id}/callback", 204, "")
+            http.ClientStubCtrl.on_patch("/api/v10/webhooks/9/tok${id}/messages/@original", 200, "{}")
+        }
+        let bot = app()
+        let gate = std.sync.Channel.new<bdiscord.StartGate>(1u64)
+        let _ = gate.send(bdiscord.StartGate.new(bdiscord.SessionStartLimit { remaining: 1u64, max_concurrency: 1u64 }))
+        let report = bot.run_report_controlled_effectful_with_transport_and_bridge("fixture", 2u64, gate, control, move bridge)
+        let _ = std.sync.Channel.into_vec(move gate)
+        let sent = MusicClientGatewayCtl.sent()
+        let identify = 0u64
+        let joins = 0u64
+        let leaves = 0u64
+        for frame in sent.view_of() {
+            if frame.contains("\"op\":2") { identify += 1u64 }
+            if frame.contains("\"op\":4") && frame.contains("\"channel_id\":\"20\"") { joins += 1u64 }
+            if frame.contains("\"op\":4") && frame.contains("\"channel_id\":null") { leaves += 1u64 }
+        }
+        assert identify == 1u64 && joins == 1u64 && leaves == 1u64
+        assert MusicClientGatewayCtl.phase() == 14u64
+        assert report.effect.jobs_enqueued >= 11u64 && report.effect.jobs_completed >= 10u64
+        assert report.effect.ack_failed == 0u64 && report.effect.ack_deferred >= 10u64
+        let requests = http.ClientStubCtrl.requests()
+        let callbacks = 0u64
+        let edits = 0u64
+        let denial_seen = false
+        for req in requests.view_of() {
+            if req.url.contains("/callback") { callbacks += 1u64 }
+            if req.url.contains("/messages/@original") { edits += 1u64 }
+            let .Json { data: body } = req.body else { continue }
+            if body.contains("not allowed") || body.contains("permission") { denial_seen = true }
+        }
+        assert callbacks >= 10u64 && edits >= 8u64
+        assert denial_seen
+        let _ = bdiscord_voice.MusicRuntime.shutdown(std.sys.Clock.now() / 1_000_000u64)
+        assert bdiscord_voice.MusicRuntime.diagnostics().closed
+        assert MusicTransportCtl.active() == 0u64 && MusicUdpCtl.active() == 0u64
+    }
+}
