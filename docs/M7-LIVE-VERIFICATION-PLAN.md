@@ -98,8 +98,19 @@ Out of scope:
   transport readiness, UDP discovery/Select Protocol succeeds, and official libdave negotiation
   reaches DAVE readiness when required by the server. Record sanitized diagnostics only
   (phase names, readiness booleans, selected mode, protocol version, active counts).
+- **Explicit DAVE/encrypted-media acceptance gate:** transport readiness alone is **not** proof
+  of encrypted audio readiness. For any scenario where Discord negotiates DAVE (protocol
+  version > 0), the scenario passes only when sanitized diagnostics show `dave_required=true`,
+  `dave_ready=true`, the negotiated `dave_protocol_version` and selected transport encryption
+  mode, official libdave media encryption counters advance, and an authorized participant in the
+  temporary channel confirms the generated tone is audible. Preserve official libdave
+  integration and fail-closed behavior; do not use custom cryptography, plaintext fallbacks or
+  encryption bypasses. If live evidence for DAVE negotiation or encrypted media cannot be
+  captured, classify that live check explicitly as **UNVERIFIED** rather than passing it from
+  transport readiness alone.
 - Stop if the bot joins a non-approved channel, fails closed with unexpected provider errors,
-  reports false readiness, or logs credentials/private identifiers.
+  reports false readiness, transmits media while DAVE-required/not ready, or logs
+  credentials/private identifiers.
 
 ### 4. Generated-tone playback and controls
 
@@ -116,9 +127,15 @@ Out of scope:
 - Open `/panel` and exercise the Pause/Resume, Skip, Stop, Shuffle, Repeat, Previous and Refresh
   buttons. Confirm stale panel generations are rejected and refresh throttling behaves as
   documented. Confirm component custom IDs are never treated as authorization.
-- Confirm requester/DJ/moderator authorization: a non-requester non-moderator is denied
-  destructive controls; a separately authorized moderator/DJ can perform permitted controls.
-  Do not change real member roles or permissions outside the approved test scope.
+- Confirm requester/DJ/moderator authorization without granting broad permissions or changing
+  real member roles unnecessarily: verify requester-owned track controls with the authorized
+  requester, verify a non-requester non-moderator is denied destructive controls, and for
+  moderator/DJ checks use only a temporary role or dedicated test permission assigned to a
+  separately authorized test participant in the dedicated guild (no Administrator, no
+  production members, no community roles). Record the temporary role/assignment ID in the local
+  manifest, remove it during cleanup, and restore the baseline. If no separately authorized
+  moderator/DJ participant or temporary role is approved, mark moderator/DJ live checks as
+  **UNVERIFIED** rather than granting broader permissions.
 
 ### 5. Controlled reconnect
 

@@ -2,6 +2,36 @@
 
 This document records reproducible native Blood measurements for the SDK hot paths. It is a baseline, not a cross-machine comparison. Re-run on the same machine and compiler before comparing changes.
 
+## 0.17.0 M6.1 timing correction, native contention and corrected wall-clock soak
+
+M6.1 preserves all **87** existing benchmarks (57 core + 30 voice/DAVE/audio/music); raw M6.1
+runs are in [`performance-baseline-0.17.0-m6.1-core.json`](performance-baseline-0.17.0-m6.1-core.json)
+and [`performance-baseline-0.17.0-m6.1-voice.json`](performance-baseline-0.17.0-m6.1-voice.json).
+M6 benchmark artifacts remain preserved separately.
+
+**Corrected audio timing:** `AudioPlayer`/`StreamingAudioPlayer` now record original deadline
+lateness before overrun re-anchor and separately record post-recovery scheduling drift,
+missed deadlines, consecutive late frames, catch-up bursts, max catch-up frames, max delivery
+gap and delayed frames. Soak reports per-guild timing and bounded outlier diagnostics. Short 30 s
+direct vs external-monitor runs were equivalent (drift median/p95/p99/max **5/9/10/11 ms**,
+overruns/missed deadlines **0**, cadence avg/max gap **19/22 ms**, outliers 0; monitor CPU
+~1.08%, working-set peak 5,402,624 bytes, private peak 2,998,272 bytes). Controlled 250 ms delay
+injection every 1 s reproduced **24 overruns**, **24 missed deadlines**, original lateness max
+**260 ms**, cadence max gap **271 ms**, post-recovery drift max **10 ms**, and outliers with
+`sleep_overshoot_ms` ~250 ms. The original M6 soak (including its 197 ms drift max, 42 overruns,
+1,815 missed deadlines and 521 ms cadence gap) remains preserved as historical evidence; its
+exact root cause is not proven beyond the recorded host evidence, while controlled injection
+demonstrates the mechanism that produces this signature.
+
+**Native concurrency:** 4-worker contention with official libopus/libdave and blocking
+`SRWLOCK`/`pthread_mutex_t` shim locks completed with zero errors/deadlocks: opus baseline
+64 ops vs contended 256 ops; dave baseline 32 ops vs contended 128 ops; contexts 954/954 final 0;
+dave sessions 166/166 final 0; native logs discarded 1,706. Isolated concurrency run CPU ~75%
+(short single-core-equivalent sample); max operation latency increased under 4-worker
+contention as expected (reported in `workload-0.17.0-m6.1-concurrency.json`).
+
+**Corrected 30-minute wall-clock soak:** `scripts/run-soak.ps1 -Seconds 1800 -OutFile docs/soak-0.17.0-m6.1.json`: `ok=true`, elapsed **1,800,000 ms**, 3 guilds, **270,744** sink pushes / **270,384** drift samples, **269,394** frames played, **0** underruns, **0** overruns, original-deadline drift median/p95/p99/max **5/9/11/112 ms**, late frames **245,382**, missed deadlines **2,031** (0.75%), max consecutive late **74**, cadence avg/max gap **19/122 ms**, catch-up bursts **762**, max catch-up frames **4**, max delivery gap **122 ms**, dropped/skipped/delayed **0/0/0**, frame-buffer high-water **25**, track-queue high-water **9**, **543** tracks started/540 ended/0 failed; **360** cancellation probes avg **3,238 ns**/max **12,500 ns**; **360** provider cycles/0 errors; **2,166** contexts opened/closed/reset, max active **6**, final **0**; RSS start/peak/end **4,083,712/5,496,832/5,464,064** bytes; process CPU **18.516 s** over 1,800.493 s (**1.028%** avg); working set **5,406,720/5,496,832/5,455,872** bytes; private **3,014,656/3,018,752/2,908,160** bytes; handles **59/59/59**; threads **4/4/1** over **1,776** samples; cumulative heap **13,703,699,232** bytes / **11,787,800** allocations (not live memory). Bounded outliers (16) show `late_frame` recoveries with sleep overshoot ~87–112 ms and tick duration up to ~20 ms, consistent with short host pauses and within the 200 ms re-anchor threshold (hence zero overruns). Original M6 soak remains preserved at [`soak-0.17.0-m6.json`](soak-0.17.0-m6.json). Corrected raw: [`soak-0.17.0-m6.1.json`](soak-0.17.0-m6.1.json). These are bounded offline synthetic/local-host measurements, not live Discord or production claims.
+
 ## 0.17.0 M6 reliability/performance/resource-management checkpoint (57 core + 30 voice pure benchmarks; real-provider workload and 30-minute wall-clock soak)
 
 M6 preserved all **83** existing pure benchmarks and added **4** additive reliability benchmarks in `apps/bdiscord-voice-bench` (57 core + 30 voice/DAVE/audio/music = **87** total). Raw results: [`performance-baseline-0.17.0-m6-core.json`](performance-baseline-0.17.0-m6-core.json) and [`performance-baseline-0.17.0-m6-voice.json`](performance-baseline-0.17.0-m6-voice.json) (`blood bench --samples 5 --min-ms 50 --json`, Windows x86-64, Blood 0.0.26; host variance visible, no performance improvement is claimed). New reliability benchmarks (single-run medians; allocations are per iteration):

@@ -2,6 +2,49 @@
 
 > **Packaging note:** the SDK is the `bdiscord` library package in `apps/bdiscord`; the `bdiscord` executable is built from the separate `apps/bdiscord-cli` package. Independent projects install the published library with `blood pkg add github:ayoubboto/discord-blood@v0.16.0-preview --path apps/bdiscord`; see [Installation](INSTALL.md). The public `bdiscord` namespace and API are additive from 0.12.1. Blood 0.0.26 is required for the current `v0.16.0-preview` release; the previous `v0.15.0-preview` release used Blood 0.0.25. See [QUICKSTART.md](QUICKSTART.md) for runnable examples. **Status:** `v0.16.0-preview` is the current published pre-release, integrated on Blood 0.0.26. Windows x86-64 offline verification completed with Blood 0.0.26 (**736** tests, **57** benchmarks); M7-B focused live verification executed on 2026-12-29 with live defects fixed and re-verified offline, followed by a focused guided retest against corrected implementation `e5cabf5` (supervised counters/latency captured for runtime-status, public/private echo and cooldown; remaining interactive steps confirmed in the earlier guided attempt), while focused live verification for v0.15.0-preview remains recorded on Blood 0.0.25. Linux and macOS remain unverified and GitHub Actions remains blocked by the existing billing restriction.
 
+## 0.17.0 M6.1 review reconciliation and reliability corrections (unreleased)
+
+M6.1 is additive and preserves all M6 public APIs and literals. Changes:
+
+- **Audio timing metrics (`bdiscord_voice.PlaybackMetrics`, additive defaulted fields):**
+  `deadline_lateness_ms`, `max_deadline_lateness_ms`, `late_frames`, `missed_deadlines`,
+  `max_consecutive_late_frames`, `catch_up_bursts`, `max_catch_up_frames`,
+  `max_delivery_gap_ms`, `delayed_frames`. Existing `drift_ms`/`max_drift_ms` remain
+  post-recovery scheduling drift; original deadline lateness is tracked separately before any
+  overrun re-anchor. `AudioSink.push` receives the original expected deadline. `PlaybackMetrics.json`
+  includes the additive fields.
+- **Soak diagnostics:** `apps/bdiscord-voice-soak` now emits separate original-deadline and
+  post-recovery drift, per-guild timing, catch-up bursts, max catch-up frames, max delivery gap,
+  dropped/skipped/delayed frames, and bounded (16-entry) sanitized outlier diagnostics containing
+  guild slot, relative monotonic timestamp, expected deadline, actual execution time, lateness,
+  tick duration ms/us, sleep overshoot, recovery action and queue depths. Optional controlled
+  delay injection uses `BDISCORD_SOAK_INJECT_DELAY_MS` and `BDISCORD_SOAK_INJECT_EVERY_MS`.
+- **Native concurrency workload:** `bdiscord_voice_workload` adds `ConcurrencyReport`,
+  `ConcurrencyReport.json`, `run_concurrency_case`; `BDISCORD_WORKLOAD_ONLY=concurrency` runs
+  only that case. `wl_dave_config` now respects `BDISCORD_LIBDAVE_PATH`/`BDISCORD_LIBDAVE_SHA256`
+  alongside the existing libopus overrides. Scale report adds `fairness_window_ms` and measures
+  comparable active-interval progress deltas rather than paused-guild absolute positions.
+- **Production diagnostics (`music_bot_production`):** opt-in, disabled-by-default
+  `ProductionDiagnosticsConfig`, `production_diagnostics_config_from_env`,
+  `ProductionDiagnosticsSnapshot`/`.json`, `production_diagnostics_snapshot`,
+  `production_emit_diagnostics`, `production_safe_mode`, `production_safe_failure`,
+  `production_safe_label`. Environment: `MUSIC_BOT_DIAGNOSTICS=off|0|false|on|1|true|json`
+  (default off), `MUSIC_BOT_DIAGNOSTICS_INTERVAL_MS` 1000..600000 (default 10000). JSON lines are
+  prefixed `MUSIC_BOT_DIAGNOSTICS `. Only fixed status labels and numeric counters are emitted.
+- **Production cooperative shutdown:** `production_signal_watch` watches SIGINT/SIGTERM and
+  requests cooperative `RunControl.stop()`; final diagnostics include `shutdown_duration_ms` and
+  `shutdown_bounded`. Emergency fallback requires verifying PID + executable path + recorded
+  process identity before any termination and is documented in the production README.
+- **Native provider synchronization (internal C shim):** libopus/libdave process-wide locks use
+  blocking `SRWLOCK` (Windows) / `pthread_mutex_t` (POSIX) instead of spin/sleep loops; libdave
+  native log counters use atomic increments/reads. No Blood provider API signature changed.
+- **Verification:** M6.1 checkpoint **887** tests (**865** pure/offline + **22** strict native;
+  all 881 M6 tests preserved + 6 M6.1), **87** benchmarks preserved (57 core + 30 voice;
+  M6.1 raw baseline files added), fresh consumers/bot re-verified against the M6.1 snapshot, and
+  corrected 30-minute wall-clock soak recorded in `soak-0.17.0-m6.1.json` while preserving the
+  original M6 soak as historical evidence. See [TESTING.md](TESTING.md),
+  [PERFORMANCE.md](PERFORMANCE.md) and [M7-LIVE-VERIFICATION-PLAN.md](M7-LIVE-VERIFICATION-PLAN.md).
+
 ## 0.17.0 M6 reliability/performance/resource-management additions (unreleased)
 
 M6 is additive and preserves all existing public APIs, literals, consumers and 873 prior tests.

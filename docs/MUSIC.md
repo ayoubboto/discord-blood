@@ -17,6 +17,33 @@ No live Discord voice connection, authenticated Discord operation, real Discord 
 transmission, user audio reception/recording or publication is claimed or required for this
 checkpoint.
 
+## M6.1 review reconciliation and timing/fairness corrections (0.17.0)
+
+- **Audio timing correction:** `AudioPlayer` and `StreamingAudioPlayer` now capture original
+  expected deadlines before any overrun re-anchor, so original deadline lateness is not lost.
+  `PlaybackMetrics` adds separate original-lateness, missed-deadline, consecutive-late,
+  catch-up-burst, max-delivery-gap and delayed-frame counters while existing drift fields remain
+  post-recovery scheduling drift. `AudioSink.push` receives the original deadline.
+- **Soak instrumentation:** corrected soak output separates original-deadline lateness from
+  post-recovery drift, records per-guild timing, catch-up bursts, max delivery gap, actual
+  delivered/dropped/skipped/delayed frames and bounded sanitized outlier diagnostics (relative
+  timestamp, expected deadline, actual execution, tick duration, sleep overshoot, recovery
+  action, queue depths). Optional controlled delay injection uses
+  `BDISCORD_SOAK_INJECT_DELAY_MS`/`BDISCORD_SOAK_INJECT_EVERY_MS`.
+- **Fairness measurement:** multi-guild `fairness_spread_ms` now compares position deltas over a
+  comparable active 200 ms interval (`fairness_window_ms`) after a pause/resume, so intentionally
+  paused guilds no longer distort the result. M6.1 measured spread is 0 ms at 3/5/10/16 guilds
+  in the recorded run; pause isolation remains true.
+- **Native concurrency:** libopus/libdave shim process-wide locks now block efficiently
+  (`SRWLOCK`/`pthread_mutex_t`) rather than spin/sleep; libdave native log counters are atomic.
+  `bdiscord_voice_workload` adds a 4-worker contention case with single-worker baseline,
+  concurrent context create/encode/decode/close and session create/keypackage/destroy, checking
+  zero errors, balanced counters and final active contexts/sessions 0.
+- **Corrected soak evidence:** original M6 soak remains preserved as historical evidence
+  (`docs/soak-0.17.0-m6.json`); corrected 30-minute wall-clock soak is recorded in
+  `docs/soak-0.17.0-m6.1.json`, with short baseline/monitored/controlled-delay artifacts in
+  `docs/soak-0.17.0-m6.1-*.json`.
+
 ## M6 reliability and resource-management additions (0.17.0)
 
 - **Advanced behavior coverage:** existing tests cover shuffle, repeat, pagination, previous/next,

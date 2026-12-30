@@ -139,9 +139,13 @@ blood check
 ## Supported 0.17.0 setups (normal bot, voice bot, music bot with local sources)
 
 The core SDK remains dependency-light. Choose the smallest setup that matches the bot; ordinary
-bots must not depend on voice, DAVE, Opus or FFmpeg packages. The manifest snippets below use the
-current published tag `v0.16.0-preview`; for the unreleased `0.17.0` candidate replace the source
-with `.Path { path: "<local-checkout>/apps/<package>" }` or a local snapshot Git tag.
+bots must not depend on voice, DAVE, Opus or FFmpeg packages. **Important:** the published
+`v0.16.0-preview` tag contains only core `bdiscord`; it does not contain `bdiscord_voice`,
+`bdiscord_voice_opus`, `bdiscord_voice_dave`, `bdiscord_voice_ffmpeg` or `examples/music-bot*`.
+Those optional packages exist only in the unreleased `0.17.0` candidate, so their sources must
+point at a local checkout (`.Path { path: "<local-checkout>/apps/<package>" }`) or a local
+snapshot Git revision/tag containing the 0.17.0 tree, not at the published `v0.16.0-preview`
+tag. The normal core-only bot can still use the published `v0.16.0-preview` tag as shown.
 
 ### 1. Normal bot (core only, no voice dependencies)
 
@@ -177,17 +181,21 @@ prints `Set DISCORD_BOT_TOKEN` and exits 2.
 
 ### 2. Voice bot (optional `bdiscord_voice`, no native codecs required)
 
-Add `bdiscord_voice` with the same `bdiscord`/`http` dependency pattern. Voice lifecycle,
-transport, handshake, reconnect/resume, command runtime and deterministic tests need no libopus,
-libdave or FFmpeg and no `allow_ffi`:
+Add `bdiscord_voice` from the unreleased 0.17.0 candidate tree with the same `bdiscord`/`http`
+dependency pattern (not from the published `v0.16.0-preview` tag, which does not contain this
+package). Voice lifecycle, transport, handshake, reconnect/resume, command runtime and
+deterministic tests need no libopus, libdave or FFmpeg and no `allow_ffi`:
 
 ```blood
 Dep {
     name: "bdiscord_voice"
-    source: .Git { url: "https://github.com/ayoubboto/discord-blood.git", tag: "v0.16.0-preview", path: "apps/bdiscord-voice" }
+    source: .Path { path: "<local-0.17.0-checkout>/apps/bdiscord-voice" }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
 }
 ```
+
+For an isolated project, use a local snapshot `.Git { url: "...", tag: "<local-0.17.0-tag>", path: "apps/bdiscord-voice" }`
+instead of `.Path`; `bdiscord` in that manifest must point to the same 0.17.0 snapshot.
 
 Provide `bdiscord_voice.VoiceTransport.Live`, `bdiscord_voice.VoiceUdp.Live`,
 `bdiscord_voice.AudioEncoder.Unavailable` and `bdiscord_voice.DaveProvider.Unavailable` when
@@ -198,13 +206,15 @@ FFI entry. For real audio playback, add the optional official providers below.
 
 ### 3. Music bot with local sources (official providers or offline demo)
 
-- **Offline demo/simulator (no native libraries):** build `examples/music-bot` directly; it
-  uses a deterministic demo PCM encoder and synthetic catalog, runs all 17 commands/panel
-  controls offline, and fails closed for `-- live`. This is the simplest way to try the music
-  bot without installing codecs.
+- **Offline demo/simulator (no native libraries):** build `examples/music-bot` directly from
+  the unreleased 0.17.0 checkout; it uses a deterministic demo PCM encoder and synthetic
+  catalog, runs all 17 commands/panel controls offline, and fails closed for `-- live`. This is
+  the simplest way to try the music bot without installing codecs. It is not available at the
+  published `v0.16.0-preview` tag.
 - **Production music bot with generated/local audio:** depend on the reusable `music_bot`
-  package from `examples/music-bot-core`, plus `bdiscord`, `bdiscord_voice`,
-  `bdiscord_voice_opus` (official libopus) and `bdiscord_voice_dave` (official libdave). Both
+  package from `examples/music-bot-core` in the unreleased 0.17.0 checkout, plus `bdiscord`,
+  `bdiscord_voice`, `bdiscord_voice_opus` (official libopus) and `bdiscord_voice_dave` (official
+  libdave), all from that same 0.17.0 checkout/snapshot (not from `v0.16.0-preview`). Both
   provider dependencies need `allow_ffi: true` and the root manifest needs
   `ffi: Ffi { symbols: ["bdave_*", "bopus_*"] }`; install the official DLL/SO/dylib files
   locally (they are ignored, not committed) or pass `BDISCORD_LIBOPUS_PATH`/`BDISCORD_LIBDAVE_PATH`.
@@ -218,10 +228,11 @@ FFI entry. For real audio playback, add the optional official providers below.
   unity volume do not call the encoder; volume changes or PCM/WAV playback require a working
   encoder. Streaming Ogg partial-boundary volume conversion remains fail-closed
   (`UnsupportedFormat`/`TrackFailed`); in-memory Ogg exact decode/repack is supported.
-- **FFmpeg (optional):** add `bdiscord_voice_ffmpeg` only when local files need conversion; it
-  invokes the user-installed `ffmpeg` CLI with a local-path-only protocol whitelist and bounded
-  output/timeout. It is not linked or required for core, voice or music playback of already
-  supported local sources.
+- **FFmpeg (optional):** add `bdiscord_voice_ffmpeg` from the unreleased 0.17.0 candidate only
+  when local files need conversion; it invokes the user-installed `ffmpeg` CLI with a
+  local-path-only protocol whitelist and bounded output/timeout. It is not linked or required
+  for core, voice or music playback of already supported local sources and is not available at
+  the published `v0.16.0-preview` tag.
 
 `blood pkg lock` at this checkpoint reports 8 verified dependencies for the official Opus and
 DAVE consumer setups (with the provider FFI C shim entry) and 8 for the optional FFmpeg consumer;

@@ -2,6 +2,34 @@
 
 > **Status:** unreleased development checkpoint on `develop/0.17.0` (M1 + M2 + M3 + M4 + M4.1 + M5 + M5.6 + M5.7 final correctness/production-provider follow-up + M6 reliability/performance/resource-management). It provides optional connection lifecycle, voice transport/session management, an optional official `discord/libdave` provider, offline media transport encryption, a bounded streaming audio pipeline/player, a bounded music queue/player/manager/policy/runtime and optional official libopus/FFmpeg integrations. M5.7 adds reconnect/session-replacement readiness restoration, transient/permanent `pump_voice` recovery classification with deadlines and cancellation, session-generation-safe `MusicPlayer.tick_voice` event ordering, manager-backed Speaking cleanup for `StreamingAudioPlayer`, provider-aware capacity limits (libopus 63 contexts / stream slots 63 / effective 31 players), the optional official-provider `examples/music-bot-production` composition and Ogg partial-trimming documentation. M6 adds drift/cadence soak instrumentation and an alternating M5.6/M5.7 investigation, a real official libopus+libdave offline workload and multi-guild scaling/capacity/resource-stress runner (`apps/bdiscord-voice-workload`), process-wide native shim serialization, deterministic reconnect/delayed-heartbeat/media loss-reorder regression tests, bounded resource stress measurements and a real 30-minute wall-clock offline soak. It has **not** been verified against live Discord voice or real encrypted Discord media, does not receive audio, and has no authenticated Discord operations. `v0.16.0-preview` remains the current published pre-release.
 
+## M6.1 review reconciliation summary
+
+M6.1 resolves the independent review findings without changing M6 public APIs or weakening tests:
+
+- **Timing instrumentation (HIGH-1/MEDIUM-1):** fixed overrun deadline reset so original deadline
+  lateness is recorded before re-anchor; added separate `PlaybackMetrics` fields for original
+  deadline lateness, missed deadlines, consecutive late frames, catch-up bursts, max catch-up
+  frames, max delivery gap and delayed frames; soak now reports original-deadline lateness and
+  post-recovery drift separately, per-guild timing, actual delivered/dropped/skipped/delayed
+  frames and bounded sanitized outlier diagnostics. Added deterministic AudioPlayer and
+  StreamingAudioPlayer timing regressions and controlled scheduling-delay injection.
+- **Production diagnostics/shutdown (HIGH-2/MEDIUM-2):** added opt-in bounded sanitized JSON
+  diagnostics for the production example, SIGINT/SIGTERM cooperative shutdown watcher, bounded
+  shutdown duration reporting and documented emergency process-ownership verification fallback.
+- **DAVE/M7 readiness (MEDIUM-3):** M7 plan now requires successful DAVE negotiation and
+  encrypted-media evidence as explicit live acceptance gates and requires `UNVERIFIED`
+  classification when live evidence is unavailable.
+- **Native concurrency/fairness (MEDIUM-4/MEDIUM-5/LOW-1):** replaced spin/sleep shim locks with
+  blocking SRWLOCK/pthread mutexes, made libdave native log counters atomic, added 4-worker
+  contention measurements, and changed multi-guild fairness to compare active-interval deltas.
+- **CI/install/workload (LOW-2..LOW-5):** workload package added to CI check/lint/test lists;
+  install docs no longer point optional 0.17.0 packages at the published 0.16.0-preview tag;
+  workload libdave config respects `BDISCORD_LIBDAVE_PATH`/`SHA256`; M7 moderator/DJ testing
+  clarified to avoid unnecessary role/permission changes.
+- **Evidence:** M6.1 checkpoint **887** tests (**865** pure + **22** native), **87** benchmarks,
+  fresh isolated consumers and 76-test bot re-verified; original M6 soak preserved in
+  `docs/soak-0.17.0-m6.json`, corrected 30-minute soak in `docs/soak-0.17.0-m6.1.json`.
+
 ## M6 reliability, performance and resource-management checkpoint summary
 
 | Area | Delivered / measured |

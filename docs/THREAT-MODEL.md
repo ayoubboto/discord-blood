@@ -90,6 +90,27 @@ This is a concise engineering threat model for the `v0.16.0-preview` release and
   explicit stop conditions, cleanup by recorded IDs and sanitized evidence. No live Discord
   connection, authenticated operation, real audio transmission/reception or user audio occurred.
 
+## M6.1 review reconciliation (unreleased 0.17.0)
+
+- **Production diagnostics safety:** `examples/music-bot-production/diagnostics.blood` is
+  disabled by default, opt-in via environment, bounded and emits only fixed allowlisted status
+  labels plus numeric counters. Unknown labels become `unknown`/`other`; tokens, session
+  credentials, encryption keys, raw authenticated payloads, private server/channel/user ids,
+  personal filesystem paths and user audio are never accepted or emitted. Deterministic tests
+  cover invalid config, unknown-label redaction, output framing and capture.
+- **Cooperative shutdown:** SIGINT/SIGTERM request `RunControl.stop()` through a bounded watcher
+  that stays open until cleanup completes, preventing a repeated signal from terminating before
+  diagnostics flush. Emergency termination documentation requires verifying PID + executable path
+  + recorded process identity before any termination; unrelated processes are never terminated.
+- **Native synchronization:** libopus/libdave shim process-wide locks now block efficiently
+  (`SRWLOCK`/`pthread_mutex_t`) and libdave log counters use atomics; official provider
+  integrity/hash checks, fail-closed behavior and discard-only logs are unchanged.
+- **M7 DAVE gate:** the proposed M7 plan requires successful DAVE negotiation and encrypted-media
+  evidence as explicit acceptance gates for DAVE-required live scenarios; transport readiness
+  alone is not proof. Unavailable live evidence is classified `UNVERIFIED`; no custom
+  cryptography, plaintext fallback or encryption bypass is permitted. No live Discord connection
+  was made during M6.1.
+
 ## Out of scope and known limitations
 
 - No independent security audit, audited TLS/crypto, HTTP interaction signature verification, live voice support, live Discord audio transmission/reception or real encrypted Discord media verification. The local HChaCha20/XChaCha20 composition over Blood `std.crypto` primitives is not independently audited; `std.crypto` and Blood's TLS packages remain unaudited. The unreleased 0.17.0 M1-M5 checkpoint covers optional connection lifecycle, transport/session management, verified official libdave provider (including offline two-session MLS/frame interoperability), offline-verified RTP/transport crypto, bounded streaming audio pipeline/player, bounded music queue/player/manager/policy/runtime, music-bot example and optional official libopus/FFmpeg bridges; live verification was not performed. Per-command guild application-command permission REST endpoints are implemented and offline-tested; the PUT requires a caller-supplied Bearer token with documented `applications.commands.permissions.update` scope. OAuth2 authorization flows, token acquisition/refresh and local scope verification are not implemented; the batch edit-permissions endpoint is disabled by Discord and not implemented.
