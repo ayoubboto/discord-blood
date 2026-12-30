@@ -50,6 +50,24 @@ priv fn ffmpeg_run(program: str, args: Vec<str>, timeout_ms: u64) -> Result<std.
     .Err(.DecoderFailed)
 }
 
+/// Whether a path is a local filesystem path (no URL/protocol, no stdin marker, no control chars).
+pub fn is_local_audio_path(path: str) -> bool {
+    if path.len() == 0u64 || path.len() > 4096u64 { return false }
+    if path == "-" || path.starts_with("-") { return false }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    if path.contains("://") { return false }
+    for i in 0..path.len() {
+        if path.byte(i) == 58u8 {
+            let is_drive = i == 1u64 && path.len() > 2u64 && (path.byte(2u64) == 92u8 || path.byte(2u64) == 47u8)
+            if !is_drive { return false }
+        }
+    }
+    true
+}
+
 pub fn Ffmpeg.available(program: str) -> bool needs { std.sys.Process } {
     if program.len() == 0u64 { return false }
     let args: Vec<str> = ["-version"]
@@ -94,9 +112,9 @@ pub fn Ffmpeg.decode_to_wav(config: FfmpegConfig, input_path: str) -> Result<Vec
 /// Decode a local file with an explicit FFmpeg program path/name.
 pub fn Ffmpeg.decode_to_wav_with_program(program: str, config: FfmpegConfig, input_path: str) -> Result<Vec<u8>, bdiscord_voice.PlaybackError> needs { std.sys.Process } {
     FfmpegConfig.validate(config)?
-    if program.len() == 0u64 || input_path.len() == 0u64 { return .Err(.InvalidAudio) }
+    if program.len() == 0u64 || !is_local_audio_path(input_path) { return .Err(.InvalidAudio) }
     let args: Vec<str> = [
-        "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file",
         "-i", input_path.clone(),
         "-vn", "-f", "wav", "-ac", "2", "-ar", "48000", "-acodec", "pcm_s16le",
         "pipe:1",
@@ -113,4 +131,78 @@ pub fn Ffmpeg.decode_to_wav_with_program(program: str, config: FfmpegConfig, inp
     }
     .Ok(out.stdout)
 }
+
+
+
+priv fn ffmpeg_run_cancel(program: str, args: Vec<str>, timeout_ms: u64, max_output_bytes: u64, cancel: Option<std.tasks.CancelToken>) -> Result<Vec<u8>, bdiscord_voice.PlaybackError> needs { std.sys.Process, std.tasks.Tasks } {
+    let cmd = ffmpeg_command(program, args, timeout_ms)
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: false, detached: false }
+    let spawned = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => return .Err(.MissingDependency) }
+    let child = spawned
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    let start_ns = std.perf.now_ns()
+    let timeout_ns = timeout_ms * 1_000_000u64
+    let finished = false
+    let exit_opt: Option<std.sys.Exit> = .None
+    while !finished {
+        let cancelled = match cancel {
+            .Some(tok) => tok.is_cancelled(),
+            .None => false,
+        }
+        if cancelled {
+            child.abort()
+            return .Err(.Cancelled)
+        }
+        if std.perf.now_ns() - start_ns > timeout_ns {
+            child.abort()
+            return .Err(.DecoderFailed)
+        }
+        let chunk = std.bytes.Bytes.with_capacity(8192u64)
+        let read_res = child.read_stdout_within(mut chunk, 5_000_000u64) catch { e => if e.kind is std.sys.IoKind.TimedOut { 0u64 } else { 0u64 } }
+        if read_res > 0u64 {
+            if out.len() + read_res > max_output_bytes {
+                child.abort()
+                return .Err(.InvalidAudio)
+            }
+            out.push_bytes(chunk.view_of())
+        } else {
+            let wait_res = child.try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Code { code: 1u8 }) }
+            match wait_res {
+                .Some(exit) => { exit_opt = .Some(exit); finished = true },
+                .None => (),
+            }
+        }
+    }
+    let status = match exit_opt {
+        .Some(exit) => { child.abort(); exit },
+        .None => child.wait() catch { std.sys.IoError { .. } => return .Err(.DecoderFailed) },
+    }
+    if !(status is .Code { code: 0u8 }) { return .Err(.DecoderFailed) }
+    if out.len() > max_output_bytes { return .Err(.InvalidAudio) }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Cancellable bounded local decode. Cancellation aborts and reaps the child process.
+pub fn Ffmpeg.decode_to_wav_cancel(config: FfmpegConfig, input_path: str, cancel: Option<std.tasks.CancelToken>) -> Result<Vec<u8>, bdiscord_voice.PlaybackError> needs { std.sys.Process, std.tasks.Tasks } {
+    Ffmpeg.decode_to_wav_with_program_cancel("ffmpeg", config, input_path, cancel)
+}
+
+pub fn Ffmpeg.decode_to_wav_with_program_cancel(program: str, config: FfmpegConfig, input_path: str, cancel: Option<std.tasks.CancelToken>) -> Result<Vec<u8>, bdiscord_voice.PlaybackError> needs { std.sys.Process, std.tasks.Tasks } {
+    FfmpegConfig.validate(config)?
+    if program.len() == 0u64 || !is_local_audio_path(input_path) { return .Err(.InvalidAudio) }
+    let args: Vec<str> = [
+        "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file",
+        "-i", input_path.clone(),
+        "-vn", "-f", "wav", "-ac", "2", "-ar", "48000", "-acodec", "pcm_s16le",
+        "pipe:1",
+    ]
+    let bytes = ffmpeg_run_cancel(program, args, config.timeout_ms, config.max_output_bytes, cancel)?
+    if bytes.len() < 44u64 { return .Err(.DecoderFailed) }
+    if bytes[0u64] != 0x52u8 || bytes[1u64] != 0x49u8 || bytes[2u64] != 0x46u8 || bytes[3u64] != 0x46u8 { return .Err(.DecoderFailed) }
+    if bytes[8u64] != 0x57u8 || bytes[9u64] != 0x41u8 || bytes[10u64] != 0x56u8 || bytes[11u64] != 0x45u8 { return .Err(.DecoderFailed) }
+    .Ok(bytes)
+}
+
+
+
 

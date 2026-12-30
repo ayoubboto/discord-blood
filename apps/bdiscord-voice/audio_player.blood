@@ -81,6 +81,7 @@ pub struct AudioPlayer {
     priv next_due_ms: u64 = 0u64,
     priv last_now_ms: u64 = 0u64,
     priv total_scheduled_ms: u64 = 0u64,
+    priv prev_drift_ms: i64 = 0i64,
     priv metrics: PlaybackMetrics = PlaybackMetrics {},
     pub guild_id: str = "",
 }
@@ -159,6 +160,7 @@ pub fn AudioPlayer.load(mut p: AudioPlayer, move track: AudioTrack) -> Result<()
     p.next_due_ms = 0u64
     p.last_now_ms = 0u64
     p.total_scheduled_ms = 0u64
+    p.prev_drift_ms = 0i64
     p.metrics = PlaybackMetrics {}
     refill_queue(mut p)
     if p.queue.len() == 0u64 { return .Err(.InvalidAudio) }
@@ -296,6 +298,10 @@ pub fn AudioPlayer.pump(mut p: AudioPlayer, now_ms: u64, cancel: Option<std.task
                     p.metrics.drift_ms = drift
                     let abs_drift = if drift < 0i64 { (-drift).to_u64() } else { drift.to_u64() }
                     if abs_drift > p.metrics.max_drift_ms { p.metrics.max_drift_ms = abs_drift }
+                    let jd = drift - p.prev_drift_ms
+                    let abs_j = if jd < 0i64 { (-jd).to_u64() } else { jd.to_u64() }
+                    if abs_j > p.metrics.jitter_ms { p.metrics.jitter_ms = abs_j }
+                    p.prev_drift_ms = drift
                     sent += 1u64
                 },
                 .Backpressure => {
@@ -378,6 +384,10 @@ pub fn AudioPlayer.pump_voice(mut p: AudioPlayer, mut manager: VoiceManager, now
                     p.metrics.drift_ms = drift
                     let abs_drift = if drift < 0i64 { (-drift).to_u64() } else { drift.to_u64() }
                     if abs_drift > p.metrics.max_drift_ms { p.metrics.max_drift_ms = abs_drift }
+                    let jd = drift - p.prev_drift_ms
+                    let abs_j = if jd < 0i64 { (-jd).to_u64() } else { jd.to_u64() }
+                    if abs_j > p.metrics.jitter_ms { p.metrics.jitter_ms = abs_j }
+                    p.prev_drift_ms = drift
                     sent += 1u64
                 },
                 .Err(e) => {
@@ -401,6 +411,7 @@ pub fn AudioPlayer.pump_voice(mut p: AudioPlayer, mut manager: VoiceManager, now
     if p.state != previous { let _ = previous }
     PlaybackPumpReport { state: p.state, frames_sent: 0u64, underruns: p.metrics.underruns, overruns: p.metrics.overruns, buffer_len: p.queue.len(), drift_ms: p.metrics.drift_ms }
 }
+
 
 
 

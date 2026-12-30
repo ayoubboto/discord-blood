@@ -1,4 +1,4 @@
-/// Offline tests for the optional FFmpeg CLI bridge. Tests use a synthetic local WAV fixture
+﻿/// Offline tests for the optional FFmpeg CLI bridge. Tests use a synthetic local WAV fixture
 /// created in a temporary directory; no user audio, network or Discord service is involved.
 namespace bdiscord_voice_ffmpeg;
 
@@ -44,7 +44,7 @@ priv fn synthetic_wav() -> Vec<u8> {
 }
 
 test "ffmpeg optional bridge fails closed when missing and validates configuration" {
-    provide { std.sys.SystemProcess } {
+    provide { std.sys.SystemProcess, std.tasks.Tasks = std.tasks.PoolTasks } {
         assert !Ffmpeg.available("bdiscord-ffmpeg-not-installed") && !Ffmpeg.available("")
         let missing = Ffmpeg.decode_to_wav_with_program("bdiscord-ffmpeg-not-installed", FfmpegConfig.default(), "synthetic.wav")
         assert missing is .Err(bdiscord_voice.PlaybackError.MissingDependency)
@@ -60,12 +60,17 @@ test "ffmpeg optional bridge fails closed when missing and validates configurati
 }
 
 test "ffmpeg optional bridge decodes a synthetic local fixture when installed" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
         let wav = synthetic_wav()
         if !Ffmpeg.available("ffmpeg") {
             assert Ffmpeg.decode_to_wav(FfmpegConfig.default(), "synthetic.wav") is .Err(bdiscord_voice.PlaybackError.MissingDependency)
             return
         }
+        assert is_local_audio_path("fixture.wav") && is_local_audio_path("C:/temp/fixture.wav")
+        assert !is_local_audio_path("") && !is_local_audio_path("-") && !is_local_audio_path("-i")
+        assert !is_local_audio_path("http://example.invalid/a.wav") && !is_local_audio_path("file:fixture.wav")
+        assert !is_local_audio_path("pipe:0") && !is_local_audio_path("concat:a.wav|b.wav")
+        assert Ffmpeg.decode_to_wav(FfmpegConfig.default(), "http://example.invalid/a.wav") is .Err(bdiscord_voice.PlaybackError.InvalidAudio)
         let info = Ffmpeg.info("ffmpeg")
         assert info.available && info.version.contains("ffmpeg")
         let version = Ffmpeg.version("ffmpeg")
@@ -78,6 +83,21 @@ test "ffmpeg optional bridge decodes a synthetic local fixture when installed" {
             let .Ok(decoded_bytes) = decoded else { return }
             let clip = bdiscord_voice.decode_wav(decoded_bytes.view_of())
             assert clip is .Ok(c) && c.sample_rate == 48000u32 && c.channels == 2u16 && c.samples.len() > 0u64
+            // Safe argument handling: shell metacharacters in the path are passed literally.
+            let weird = "${dir}/input & fixture.wav"
+            std.sys.Fs.write(weird, wav.clone()) catch { _ => { assert false; return } }
+            let weird_res = Ffmpeg.decode_to_wav(FfmpegConfig.default(), weird)
+            assert weird_res is .Ok(bytes) && bytes.len() >= 44u64
+            // Cancellable decode succeeds when not cancelled and fails closed when pre-cancelled.
+            let cancel_ok = Ffmpeg.decode_to_wav_cancel(FfmpegConfig.default(), input, .None)
+            assert cancel_ok is .Ok(bytes) && bytes.len() == decoded_bytes.len()
+            let src = std.tasks.CancelSource.new()
+            src.cancel()
+            let cancelled = Ffmpeg.decode_to_wav_cancel(FfmpegConfig.default(), input, .Some(src.token()))
+            std.tasks.CancelSource.close(move src)
+            assert cancelled is .Err(bdiscord_voice.PlaybackError.Cancelled)
+            let _ = std.sys.Fs.remove(weird) catch { std.sys.IoError { .. } => { assert false } }
+            assert clip is .Ok(c) && c.sample_rate == 48000u32 && c.channels == 2u16 && c.samples.len() > 0u64
             // Missing input file is a decoder failure, not a silent success.
             assert Ffmpeg.decode_to_wav(FfmpegConfig.default(), "${dir}/missing.wav") is .Err(bdiscord_voice.PlaybackError.DecoderFailed)
             // Too-small output cap is rejected.
@@ -86,6 +106,8 @@ test "ffmpeg optional bridge decodes a synthetic local fixture when installed" {
         })?
     }
 }
+
+
 
 
 

@@ -95,10 +95,11 @@ pub struct PlaybackMetrics {
     pub scheduled_ms: u64 = 0u64,
     pub drift_ms: i64 = 0i64,
     pub max_drift_ms: u64 = 0u64,
+    pub jitter_ms: u64 = 0u64,
 }
 
 pub fn PlaybackMetrics.json(m: PlaybackMetrics) -> str {
-    "{\"frames_enqueued\":${m.frames_enqueued},\"frames_played\":${m.frames_played},\"frames_dropped\":${m.frames_dropped},\"frames_skipped\":${m.frames_skipped},\"underruns\":${m.underruns},\"overruns\":${m.overruns},\"backpressure_events\":${m.backpressure_events},\"buffer_high_water\":${m.buffer_high_water},\"bytes_sent\":${m.bytes_sent},\"cancellations\":${m.cancellations},\"started_at_ms\":${m.started_at_ms},\"last_frame_at_ms\":${m.last_frame_at_ms},\"scheduled_ms\":${m.scheduled_ms},\"drift_ms\":${m.drift_ms},\"max_drift_ms\":${m.max_drift_ms}}"
+    "{\"frames_enqueued\":${m.frames_enqueued},\"frames_played\":${m.frames_played},\"frames_dropped\":${m.frames_dropped},\"frames_skipped\":${m.frames_skipped},\"underruns\":${m.underruns},\"overruns\":${m.overruns},\"backpressure_events\":${m.backpressure_events},\"buffer_high_water\":${m.buffer_high_water},\"bytes_sent\":${m.bytes_sent},\"cancellations\":${m.cancellations},\"started_at_ms\":${m.started_at_ms},\"last_frame_at_ms\":${m.last_frame_at_ms},\"scheduled_ms\":${m.scheduled_ms},\"drift_ms\":${m.drift_ms},\"max_drift_ms\":${m.max_drift_ms},\"jitter_ms\":${m.jitter_ms}}"
 }
 
 @derive(Copy, Eq, Show)
@@ -677,6 +678,7 @@ pub fn AudioTrack.from_source(move source: AudioSource) -> Result<AudioTrack, Pl
         },
     }
 }
+
 
 
 
