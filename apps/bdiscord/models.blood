@@ -368,6 +368,8 @@ pub struct Guild {
     pub home_header: str = "",
     pub application_id: str = "",
     pub icon_hash: str = "",
+    /// Initial voice-state snapshot included in GUILD_CREATE payloads. Empty when absent.
+    pub voice_states: Vec<VoiceState> = [],
 }
 /// One channel permission overwrite: `kind` is "0" for a role, "1" for a member.
 pub struct Overwrite { pub target: str, pub kind: str, pub allow: u64, pub deny: u64 }
@@ -692,6 +694,16 @@ pub fn Guild.parse(d: std.json.Value) -> Option<Guild> {
                 if Role.parse(items.get(i).clone()) is .Some(role) {
                     role.guild = g.id.clone()
                     g.roles.push(role)
+                }
+            }
+        }
+    }
+    if json_field(d,"voice_states") is .Some(list) {
+        if list is .List {items} {
+            for i in 0..items.len() {
+                if VoiceState.parse(items.get(i).clone()) is .Some(state) {
+                    if state.guild.len() == 0u64 { state.guild = g.id.clone() }
+                    g.voice_states.push(state)
                 }
             }
         }

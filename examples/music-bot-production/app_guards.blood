@@ -1,0 +1,124 @@
+/// Production/test-specific AppHandlers wrapper around the reusable music-bot handlers. Enforces
+/// the configured test guild/channel/tester allowlist, blocks playback before initial participant
+/// state is known or while any unauthorized participant is present, and stops playback/leaves on
+/// an unexpected participant. General-purpose SDK and music-bot-core behavior are unchanged.
+namespace music_bot_production;
+
+priv fn prod_guard_cancelled(cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    match cancel {
+        .Some(t) => t.is_cancelled(),
+        .None => false,
+    }
+}
+
+priv fn prod_clone_command_context(ctx: bdiscord.CommandContext) -> bdiscord.CommandContext {
+    bdiscord.CommandContext {
+        event: ctx.event.clone(),
+        command: ctx.command.clone(),
+        subcommand: ctx.subcommand.clone(),
+        options: bdiscord.CommandOptions { event: ctx.event.clone() },
+        now_ms: ctx.now_ms,
+        cancel: ctx.cancel,
+        deadline_ms: ctx.deadline_ms,
+    }
+}
+
+priv fn prod_bot_voice_channel(guild: str) -> str needs { bdiscord_voice.MusicRuntime } {
+    match bdiscord_voice.MusicRuntime.voice_status(guild) {
+        .Some(st) => st.channel_id,
+        .None => "",
+    }
+}
+
+priv fn prod_safety_stop_and_leave(guild: str, now_ms: u64) needs { bdiscord_voice.MusicRuntime } {
+    let _ = bdiscord_voice.MusicRuntime.stop(guild, now_ms)
+    let _ = bdiscord_voice.MusicRuntime.leave(guild, now_ms)
+}
+
+pub layer ProductionAppHandlers(config: music_bot.MusicBotConfig, self_user_id: str): bdiscord.AppHandlers needs { bdiscord_voice.MusicRuntime, music_bot.MusicPresence, ProductionSafety, std.tasks.Tasks } {
+    let state: std.sync.Mutex<music_bot.MusicBotState> = music_bot.music_bot_state_new()
+    defer music_bot.music_bot_state_shutdown(move state)
+
+    fn slash(ctx: bdiscord.CommandContext) -> Result<bdiscord.Reply, bdiscord.CommandError> {
+        if prod_guard_cancelled(ctx.cancel) { return .Err(bdiscord.CommandError.cancelled()) }
+        let guild = config.handler.guild_id.clone()
+        if ctx.event.guild != guild {
+            return .Err(bdiscord.CommandError.guard("This test bot only accepts commands in the configured dedicated test guild."))
+        }
+        let safety_cfg = ProductionSafety.config()
+        if ctx.event.channel != safety_cfg.interaction_channel_id {
+            let _ = ProductionSafety.interaction_allowed(ctx.event.channel, ctx.event.user_id, self_user_id)
+            return .Err(bdiscord.CommandError.guard("This test bot only accepts commands in the configured interaction channel."))
+        }
+        if !ProductionSafety.interaction_allowed(ctx.event.channel, ctx.event.user_id, self_user_id) {
+            return .Err(bdiscord.CommandError.guard("Only authorized testers may use this test bot."))
+        }
+        let name = ctx.command.clone()
+        if name == "join" {
+            let args = music_bot.Join.from_context(prod_clone_command_context(ctx))?
+            let desired = match args.channel.clone() {
+                .Some(c) => c.id,
+                .None => music_bot.MusicPresence.voice_channel(guild, ctx.event.user_id),
+            }
+            if !ProductionSafety.join_target_allowed(guild, desired, ctx.event.user_id, self_user_id) {
+                return .Err(bdiscord.CommandError.guard("Join is restricted to the configured test voice channel with an authorized tester present and known participant state."))
+            }
+        }
+        if name == "play" || name == "resume" || name == "skip" {
+            let bot_channel = prod_bot_voice_channel(guild)
+            if !ProductionSafety.playback_allowed(guild, self_user_id, bot_channel) {
+                return .Err(bdiscord.CommandError.guard("Playback is blocked until initial participant state is known and only authorized testers are present."))
+            }
+        }
+        music_bot.music_bot_dispatch_slash(state, config, ctx)
+    }
+
+    fn component(ctx: bdiscord.ComponentContext) -> Result<bdiscord.Reply, bdiscord.CommandError> {
+        if prod_guard_cancelled(ctx.cancel) { return .Err(bdiscord.CommandError.cancelled()) }
+        let guild = config.handler.guild_id.clone()
+        if ctx.event.guild != guild {
+            return .Err(bdiscord.CommandError.guard("This test bot only accepts controls in the configured dedicated test guild."))
+        }
+        let safety_cfg = ProductionSafety.config()
+        if ctx.event.channel != safety_cfg.interaction_channel_id {
+            let _ = ProductionSafety.interaction_allowed(ctx.event.channel, ctx.event.user_id, self_user_id)
+            return .Err(bdiscord.CommandError.guard("This test bot only accepts controls in the configured interaction channel."))
+        }
+        if !ProductionSafety.interaction_allowed(ctx.event.channel, ctx.event.user_id, self_user_id) {
+            return .Err(bdiscord.CommandError.guard("Only authorized testers may use this test bot."))
+        }
+        let action = match ctx.param("action") {
+            .Some(a) => a,
+            .None => "",
+        }
+        if action == "resume" || action == "skip" || action == "previous" {
+            let bot_channel = prod_bot_voice_channel(guild)
+            if !ProductionSafety.playback_allowed(guild, self_user_id, bot_channel) {
+                return .Err(bdiscord.CommandError.guard("Playback is blocked until initial participant state is known and only authorized testers are present."))
+            }
+        }
+        music_bot.music_bot_dispatch_component(state, config, ctx)
+    }
+
+    fn event(ctx: bdiscord.EventContext) -> Result<bdiscord.Reply, bdiscord.CommandError> {
+        if prod_guard_cancelled(ctx.cancel) { return .Err(bdiscord.CommandError.cancelled()) }
+        let guild = config.handler.guild_id.clone()
+        if ctx.event.guild == guild {
+            if ctx.event.kind == "GUILD_CREATE" {
+                match ctx.event.guild_snapshot() {
+                    .Some(g) => ProductionSafety.initialize_guild(guild, g.voice_states, self_user_id),
+                    .None => (),
+                }
+            } else if ctx.event.kind == "VOICE_STATE_UPDATE" {
+                match ctx.event.voice_state() {
+                    .Some(vs) => ProductionSafety.record_voice_state(guild, vs.channel, vs.user_id, self_user_id),
+                    .None => ProductionSafety.record_voice_state(guild, ctx.event.channel, ctx.event.user_id, self_user_id),
+                }
+            }
+            if ProductionSafety.violation() != "none" {
+                prod_safety_stop_and_leave(guild, ctx.now_ms)
+            }
+        }
+        music_bot.music_bot_dispatch_event(ctx)
+    }
+}

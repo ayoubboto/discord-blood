@@ -124,6 +124,33 @@ test "M5 music player play pause resume skip stop events and history" {
     }
 }
 
+test "M7-A music player lifetime counters survive track resets without changing per-track metrics" {
+    provide { std.sys.SystemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        let p = MusicPlayer.new(MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64 } }, "150")
+        let .Ok(first) = p.play(music_test_track("first", 1920u64), 0u64) else { assert false; return }
+        let .Ok(second) = p.enqueue(music_test_track("second", 1920u64)) else { assert false; return }
+        let r0 = p.tick(0u64)
+        let s0 = p.snapshot()
+        assert r0.frames_sent == 1u64 && p.current_id() == first.id
+        assert s0.metrics.frames_played == 1u64 && s0.lifetime.frames_played == 1u64 && s0.lifetime.tracks_reset == 1u64
+        let r1 = p.tick(20u64)
+        let s1 = p.snapshot()
+        // The first track ended and the second started in the same tick. Per-track metrics reset
+        // to zero for the new track while lifetime delivery keeps both delivered frames.
+        assert r1.frames_sent == 1u64 && p.current_id() == second.id
+        assert s1.metrics.frames_played == 0u64 && s1.lifetime.frames_played == 2u64 && s1.lifetime.tracks_reset == 2u64
+        assert s1.json().contains("\"lifetime\":")
+        let r2 = p.tick(20u64)
+        assert r2.frames_sent == 1u64 && p.snapshot().lifetime.frames_played == 3u64 && p.snapshot().metrics.frames_played == 1u64
+        let r3 = p.tick(40u64)
+        let s3 = p.snapshot()
+        assert r3.frames_sent == 1u64 && p.state() == PlaybackState.Completed
+        assert s3.metrics.frames_played == 2u64 && s3.lifetime.frames_played == 4u64 && s3.lifetime.tracks_reset == 2u64
+        p.destroy(60u64)
+    }
+}
+
 test "M5 music player repeat one and repeat all automatic progression" {
     provide { std.sys.SystemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
         TestSinkCtl.reset()

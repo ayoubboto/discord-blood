@@ -45,6 +45,14 @@ pub fn production_diagnostics_config_from_env() -> Result<ProductionDiagnosticsC
     }
 }
 
+pub fn production_safe_stop_reason(raw: str) -> str {
+    if raw == "none" || raw == "unauthorized_participant" || raw == "no_authorized_participant"
+        || raw == "unexpected_voice_channel" {
+        return raw.clone()
+    }
+    "other"
+}
+
 pub fn production_safe_mode(raw: str) -> str {
     if raw == "aead_aes256_gcm_rtpsize" || raw == "aead_xchacha20_poly1305_rtpsize" {
         return raw.clone()
@@ -68,16 +76,26 @@ pub fn production_safe_label(raw: str) -> str {
 
 pub fn production_safe_failure(raw: str) -> str {
     if raw.len() == 0u64 { return "none" }
-    if raw == "reconnect_exhausted" || raw == "transport_unavailable" || raw == "connection_timeout"
-        || raw == "heartbeat_timeout" || raw == "protocol_error" || raw == "dave_unavailable"
-        || raw == "unsupported_encryption_mode" || raw == "invalid_endpoint" || raw == "gateway_unavailable"
-        || raw == "cancelled" || raw == "queue_full" || raw == "media_not_ready" || raw == "not_ready"
-        || raw == "not_in_voice" || raw == "discovery_timeout" || raw == "invalid_guild"
-        || raw == "invalid_channel" || raw == "missing_voice_intent" || raw == "missing_permission"
-        || raw == "already_in_voice" || raw == "session_limit" || raw == "dave_error"
-        || raw == "library_unreadable" || raw == "integrity_mismatch" || raw == "incompatible_protocol"
-        || raw == "missing_symbols" || raw == "provider_unavailable" || raw == "unsupported_platform"
-        || raw == "library_path_mismatch" || raw == "none" {
+    // Fixed allowlist of stable, credential-free error names from bdiscord_voice VoiceError,
+    // DaveError, provider integrity diagnostics and voice-manager DAVE failure codes. Unknown
+    // or caller-supplied values still fail closed to "other".
+    if raw == "reconnect_exhausted" || raw == "transport_unavailable" || raw == "transport_protocol"
+        || raw == "connection_timeout" || raw == "heartbeat_timeout" || raw == "protocol_error"
+        || raw == "dave_unavailable" || raw == "unsupported_encryption_mode" || raw == "invalid_endpoint"
+        || raw == "invalid_user_id" || raw == "gateway_unavailable" || raw == "cancelled"
+        || raw == "queue_full" || raw == "media_not_ready" || raw == "not_ready" || raw == "not_in_voice"
+        || raw == "discovery_timeout" || raw == "invalid_guild" || raw == "invalid_channel"
+        || raw == "missing_voice_intent" || raw == "missing_permission" || raw == "already_in_voice"
+        || raw == "session_limit" || raw == "internal" || raw == "dave_error"
+        || raw == "library_path_missing" || raw == "library_load_failed" || raw == "library_unreadable"
+        || raw == "library_path_mismatch" || raw == "integrity_mismatch" || raw == "integrity_failed"
+        || raw == "incompatible_protocol" || raw == "incompatible_library" || raw == "missing_symbols"
+        || raw == "provider_unavailable" || raw == "unsupported_platform" || raw == "init_failed"
+        || raw == "not_initialized" || raw == "invalid_state" || raw == "invalid_argument"
+        || raw == "mls_failure" || raw == "key_package_failed" || raw == "commit_failed"
+        || raw == "welcome_failed" || raw == "key_ratchet_failed" || raw == "crypto_failed"
+        || raw == "native_failure" || raw == "dave_frame_error" || raw == "invalid_external_sender"
+        || raw == "missing_self_user" || raw == "none" {
         return raw.clone()
     }
     "other"
@@ -142,6 +160,13 @@ pub struct ProductionDiagnosticsSnapshot {
     pub cleanup_complete: bool = false,
     pub shutdown_duration_ms: u64 = 0u64,
     pub shutdown_bounded: bool = false,
+    pub safety_known: bool = false,
+    pub safety_authorized_present: u64 = 0u64,
+    pub safety_unauthorized_present: u64 = 0u64,
+    pub safety_blocked_playback: u64 = 0u64,
+    pub safety_denied_interactions: u64 = 0u64,
+    pub safety_denied_joins: u64 = 0u64,
+    pub safety_stop_reason: str = "none",
 }
 
 pub fn ProductionDiagnosticsSnapshot.json(s: ProductionDiagnosticsSnapshot) -> str {
@@ -180,7 +205,8 @@ pub fn ProductionDiagnosticsSnapshot.json(s: ProductionDiagnosticsSnapshot) -> s
     out.push(",\"dave_sessions_created\":${s.dave_sessions_created},\"dave_sessions_destroyed\":${s.dave_sessions_destroyed}")
     out.push(",\"dave_active_sessions\":${s.dave_active_sessions},\"native_logs_discarded\":${s.native_logs_discarded}")
     out.push(",\"cleanup_complete\":${if s.cleanup_complete { "true" } else { "false" }}")
-    out.push(",\"shutdown_duration_ms\":${s.shutdown_duration_ms},\"shutdown_bounded\":${if s.shutdown_bounded { "true" } else { "false" }}}")
+    out.push(",\"shutdown_duration_ms\":${s.shutdown_duration_ms},\"shutdown_bounded\":${if s.shutdown_bounded { "true" } else { "false" }}")
+    out.push(",\"safety\":{\"participants_known\":${if s.safety_known { "true" } else { "false" }},\"authorized_present\":${s.safety_authorized_present},\"unauthorized_present\":${s.safety_unauthorized_present},\"blocked_playback\":${s.safety_blocked_playback},\"denied_interactions\":${s.safety_denied_interactions},\"denied_joins\":${s.safety_denied_joins},\"stop_reason\":\"${production_safe_stop_reason(s.safety_stop_reason)}\"}}")
     out
 }
 
@@ -193,7 +219,8 @@ pub fn production_diagnostics_snapshot(
     opus: bdiscord_voice_opus.LibOpusInfo,
     dave_info: bdiscord_voice.DaveProviderInfo,
     dave: bdiscord_voice.DaveDiagnostics,
-) -> ProductionDiagnosticsSnapshot needs { bdiscord_voice.MusicRuntime } {
+) -> ProductionDiagnosticsSnapshot needs { bdiscord_voice.MusicRuntime, ProductionSafety } {
+    let safety = ProductionSafety.status()
     let d = bdiscord_voice.MusicRuntime.diagnostics()
     let snap = bdiscord_voice.MusicRuntime.snapshot(guild_id)
     let voice = bdiscord_voice.MusicRuntime.voice_status(guild_id)
@@ -279,6 +306,13 @@ pub fn production_diagnostics_snapshot(
         dave_active_sessions: dave.active_sessions,
         native_logs_discarded: dave.native_logs_discarded + dave_info.native_logs_discarded,
         cleanup_complete: cleanup,
+        safety_known: safety.known,
+        safety_authorized_present: safety.authorized_present,
+        safety_unauthorized_present: safety.unauthorized_present,
+        safety_blocked_playback: safety.blocked_playback,
+        safety_denied_interactions: safety.denied_interactions,
+        safety_denied_joins: safety.denied_joins,
+        safety_stop_reason: safety.stop_reason,
     }
 }
 

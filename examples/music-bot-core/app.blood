@@ -3,16 +3,18 @@ namespace music_bot;
 
 priv const MAX_BOT_STATE_ENTRIES: u64 = 1024u64;
 
-priv struct MusicBotState {
-    last_action_ms: Vec<(str, u64)> = [],
-    last_refresh_ms: Vec<(str, u64)> = [],
+pub struct MusicBotState {
+    priv last_action_ms: Vec<(str, u64)> = [],
+    priv last_refresh_ms: Vec<(str, u64)> = [],
 }
 
-priv fn music_bot_state_new() -> std.sync.Mutex<MusicBotState> {
+/// State handle for callers that compose the reusable music-bot handlers into their own
+/// production-specific AppHandlers layer (for example safety/allowlist guards).
+pub fn music_bot_state_new() -> std.sync.Mutex<MusicBotState> {
     std.sync.Mutex.new(MusicBotState {})
 }
 
-priv fn music_bot_state_shutdown(move state: std.sync.Mutex<MusicBotState>) {
+pub fn music_bot_state_shutdown(move state: std.sync.Mutex<MusicBotState>) {
     let _ = std.sync.Mutex.into_inner(move state)
 }
 
@@ -551,26 +553,39 @@ priv fn music_bot_handle_component(
     .Ok(music_bot_panel_update(config, guild))
 }
 
+/// Public dispatch entry points used by both [[MusicBotApp]] and production-specific wrappers.
+pub fn music_bot_dispatch_slash(state: std.sync.Mutex<MusicBotState>, config: MusicBotConfig, ctx: bdiscord.CommandContext) -> Result<bdiscord.Reply, bdiscord.CommandError> needs { bdiscord_voice.MusicRuntime, MusicPresence, std.tasks.Tasks } {
+    music_bot_handle_slash(state, config, ctx)
+}
+
+pub fn music_bot_dispatch_component(state: std.sync.Mutex<MusicBotState>, config: MusicBotConfig, ctx: bdiscord.ComponentContext) -> Result<bdiscord.Reply, bdiscord.CommandError> needs { bdiscord_voice.MusicRuntime, MusicPresence, std.tasks.Tasks } {
+    music_bot_handle_component(state, config, ctx)
+}
+
+pub fn music_bot_dispatch_event(ctx: bdiscord.EventContext) -> Result<bdiscord.Reply, bdiscord.CommandError> needs { MusicPresence, std.tasks.Tasks } {
+    if music_bot_cancelled(ctx.cancel) { return .Err(bdiscord.CommandError.cancelled()) }
+    if ctx.event.kind == "VOICE_STATE_UPDATE" && bdiscord.valid_id(ctx.event.guild) && bdiscord.valid_id(ctx.event.user_id) {
+        if bdiscord.valid_id(ctx.event.channel) {
+            MusicPresence.set_voice_channel(ctx.event.guild, ctx.event.user_id, ctx.event.channel)
+        } else {
+            MusicPresence.clear_voice_channel(ctx.event.guild, ctx.event.user_id)
+        }
+    }
+    .Ok(bdiscord.Reply {})
+}
+
 pub layer MusicBotApp(config: MusicBotConfig): bdiscord.AppHandlers needs { bdiscord_voice.MusicRuntime, MusicPresence, std.tasks.Tasks } {
     let state: std.sync.Mutex<MusicBotState> = music_bot_state_new()
     defer music_bot_state_shutdown(move state)
 
     fn slash(ctx: bdiscord.CommandContext) -> Result<bdiscord.Reply, bdiscord.CommandError> {
-        music_bot_handle_slash(state, config, ctx)
+        music_bot_dispatch_slash(state, config, ctx)
     }
     fn component(ctx: bdiscord.ComponentContext) -> Result<bdiscord.Reply, bdiscord.CommandError> {
-        music_bot_handle_component(state, config, ctx)
+        music_bot_dispatch_component(state, config, ctx)
     }
     fn event(ctx: bdiscord.EventContext) -> Result<bdiscord.Reply, bdiscord.CommandError> {
-        if music_bot_cancelled(ctx.cancel) { return .Err(bdiscord.CommandError.cancelled()) }
-        if ctx.event.kind == "VOICE_STATE_UPDATE" && bdiscord.valid_id(ctx.event.guild) && bdiscord.valid_id(ctx.event.user_id) {
-            if bdiscord.valid_id(ctx.event.channel) {
-                MusicPresence.set_voice_channel(ctx.event.guild, ctx.event.user_id, ctx.event.channel)
-            } else {
-                MusicPresence.clear_voice_channel(ctx.event.guild, ctx.event.user_id)
-            }
-        }
-        .Ok(bdiscord.Reply {})
+        music_bot_dispatch_event(ctx)
     }
 }
 

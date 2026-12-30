@@ -1,0 +1,208 @@
+/// Deterministic offline tests for guild-scoped production command deployment, preview/apply
+/// gating, manifest generation and manifest-based cleanup planning. All REST traffic is injected
+/// through http.Client.Stub; no Discord API request or real deployment is performed.
+namespace music_bot_production;
+
+priv fn deploy_test_reply(e: bdiscord.Event) -> bdiscord.Reply {
+    let _ = e
+    bdiscord.reply("ok")
+}
+
+priv fn deploy_test_cmd(id: str, name: str, desc: str, kind: u64) -> str {
+    "{\"id\":\"${id}\",\"application_id\":\"9\",\"guild_id\":\"10\",\"name\":\"${name}\",\"description\":\"${desc}\",\"type\":${kind},\"version\":\"1\"}"
+}
+
+priv fn deploy_test_remote(id: str, name: str, kind: u64) -> bdiscord.ApplicationCommand {
+    bdiscord.ApplicationCommand {
+        id: id.clone(),
+        application_id: "9",
+        guild_id: "10",
+        kind,
+        name: name.clone(),
+        description: "Remote",
+    }
+}
+
+test "M7-A production deployment request parsing requires explicit preview or apply and conservative modes" {
+    let plan = match production_parse_deploy_request(["plan"]) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert !plan.apply && plan.mode == "create-only"
+    let plan_update = match production_parse_deploy_request(["plan", "--mode", "update-only"]) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert !plan_update.apply && plan_update.mode == "update-only"
+    let preview = match production_parse_deploy_request(["deploy", "--preview"]) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert !preview.apply && preview.mode == "create-only"
+    let apply_create = match production_parse_deploy_request(["deploy", "--apply", "--mode", "create-only", "--manifest", "local-manifest.json"]) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert apply_create.apply && apply_create.mode == "create-only" && apply_create.manifest_path == "local-manifest.json"
+    let apply_update = match production_parse_deploy_request(["deploy", "--apply", "--mode", "update-only"]) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert apply_update.apply && apply_update.mode == "update-only"
+
+    // Missing apply/preview, ambiguous combinations and unsafe modes are rejected without network.
+    assert production_parse_deploy_request(["deploy"]) is .Err(_)
+    assert production_parse_deploy_request(["deploy", "--apply"]) is .Err(_)
+    assert production_parse_deploy_request(["deploy", "--preview", "--apply"]) is .Err(_)
+    assert production_parse_deploy_request(["plan", "--apply"]) is .Err(_)
+    assert production_parse_deploy_request(["deploy", "--apply", "--mode", "replace"]) is .Err(_)
+    assert production_parse_deploy_request(["deploy", "--preview", "--mode", "replace"]) is .Err(_)
+    assert production_parse_deploy_request(["deploy", "--preview", "--mode"]) is .Err(_)
+    assert production_parse_deploy_request(["deploy", "--preview", "--unknown"]) is .Err(_)
+    assert production_parse_deploy_request([]) is .Err(_)
+
+    let preview_cfg = match production_deployment_config(preview) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; return },
+    }
+    assert preview_cfg.apply == false && preview_cfg.prune == false && preview_cfg.bulk_replace == false && preview_cfg.mode is bdiscord.CommandDeploymentMode.CreateOnly
+    let apply_cfg = match production_deployment_config(apply_update) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; return },
+    }
+    assert apply_cfg.apply && !apply_cfg.prune && !apply_cfg.bulk_replace && apply_cfg.mode is bdiscord.CommandDeploymentMode.UpdateOnly
+}
+
+test "M7-A production deployment preview is read-only guild-scoped and rejects global scope" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/9/guilds/10/commands?with_localizations=true" }, 200, "[]")
+        let api = bdiscord.Rest.new("fixture-token")
+        let bot = music_bot.app()
+        let request = ProductionDeployRequest { apply: false, mode: "create-only", manifest_path: "" }
+        let report = match production_command_deploy(bot, mut api, "9", "10", request) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert report.planned && report.created_count == 17u64 && report.written == 0u64
+        assert report.planned_operations == 17u64
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64 && reqs[0u64].method is http.Method.Get
+        assert reqs[0u64].url.contains("/applications/9/guilds/10/commands")
+        assert !reqs[0u64].url.contains("/applications/9/commands?")
+        // Global/empty guild scope is rejected before any HTTP request.
+        let before = http.ClientStubCtrl.request_count()
+        let api2 = bdiscord.Rest.new("fixture-token")
+        let bot2 = music_bot.app()
+        let bad = ProductionDeployRequest { apply: false, mode: "create-only", manifest_path: "" }
+        assert production_command_deploy(bot2, mut api2, "9", "", bad) is .Err(_)
+        assert http.ClientStubCtrl.request_count() == before
+    }
+}
+
+test "M7-A production deployment CreateOnly apply writes only missing commands and preserves unrelated commands" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let remote = "[${deploy_test_cmd("12", "extra", "Extra", 1u64)}]"
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/9/guilds/10/commands?with_localizations=true" }, 200, remote)
+        http.ClientStubCtrl.on_post("/api/v10/applications/9/guilds/10/commands", 201, deploy_test_cmd("13", "new", "New", 1u64))
+        let bot = bdiscord.Client {}
+        bot.command("new", "New", deploy_test_reply)
+        let api = bdiscord.Rest.new("fixture-token")
+        let request = ProductionDeployRequest { apply: true, mode: "create-only", manifest_path: "" }
+        let report = match production_command_deploy(bot, mut api, "9", "10", request) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert !report.planned && report.ok() && report.written == 1u64 && report.confirmed == 1u64
+        assert report.created.len() == 1u64 && report.created[0u64].remote_id == "13"
+        assert report.preserved.len() == 1u64 && report.preserved[0u64].remote_id == "12"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        let mutates = 0u64
+        for req in reqs.view_of() {
+            if req.method is http.Method.Get { () }
+            else if req.method is http.Method.Post { mutates += 1u64 }
+            else { assert false }
+            assert !req.url.contains("/applications/9/commands")
+        }
+        assert mutates == 1u64
+
+        let manifest = production_deployment_manifest("9", "10", "create-only", report)
+        assert manifest.created.len() == 1u64 && manifest.created[0u64].id == "13"
+        assert manifest.baseline.len() == 1u64 && manifest.baseline[0u64].id == "12"
+        let parsed = match production_deployment_manifest_parse(manifest.json()) {
+            .Ok(m) => m,
+            .Err(_) => { assert false; return },
+        }
+        assert parsed.created[0u64].name == "new" && parsed.baseline[0u64].name == "extra"
+
+        let remote_before: Vec<bdiscord.ApplicationCommand> = [deploy_test_remote("12", "extra", 1u64), deploy_test_remote("13", "new", 1u64)]
+        let cleanup = production_cleanup_plan(parsed, remote_before)
+        assert cleanup.deletions.len() == 1u64 && cleanup.deletions[0u64].id == "13"
+        assert cleanup.preserved.len() == 1u64 && cleanup.preserved[0u64].id == "12"
+        assert !production_baseline_matches(parsed, remote_before)
+        let remote_after: Vec<bdiscord.ApplicationCommand> = [deploy_test_remote("12", "extra", 1u64)]
+        assert production_baseline_matches(parsed, remote_after)
+        // A created id that also appears in the baseline is never deleted.
+        let protected = ProductionDeploymentManifest {
+            application_id: "9",
+            guild_id: "10",
+            mode: "create-only",
+            created: [ProductionDeploymentManifestEntry { name: "new", kind: "slash", id: "13" }],
+            updated: [],
+            baseline: [ProductionDeploymentManifestEntry { name: "new", kind: "slash", id: "13" }],
+        }
+        let protected_plan = production_cleanup_plan(protected, remote_before)
+        assert protected_plan.deletions.len() == 0u64 && protected_plan.preserved.len() == 2u64
+        // Renamed/reused remote id is preserved rather than deleted.
+        let reused: Vec<bdiscord.ApplicationCommand> = [deploy_test_remote("13", "someone-else", 1u64)]
+        let reused_plan = production_cleanup_plan(parsed, reused)
+        assert reused_plan.deletions.len() == 0u64 && reused_plan.preserved.len() == 1u64
+    }
+}
+
+test "M7-A production deployment UpdateOnly apply patches only existing commands and never creates or deletes" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let remote = "[${deploy_test_cmd("10", "a", "Old A", 1u64)},${deploy_test_cmd("12", "extra", "Extra", 1u64)}]"
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/9/guilds/10/commands?with_localizations=true" }, 200, remote)
+        http.ClientStubCtrl.on_patch("/api/v10/applications/9/guilds/10/commands/10", 200, deploy_test_cmd("10", "a", "New A", 1u64))
+        let bot = bdiscord.Client {}
+        bot.command("a", "New A", deploy_test_reply)
+        bot.command("b", "New B", deploy_test_reply)
+        let api = bdiscord.Rest.new("fixture-token")
+        let request = ProductionDeployRequest { apply: true, mode: "update-only", manifest_path: "" }
+        let report = match production_command_deploy(bot, mut api, "9", "10", request) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert !report.planned && report.ok() && report.written == 1u64 && report.confirmed == 1u64
+        assert report.created.len() == 0u64
+        assert report.updated.len() == 1u64 && report.updated[0u64].remote_id == "10"
+        assert report.collisions.len() == 1u64 && report.collisions[0u64].reason == "missing_remote" && report.collisions[0u64].name == "b"
+        assert report.preserved.len() == 1u64 && report.preserved[0u64].remote_id == "12"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        let mutates = 0u64
+        for req in reqs.view_of() {
+            if req.method is http.Method.Get { () }
+            else if req.method is http.Method.Patch { mutates += 1u64 }
+            else { assert false }
+        }
+        assert mutates == 1u64
+        let manifest = production_deployment_manifest("9", "10", "update-only", report)
+        assert manifest.created.len() == 0u64 && manifest.updated.len() == 1u64
+        // Updated pre-existing command and preserved unrelated command are both baseline ids.
+        assert manifest.baseline.len() == 2u64
+        let update_remote: Vec<bdiscord.ApplicationCommand> = [deploy_test_remote("10", "a", 1u64), deploy_test_remote("12", "extra", 1u64)]
+        let cleanup = production_cleanup_plan(manifest, update_remote)
+        assert cleanup.deletions.len() == 0u64 && cleanup.preserved.len() == 2u64
+    }
+}

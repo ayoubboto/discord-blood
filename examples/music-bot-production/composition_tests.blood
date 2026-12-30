@@ -255,6 +255,7 @@ priv struct ProdGatewayState {
     next_id: u64 = 1u64,
     open: bool = false,
     phase: u64 = 0u64,
+    guild_sent: bool = false,
     voice_requested: bool = false,
     voice_state_sent: bool = false,
     voice_server_sent: bool = false,
@@ -281,7 +282,7 @@ priv service ProdGatewayCtl {
     fn sent() -> Vec<str>;
 }
 
-priv layer ProdGateway: bdiscord.GatewayTransport, ProdGatewayCtl needs { std.sys.Clock, bdiscord_voice.MusicRuntime, ProdVoiceCtl, bdiscord_voice.DaveProvider, std.sys.Process } {
+priv layer ProdGateway: bdiscord.GatewayTransport, ProdGatewayCtl needs { std.sys.Clock, bdiscord_voice.MusicRuntime, ProdVoiceCtl, bdiscord_voice.DaveProvider, std.sys.Process, ProductionSafety } {
     let state: std.sync.Mutex<ProdGatewayState> = std.sync.Mutex.new(ProdGatewayState {})
     defer prod_gateway_shutdown(move state)
 
@@ -333,6 +334,7 @@ priv layer ProdGateway: bdiscord.GatewayTransport, ProdGatewayCtl needs { std.sy
             .Some(v) => match v.current { .Some(t) => t.title.clone(), .None => "" },
             .None => "",
         }
+        let safety_known = ProductionSafety.status().known
         std.sync.Mutex.with<ProdGatewayState, Result<Option<bdiscord.GatewayEvent>, bdiscord.GatewayTransportError>>(state, |mut s: ProdGatewayState| -> Result<Option<bdiscord.GatewayEvent>, bdiscord.GatewayTransportError> {
             if !s.open { return .Err(bdiscord.GatewayTransportError { detail: "closed", kind: .Closed }) }
             // DAVE handshake: push session description, then establish the MLS group with a peer
@@ -391,21 +393,28 @@ priv layer ProdGateway: bdiscord.GatewayTransport, ProdGatewayCtl needs { std.sy
                 return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"sess\",\"resume_gateway_url\":\"wss://gateway.discord.gg/\",\"application\":{\"id\":\"9\"},\"user\":{\"username\":\"music-bot\",\"id\":\"1000\",\"bot\":true}}}" }))
             }
             if s.phase == 2u64 {
-                s.phase = 3u64
-                return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":2,\"t\":\"INTERACTION_CREATE\",\"d\":${prod_interaction("1", "join", "1000", perms, "[]")}}" }))
+                if !s.guild_sent {
+                    s.guild_sent = true
+                    return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":2,\"t\":\"GUILD_CREATE\",\"d\":{\"id\":\"10\",\"name\":\"Test Guild\",\"owner_id\":\"2000\",\"voice_states\":[{\"user_id\":\"2000\",\"channel_id\":\"20\",\"session_id\":\"vs-2000\"}]}}" }))
+                }
+                if safety_known {
+                    s.phase = 3u64
+                    return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":3,\"t\":\"INTERACTION_CREATE\",\"d\":${prod_interaction("1", "join", "2000", perms, "[]")}}" }))
+                }
+                return .Err(bdiscord.GatewayTransportError { detail: "waiting for initial participant snapshot", kind: .Timeout })
             }
             if s.voice_requested && !s.voice_state_sent {
                 s.voice_state_sent = true
-                return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":3,\"t\":\"VOICE_STATE_UPDATE\",\"d\":{\"guild_id\":\"10\",\"channel_id\":\"20\",\"user_id\":\"1000\",\"session_id\":\"voice-session\",\"self_mute\":false,\"self_deaf\":false}}" }))
+                return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":4,\"t\":\"VOICE_STATE_UPDATE\",\"d\":{\"guild_id\":\"10\",\"channel_id\":\"20\",\"user_id\":\"1000\",\"session_id\":\"voice-session\",\"self_mute\":false,\"self_deaf\":false}}" }))
             }
             if s.voice_requested && s.voice_state_sent && !s.voice_server_sent {
                 s.voice_server_sent = true
-                return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":4,\"t\":\"VOICE_SERVER_UPDATE\",\"d\":{\"guild_id\":\"10\",\"token\":\"voice-token-10\",\"endpoint\":\"voice-10.example.test:443\"}}" }))
+                return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":5,\"t\":\"VOICE_SERVER_UPDATE\",\"d\":{\"guild_id\":\"10\",\"token\":\"voice-token-10\",\"endpoint\":\"voice-10.example.test:443\"}}" }))
             }
             if s.phase == 3u64 {
                 if voice_ready && dave_ready {
                     s.phase = 4u64
-                    return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":5,\"t\":\"INTERACTION_CREATE\",\"d\":${prod_interaction("2", "play", "1000", perms, prod_opt_str("query", "tone"))}}" }))
+                    return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":6,\"t\":\"INTERACTION_CREATE\",\"d\":${prod_interaction("2", "play", "2000", perms, prod_opt_str("query", "tone"))}}" }))
                 }
                 return .Err(bdiscord.GatewayTransportError { detail: "waiting for voice and DAVE", kind: .Timeout })
             }
@@ -413,7 +422,7 @@ priv layer ProdGateway: bdiscord.GatewayTransport, ProdGatewayCtl needs { std.sy
                 if current_title == "Production Tone" && is_playing {
                     s.saw_playing = true
                     s.phase = 5u64
-                    return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":6,\"t\":\"INTERACTION_CREATE\",\"d\":${prod_interaction("3", "pause", "1000", perms, "[]")}}" }))
+                    return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":7,\"t\":\"INTERACTION_CREATE\",\"d\":${prod_interaction("3", "pause", "2000", perms, "[]")}}" }))
                 }
                 return .Err(bdiscord.GatewayTransportError { detail: "waiting for playback", kind: .Timeout })
             }
@@ -421,7 +430,7 @@ priv layer ProdGateway: bdiscord.GatewayTransport, ProdGatewayCtl needs { std.sy
                 if is_paused {
                     s.saw_paused = true
                     s.phase = 6u64
-                    return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":7,\"t\":\"INTERACTION_CREATE\",\"d\":${prod_interaction("4", "resume", "1000", perms, "[]")}}" }))
+                    return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":8,\"t\":\"INTERACTION_CREATE\",\"d\":${prod_interaction("4", "resume", "2000", perms, "[]")}}" }))
                 }
                 return .Err(bdiscord.GatewayTransportError { detail: "waiting for pause", kind: .Timeout })
             }
@@ -436,7 +445,7 @@ priv layer ProdGateway: bdiscord.GatewayTransport, ProdGatewayCtl needs { std.sy
                 if is_completed {
                     s.saw_completed = true
                     s.phase = 8u64
-                    return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":8,\"t\":\"INTERACTION_CREATE\",\"d\":${prod_interaction("5", "leave", "1000", perms, "[]")}}" }))
+                    return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":9,\"t\":\"INTERACTION_CREATE\",\"d\":${prod_interaction("5", "leave", "2000", perms, "[]")}}" }))
                 }
                 return .Err(bdiscord.GatewayTransportError { detail: "waiting for completion", kind: .Timeout })
             }
@@ -543,10 +552,15 @@ test "production composition offline: effectful dispatch, official libopus+libda
         config.bot.handler.application_id = "9"
         config.bot.handler.guild_id = "10"
         config.bot.catalog.push(music_bot.MusicCatalogEntry.synthetic("tone", "Production Tone", "Synthetic Local", 24000u64, 440u32, 6000i16))
-        assert ProductionConfig.validate(config) is .Ok(_)
+        config.safety.voice_channel_id = "20"
+        config.safety.interaction_channel_id = "30"
+        config.safety.authorized_user_ids = ["2000"]
+        assert ProductionConfig.validate_live(config) is .Ok(_)
         let handler_cfg = config.bot.handler.clone()
         let app_cfg = config.bot.clone()
         let runtime_cfg = config.bot.runtime.clone()
+        runtime_cfg.player.volume = config.safety.volume_ratio()
+        let safety_cfg = config.safety.clone()
         let bridge = bdiscord.GatewayBridge.new()
         let shared = bdiscord.GatewayBridge.share(bridge)
         let manager = bdiscord_voice.VoiceManager.with_bridge(
@@ -563,16 +577,18 @@ test "production composition offline: effectful dispatch, official libopus+libda
             ProdUdp,
             bdiscord_voice.AudioStreamProvider.Builtin,
             music_bot.MusicPresence.Memory,
-            music_bot.MusicBotApp(app_cfg),
+            ProductionSafety.Live(safety_cfg),
+            ProductionAppHandlers(app_cfg, self_user_id.clone()),
             bdiscord_voice.MusicRuntime.Live(move manager, runtime_cfg),
         } {
             ProdVoiceCtl.clear()
             ProdUdpCtl.clear()
             ProdVoiceCtl.push_text("{\"op\":8,\"d\":{\"heartbeat_interval\":60000,\"v\":8}}")
             ProdVoiceCtl.push_text("{\"op\":2,\"d\":{\"ssrc\":10,\"ip\":\"127.0.0.1\",\"port\":5000,\"modes\":[\"aead_aes256_gcm_rtpsize\"]}}")
-            music_bot.MusicPresence.set_voice_channel("10", "1000", "20")
+            music_bot.MusicPresence.set_voice_channel("10", "2000", "20")
             let _ = bdiscord.StateBackend.hydrate(0u64)
             let bot = music_bot.app()
+            bot.interaction_scope = .Some(bdiscord.InteractionScope { guild: "10", channel: "30" })
             let control = bdiscord.RunControl.new()
             let gate = std.sync.Channel.new<bdiscord.StartGate>(1u64)
             let _ = gate.send(bdiscord.StartGate.new(bdiscord.SessionStartLimit { remaining: 1u64, max_concurrency: 1u64 }))
@@ -639,9 +655,92 @@ test "production composition offline: effectful dispatch, official libopus+libda
             assert final_json.contains("\"event\":\"final\"")
             assert final_json.contains("\"cleanup_complete\":true")
             assert final_json.contains("\"shutdown_bounded\":true")
+            assert final_json.contains("\"participants_known\":true")
+            assert final_json.contains("\"stop_reason\":\"none\"")
             assert final_json.contains("\"media_frames_sent\"") == false
             assert !final_json.contains("fixture") && !final_json.contains("tok1")
+            let safety_status = ProductionSafety.status()
+            assert safety_status.known && safety_status.stop_reason == "none"
+            assert safety_status.authorized_present == 1u64 && safety_status.unauthorized_present == 0u64
+            assert safety_status.blocked_playback == 0u64 && safety_status.denied_interactions == 0u64
         }
       }
+    }
+}
+
+test "M7-A production composition blocks playback when participant state is unknown or unauthorized and leaves on unexpected participant" {
+    let safety_cfg = ProductionSafetyConfig {
+        voice_channel_id: "20",
+        interaction_channel_id: "30",
+        authorized_user_ids: ["2000"],
+        initial_volume_percent: 25u64,
+        max_session_seconds: 600u64,
+        synthetic_only: true,
+    }
+    let app_cfg = music_bot.MusicBotConfig.default()
+    app_cfg.handler.application_id = "9"
+    app_cfg.handler.guild_id = "10"
+    let runtime_cfg = app_cfg.runtime.clone()
+    runtime_cfg.player.volume = safety_cfg.volume_ratio()
+    let bridge = bdiscord.GatewayBridge.new()
+    let shared = bdiscord.GatewayBridge.share(bridge)
+    let manager = bdiscord_voice.VoiceManager.with_bridge(
+        bdiscord_voice.VoiceConfig { media_transport_enabled: true, self_user_id: "1000" },
+        move shared,
+    )
+    provide {
+        ProductionSafety.Live(safety_cfg),
+        music_bot.MusicPresence.Memory,
+        ProductionAppHandlers(app_cfg, "1000"),
+        bdiscord_voice.MusicRuntime.Live(move manager, runtime_cfg),
+        ProdVoice,
+        ProdUdp,
+        bdiscord_voice.DaveProvider.Unavailable,
+        bdiscord_voice.AudioEncoder.Unavailable,
+        bdiscord_voice.AudioStreamProvider.Unavailable,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        // Unknown initial participant state blocks /play before any parser/dispatch work.
+        let play_event = bdiscord.Event { kind: "slash", name: "play", guild: "10", channel: "30", user_id: "2000" }
+        let play_ctx = bdiscord.CommandContext {
+            event: play_event.clone(),
+            command: "play",
+            options: bdiscord.CommandOptions { event: play_event.clone() },
+            now_ms: 10u64,
+        }
+        assert bdiscord.AppHandlers.slash(play_ctx) is .Err(_)
+        assert ProductionSafety.status().blocked_playback == 1u64
+
+        // Non-allowlisted user is rejected even in the configured interaction channel.
+        let intruder_event = bdiscord.Event { kind: "slash", name: "leave", guild: "10", channel: "30", user_id: "3000" }
+        let intruder_ctx = bdiscord.CommandContext {
+            event: intruder_event.clone(),
+            command: "leave",
+            options: bdiscord.CommandOptions { event: intruder_event.clone() },
+            now_ms: 11u64,
+        }
+        assert bdiscord.AppHandlers.slash(intruder_ctx) is .Err(_)
+        assert ProductionSafety.status().denied_interactions == 1u64
+
+        // Known initial state with the authorized tester in the configured voice channel allows join.
+        let initial: Vec<bdiscord.VoiceState> = [
+            bdiscord.VoiceState { guild: "10", channel: "20", user_id: "2000", session_id: "vs-2000" },
+        ]
+        ProductionSafety.initialize_guild("10", initial, "1000")
+        assert ProductionSafety.status().known
+        assert bdiscord_voice.MusicRuntime.join("10", "20", bdiscord_voice.JoinOptions {}, 20u64, .None) is .Ok(_)
+        let joined = bdiscord_voice.MusicRuntime.voice_status("10")
+        assert joined is .Some(st) && st.channel_id == "20"
+
+        // Unauthorized participant enters the configured test voice channel: event handler must
+        // stop playback and leave the voice channel immediately.
+        let unexpected = bdiscord.Event { kind: "VOICE_STATE_UPDATE", guild: "10", channel: "20", user_id: "3000" }
+        let unexpected_ctx = bdiscord.EventContext { event: unexpected, now_ms: 30u64 }
+        let _ = bdiscord.AppHandlers.event(unexpected_ctx)
+        assert ProductionSafety.violation() == "unauthorized_participant"
+        assert ProductionSafety.status().unauthorized_present == 1u64
+        assert bdiscord_voice.MusicRuntime.voice_status("10") is .None
+        let _ = bdiscord_voice.MusicRuntime.shutdown(40u64)
+        bdiscord.GatewayBridge.close(move bridge)
     }
 }

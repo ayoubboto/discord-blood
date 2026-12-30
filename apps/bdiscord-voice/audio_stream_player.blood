@@ -24,6 +24,7 @@ pub struct StreamingAudioPlayer {
     priv late_streak: u64 = 0u64,
     priv played_samples: u64 = 0u64,
     priv metrics: PlaybackMetrics = PlaybackMetrics {},
+    priv lifetime: PlaybackLifetimeMetrics = PlaybackLifetimeMetrics {},
     priv codec: Option<u64> = .None,
     priv recovery_started_ms: Option<u64> = .None,
     pub guild_id: str = "",
@@ -62,6 +63,12 @@ pub fn StreamingAudioPlayer.config(p: StreamingAudioPlayer) -> AudioPlayerConfig
 pub fn StreamingAudioPlayer.state(p: StreamingAudioPlayer) -> PlaybackState { p.state }
 pub fn StreamingAudioPlayer.volume(p: StreamingAudioPlayer) -> f32 { p.volume }
 pub fn StreamingAudioPlayer.metrics(p: StreamingAudioPlayer) -> PlaybackMetrics { p.metrics.clone() }
+/// Lifetime delivery counters across all tracks loaded by this player. Per-track `metrics()`
+/// keeps its existing reset-on-load semantics; this additive view is what long-running
+/// aggregators must use when sampling across track resets.
+pub fn StreamingAudioPlayer.lifetime_metrics(p: StreamingAudioPlayer) -> PlaybackLifetimeMetrics {
+    PlaybackLifetimeMetrics.merge(p.lifetime, PlaybackLifetimeMetrics.from_metrics(p.metrics))
+}
 pub fn StreamingAudioPlayer.buffered_frames(p: StreamingAudioPlayer) -> u64 { p.queue.len() }
 pub fn StreamingAudioPlayer.guild_id(p: StreamingAudioPlayer) -> str { p.guild_id.clone() }
 pub fn StreamingAudioPlayer.loaded(p: StreamingAudioPlayer) -> bool { p.stream is .Some(_) }
@@ -140,6 +147,8 @@ pub fn StreamingAudioPlayer.load_source(mut p: StreamingAudioPlayer, move spec: 
     p.late_streak = 0u64
     p.played_samples = 0u64
     p.recovery_started_ms = .None
+    p.lifetime = PlaybackLifetimeMetrics.merge(p.lifetime, PlaybackLifetimeMetrics.from_metrics(p.metrics))
+    p.lifetime.tracks_reset += 1u64
     p.metrics = PlaybackMetrics {}
     p.metrics.frames_skipped = skipped_on_replace
     // Prefetch a bounded initial queue.

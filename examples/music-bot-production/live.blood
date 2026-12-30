@@ -12,25 +12,6 @@ pub fn production_state_cfg() -> bdiscord.StateBackendConfig {
     }
 }
 
-/// Read-only command registration plan using the production configuration validation path.
-pub fn run_production_plan_main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, http.Client } {
-    let .Some((token, config)) = production_config_from_env() else { return 2 }
-    let bot = music_bot.app()
-    let api = bdiscord.Rest.new(token)
-    match bot.plan_guild_commands(mut api, config.bot.handler.application_id, config.bot.handler.guild_id, bdiscord.CommandDeploymentConfig.new()) {
-        .Ok(report) => {
-            let out = std.text.with_capacity(256u64)
-            out.push("music-bot-production command plan (read-only): created=${report.created_count} updated=${report.updated_count} unchanged=${report.unchanged_count} preserved=${report.preserved.len()} planned_operations=${report.planned_operations}\n")
-            std.sys.Stdio.write_out(out) ?? return 1u8
-            0u8
-        },
-        .Err(e) => {
-            std.sys.Stdio.eprintln("music-bot-production: command plan failed: status=${e.status} kind=${e.kind}")
-            1u8
-        },
-    }
-}
-
 /// Run the production live runtime with a caller-supplied cooperative stop handle. The pump task
 /// and MusicRuntime are always joined/shut down before returning.
 pub fn run_production_live_until(token: str, config: ProductionConfig, self_user_id: str, control: bdiscord.RunControl) -> u8 needs {
@@ -42,6 +23,8 @@ pub fn run_production_live_until(token: str, config: ProductionConfig, self_user
     let handler_config = config.bot.handler.clone()
     let app_config = config.bot.clone()
     let runtime_config = config.bot.runtime.clone()
+    runtime_config.player.volume = config.safety.volume_ratio()
+    let safety_config = config.safety.clone()
     let bridge = bdiscord.GatewayBridge.new()
     let shared = bdiscord.GatewayBridge.share(bridge)
     let manager = bdiscord_voice.VoiceManager.with_bridge(
@@ -51,7 +34,8 @@ pub fn run_production_live_until(token: str, config: ProductionConfig, self_user
     provide {
         bdiscord_voice.MusicRuntime.Live(move manager, runtime_config),
         music_bot.MusicPresence.Memory,
-        music_bot.MusicBotApp(app_config),
+        ProductionSafety.Live(safety_config),
+        ProductionAppHandlers(app_config, self_user_id.clone()),
         bdiscord.HandlerRuntime.Live(token, handler_config),
         bdiscord.StateBackend.Memory(production_state_cfg()),
         bdiscord.RateLimits.Local,
@@ -66,6 +50,7 @@ pub fn run_production_live_until(token: str, config: ProductionConfig, self_user
             return 1u8
         }
         let bot = music_bot.app()
+        bot.interaction_scope = .Some(bdiscord.InteractionScope { guild: config.bot.handler.guild_id.clone(), channel: config.safety.interaction_channel_id.clone() })
         let pump_stop = bdiscord.RunControl.new()
         let gate = std.sync.Channel.new<bdiscord.StartGate>(1u64)
         let _ = gate.send(bdiscord.StartGate.new(bdiscord.SessionStartLimit { remaining: 1u64, max_concurrency: 1u64 }))
@@ -78,6 +63,12 @@ pub fn run_production_live_until(token: str, config: ProductionConfig, self_user
                 let next_diag_ms = run_start_ms + diag_interval_ms
                 while !pump_stop.is_stopping() && !control.is_stopping() {
                     let now = std.sys.Clock.now() / 1_000_000u64
+                    if ProductionSafety.violation() != "none" {
+                        prod_safety_stop_and_leave(diag_guild, now)
+                        pump_stop.stop()
+                        control.stop()
+                        break
+                    }
                     let _ = bdiscord_voice.MusicRuntime.pump(now)
                     if diag_enabled && now >= next_diag_ms {
                         let opus_info = bdiscord_voice_opus.LibOpusDiagnostics.info()
@@ -99,8 +90,9 @@ pub fn run_production_live_until(token: str, config: ProductionConfig, self_user
         let shutdown_start_ms = std.sys.Clock.now() / 1_000_000u64
         let _ = bdiscord_voice.MusicRuntime.shutdown(shutdown_start_ms)
         let shutdown_ms = (std.sys.Clock.now() / 1_000_000u64) - shutdown_start_ms
-        let summary = std.text.with_capacity(320u64)
-        summary.push("music-bot-production: live run completion=${report.completion} effect_jobs=${report.effect.jobs_completed}/${report.effect.jobs_enqueued} ack_deferred=${report.effect.ack_deferred} ack_failed=${report.effect.ack_failed} shutdown_ms=${shutdown_ms}\n")
+        let safety_status = ProductionSafety.status()
+        let summary = std.text.with_capacity(448u64)
+        summary.push("music-bot-production: live run completion=${report.completion} effect_jobs=${report.effect.jobs_completed}/${report.effect.jobs_enqueued} ack_deferred=${report.effect.ack_deferred} ack_failed=${report.effect.ack_failed} shutdown_ms=${shutdown_ms} safety=${safety_status.json()}\n")
         std.sys.Stdio.write_out(summary) ?? return 1u8
         if diag_enabled {
             let opus_info = bdiscord_voice_opus.LibOpusDiagnostics.info()
@@ -164,6 +156,13 @@ pub fn run_production_live_main() -> u8 needs {
     std.sys.Signals, bdiscord_voice_opus.LibOpusShim, bdiscord_voice_dave.LibDaveShim,
 } {
     let .Some((token, config)) = production_config_from_env() else { return 2 }
+    match ProductionConfig.validate_live(config) {
+        .Ok(_) => (),
+        .Err(e) => {
+            std.sys.Stdio.eprintln("music-bot-production: live test safety configuration rejected: ${e}")
+            return 2u8
+        },
+    }
     let opus_cfg = config.opus.clone()
     let dave_cfg = config.dave.clone()
     provide {

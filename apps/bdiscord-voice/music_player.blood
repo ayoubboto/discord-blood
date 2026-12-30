@@ -57,6 +57,7 @@ pub struct PlaybackSnapshot {
     pub idle: bool = true,
     pub error: str = "",
     pub metrics: PlaybackMetrics = PlaybackMetrics {},
+    pub lifetime: PlaybackLifetimeMetrics = PlaybackLifetimeMetrics {},
 }
 
 pub fn PlaybackSnapshot.json(s: PlaybackSnapshot) -> str {
@@ -68,7 +69,7 @@ pub fn PlaybackSnapshot.json(s: PlaybackSnapshot) -> str {
     }
     out.push(",\"position_ms\":${s.position_ms},\"duration_ms\":${s.duration_ms},\"volume\":${s.volume},\"repeat\":${bdiscord.json_string(s.repeat_mode.name())}")
     out.push(",\"queue_len\":${s.queue_len},\"upcoming_len\":${s.upcoming_len},\"history_len\":${s.history_len}")
-    out.push(",\"connected\":${if s.connected { "true" } else { "false" }},\"session_generation\":${s.session_generation},\"idle\":${if s.idle { "true" } else { "false" }},\"error\":${bdiscord.json_string(s.error)},\"metrics\":${PlaybackMetrics.json(s.metrics)}}")
+    out.push(",\"connected\":${if s.connected { "true" } else { "false" }},\"session_generation\":${s.session_generation},\"idle\":${if s.idle { "true" } else { "false" }},\"error\":${bdiscord.json_string(s.error)},\"metrics\":${PlaybackMetrics.json(s.metrics)},\"lifetime\":${PlaybackLifetimeMetrics.json(s.lifetime)}}")
     out
 }
 
@@ -201,6 +202,7 @@ pub fn MusicPlayer.snapshot(p: MusicPlayer) -> PlaybackSnapshot {
         idle: p.queue.is_empty(),
         error: p.last_error.clone(),
         metrics: p.engine.metrics(),
+        lifetime: p.engine.lifetime_metrics(),
     }
 }
 

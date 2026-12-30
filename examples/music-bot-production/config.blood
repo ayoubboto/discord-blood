@@ -7,9 +7,10 @@ pub struct ProductionConfig {
     pub bot: music_bot.MusicBotConfig = music_bot.MusicBotConfig.default(),
     pub opus: bdiscord_voice_opus.LibOpusConfig = bdiscord_voice_opus.LibOpusConfig.default(),
     pub dave: bdiscord_voice_dave.LibDaveConfig = bdiscord_voice_dave.LibDaveConfig.default(),
-    pub max_runtime_seconds: u64 = 86_400u64,
+    pub max_runtime_seconds: u64 = 1_800u64,
     pub pump_interval_ms: u64 = 20u64,
     pub diagnostics: ProductionDiagnosticsConfig = ProductionDiagnosticsConfig.default(),
+    pub safety: ProductionSafetyConfig = ProductionSafetyConfig.default(),
 }
 
 pub fn production_opus_config() -> bdiscord_voice_opus.LibOpusConfig {
@@ -25,7 +26,7 @@ pub fn ProductionConfig.default() -> ProductionConfig {
         bot: music_bot.MusicBotConfig.default(),
         opus: production_opus_config(),
         dave: production_dave_config(),
-        max_runtime_seconds: 86_400u64,
+        max_runtime_seconds: 1_800u64,
         pump_interval_ms: 20u64,
     }
 }
@@ -59,6 +60,38 @@ pub fn ProductionConfig.validate(c: ProductionConfig) -> Result<(), str> {
     match ProductionDiagnosticsConfig.validate(c.diagnostics) {
         .Ok(_) => (),
         .Err(e) => return .Err(e),
+    }
+    match ProductionSafetyConfig.validate_bounds(c.safety) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    .Ok(())
+}
+
+/// Full live-test validation: explicit dedicated application/guild/channels/allowlist,
+/// synthetic-only generated catalog, least-privilege intents, conservative volume and a bounded
+/// session duration. Used before any Gateway/provider initialization in `live`.
+pub fn ProductionConfig.validate_live(c: ProductionConfig) -> Result<(), str> {
+    match ProductionConfig.validate(c) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    if !bdiscord.valid_id(c.bot.handler.application_id) || !bdiscord.valid_id(c.bot.handler.guild_id) {
+        return .Err("DISCORD_APPLICATION_ID and DISCORD_GUILD_ID are required for live test safety")
+    }
+    match ProductionSafetyConfig.validate_configured(c.safety) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    if c.max_runtime_seconds > c.safety.max_session_seconds {
+        return .Err("MUSIC_BOT_RUN_SECONDS exceeds the configured bounded live session limit")
+    }
+    if !production_catalog_is_synthetic(c.bot) {
+        return .Err("live test requires generated synthetic catalog entries only")
+    }
+    let required_intents = bdiscord.INTENT_GUILDS | bdiscord.INTENT_GUILD_VOICE_STATES
+    if c.bot.handler.intents != required_intents {
+        return .Err("live test handler intents must be exactly GUILDS and GUILD_VOICE_STATES (no privileged intents)")
     }
     .Ok(())
 }
@@ -112,6 +145,33 @@ pub fn production_config_from_env() -> Option<(str, ProductionConfig)> needs { s
             std.sys.Stdio.eprintln("music-bot-production: invalid diagnostics configuration: ${e}")
             return .None
         },
+    }
+    if std.sys.Env.var_non_empty("MUSIC_BOT_VOICE_CHANNEL_ID") is .Some(v) { config.safety.voice_channel_id = v.trim().clone() }
+    if std.sys.Env.var_non_empty("MUSIC_BOT_INTERACTION_CHANNEL_ID") is .Some(v) { config.safety.interaction_channel_id = v.trim().clone() }
+    if std.sys.Env.var_non_empty("MUSIC_BOT_AUTHORIZED_USER_IDS") is .Some(v) {
+        match production_parse_authorized_ids(v) {
+            .Ok(ids) => config.safety.authorized_user_ids = ids,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("music-bot-production: invalid safety configuration: ${e}")
+                return .None
+            },
+        }
+    }
+    if std.sys.Env.var_non_empty("MUSIC_BOT_INITIAL_VOLUME_PERCENT") is .Some(text) {
+        let percent = std.num.parse_u64(text.trim()) ?? 0u64
+        if percent == 0u64 {
+            std.sys.Stdio.eprintln("music-bot-production: MUSIC_BOT_INITIAL_VOLUME_PERCENT must be a positive unsigned integer")
+            return .None
+        }
+        config.safety.initial_volume_percent = percent
+    }
+    if std.sys.Env.var_non_empty("MUSIC_BOT_MAX_SESSION_SECONDS") is .Some(text) {
+        let seconds = std.num.parse_u64(text.trim()) ?? 0u64
+        if seconds == 0u64 {
+            std.sys.Stdio.eprintln("music-bot-production: MUSIC_BOT_MAX_SESSION_SECONDS must be a positive unsigned integer")
+            return .None
+        }
+        config.safety.max_session_seconds = seconds
     }
     match ProductionConfig.validate(config) {
         .Ok(_) => .Some((token, config)),

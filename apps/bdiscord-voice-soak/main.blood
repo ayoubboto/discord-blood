@@ -620,16 +620,6 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         cancel_player.bind_guild("1099")
         let last_cancel_ms = 0u64
         let deadline_ms = start_ms + requested_seconds * 1000u64
-        let last_started: Vec<u64> = [0u64, 0u64, 0u64]
-        let last_frames: Vec<u64> = [0u64, 0u64, 0u64]
-        let last_underruns: Vec<u64> = [0u64, 0u64, 0u64]
-        let last_overruns: Vec<u64> = [0u64, 0u64, 0u64]
-        let last_late: Vec<u64> = [0u64, 0u64, 0u64]
-        let last_missed: Vec<u64> = [0u64, 0u64, 0u64]
-        let last_bursts: Vec<u64> = [0u64, 0u64, 0u64]
-        let last_dropped: Vec<u64> = [0u64, 0u64, 0u64]
-        let last_skipped: Vec<u64> = [0u64, 0u64, 0u64]
-        let last_delayed: Vec<u64> = [0u64, 0u64, 0u64]
         let last_queue_depth = 0u64
         let last_track_queue_depth = 0u64
         let tick_id = 0u64
@@ -666,37 +656,6 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
                             let m = s.metrics
                             if s.queue_len > max_q { max_q = s.queue_len }
                             if s.upcoming_len > max_tq { max_tq = s.upcoming_len }
-                            if m.started_at_ms != 0u64 && m.started_at_ms == last_started[i] {
-                                frames_played += m.frames_played - last_frames[i]
-                                underruns += m.underruns - last_underruns[i]
-                                overruns += m.overruns - last_overruns[i]
-                                player_late_frames += m.late_frames - last_late[i]
-                                player_missed_deadlines += m.missed_deadlines - last_missed[i]
-                                player_catch_up_bursts += m.catch_up_bursts - last_bursts[i]
-                                player_frames_dropped += m.frames_dropped - last_dropped[i]
-                                player_frames_skipped += m.frames_skipped - last_skipped[i]
-                                player_delayed_frames += m.delayed_frames - last_delayed[i]
-                            } else {
-                                frames_played += m.frames_played
-                                underruns += m.underruns
-                                overruns += m.overruns
-                                player_late_frames += m.late_frames
-                                player_missed_deadlines += m.missed_deadlines
-                                player_catch_up_bursts += m.catch_up_bursts
-                                player_frames_dropped += m.frames_dropped
-                                player_frames_skipped += m.frames_skipped
-                                player_delayed_frames += m.delayed_frames
-                                last_started[i] = m.started_at_ms
-                            }
-                            last_frames[i] = m.frames_played
-                            last_underruns[i] = m.underruns
-                            last_overruns[i] = m.overruns
-                            last_late[i] = m.late_frames
-                            last_missed[i] = m.missed_deadlines
-                            last_bursts[i] = m.catch_up_bursts
-                            last_dropped[i] = m.frames_dropped
-                            last_skipped[i] = m.frames_skipped
-                            last_delayed[i] = m.delayed_frames
                             if m.max_drift_ms > max_drift_ms { max_drift_ms = m.max_drift_ms }
                             if m.jitter_ms > max_jitter_ms { max_jitter_ms = m.jitter_ms }
                             if m.max_catch_up_frames > player_max_catch_up_frames { player_max_catch_up_frames = m.max_catch_up_frames }
@@ -770,43 +729,25 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
             match pm.player_snapshot(guilds[i]) {
                 .Some(s) => {
                     let m = s.metrics
-                    if m.started_at_ms != 0u64 && m.started_at_ms == last_started[i] {
-                        frames_played += m.frames_played - last_frames[i]
-                        underruns += m.underruns - last_underruns[i]
-                        overruns += m.overruns - last_overruns[i]
-                        player_late_frames += m.late_frames - last_late[i]
-                        player_missed_deadlines += m.missed_deadlines - last_missed[i]
-                        player_catch_up_bursts += m.catch_up_bursts - last_bursts[i]
-                        player_frames_dropped += m.frames_dropped - last_dropped[i]
-                        player_frames_skipped += m.frames_skipped - last_skipped[i]
-                        player_delayed_frames += m.delayed_frames - last_delayed[i]
-                    } else {
-                        frames_played += m.frames_played
-                        underruns += m.underruns
-                        overruns += m.overruns
-                        player_late_frames += m.late_frames
-                        player_missed_deadlines += m.missed_deadlines
-                        player_catch_up_bursts += m.catch_up_bursts
-                        player_frames_dropped += m.frames_dropped
-                        player_frames_skipped += m.frames_skipped
-                        player_delayed_frames += m.delayed_frames
-                        last_started[i] = m.started_at_ms
-                    }
-                    last_frames[i] = m.frames_played
-                    last_underruns[i] = m.underruns
-                    last_overruns[i] = m.overruns
-                    last_late[i] = m.late_frames
-                    last_missed[i] = m.missed_deadlines
-                    last_bursts[i] = m.catch_up_bursts
-                    last_dropped[i] = m.frames_dropped
-                    last_skipped[i] = m.frames_skipped
-                    last_delayed[i] = m.delayed_frames
+                    let lm = s.lifetime
+                    // Lifetime counters are accumulated inside the player at the exact point where
+                    // per-track metrics reset, so sampling cadence can never drop frames across
+                    // track boundaries.
+                    frames_played += lm.frames_played
+                    underruns += lm.underruns
+                    overruns += lm.overruns
+                    player_late_frames += lm.late_frames
+                    player_missed_deadlines += lm.missed_deadlines
+                    player_catch_up_bursts += lm.catch_up_bursts
+                    player_frames_dropped += lm.frames_dropped
+                    player_frames_skipped += lm.frames_skipped
+                    player_delayed_frames += lm.delayed_frames
+                    if lm.max_catch_up_frames > player_max_catch_up_frames { player_max_catch_up_frames = lm.max_catch_up_frames }
+                    if lm.max_delivery_gap_ms > player_max_delivery_gap_ms { player_max_delivery_gap_ms = lm.max_delivery_gap_ms }
+                    if lm.max_deadline_lateness_ms > player_max_deadline_lateness_ms { player_max_deadline_lateness_ms = lm.max_deadline_lateness_ms }
+                    if lm.max_consecutive_late_frames > player_max_consecutive_late { player_max_consecutive_late = lm.max_consecutive_late_frames }
                     if m.max_drift_ms > max_drift_ms { max_drift_ms = m.max_drift_ms }
                     if m.jitter_ms > max_jitter_ms { max_jitter_ms = m.jitter_ms }
-                    if m.max_catch_up_frames > player_max_catch_up_frames { player_max_catch_up_frames = m.max_catch_up_frames }
-                    if m.max_delivery_gap_ms > player_max_delivery_gap_ms { player_max_delivery_gap_ms = m.max_delivery_gap_ms }
-                    if m.max_deadline_lateness_ms > player_max_deadline_lateness_ms { player_max_deadline_lateness_ms = m.max_deadline_lateness_ms }
-                    if m.max_consecutive_late_frames > player_max_consecutive_late { player_max_consecutive_late = m.max_consecutive_late_frames }
                     if m.buffer_high_water > frame_buffer_high_water { frame_buffer_high_water = m.buffer_high_water }
                     if s.queue_len > track_queue_high_water { track_queue_high_water = s.queue_len }
                 },
@@ -827,6 +768,9 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         rss_end = std.perf.rss_bytes() ?? 0u64
         if rss_end > rss_peak { rss_peak = rss_end }
         sink_pushes = SoakSinkCtl.pushes()
+        // Guild lifetime frames must equal guild sink pushes; cancellation probes push one frame
+        // each from the separate probe player, so total sink pushes = guild frames + cancel_ops.
+        if frames_played + cancel_ops != sink_pushes { ok = false }
         sink_bytes = SoakSinkCtl.bytes()
         sink_state_changes = SoakSinkCtl.state_changes()
         drift_stats = SoakSinkCtl.drift_stats()

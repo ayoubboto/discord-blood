@@ -180,6 +180,32 @@ test "production diagnostics are opt-in bounded sanitized and redact unknown lab
     let safe_json = safe.json()
     assert safe_json.contains("\"selected_mode\":\"aead_aes256_gcm_rtpsize\"")
     assert safe_json.contains("\"failure_category\":\"reconnect_exhausted\"")
+    // Stable DAVE provider/manager error categories are retained while arbitrary strings are
+    // still redacted to "other".
+    let dave_categories: Vec<str> = [
+        "integrity_failed", "incompatible_library", "init_failed", "not_initialized",
+        "invalid_state", "invalid_argument", "mls_failure", "key_package_failed",
+        "commit_failed", "welcome_failed", "key_ratchet_failed", "crypto_failed",
+        "native_failure", "library_unreadable", "library_load_failed", "library_path_missing",
+        "library_path_mismatch", "incompatible_protocol", "missing_symbols", "unsupported_platform",
+        "dave_frame_error", "invalid_external_sender", "missing_self_user",
+    ]
+    for cat in dave_categories.view_of() {
+        assert production_safe_failure(cat.clone()) == cat.clone()
+    }
+    assert production_safe_failure("dave-secret-token") == "other"
+    assert production_safe_failure("C:/private/path/libdave.dll") == "other"
+    assert production_safe_failure("") == "none"
+    let safety_redacted = ProductionDiagnosticsSnapshot {}
+    safety_redacted.safety_stop_reason = "secret-stop-reason"
+    let safety_json = safety_redacted.json()
+    assert safety_json.contains("\"stop_reason\":\"other\"") && !safety_json.contains("secret-stop-reason")
+    let safety_safe = ProductionDiagnosticsSnapshot {}
+    safety_safe.safety_known = true
+    safety_safe.safety_authorized_present = 1u64
+    safety_safe.safety_stop_reason = "unauthorized_participant"
+    let safety_safe_json = safety_safe.json()
+    assert safety_safe_json.contains("\"participants_known\":true") && safety_safe_json.contains("\"stop_reason\":\"unauthorized_participant\"")
 
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.clear_stdout()

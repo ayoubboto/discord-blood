@@ -1034,3 +1034,78 @@ pub fn AudioTrack.from_source(move source: AudioSource) -> Result<AudioTrack, Pl
 
 
 
+/// Additive lifetime delivery counters that survive per-track engine metric resets.
+@derive(Eq, Show)
+pub struct PlaybackLifetimeMetrics {
+    pub frames_enqueued: u64 = 0u64,
+    pub frames_played: u64 = 0u64,
+    pub frames_dropped: u64 = 0u64,
+    pub frames_skipped: u64 = 0u64,
+    pub underruns: u64 = 0u64,
+    pub overruns: u64 = 0u64,
+    pub backpressure_events: u64 = 0u64,
+    pub bytes_sent: u64 = 0u64,
+    pub cancellations: u64 = 0u64,
+    pub late_frames: u64 = 0u64,
+    pub missed_deadlines: u64 = 0u64,
+    pub catch_up_bursts: u64 = 0u64,
+    pub delayed_frames: u64 = 0u64,
+    pub max_drift_ms: u64 = 0u64,
+    pub max_deadline_lateness_ms: u64 = 0u64,
+    pub max_delivery_gap_ms: u64 = 0u64,
+    pub max_catch_up_frames: u64 = 0u64,
+    pub max_consecutive_late_frames: u64 = 0u64,
+    pub tracks_reset: u64 = 0u64,
+}
+
+pub fn PlaybackLifetimeMetrics.from_metrics(m: PlaybackMetrics) -> PlaybackLifetimeMetrics {
+    PlaybackLifetimeMetrics {
+        frames_enqueued: m.frames_enqueued,
+        frames_played: m.frames_played,
+        frames_dropped: m.frames_dropped,
+        frames_skipped: m.frames_skipped,
+        underruns: m.underruns,
+        overruns: m.overruns,
+        backpressure_events: m.backpressure_events,
+        bytes_sent: m.bytes_sent,
+        cancellations: m.cancellations,
+        late_frames: m.late_frames,
+        missed_deadlines: m.missed_deadlines,
+        catch_up_bursts: m.catch_up_bursts,
+        delayed_frames: m.delayed_frames,
+        max_drift_ms: m.max_drift_ms,
+        max_deadline_lateness_ms: m.max_deadline_lateness_ms,
+        max_delivery_gap_ms: m.max_delivery_gap_ms,
+        max_catch_up_frames: m.max_catch_up_frames,
+        max_consecutive_late_frames: m.max_consecutive_late_frames,
+        tracks_reset: 0u64,
+    }
+}
+
+pub fn PlaybackLifetimeMetrics.merge(a: PlaybackLifetimeMetrics, b: PlaybackLifetimeMetrics) -> PlaybackLifetimeMetrics {
+    PlaybackLifetimeMetrics {
+        frames_enqueued: a.frames_enqueued + b.frames_enqueued,
+        frames_played: a.frames_played + b.frames_played,
+        frames_dropped: a.frames_dropped + b.frames_dropped,
+        frames_skipped: a.frames_skipped + b.frames_skipped,
+        underruns: a.underruns + b.underruns,
+        overruns: a.overruns + b.overruns,
+        backpressure_events: a.backpressure_events + b.backpressure_events,
+        bytes_sent: a.bytes_sent + b.bytes_sent,
+        cancellations: a.cancellations + b.cancellations,
+        late_frames: a.late_frames + b.late_frames,
+        missed_deadlines: a.missed_deadlines + b.missed_deadlines,
+        catch_up_bursts: a.catch_up_bursts + b.catch_up_bursts,
+        delayed_frames: a.delayed_frames + b.delayed_frames,
+        max_drift_ms: if a.max_drift_ms > b.max_drift_ms { a.max_drift_ms } else { b.max_drift_ms },
+        max_deadline_lateness_ms: if a.max_deadline_lateness_ms > b.max_deadline_lateness_ms { a.max_deadline_lateness_ms } else { b.max_deadline_lateness_ms },
+        max_delivery_gap_ms: if a.max_delivery_gap_ms > b.max_delivery_gap_ms { a.max_delivery_gap_ms } else { b.max_delivery_gap_ms },
+        max_catch_up_frames: if a.max_catch_up_frames > b.max_catch_up_frames { a.max_catch_up_frames } else { b.max_catch_up_frames },
+        max_consecutive_late_frames: if a.max_consecutive_late_frames > b.max_consecutive_late_frames { a.max_consecutive_late_frames } else { b.max_consecutive_late_frames },
+        tracks_reset: a.tracks_reset + b.tracks_reset,
+    }
+}
+
+pub fn PlaybackLifetimeMetrics.json(m: PlaybackLifetimeMetrics) -> str {
+    "{\"frames_enqueued\":${m.frames_enqueued},\"frames_played\":${m.frames_played},\"frames_dropped\":${m.frames_dropped},\"frames_skipped\":${m.frames_skipped},\"underruns\":${m.underruns},\"overruns\":${m.overruns},\"backpressure_events\":${m.backpressure_events},\"bytes_sent\":${m.bytes_sent},\"cancellations\":${m.cancellations},\"late_frames\":${m.late_frames},\"missed_deadlines\":${m.missed_deadlines},\"catch_up_bursts\":${m.catch_up_bursts},\"delayed_frames\":${m.delayed_frames},\"max_drift_ms\":${m.max_drift_ms},\"max_deadline_lateness_ms\":${m.max_deadline_lateness_ms},\"max_delivery_gap_ms\":${m.max_delivery_gap_ms},\"max_catch_up_frames\":${m.max_catch_up_frames},\"max_consecutive_late_frames\":${m.max_consecutive_late_frames},\"tracks_reset\":${m.tracks_reset}}"
+}
