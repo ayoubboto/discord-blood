@@ -280,3 +280,100 @@ priv fn push_u32_le4(mut out: Vec<u8>, v: u32) {
     out.push_byte(((v >> 24u32) & 0xffu32).to_u8())
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// M5 music queue, policy and snapshot benchmarks
+// ---------------------------------------------------------------------------------------------
+
+pub fn bench_music_queue_enqueue_pagination(mut b: std.perf.Bencher) -> u64 {
+    let acc = 0u64
+    while b.step() {
+        let q = bdiscord_voice.MusicQueue.new(32u64, 8u64)
+        for i in 0..16u64 {
+            let t = bdiscord_voice.MusicTrack.synthetic("bench-${i}", 960u64, 440u32, 6000i16)
+            match q.enqueue(t) {
+                .Ok(stored) => { acc = acc.wrapping_add(stored.id.len()) },
+                .Err(_) => (),
+            }
+        }
+        let page = q.pagination(4u64, 5u64)
+        acc = acc.wrapping_add(page.total + page.items.len())
+    }
+    acc
+}
+
+pub fn bench_music_queue_shuffle_move(mut b: std.perf.Bencher) -> u64 {
+    let acc = 0u64
+    while b.step() {
+        let q = bdiscord_voice.MusicQueue.new(64u64, 8u64)
+        q.set_shuffle_seed(12345u64)
+        for i in 0..32u64 {
+            let _ = q.enqueue(bdiscord_voice.MusicTrack.synthetic("bench-${i}", 960u64, 440u32, 6000i16))
+        }
+        q.shuffle()
+        let _ = q.move_track(0u64, 5u64)
+        let _ = q.advance()
+        let _ = q.previous()
+        acc = acc.wrapping_add(q.total_len() + q.history_len())
+    }
+    acc
+}
+
+pub fn bench_music_policy_authorize(mut b: std.perf.Bencher) -> u64 {
+    let p = bdiscord_voice.MusicPolicy {
+        command_cooldown_ms: 100u64,
+        max_tracks_per_user: 5u64,
+        require_clear_confirmation: true,
+        moderator_permission: bdiscord.PERM_MANAGE_MESSAGES,
+        dj_role_id: "",
+        require_voice_membership: true,
+        require_same_voice_channel: true,
+        require_connect_permission: true,
+        require_speak_permission: true,
+        allow_requester_track_control: true,
+        destructive_requires_moderator: true,
+        max_queue_tracks: 100u64,
+    }
+    let actor = bdiscord_voice.MusicActor {
+        guild_id: "10",
+        user_id: "1000",
+        voice_channel_id: "20",
+        permissions: bdiscord_voice.PERMISSION_CONNECT | bdiscord_voice.PERMISSION_SPEAK,
+        role_ids: [],
+    }
+    let acc = 0u64
+    while b.step() {
+        if p.authorize(actor, .Play, "", "20", 0u64, 1000u64, false) is .Ok(_) { acc = acc.wrapping_add(1u64) }
+        if p.authorize(actor, .Skip, "1000", "20", 0u64, 1000u64, false) is .Ok(_) { acc = acc.wrapping_add(1u64) }
+        if p.authorize(actor, .Shuffle, "", "20", 0u64, 1000u64, false) is .Err(bdiscord_voice.PlayerError.Unauthorized) { acc = acc.wrapping_add(1u64) }
+    }
+    acc
+}
+
+pub fn bench_music_snapshot_json(mut b: std.perf.Bencher) -> u64 {
+    let track = bdiscord_voice.MusicTrack.synthetic("bench", 960u64, 440u32, 6000i16)
+    let snap = bdiscord_voice.PlaybackSnapshot {
+        guild_id: "10",
+        state: bdiscord_voice.PlaybackState.Playing,
+        current: .Some(track),
+        position_ms: 1200u64,
+        duration_ms: 30000u64,
+        volume: 0.75f32,
+        repeat_mode: bdiscord_voice.RepeatMode.All,
+        queue_len: 12u64,
+        upcoming_len: 11u64,
+        history_len: 3u64,
+        connected: true,
+        session_generation: 4u64,
+        idle: false,
+        error: "",
+        metrics: bdiscord_voice.PlaybackMetrics {},
+    }
+    let acc = 0u64
+    while b.step() {
+        let j = bdiscord_voice.PlaybackSnapshot.json(snap)
+        acc = acc.wrapping_add(j.len())
+    }
+    acc
+}
+
