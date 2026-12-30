@@ -1,0 +1,490 @@
+/// Multi-guild MusicRuntime scaling and provider-aware capacity measurements using real libopus
+/// and controlled fake voice transports (no Discord connection).
+namespace bdiscord_voice_workload;
+
+priv struct ScaleTransportRoute {
+    id: u64 = 0u64,
+    steps: Vec<str> = [],
+}
+
+priv struct ScaleTransportState {
+    next_id: u64 = 1u64,
+    active: u64 = 0u64,
+    pending: Vec<str> = [],
+    routes: Vec<ScaleTransportRoute> = [],
+    last_id: u64 = 0u64,
+    sent_text: u64 = 0u64,
+}
+
+priv fn scale_transport_shutdown(move state: std.sync.Mutex<ScaleTransportState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv service ScaleTransportCtl {
+    fn push_text(text: str);
+    fn push_text_latest(text: str);
+    fn clear();
+    fn active() -> u64;
+    fn sent_text() -> u64;
+}
+
+priv layer ScaleTransport: bdiscord_voice.VoiceTransport, ScaleTransportCtl {
+    let state: std.sync.Mutex<ScaleTransportState> = std.sync.Mutex.new(ScaleTransportState {})
+    defer scale_transport_shutdown(move state)
+
+    fn connect(url: str, now_ms: u64) -> Result<u64, bdiscord_voice.VoiceTransportError> {
+        let _ = url
+        let _ = now_ms
+        std.sync.Mutex.with<ScaleTransportState, Result<u64, bdiscord_voice.VoiceTransportError>>(state, |mut s: ScaleTransportState| -> Result<u64, bdiscord_voice.VoiceTransportError> {
+            let id = s.next_id
+            s.next_id += 1u64
+            s.active += 1u64
+            s.last_id = id
+            let staged = std.mem.take(mut s.pending)
+            s.pending.clear()
+            s.routes.push(ScaleTransportRoute { id, steps: staged })
+            .Ok(id)
+        })
+    }
+    fn send_text(id: u64, text: str, deadline_ms: u64) -> Result<(), bdiscord_voice.VoiceTransportError> {
+        let _ = id
+        let _ = text
+        let _ = deadline_ms
+        std.sync.Mutex.with<ScaleTransportState, Result<(), bdiscord_voice.VoiceTransportError>>(state, |mut s: ScaleTransportState| -> Result<(), bdiscord_voice.VoiceTransportError> {
+            if s.active == 0u64 { return .Err(bdiscord_voice.VoiceTransportError { kind: .Closed, detail: "closed" }) }
+            s.sent_text += 1u64
+            .Ok(())
+        })
+    }
+    fn send_binary(id: u64, bytes: [u8], deadline_ms: u64) -> Result<(), bdiscord_voice.VoiceTransportError> {
+        let _ = id
+        let _ = bytes
+        let _ = deadline_ms
+        .Ok(())
+    }
+    fn next_event(id: u64, deadline_ms: u64) -> Result<Option<bdiscord_voice.VoiceEvent>, bdiscord_voice.VoiceTransportError> {
+        let _ = deadline_ms
+        std.sync.Mutex.with<ScaleTransportState, Result<Option<bdiscord_voice.VoiceEvent>, bdiscord_voice.VoiceTransportError>>(state, |mut s: ScaleTransportState| -> Result<Option<bdiscord_voice.VoiceEvent>, bdiscord_voice.VoiceTransportError> {
+            if s.active == 0u64 { return .Err(bdiscord_voice.VoiceTransportError { kind: .Closed, detail: "closed" }) }
+            for i in 0..s.routes.len() {
+                if s.routes[i].id == id {
+                    let .Some(text) = s.routes[i].steps.try_remove(0u64) else {
+                        return .Err(bdiscord_voice.VoiceTransportError { kind: .Timeout, detail: "fake timeout" })
+                    }
+                    return .Ok(Option.Some(bdiscord_voice.VoiceEvent.Text { text }))
+                }
+            }
+            .Err(bdiscord_voice.VoiceTransportError { kind: .Closed, detail: "closed" })
+        })
+    }
+    fn close(id: u64, code: u16, timeout_ms: u64) {
+        let _ = code
+        let _ = timeout_ms
+        std.sync.Mutex.with<ScaleTransportState, ()>(state, |mut s: ScaleTransportState| {
+            for i in 0..s.routes.len() {
+                if s.routes[i].id == id {
+                    let _ = s.routes.try_remove(i)
+                    if s.active > 0u64 { s.active -= 1u64 }
+                    return
+                }
+            }
+        })
+    }
+    fn abort(id: u64) {
+        std.sync.Mutex.with<ScaleTransportState, ()>(state, |mut s: ScaleTransportState| {
+            for i in 0..s.routes.len() {
+                if s.routes[i].id == id {
+                    let _ = s.routes.try_remove(i)
+                    if s.active > 0u64 { s.active -= 1u64 }
+                    return
+                }
+            }
+        })
+    }
+    fn push_text(text: str) {
+        std.sync.Mutex.with<ScaleTransportState, ()>(state, |mut s: ScaleTransportState| { s.pending.push(text.clone()) })
+    }
+    fn push_text_latest(text: str) {
+        std.sync.Mutex.with<ScaleTransportState, ()>(state, |mut s: ScaleTransportState| {
+            for i in 0..s.routes.len() {
+                if s.routes[i].id == s.last_id {
+                    s.routes[i].steps.push(text.clone())
+                    return
+                }
+            }
+        })
+    }
+    fn clear() {
+        std.sync.Mutex.with<ScaleTransportState, ()>(state, |mut s: ScaleTransportState| {
+            s.pending.clear()
+            s.routes.clear()
+            s.last_id = 0u64
+            s.sent_text = 0u64
+        })
+    }
+    fn active() -> u64 { std.sync.Mutex.with<ScaleTransportState, u64>(state, |mut s: ScaleTransportState| -> u64 { s.active }) }
+    fn sent_text() -> u64 { std.sync.Mutex.with<ScaleTransportState, u64>(state, |mut s: ScaleTransportState| -> u64 { s.sent_text }) }
+}
+
+priv struct ScaleUdpState {
+    next_id: u64 = 1u64,
+    active: u64 = 0u64,
+    packets: u64 = 0u64,
+    recv: Vec<Vec<u8>> = [],
+}
+
+priv fn scale_udp_shutdown(move state: std.sync.Mutex<ScaleUdpState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv service ScaleUdpCtl {
+    fn clear();
+    fn active() -> u64;
+    fn packets() -> u64;
+}
+
+priv layer ScaleUdp: bdiscord_voice.VoiceUdp, ScaleUdpCtl {
+    let state: std.sync.Mutex<ScaleUdpState> = std.sync.Mutex.new(ScaleUdpState {})
+    defer scale_udp_shutdown(move state)
+
+    fn open() -> Result<u64, bdiscord_voice.VoiceUdpError> {
+        std.sync.Mutex.with<ScaleUdpState, Result<u64, bdiscord_voice.VoiceUdpError>>(state, |mut s: ScaleUdpState| -> Result<u64, bdiscord_voice.VoiceUdpError> {
+            let id = s.next_id
+            s.next_id += 1u64
+            s.active += 1u64
+            .Ok(id)
+        })
+    }
+    fn send_to(id: u64, address: str, port: u16, bytes: [u8]) -> Result<(), bdiscord_voice.VoiceUdpError> {
+        let _ = id
+        let _ = address
+        let _ = port
+        std.sync.Mutex.with<ScaleUdpState, Result<(), bdiscord_voice.VoiceUdpError>>(state, |mut s: ScaleUdpState| -> Result<(), bdiscord_voice.VoiceUdpError> {
+            let parsed = bdiscord_voice.parse_discovery_request(bytes) catch {
+                e => {
+                    let _ = e.kind
+                    s.packets += 1u64
+                    return .Ok(())
+                },
+            }
+            let response = bdiscord_voice.build_discovery_response(parsed, "203.0.113.9", 40000u16) catch { e => { let _ = e.kind; return .Ok(()) } }
+            s.recv.push(response)
+            .Ok(())
+        })
+    }
+    fn recv_from(id: u64, max_bytes: u64, timeout_ms: u64) -> Result<Option<Vec<u8>>, bdiscord_voice.VoiceUdpError> {
+        let _ = id
+        let _ = max_bytes
+        let _ = timeout_ms
+        std.sync.Mutex.with<ScaleUdpState, Result<Option<Vec<u8>>, bdiscord_voice.VoiceUdpError>>(state, |mut s: ScaleUdpState| -> Result<Option<Vec<u8>>, bdiscord_voice.VoiceUdpError> {
+            let .Some(bytes) = s.recv.try_remove(0u64) else { return .Ok(.None) }
+            .Ok(.Some(bytes))
+        })
+    }
+    fn close(id: u64) {
+        let _ = id
+        std.sync.Mutex.with<ScaleUdpState, ()>(state, |mut s: ScaleUdpState| { if s.active > 0u64 { s.active -= 1u64 } })
+    }
+    fn clear() {
+        std.sync.Mutex.with<ScaleUdpState, ()>(state, |mut s: ScaleUdpState| {
+            s.packets = 0u64
+            s.recv.clear()
+        })
+    }
+    fn active() -> u64 { std.sync.Mutex.with<ScaleUdpState, u64>(state, |mut s: ScaleUdpState| -> u64 { s.active }) }
+    fn packets() -> u64 { std.sync.Mutex.with<ScaleUdpState, u64>(state, |mut s: ScaleUdpState| -> u64 { s.packets }) }
+}
+
+priv fn scale_hello(interval_ms: u64) -> str {
+    "{\"op\":8,\"d\":{\"heartbeat_interval\":${interval_ms},\"v\":8}}"
+}
+
+priv fn scale_ready(ssrc: u32, modes: str) -> str {
+    "{\"op\":2,\"d\":{\"ssrc\":${ssrc},\"ip\":\"127.0.0.1\",\"port\":5000,\"modes\":${modes}}}"
+}
+
+priv fn scale_session(mode: str, dave_version: u16) -> str {
+    let key = "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32]"
+    "{\"op\":4,\"d\":{\"mode\":\"${mode}\",\"secret_key\":${key},\"dave_protocol_version\":${dave_version}}}"
+}
+
+priv fn scale_percentile_us(sorted: Vec<u64>, pct: u64) -> u64 {
+    if sorted.len() == 0u64 { return 0u64 }
+    let idx = ((sorted.len() - 1u64) * pct) / 100u64
+    sorted[idx] / 1000u64
+}
+
+@derive(Eq, Show)
+pub struct ScaleCaseReport {
+    pub guilds: u64 = 0u64,
+    pub ok: bool = false,
+    pub ticks: u64 = 0u64,
+    pub frames_sent: u64 = 0u64,
+    pub tracks_ended: u64 = 0u64,
+    pub tick_median_us: u64 = 0u64,
+    pub tick_p95_us: u64 = 0u64,
+    pub tick_p99_us: u64 = 0u64,
+    pub tick_max_us: u64 = 0u64,
+    pub fairness_spread_ms: u64 = 0u64,
+    pub pause_isolated: bool = false,
+    pub contexts_opened: u64 = 0u64,
+    pub contexts_closed: u64 = 0u64,
+    pub contexts_active_final: u64 = 0u64,
+    pub sessions_final: u64 = 0u64,
+    pub transport_active_final: u64 = 0u64,
+    pub udp_active_final: u64 = 0u64,
+    pub rss_start_bytes: u64 = 0u64,
+    pub rss_peak_bytes: u64 = 0u64,
+    pub rss_end_bytes: u64 = 0u64,
+    pub rss_delta_bytes: u64 = 0u64,
+}
+
+pub fn ScaleCaseReport.json(r: ScaleCaseReport) -> str {
+    "{\"guilds\":${r.guilds},\"ok\":${if r.ok { "true" } else { "false" }},\"ticks\":${r.ticks},\"frames_sent\":${r.frames_sent},\"tracks_ended\":${r.tracks_ended},\"tick_median_us\":${r.tick_median_us},\"tick_p95_us\":${r.tick_p95_us},\"tick_p99_us\":${r.tick_p99_us},\"tick_max_us\":${r.tick_max_us},\"fairness_spread_ms\":${r.fairness_spread_ms},\"pause_isolated\":${if r.pause_isolated { "true" } else { "false" }},\"contexts_opened\":${r.contexts_opened},\"contexts_closed\":${r.contexts_closed},\"contexts_active_final\":${r.contexts_active_final},\"sessions_final\":${r.sessions_final},\"transport_active_final\":${r.transport_active_final},\"udp_active_final\":${r.udp_active_final},\"rss_start_bytes\":${r.rss_start_bytes},\"rss_peak_bytes\":${r.rss_peak_bytes},\"rss_end_bytes\":${r.rss_end_bytes},\"rss_delta_bytes\":${r.rss_delta_bytes}}"
+}
+
+pub fn run_scale_case(guild_count: u64) -> ScaleCaseReport needs {
+    bdiscord_voice.AudioCodecContexts,
+    bdiscord_voice.AudioEncoder, bdiscord_voice_opus.LibOpusDiagnostics,
+    std.sys.Fs, std.tasks.Tasks,
+} {
+    let report = ScaleCaseReport { guilds: guild_count }
+    let rss_start = std.perf.rss_bytes() ?? 0u64
+    let rss_peak = rss_start
+    let bridge = bdiscord.GatewayBridge.new()
+    let shared = bdiscord.GatewayBridge.share(bridge)
+    let manager = bdiscord_voice.VoiceManager.with_bridge(
+        bdiscord_voice.VoiceConfig { media_transport_enabled: true, self_user_id: "1000", max_sessions: 64u64 },
+        move shared,
+    )
+    let runtime_cfg = bdiscord_voice.MusicRuntimeConfig {
+        player: bdiscord_voice.MusicPlayerConfig {
+            volume: 0.8f32,
+            audio: bdiscord_voice.AudioPlayerConfig {
+                buffer_capacity_frames: 25u64,
+                initial_buffer_frames: 2u64,
+                max_frames_per_pump: 4u64,
+                max_catchup_ms: 200u64,
+            },
+            queue_limit: 4u64,
+            auto_disconnect_idle: false,
+        },
+        max_players: 64u64,
+    }
+    provide {
+        ScaleTransport,
+        ScaleUdp,
+        bdiscord_voice.DaveProvider.Unavailable,
+        bdiscord_voice.AudioStreamProvider.Builtin,
+        bdiscord_voice.MusicRuntime.Live(move manager, runtime_cfg),
+    } {
+        ScaleTransportCtl.clear()
+        ScaleUdpCtl.clear()
+        let ok = true
+        let now = 0u64
+        for i in 0..guild_count {
+            let guild = "${2000u64 + i}"
+            let channel = "${3000u64 + i}"
+            if bdiscord_voice.MusicRuntime.join(guild, channel, bdiscord_voice.JoinOptions {}, now, .None) is .Err(_) {
+                ok = false
+                continue
+            }
+            bdiscord.GatewayBridge.push_voice_event(bridge, bdiscord.GatewayVoiceEvent.VoiceState {
+                guild: guild.clone(), channel: channel.clone(), user_id: "1000", session_id: "sess-${guild}", self_mute: false, self_deaf: false,
+            })
+            bdiscord.GatewayBridge.push_voice_event(bridge, bdiscord.GatewayVoiceEvent.VoiceServer {
+                guild: guild.clone(), token: "tok-${guild}", endpoint: "voice-${guild}.example.test:443",
+            })
+            ScaleTransportCtl.push_text(scale_hello(60_000u64))
+            ScaleTransportCtl.push_text(scale_ready((2000u32 + i.to_u32()), "[\"aead_aes256_gcm_rtpsize\"]"))
+            let _ = bdiscord_voice.MusicRuntime.pump(now)
+            now += 5u64
+            ScaleTransportCtl.push_text_latest(scale_session("aead_aes256_gcm_rtpsize", 0u16))
+            let _ = bdiscord_voice.MusicRuntime.pump(now)
+            now += 5u64
+            let ready = match bdiscord_voice.MusicRuntime.voice_status(guild) {
+                .Some(st) => st.phase is bdiscord_voice.ConnectionPhase.Ready,
+                .None => false,
+            }
+            if !ready { ok = false }
+        }
+        let tracks = 2u64
+        let track_frames = 19200u64
+        for i in 0..guild_count {
+            let guild = "${2000u64 + i}"
+            let t1 = bdiscord_voice.MusicTrack.synthetic("scale-${guild}-a", track_frames, 440u32 + i.to_u32() * 7u32, 6000i16)
+            if bdiscord_voice.MusicRuntime.play(guild, move t1, now, .None) is .Err(_) { ok = false }
+            let t2 = bdiscord_voice.MusicTrack.synthetic("scale-${guild}-b", track_frames, 660u32 + i.to_u32() * 7u32, 6000i16)
+            if bdiscord_voice.MusicRuntime.enqueue(guild, move t2) is .Err(_) { ok = false }
+        }
+        let tick_samples: Vec<u64> = []
+        let ticks = (track_frames / 960u64) * tracks + 8u64
+        let pause_isolated = true
+        let fairness_spread = 0u64
+        let paused = false
+        let resume_at = 8u64
+        let sample_at = 14u64
+        let tick = 0u64
+        while tick < ticks {
+            if guild_count >= 2u64 && tick == 4u64 {
+                let g0 = "2000"
+                let g1 = "2001"
+                if bdiscord_voice.MusicRuntime.pause(g0, now) is .Ok(_) {
+                    let p0_before = match bdiscord_voice.MusicRuntime.snapshot(g0) { .Some(s) => s.position_ms, .None => 0u64 }
+                    let p1_before = match bdiscord_voice.MusicRuntime.snapshot(g1) { .Some(s) => s.position_ms, .None => 0u64 }
+                    let inner = 0u64
+                    while inner < 3u64 {
+                        let _ = bdiscord_voice.MusicRuntime.pump(now)
+                        now += 20u64
+                        inner += 1u64
+                        tick += 1u64
+                    }
+                    let p0_after = match bdiscord_voice.MusicRuntime.snapshot(g0) { .Some(s) => s.position_ms, .None => 0u64 }
+                    let p1_after = match bdiscord_voice.MusicRuntime.snapshot(g1) { .Some(s) => s.position_ms, .None => 0u64 }
+                    pause_isolated = p0_after == p0_before && p1_after > p1_before
+                    let _ = bdiscord_voice.MusicRuntime.resume(g0, now)
+                    paused = true
+                } else {
+                    ok = false
+                }
+            }
+            let t0 = std.perf.now_ns()
+            let _ = bdiscord_voice.MusicRuntime.pump(now)
+            let t1 = std.perf.now_ns()
+            tick_samples.push(t1 - t0)
+            now += 20u64
+            tick += 1u64
+            if tick == sample_at && guild_count >= 2u64 {
+                let min_pos = 0u64
+                let max_pos = 0u64
+                let first = true
+                for i in 0..guild_count {
+                    let guild = "${2000u64 + i}"
+                    let pos = match bdiscord_voice.MusicRuntime.snapshot(guild) { .Some(s) => s.position_ms, .None => 0u64 }
+                    if first {
+                        min_pos = pos
+                        max_pos = pos
+                        first = false
+                    } else {
+                        if pos < min_pos { min_pos = pos }
+                        if pos > max_pos { max_pos = pos }
+                    }
+                }
+                fairness_spread = max_pos - min_pos
+            }
+            let rss = std.perf.rss_bytes() ?? 0u64
+            if rss > rss_peak { rss_peak = rss }
+        }
+        let _ = paused
+        let _ = resume_at
+        let diag = bdiscord_voice.MusicRuntime.diagnostics()
+        report.frames_sent = diag.voice.media_frames_sent
+        report.tracks_ended = diag.players.tracks_ended
+        report.ticks = ticks
+        report.fairness_spread_ms = fairness_spread
+        report.pause_isolated = pause_isolated
+        let sorted = tick_samples.clone()
+        let si = 1u64
+        while si < sorted.len() {
+            let key = sorted[si]
+            let sj = si
+            while sj > 0u64 && sorted[sj - 1u64] > key {
+                sorted[sj] = sorted[sj - 1u64]
+                sj -= 1u64
+            }
+            sorted[sj] = key
+            si += 1u64
+        }
+        report.tick_median_us = scale_percentile_us(sorted, 50u64)
+        report.tick_p95_us = scale_percentile_us(sorted, 95u64)
+        report.tick_p99_us = scale_percentile_us(sorted, 99u64)
+        report.tick_max_us = if sorted.len() > 0u64 { sorted[sorted.len() - 1u64] / 1000u64 } else { 0u64 }
+        let opus_before = bdiscord_voice_opus.LibOpusDiagnostics.info()
+        report.contexts_opened = opus_before.contexts_opened
+        report.contexts_closed = opus_before.contexts_closed
+        report.contexts_active_final = opus_before.active_contexts
+        let d = bdiscord_voice.MusicRuntime.shutdown(now + 20u64)
+        report.sessions_final = d.voice.active_sessions
+        report.transport_active_final = ScaleTransportCtl.active()
+        report.udp_active_final = ScaleUdpCtl.active()
+        let opus_after = bdiscord_voice_opus.LibOpusDiagnostics.info()
+        report.contexts_opened = opus_after.contexts_opened
+        report.contexts_closed = opus_after.contexts_closed
+        report.contexts_active_final = opus_after.active_contexts
+        report.rss_start_bytes = rss_start
+        report.rss_peak_bytes = rss_peak
+        report.rss_end_bytes = std.perf.rss_bytes() ?? 0u64
+        report.rss_delta_bytes = if report.rss_end_bytes > rss_start { report.rss_end_bytes - rss_start } else { 0u64 }
+        report.ok = ok && report.frames_sent > 0u64 && report.tracks_ended >= guild_count * tracks && report.pause_isolated && report.contexts_active_final == 0u64 && report.contexts_opened == report.contexts_closed && report.sessions_final == 0u64 && report.transport_active_final == 0u64 && report.udp_active_final == 0u64
+    }
+    bdiscord.GatewayBridge.close(move bridge)
+    report
+}
+
+@derive(Copy, Eq, Show)
+pub struct CapacityReport {
+    pub ok: bool = false,
+    pub effective_max_players: u64 = 0u64,
+    pub joined: u64 = 0u64,
+    pub rejected_at_capacity: bool = false,
+    pub recovery_join_ok: bool = false,
+    pub players_final: u64 = 0u64,
+    pub sessions_final: u64 = 0u64,
+    pub contexts_active_final: u64 = 0u64,
+}
+
+pub fn CapacityReport.json(r: CapacityReport) -> str {
+    "{\"ok\":${if r.ok { "true" } else { "false" }},\"effective_max_players\":${r.effective_max_players},\"joined\":${r.joined},\"rejected_at_capacity\":${if r.rejected_at_capacity { "true" } else { "false" }},\"recovery_join_ok\":${if r.recovery_join_ok { "true" } else { "false" }},\"players_final\":${r.players_final},\"sessions_final\":${r.sessions_final},\"contexts_active_final\":${r.contexts_active_final}}"
+}
+
+pub fn run_capacity_case() -> CapacityReport needs {
+    bdiscord_voice.AudioCodecContexts,
+    bdiscord_voice.AudioEncoder, bdiscord_voice_opus.LibOpusDiagnostics,
+    std.sys.Fs, std.tasks.Tasks,
+} {
+    let report = CapacityReport {}
+    let bridge = bdiscord.GatewayBridge.new()
+    let shared = bdiscord.GatewayBridge.share(bridge)
+    let manager = bdiscord_voice.VoiceManager.with_bridge(
+        bdiscord_voice.VoiceConfig { media_transport_enabled: true, self_user_id: "1000", max_sessions: 64u64 },
+        move shared,
+    )
+    let runtime_cfg = bdiscord_voice.MusicRuntimeConfig { max_players: 64u64 }
+    provide {
+        ScaleTransport,
+        ScaleUdp,
+        bdiscord_voice.DaveProvider.Unavailable,
+        bdiscord_voice.AudioStreamProvider.Builtin,
+        bdiscord_voice.MusicRuntime.Live(move manager, runtime_cfg),
+    } {
+        let d0 = bdiscord_voice.MusicRuntime.diagnostics()
+        report.effective_max_players = d0.players.max_players
+        let joined = 0u64
+        let rejected = false
+        for i in 0..64u64 {
+            let guild = "${4000u64 + i}"
+            let channel = "${5000u64 + i}"
+            match bdiscord_voice.MusicRuntime.join(guild, channel, bdiscord_voice.JoinOptions {}, i, .None) {
+                .Ok(_) => joined += 1u64,
+                .Err(e) => {
+                    if e is bdiscord_voice.PlayerError.Capacity { rejected = true }
+                    break
+                },
+            }
+        }
+        report.joined = joined
+        report.rejected_at_capacity = rejected
+        // Leave one player and verify capacity is recovered without restarting the runtime.
+        let leave_ok = bdiscord_voice.MusicRuntime.leave("4000", 1000u64) is .Ok(_)
+        let recovery = bdiscord_voice.MusicRuntime.join("4999", "5999", bdiscord_voice.JoinOptions {}, 1001u64, .None)
+        report.recovery_join_ok = leave_ok && recovery is .Ok(_)
+        let d = bdiscord_voice.MusicRuntime.shutdown(2000u64)
+        report.players_final = d.players.players
+        report.sessions_final = d.voice.active_sessions
+        let opus = bdiscord_voice_opus.LibOpusDiagnostics.info()
+        report.contexts_active_final = opus.active_contexts
+        report.ok = report.effective_max_players == 31u64 && report.joined == 31u64 && report.rejected_at_capacity && report.recovery_join_ok && report.players_final == 0u64 && report.sessions_final == 0u64 && report.contexts_active_final == 0u64
+    }
+    bdiscord.GatewayBridge.close(move bridge)
+    report
+}

@@ -289,8 +289,84 @@ priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
     out.push_byte(((v >> 24u32) & 0xffu32).to_u8())
 }
 
-
-
-
-
-
+test "M6.6 music bot permission changes concurrent commands and graceful shutdown" {
+    provide {
+        std.sys.SystemFs,
+        MusicTransport,
+        MusicUdp,
+        bdiscord_voice.DaveProvider.Unavailable,
+        bdiscord_voice.AudioStreamProvider.Builtin,
+        MusicBotAudioEncoder,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        MusicTransportCtl.clear()
+        MusicUdpCtl.clear()
+        let config = music_bot.MusicBotConfig {
+            policy: bdiscord_voice.MusicPolicy {
+                dj_role_id: "dj-1",
+                require_clear_confirmation: true,
+                moderator_permission: bdiscord.PERM_MANAGE_MESSAGES,
+            },
+            panel_refresh_min_ms: 1000u64,
+            queue_page_size: 5u64,
+            catalog: music_bot.default_music_catalog(),
+        }
+        let bridge = bdiscord.GatewayBridge.new()
+        let shared = bdiscord.GatewayBridge.share(bridge)
+        let manager = bdiscord_voice.VoiceManager.with_bridge(
+            bdiscord_voice.VoiceConfig { media_transport_enabled: true },
+            move shared,
+        )
+        provide {
+            bdiscord_voice.MusicRuntime.Live(move manager, config.runtime.clone()),
+            music_bot.MusicPresence.Memory,
+            music_bot.MusicBotApp(config),
+        } {
+            music_bot.MusicPresence.set_voice_channel("10", "1000", "20")
+            music_bot.MusicPresence.set_voice_channel("10", "2000", "20")
+            music_bot.MusicPresence.set_voice_channel("10", "4000", "20")
+            let mod = music_sim_actor("10", "20", "1000", test_mod_perms())
+            let user = music_sim_actor("10", "20", "2000", test_perms())
+            let dj = music_sim_actor("10", "20", "4000", test_perms())
+            assert bdiscord.AppHandlers.slash(music_slash_ctx("join", mod, [], 0u64)) is .Ok(_)
+            sim_voice_ready(bridge, "10", "20", 12u32, 10u64)
+            assert bdiscord.AppHandlers.slash(music_slash_ctx("play", user, [("query", "demo")], 100u64)) is .Ok(_)
+            let _ = bdiscord_voice.MusicRuntime.pump(100u64)
+            // Permission changes are evaluated from the current event, not cached.
+            assert test_error_kind(bdiscord.AppHandlers.slash(music_slash_ctx("clear", user, [("confirm", "true")], 120u64))) == bdiscord.CommandErrorKind.Permission
+            let user_mod = music_sim_actor("10", "20", "2000", test_mod_perms())
+            assert bdiscord.AppHandlers.slash(music_slash_ctx("clear", user_mod, [("confirm", "true")], 130u64)) is .Ok(_)
+            // DJ role change: role present allows shuffle, role absent rejects.
+            assert test_error_kind(bdiscord.AppHandlers.slash(music_slash_ctx("shuffle", dj, [], 140u64))) == bdiscord.CommandErrorKind.Permission
+            let dj_roles = test_with_roles(music_slash_ctx("shuffle", dj, [], 150u64), "4000", ["dj-1"])
+            assert bdiscord.AppHandlers.slash(dj_roles) is .Ok(_)
+            // Re-queue and issue concurrent volume commands; serialized state must stay valid.
+            assert bdiscord.AppHandlers.slash(music_slash_ctx("play", user, [("query", "demo")], 200u64)) is .Ok(_)
+            assert bdiscord.AppHandlers.slash(music_slash_ctx("play", user, [("query", "ambient")], 210u64)) is .Ok(_)
+            scope {
+                let t1 = fork {
+                    bdiscord.AppHandlers.slash(music_slash_ctx("volume", music_sim_actor("10", "20", "2000", test_mod_perms()), [("level", "50")], 220u64))
+                }
+                let t2 = fork {
+                    bdiscord.AppHandlers.slash(music_slash_ctx("volume", music_sim_actor("10", "20", "2000", test_mod_perms()), [("level", "75")], 230u64))
+                }
+                let r1 = std.tasks.Task.join(move t1)
+                let r2 = std.tasks.Task.join(move t2)
+                let ok1 = match r1 { .Ok(inner) => inner is .Ok(_), .Err(_) => false }
+                let ok2 = match r2 { .Ok(inner) => inner is .Ok(_), .Err(_) => false }
+                assert ok1 && ok2
+            }
+            let vol_ok = match bdiscord_voice.MusicRuntime.snapshot("10") {
+                .Some(s) => s.volume == 0.5f32 || s.volume == 0.75f32,
+                .None => false,
+            }
+            assert vol_ok
+            // Graceful shutdown while active cleans players, voice sessions and transports.
+            let d = bdiscord_voice.MusicRuntime.shutdown(300u64)
+            assert d.closed && d.players.players == 0u64 && d.voice.active_sessions == 0u64
+            assert bdiscord_voice.MusicRuntime.set_volume("10", 0.5f32) is .Err(bdiscord_voice.PlayerError.InvalidState)
+        }
+        bdiscord.GatewayBridge.close(move bridge)
+        assert MusicTransportCtl.active() == 0u64 && MusicUdpCtl.active() == 0u64
+    }
+}

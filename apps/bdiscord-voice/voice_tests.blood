@@ -2462,3 +2462,131 @@ test "M5.7 StreamingAudioPlayer manager-backed pause stop cancel destroy complet
         assert TestCodecCtl.active() == 0u64
     }
 }
+
+test "M6.4 delayed heartbeat ack reconnect cancellation and media fail-closed" {
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        let cfg = VoiceConfig { media_transport_enabled: true, reconnect_base_ms: 10u64, reconnect_max_ms: 50u64, max_reconnect_attempts: 3u64, ..VoiceConfig.default() }
+        let m = VoiceManager.new(cfg)
+        connect_ready_plain(mut m, "640", "6400", 640u32, "aead_aes256_gcm_rtpsize", 0u16, 0u64)
+        assert m.status("640") is .Some(s) && s.phase == .Ready
+        assert m.set_audio_ready("640", true) is .Ok(_)
+        // Heartbeat at 1010 ms; a delayed ACK at 2500 ms is still within the 2s timeout deadline.
+        m.pump_at(1010u64)
+        assert m.diagnostics().heartbeats_sent == 1u64
+        FakeVoiceCtl.push_text(ack_text(1010u64))
+        m.pump_at(2500u64)
+        assert m.diagnostics().heartbeats_acked == 1u64 && m.diagnostics().timeouts == 0u64
+        assert m.status("640") is .Some(s) && s.phase == .Ready
+        FakeUdpCtl.clear_logs()
+        assert (m.send_audio_frame_at("640", [0xF8u8, 1u8, 2u8], 960u32, 2510u64)) is .Ok(_)
+        assert FakeUdpCtl.sent_count() == 1u64
+        let udp_opened = FakeUdpCtl.opened()
+        // Transport interruption starts a resume reconnect; media must fail closed while recovering.
+        FakeVoiceCtl.push_transport_error()
+        m.pump_at(2520u64)
+        assert m.status("640") is .Some(s) && s.phase == .Reconnecting && !s.readiness.transport_ready
+        FakeUdpCtl.clear_logs()
+        assert (m.send_audio_frame_at("640", [0xF8u8, 9u8], 960u32, 2521u64)) is .Err(VoiceError.NotReady)
+        assert FakeUdpCtl.sent_count() == 0u64
+        // Successful RESUME preserves UDP and never sends a duplicate Select Protocol.
+        let selects_before = count_selects()
+        m.pump_at(2530u64)
+        FakeVoiceCtl.push_text(hello_text(1_000u64))
+        m.pump_at(2531u64)
+        assert m.status("640") is .Some(s) && s.phase == .AwaitingResumed
+        FakeVoiceCtl.push_text("{\"op\":9,\"d\":null}")
+        m.pump_at(2532u64)
+        assert m.status("640") is .Some(s) && s.phase == .Ready
+        assert m.diagnostics().resumes_succeeded == 1u64 && count_selects() == selects_before
+        assert FakeUdpCtl.opened() == udp_opened && FakeUdpCtl.active() == 1u64
+        FakeUdpCtl.clear_logs()
+        assert (m.send_audio_frame_at("640", [0xF8u8, 3u8], 960u32, 2540u64)) is .Ok(_)
+        assert FakeUdpCtl.sent_count() == 1u64
+        // Cancellation during reconnect removes the session and stops further attempts.
+        FakeVoiceCtl.push_transport_error()
+        m.pump_at(2550u64)
+        assert m.status("640") is .Some(s) && s.phase == .Reconnecting
+        let connects_before = FakeVoiceCtl.connects()
+        assert m.leave_at("640", 2560u64) is .Ok(_)
+        m.pump_at(3000u64)
+        m.pump_at(4000u64)
+        assert m.status("640") is .None
+        assert FakeVoiceCtl.connects() == connects_before
+        assert FakeVoiceCtl.active() == 0u64 && FakeUdpCtl.active() == 0u64
+        let _ = m.shutdown(5000u64)
+    }
+}
+
+test "M6.4 failed resume full reconnect shutdown during recovery and bounded retries" {
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        let cfg = VoiceConfig { reconnect_base_ms: 10u64, reconnect_max_ms: 20u64, max_reconnect_attempts: 2u64, ..VoiceConfig.default() }
+        let m = VoiceManager.new(cfg)
+        connect_ready(mut m, "641", "6410", 641u32, 0u64)
+        FakeVoiceCtl.push_closed(4015u16)
+        m.pump_at(20u64)
+        assert m.status("641") is .Some(s) && s.phase == .Reconnecting
+        m.pump_at(30u64)
+        FakeVoiceCtl.push_text(hello_text(1_000u64))
+        m.pump_at(31u64)
+        assert m.status("641") is .Some(s) && s.phase == .AwaitingResumed
+        // Resume rejected with a reconnect close code: full reconnect needs fresh gateway events.
+        FakeVoiceCtl.push_closed(4006u16)
+        m.pump_at(32u64)
+        assert m.status("641") is .Some(s) && s.phase == .AwaitingGateway
+        assert FakeVoiceCtl.active() == 0u64 && FakeUdpCtl.active() == 0u64
+        m.on_gateway_event(voice_state_event("641", "6410", "1000", "sess-641-new"), 40u64)
+        m.on_gateway_event(voice_server_event("641", "tok-new", "voice-new.example.test:443"), 41u64)
+        push_steps(hello_ready_steps(1_000u64, 641u32))
+        m.pump_at(42u64)
+        FakeVoiceCtl.push_text(session_text("aead_aes256_gcm_rtpsize", 0u16))
+        m.pump_at(43u64)
+        assert m.status("641") is .Some(s) && s.phase == .Ready
+        assert m.diagnostics().resumes_sent == 1u64 && m.diagnostics().resumes_succeeded == 0u64
+        // Shutdown during reconnect cleans resources and never schedules more attempts.
+        FakeVoiceCtl.push_transport_error()
+        m.pump_at(50u64)
+        assert m.status("641") is .Some(s) && s.phase == .Reconnecting
+        let connects_before = FakeVoiceCtl.connects()
+        let d = m.shutdown_in_place(60u64)
+        m.pump_at(1000u64)
+        m.pump_at(2000u64)
+        assert d.active_sessions == 0u64 && d.open_ws == 0u64 && d.open_udp == 0u64
+        assert FakeVoiceCtl.connects() == connects_before
+        assert FakeVoiceCtl.active() == 0u64 && FakeUdpCtl.active() == 0u64
+        let _ = m.shutdown(3000u64)
+    }
+}
+
+test "M6.4 media transport loss reorder duplicate and tampered packet isolation" {
+    let key = key_1_to_32()
+    let .Ok(sender) = MediaTransport.new("aead_aes256_gcm_rtpsize", key.view_of(), 642u32, 0u16, 0u32) else { assert false; return }
+    let .Ok(p0) = sender.seal_opus([0xF8u8, 1u8], 960u32) else { assert false; return }
+    let .Ok(p1) = sender.seal_opus([0xF8u8, 2u8], 960u32) else { assert false; return }
+    let .Ok(p2) = sender.seal_opus([0xF8u8, 3u8], 960u32) else { assert false; return }
+    let .Ok(rx) = MediaTransport.new("aead_aes256_gcm_rtpsize", key.view_of(), 642u32, 0u16, 0u32) else { assert false; return }
+    // Packet 1 is lost in transit; packet 2 arrives and opens.
+    let .Ok(o0) = rx.open_packet(p0.view_of()) else { assert false; return }
+    let .Ok(o2) = rx.open_packet(p2.view_of()) else { assert false; return }
+    assert o0.sequence == 0u16 && o2.sequence == 2u16
+    // Delayed/reordered packet 1 arrives later and still opens with its own sequence.
+    let .Ok(o1) = rx.open_packet(p1.view_of()) else { assert false; return }
+    assert o1.sequence == 1u16 && o1.payload == [0xF8u8, 2u8]
+    // Duplicate delivery is deterministic and does not corrupt subsequent packets.
+    let .Ok(dup) = rx.open_packet(p0.view_of()) else { assert false; return }
+    assert dup.sequence == 0u16 && dup.payload == [0xF8u8, 1u8]
+    // Tampered media is rejected and later valid media still opens.
+    let tampered = p1.clone()
+    tampered[12u64] = tampered[12u64] ^ 1u8
+    assert rx.open_packet(tampered.view_of()) is .Err(MediaTransportError.CryptoFailed)
+    assert rx.open_packet(p2.view_of()) is .Ok(_)
+    // Unauthorized media with a different key is rejected before any payload is trusted.
+    let other_key = key.clone()
+    other_key[0u64] = other_key[0u64] ^ 0xffu8
+    let .Ok(other_rx) = MediaTransport.new("aead_aes256_gcm_rtpsize", other_key.view_of(), 642u32, 0u16, 0u32) else { assert false; return }
+    assert other_rx.open_packet(p0.view_of()) is .Err(MediaTransportError.CryptoFailed)
+    assert other_rx.packets_opened == 0u64 && other_rx.failures == 1u64
+}

@@ -63,7 +63,7 @@ The offline example package contains:
 | `main.blood` | Entry dispatch: offline simulator, read-only `plan`, disabled demo `live` |
 | `live.blood` | Read-only command planning helper |
 | `simulator.blood` | Deterministic fake voice transport/UDP, demo PCM encoder and offline simulator |
-| `tests.blood` | 5 offline tests covering registration, typed decode, simulator flow, policy/panel/presence and local WAV catalog/seek |
+| `tests.blood` | 6 offline tests covering registration, typed decode, simulator flow, policy/panel/presence, local WAV catalog/seek and M6 permission-change/concurrent-command/graceful-shutdown behavior |
 | `integration_tests.blood` | 1 offline end-to-end test through the real effectful `Client` dispatch path with stubbed Gateway/REST/voice transports |
 ## Commands
 

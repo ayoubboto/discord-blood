@@ -54,6 +54,32 @@ static void bdave_unload_library(void) {
 }
 #endif
 
+/* Process-wide serialization for the native shim's global library/context/session tables.
+ * The Blood provider layers also serialize their own calls with a Shared mutex; this lock makes
+ * multiple provider layers or worker threads sharing the same native library safe as well. */
+#ifdef _WIN32
+static volatile LONG g_bdave_lock = 0;
+static void bdave_lock_acquire(void) {
+    while (InterlockedCompareExchange(&g_bdave_lock, 1, 0) != 0) {
+        Sleep(0);
+    }
+}
+static void bdave_lock_release(void) {
+    InterlockedExchange(&g_bdave_lock, 0);
+}
+#else
+#include <sched.h>
+static volatile int g_bdave_lock = 0;
+static void bdave_lock_acquire(void) {
+    while (__sync_lock_test_and_set(&g_bdave_lock, 1) != 0) {
+        sched_yield();
+    }
+}
+static void bdave_lock_release(void) {
+    __sync_lock_release(&g_bdave_lock);
+}
+#endif
+
 typedef struct DAVESession_s* DAVESessionHandle;
 typedef struct DAVECommitResult_s* DAVECommitResultHandle;
 typedef struct DAVEWelcomeResult_s* DAVEWelcomeResultHandle;
@@ -231,7 +257,7 @@ static int bdave_copy_id(const uint8_t* src, size_t len, char* out, size_t out_s
     return 0;
 }
 
-int bdave_acquire(const uint8_t* path, size_t len) {
+static int bdave_acquire_locked(const uint8_t* path, size_t len) {
     if (g_refs > 0) {
         if (!path || len == 0 || len > BDAVE_MAX_PATH_BYTES) {
             return -3;
@@ -299,7 +325,7 @@ int bdave_acquire(const uint8_t* path, size_t len) {
     return 0;
 }
 
-int bdave_release(void) {
+static int bdave_release_locked(void) {
     if (g_refs <= 0) {
         return -1;
     }
@@ -316,33 +342,33 @@ int bdave_release(void) {
     return 0;
 }
 
-int bdave_is_loaded(void) {
+static int bdave_is_loaded_locked(void) {
     return g_refs > 0 && g_lib != NULL ? 1 : 0;
 }
 
-int bdave_active_sessions(void) {
+static int bdave_active_sessions_locked(void) {
     return g_active_sessions;
 }
 
-int bdave_max_protocol_version(void) {
+static int bdave_max_protocol_version_locked(void) {
     if (!p_max_protocol_version) {
         return 0;
     }
     return (int)p_max_protocol_version();
 }
 
-int bdave_log_count(int severity) {
+static int bdave_log_count_locked(int severity) {
     if (severity < 0 || severity > 4) {
         return 0;
     }
     return g_log_counts[severity];
 }
 
-void bdave_reset_log_counts(void) {
+static void bdave_reset_log_counts_locked(void) {
     memset(g_log_counts, 0, sizeof(g_log_counts));
 }
 
-int bdave_session_create(uint64_t* out_token) {
+static int bdave_session_create_locked(uint64_t* out_token) {
     if (!out_token || g_refs <= 0) {
         return -1;
     }
@@ -371,7 +397,7 @@ int bdave_session_create(uint64_t* out_token) {
     return -3;
 }
 
-int bdave_session_destroy(uint64_t token) {
+static int bdave_session_destroy_locked(uint64_t token) {
     bdave_slot* slot = bdave_resolve(token);
     if (!slot) {
         return -1;
@@ -394,7 +420,7 @@ int bdave_session_destroy(uint64_t token) {
     return 0;
 }
 
-int bdave_session_failure_count(uint64_t token) {
+static int bdave_session_failure_count_locked(uint64_t token) {
     bdave_slot* slot = bdave_resolve(token);
     if (!slot) {
         return -1;
@@ -402,7 +428,7 @@ int bdave_session_failure_count(uint64_t token) {
     return slot->failure_count;
 }
 
-int bdave_session_init(uint64_t token, uint16_t version, uint64_t group_id, const uint8_t* self_user_id, size_t len) {
+static int bdave_session_init_locked(uint64_t token, uint16_t version, uint64_t group_id, const uint8_t* self_user_id, size_t len) {
     bdave_slot* slot = bdave_resolve(token);
     if (!slot) {
         return -1;
@@ -415,7 +441,7 @@ int bdave_session_init(uint64_t token, uint16_t version, uint64_t group_id, cons
     return 0;
 }
 
-int bdave_session_reset(uint64_t token) {
+static int bdave_session_reset_locked(uint64_t token) {
     bdave_slot* slot = bdave_resolve(token);
     if (!slot) {
         return -1;
@@ -432,7 +458,7 @@ int bdave_session_reset(uint64_t token) {
     return 0;
 }
 
-int bdave_session_set_protocol_version(uint64_t token, uint16_t version) {
+static int bdave_session_set_protocol_version_locked(uint64_t token, uint16_t version) {
     bdave_slot* slot = bdave_resolve(token);
     if (!slot) {
         return -1;
@@ -441,7 +467,7 @@ int bdave_session_set_protocol_version(uint64_t token, uint16_t version) {
     return 0;
 }
 
-int bdave_session_get_protocol_version(uint64_t token) {
+static int bdave_session_get_protocol_version_locked(uint64_t token) {
     bdave_slot* slot = bdave_resolve(token);
     if (!slot) {
         return -1;
@@ -449,7 +475,7 @@ int bdave_session_get_protocol_version(uint64_t token) {
     return (int)p_session_get_protocol_version(slot->handle);
 }
 
-int bdave_session_set_external_sender(uint64_t token, const uint8_t* bytes, size_t len) {
+static int bdave_session_set_external_sender_locked(uint64_t token, const uint8_t* bytes, size_t len) {
     bdave_slot* slot = bdave_resolve(token);
     if (!slot || (!bytes && len > 0)) {
         return -1;
@@ -459,7 +485,7 @@ int bdave_session_set_external_sender(uint64_t token, const uint8_t* bytes, size
     return slot->failure_count > before ? 2 : 0;
 }
 
-int bdave_session_add_recognized_user(uint64_t token, const uint8_t* user_id, size_t len) {
+static int bdave_session_add_recognized_user_locked(uint64_t token, const uint8_t* user_id, size_t len) {
     bdave_slot* slot = bdave_resolve(token);
     if (!slot) {
         return -1;
@@ -472,7 +498,7 @@ int bdave_session_add_recognized_user(uint64_t token, const uint8_t* user_id, si
     return 0;
 }
 
-int bdave_session_remove_recognized_user(uint64_t token, const uint8_t* user_id, size_t len) {
+static int bdave_session_remove_recognized_user_locked(uint64_t token, const uint8_t* user_id, size_t len) {
     bdave_slot* slot = bdave_resolve(token);
     if (!slot) {
         return -1;
@@ -485,7 +511,7 @@ int bdave_session_remove_recognized_user(uint64_t token, const uint8_t* user_id,
     return 0;
 }
 
-int bdave_session_get_key_package(uint64_t token, uint8_t* out, size_t cap, size_t* written) {
+static int bdave_session_get_key_package_locked(uint64_t token, uint8_t* out, size_t cap, size_t* written) {
     if (written) {
         *written = 0;
     }
@@ -513,7 +539,7 @@ int bdave_session_get_key_package(uint64_t token, uint8_t* out, size_t cap, size
     return 0;
 }
 
-int bdave_session_process_proposals(uint64_t token, const uint8_t* proposals, size_t len, uint8_t* out, size_t cap, size_t* written) {
+static int bdave_session_process_proposals_locked(uint64_t token, const uint8_t* proposals, size_t len, uint8_t* out, size_t cap, size_t* written) {
     if (written) {
         *written = 0;
     }
@@ -542,7 +568,7 @@ int bdave_session_process_proposals(uint64_t token, const uint8_t* proposals, si
     return 1;
 }
 
-int bdave_session_process_commit(uint64_t token, const uint8_t* commit, size_t len) {
+static int bdave_session_process_commit_locked(uint64_t token, const uint8_t* commit, size_t len) {
     bdave_slot* slot = bdave_resolve(token);
     if (!slot || (!commit && len > 0)) {
         return -1;
@@ -563,7 +589,7 @@ int bdave_session_process_commit(uint64_t token, const uint8_t* commit, size_t l
     return 0;
 }
 
-int bdave_session_process_welcome(uint64_t token, const uint8_t* welcome, size_t len) {
+static int bdave_session_process_welcome_locked(uint64_t token, const uint8_t* welcome, size_t len) {
     bdave_slot* slot = bdave_resolve(token);
     if (!slot || (!welcome && len > 0)) {
         return -1;
@@ -576,7 +602,7 @@ int bdave_session_process_welcome(uint64_t token, const uint8_t* welcome, size_t
     return 0;
 }
 
-int bdave_session_has_key_ratchet(uint64_t token, const uint8_t* user_id, size_t len) {
+static int bdave_session_has_key_ratchet_locked(uint64_t token, const uint8_t* user_id, size_t len) {
     bdave_slot* slot = bdave_resolve(token);
     if (!slot) {
         return -1;
@@ -593,7 +619,7 @@ int bdave_session_has_key_ratchet(uint64_t token, const uint8_t* user_id, size_t
     return 1;
 }
 
-int bdave_session_is_established(uint64_t token) {
+static int bdave_session_is_established_locked(uint64_t token) {
     bdave_slot* slot = bdave_resolve(token);
     if (!slot) {
         return -1;
@@ -608,7 +634,7 @@ int bdave_session_is_established(uint64_t token) {
     return established;
 }
 
-int bdave_session_prepare_media(uint64_t token, const uint8_t* self_user_id, size_t len) {
+static int bdave_session_prepare_media_locked(uint64_t token, const uint8_t* self_user_id, size_t len) {
     bdave_slot* slot = bdave_resolve(token);
     if (!slot) {
         return -1;
@@ -641,7 +667,7 @@ int bdave_session_prepare_media(uint64_t token, const uint8_t* self_user_id, siz
     return 0;
 }
 
-int bdave_session_encrypt_media(uint64_t token, uint32_t ssrc, const uint8_t* frame, size_t len, uint8_t* out, size_t cap, size_t* written) {
+static int bdave_session_encrypt_media_locked(uint64_t token, uint32_t ssrc, const uint8_t* frame, size_t len, uint8_t* out, size_t cap, size_t* written) {
     if (written) {
         *written = 0;
     }
@@ -668,7 +694,7 @@ int bdave_session_encrypt_media(uint64_t token, uint32_t ssrc, const uint8_t* fr
     return result;
 }
 
-int bdave_session_decrypt_media(uint64_t token, const uint8_t* user_id, size_t id_len, const uint8_t* frame, size_t len, uint8_t* out, size_t cap, size_t* written) {
+static int bdave_session_decrypt_media_locked(uint64_t token, const uint8_t* user_id, size_t id_len, const uint8_t* frame, size_t len, uint8_t* out, size_t cap, size_t* written) {
     if (written) {
         *written = 0;
     }
@@ -714,7 +740,7 @@ int bdave_session_decrypt_media(uint64_t token, const uint8_t* user_id, size_t i
     return result;
 }
 
-int bdave_media_fail_closed_probe(void) {
+static int bdave_media_fail_closed_probe_locked(void) {
     if (g_refs <= 0) {
         return -1;
     }
@@ -741,4 +767,193 @@ int bdave_media_fail_closed_probe(void) {
     p_encryptor_destroy(enc);
     /* 2 = DAVE_ENCRYPTOR_RESULT_CODE_MISSING_KEY_RATCHET: official library fail-closed path. */
     return result == 2 ? 1 : 0;
+}
+
+/* Exported locked entry points. */
+int bdave_acquire(const uint8_t* path, size_t len) {
+    bdave_lock_acquire();
+    int result = bdave_acquire_locked(path, len);
+    bdave_lock_release();
+    return result;
+}
+
+int bdave_release(void) {
+    bdave_lock_acquire();
+    int result = bdave_release_locked();
+    bdave_lock_release();
+    return result;
+}
+
+int bdave_is_loaded(void) {
+    bdave_lock_acquire();
+    int result = bdave_is_loaded_locked();
+    bdave_lock_release();
+    return result;
+}
+
+int bdave_active_sessions(void) {
+    bdave_lock_acquire();
+    int result = bdave_active_sessions_locked();
+    bdave_lock_release();
+    return result;
+}
+
+int bdave_max_protocol_version(void) {
+    bdave_lock_acquire();
+    int result = bdave_max_protocol_version_locked();
+    bdave_lock_release();
+    return result;
+}
+
+int bdave_log_count(int severity) {
+    bdave_lock_acquire();
+    int result = bdave_log_count_locked(severity);
+    bdave_lock_release();
+    return result;
+}
+
+void bdave_reset_log_counts(void) {
+    bdave_lock_acquire();
+    bdave_reset_log_counts_locked();
+    bdave_lock_release();
+}
+
+int bdave_session_create(uint64_t* out_token) {
+    bdave_lock_acquire();
+    int result = bdave_session_create_locked(out_token);
+    bdave_lock_release();
+    return result;
+}
+
+int bdave_session_destroy(uint64_t token) {
+    bdave_lock_acquire();
+    int result = bdave_session_destroy_locked(token);
+    bdave_lock_release();
+    return result;
+}
+
+int bdave_session_failure_count(uint64_t token) {
+    bdave_lock_acquire();
+    int result = bdave_session_failure_count_locked(token);
+    bdave_lock_release();
+    return result;
+}
+
+int bdave_session_init(uint64_t token, uint16_t version, uint64_t group_id, const uint8_t* self_user_id, size_t len) {
+    bdave_lock_acquire();
+    int result = bdave_session_init_locked(token, version, group_id, self_user_id, len);
+    bdave_lock_release();
+    return result;
+}
+
+int bdave_session_reset(uint64_t token) {
+    bdave_lock_acquire();
+    int result = bdave_session_reset_locked(token);
+    bdave_lock_release();
+    return result;
+}
+
+int bdave_session_set_protocol_version(uint64_t token, uint16_t version) {
+    bdave_lock_acquire();
+    int result = bdave_session_set_protocol_version_locked(token, version);
+    bdave_lock_release();
+    return result;
+}
+
+int bdave_session_get_protocol_version(uint64_t token) {
+    bdave_lock_acquire();
+    int result = bdave_session_get_protocol_version_locked(token);
+    bdave_lock_release();
+    return result;
+}
+
+int bdave_session_set_external_sender(uint64_t token, const uint8_t* bytes, size_t len) {
+    bdave_lock_acquire();
+    int result = bdave_session_set_external_sender_locked(token, bytes, len);
+    bdave_lock_release();
+    return result;
+}
+
+int bdave_session_add_recognized_user(uint64_t token, const uint8_t* user_id, size_t len) {
+    bdave_lock_acquire();
+    int result = bdave_session_add_recognized_user_locked(token, user_id, len);
+    bdave_lock_release();
+    return result;
+}
+
+int bdave_session_remove_recognized_user(uint64_t token, const uint8_t* user_id, size_t len) {
+    bdave_lock_acquire();
+    int result = bdave_session_remove_recognized_user_locked(token, user_id, len);
+    bdave_lock_release();
+    return result;
+}
+
+int bdave_session_get_key_package(uint64_t token, uint8_t* out, size_t cap, size_t* written) {
+    bdave_lock_acquire();
+    int result = bdave_session_get_key_package_locked(token, out, cap, written);
+    bdave_lock_release();
+    return result;
+}
+
+int bdave_session_process_proposals(uint64_t token, const uint8_t* proposals, size_t len, uint8_t* out, size_t cap, size_t* written) {
+    bdave_lock_acquire();
+    int result = bdave_session_process_proposals_locked(token, proposals, len, out, cap, written);
+    bdave_lock_release();
+    return result;
+}
+
+int bdave_session_process_commit(uint64_t token, const uint8_t* commit, size_t len) {
+    bdave_lock_acquire();
+    int result = bdave_session_process_commit_locked(token, commit, len);
+    bdave_lock_release();
+    return result;
+}
+
+int bdave_session_process_welcome(uint64_t token, const uint8_t* welcome, size_t len) {
+    bdave_lock_acquire();
+    int result = bdave_session_process_welcome_locked(token, welcome, len);
+    bdave_lock_release();
+    return result;
+}
+
+int bdave_session_has_key_ratchet(uint64_t token, const uint8_t* user_id, size_t len) {
+    bdave_lock_acquire();
+    int result = bdave_session_has_key_ratchet_locked(token, user_id, len);
+    bdave_lock_release();
+    return result;
+}
+
+int bdave_session_is_established(uint64_t token) {
+    bdave_lock_acquire();
+    int result = bdave_session_is_established_locked(token);
+    bdave_lock_release();
+    return result;
+}
+
+int bdave_session_prepare_media(uint64_t token, const uint8_t* self_user_id, size_t len) {
+    bdave_lock_acquire();
+    int result = bdave_session_prepare_media_locked(token, self_user_id, len);
+    bdave_lock_release();
+    return result;
+}
+
+int bdave_session_encrypt_media(uint64_t token, uint32_t ssrc, const uint8_t* frame, size_t len, uint8_t* out, size_t cap, size_t* written) {
+    bdave_lock_acquire();
+    int result = bdave_session_encrypt_media_locked(token, ssrc, frame, len, out, cap, written);
+    bdave_lock_release();
+    return result;
+}
+
+int bdave_session_decrypt_media(uint64_t token, const uint8_t* user_id, size_t id_len, const uint8_t* frame, size_t len, uint8_t* out, size_t cap, size_t* written) {
+    bdave_lock_acquire();
+    int result = bdave_session_decrypt_media_locked(token, user_id, id_len, frame, len, out, cap, written);
+    bdave_lock_release();
+    return result;
+}
+
+int bdave_media_fail_closed_probe(void) {
+    bdave_lock_acquire();
+    int result = bdave_media_fail_closed_probe_locked();
+    bdave_lock_release();
+    return result;
 }

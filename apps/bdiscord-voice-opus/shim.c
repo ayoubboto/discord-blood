@@ -49,6 +49,32 @@ static void bopus_unload_library(void) {
 }
 #endif
 
+/* Process-wide serialization for the native shim's global library/context/session tables.
+ * The Blood provider layers also serialize their own calls with a Shared mutex; this lock makes
+ * multiple provider layers or worker threads sharing the same native library safe as well. */
+#ifdef _WIN32
+static volatile LONG g_bopus_lock = 0;
+static void bopus_lock_acquire(void) {
+    while (InterlockedCompareExchange(&g_bopus_lock, 1, 0) != 0) {
+        Sleep(0);
+    }
+}
+static void bopus_lock_release(void) {
+    InterlockedExchange(&g_bopus_lock, 0);
+}
+#else
+#include <sched.h>
+static volatile int g_bopus_lock = 0;
+static void bopus_lock_acquire(void) {
+    while (__sync_lock_test_and_set(&g_bopus_lock, 1) != 0) {
+        sched_yield();
+    }
+}
+static void bopus_lock_release(void) {
+    __sync_lock_release(&g_bopus_lock);
+}
+#endif
+
 typedef struct OpusEncoder OpusEncoder;
 typedef struct OpusDecoder OpusDecoder;
 
@@ -135,7 +161,7 @@ static int bopus_load_symbol(void* target, size_t target_size, const char* name)
         } \
     } while (0)
 
-int bopus_acquire(const uint8_t* path, size_t len) {
+static int bopus_acquire_locked(const uint8_t* path, size_t len) {
     if (!path || len == 0 || len > BOPUS_MAX_PATH_BYTES) {
         return -3;
     }
@@ -167,7 +193,7 @@ int bopus_acquire(const uint8_t* path, size_t len) {
     return 0;
 }
 
-int bopus_release(void) {
+static int bopus_release_locked(void) {
     if (g_refs <= 0) {
         return -1;
     }
@@ -184,11 +210,11 @@ int bopus_release(void) {
     return 0;
 }
 
-int bopus_is_loaded(void) {
+static int bopus_is_loaded_locked(void) {
     return g_refs > 0 && g_lib != NULL ? 1 : 0;
 }
 
-int bopus_context_open(uint64_t* out_token) {
+static int bopus_context_open_locked(uint64_t* out_token) {
     if (!out_token) return -2;
     *out_token = 0ULL;
     if (g_refs <= 0 || !g_lib) return -1;
@@ -221,14 +247,14 @@ int bopus_context_open(uint64_t* out_token) {
     return -6;
 }
 
-int bopus_context_close(uint64_t token) {
+static int bopus_context_close_locked(uint64_t token) {
     bopus_context* ctx = bopus_resolve(token);
     if (!ctx) return -1;
     bopus_destroy_context(ctx);
     return 0;
 }
 
-int bopus_context_reset(uint64_t token) {
+static int bopus_context_reset_locked(uint64_t token) {
     bopus_context* ctx = bopus_resolve(token);
     if (!ctx || !ctx->encoder || !ctx->decoder) return -1;
     if (p_encoder_ctl(ctx->encoder, BOPUS_RESET_STATE) != 0) return -3;
@@ -236,7 +262,7 @@ int bopus_context_reset(uint64_t token) {
     return 0;
 }
 
-int bopus_version(char* out, size_t out_size) {
+static int bopus_version_locked(char* out, size_t out_size) {
     if (!out || out_size == 0) {
         return -2;
     }
@@ -257,7 +283,7 @@ int bopus_version(char* out, size_t out_size) {
     return (int)n;
 }
 
-int bopus_encode(uint64_t token, const int16_t* pcm, size_t pcm_len, int frame_samples, uint8_t* out, size_t max_out, size_t* out_len) {
+static int bopus_encode_locked(uint64_t token, const int16_t* pcm, size_t pcm_len, int frame_samples, uint8_t* out, size_t max_out, size_t* out_len) {
     (void)pcm_len;
     if (!out_len) return -2;
     *out_len = 0;
@@ -270,7 +296,7 @@ int bopus_encode(uint64_t token, const int16_t* pcm, size_t pcm_len, int frame_s
     return 0;
 }
 
-int bopus_decode(uint64_t token, const uint8_t* data, size_t len, int frame_samples, int16_t* out, size_t max_samples_per_channel, size_t* out_samples) {
+static int bopus_decode_locked(uint64_t token, const uint8_t* data, size_t len, int frame_samples, int16_t* out, size_t max_samples_per_channel, size_t* out_samples) {
     if (!out_samples) return -2;
     *out_samples = 0;
     bopus_context* ctx = bopus_resolve(token);
@@ -281,4 +307,68 @@ int bopus_decode(uint64_t token, const uint8_t* data, size_t len, int frame_samp
     if ((size_t)n > max_samples_per_channel) return -3;
     *out_samples = (size_t)n;
     return 0;
+}
+
+/* Exported locked entry points. */
+int bopus_acquire(const uint8_t* path, size_t len) {
+    bopus_lock_acquire();
+    int result = bopus_acquire_locked(path, len);
+    bopus_lock_release();
+    return result;
+}
+
+int bopus_release(void) {
+    bopus_lock_acquire();
+    int result = bopus_release_locked();
+    bopus_lock_release();
+    return result;
+}
+
+int bopus_is_loaded(void) {
+    bopus_lock_acquire();
+    int result = bopus_is_loaded_locked();
+    bopus_lock_release();
+    return result;
+}
+
+int bopus_context_open(uint64_t* out_token) {
+    bopus_lock_acquire();
+    int result = bopus_context_open_locked(out_token);
+    bopus_lock_release();
+    return result;
+}
+
+int bopus_context_close(uint64_t token) {
+    bopus_lock_acquire();
+    int result = bopus_context_close_locked(token);
+    bopus_lock_release();
+    return result;
+}
+
+int bopus_context_reset(uint64_t token) {
+    bopus_lock_acquire();
+    int result = bopus_context_reset_locked(token);
+    bopus_lock_release();
+    return result;
+}
+
+int bopus_version(char* out, size_t out_size) {
+    bopus_lock_acquire();
+    int result = bopus_version_locked(out, out_size);
+    bopus_lock_release();
+    return result;
+}
+
+int bopus_encode(uint64_t token, const int16_t* pcm, size_t pcm_len, int frame_samples, uint8_t* out, size_t max_out, size_t* out_len) {
+    bopus_lock_acquire();
+    int result = bopus_encode_locked(token, pcm, pcm_len, frame_samples, out, max_out, out_len);
+    bopus_lock_release();
+    return result;
+}
+
+int bopus_decode(uint64_t token, const uint8_t* data, size_t len, int frame_samples, int16_t* out, size_t max_samples_per_channel, size_t* out_samples) {
+    bopus_lock_acquire();
+    int result = bopus_decode_locked(token, data, len, frame_samples, out, max_samples_per_channel, out_samples);
+    bopus_lock_release();
+    return result;
 }

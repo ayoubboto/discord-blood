@@ -1,0 +1,72 @@
+/// Offline M6 workload runner: real libopus+libdave playback workload, multi-guild scaling and
+/// provider-aware capacity checks with controlled fake transports. No Discord connection.
+namespace bdiscord_voice_workload;
+
+priv fn wl_opus_config() -> bdiscord_voice_opus.LibOpusConfig needs { std.sys.Env } {
+    let .Some(path) = std.sys.Env.var_non_empty("BDISCORD_LIBOPUS_PATH") else {
+        return bdiscord_voice_opus.LibOpusConfig.official("apps/bdiscord-voice-opus/vendor/${bdiscord_voice_opus.libopus_platform_filename()}")
+    }
+    let expected = match std.sys.Env.var_non_empty("BDISCORD_LIBOPUS_SHA256") {
+        .Some(hash) => hash,
+        .None => bdiscord_voice_opus.libopus_official_sha256(),
+    }
+    bdiscord_voice_opus.LibOpusConfig { library_path: path, expected_sha256: expected }
+}
+
+priv fn wl_dave_config() -> bdiscord_voice_dave.LibDaveConfig {
+    bdiscord_voice_dave.LibDaveConfig.official("apps/bdiscord-voice-dave/vendor/${bdiscord_voice_dave.libdave_platform_filename()}")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let native = WorkloadNativeReport {}
+    let capacity = CapacityReport {}
+    let stress = ResourceStressReport {}
+    let scale_json = std.text.with_capacity(2048u64)
+    scale_json.push("[")
+    let ok = true
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        bdiscord_voice_opus.LibOpusShim,
+        bdiscord_voice_dave.LibDaveShim,
+    } {
+        let opus_cfg = wl_opus_config()
+        let dave_cfg = wl_dave_config()
+        provide {
+            bdiscord_voice_opus.LibOpus.Live(opus_cfg),
+            bdiscord_voice_dave.LibDave.Live(dave_cfg),
+            WorkloadSink,
+            bdiscord_voice.AudioStreamProvider.Builtin,
+        } {
+            let opus_ok = bdiscord_voice_opus.LibOpusDiagnostics.info().available
+            let dave_ok = bdiscord_voice.DaveProvider.info().available
+            if !opus_ok || !dave_ok { ok = false }
+            if opus_ok && dave_ok {
+                native = run_native_workload()
+                if !native.ok { ok = false }
+            }
+            if opus_ok {
+                capacity = run_capacity_case()
+                if !capacity.ok { ok = false }
+                let counts: Vec<u64> = [1u64, 3u64, 5u64, 10u64, 16u64]
+                for i in 0..counts.len() {
+                    let r = run_scale_case(counts[i])
+                    if !r.ok { ok = false }
+                    if i > 0u64 { scale_json.push(",") }
+                    scale_json.push(ScaleCaseReport.json(r))
+                }
+                stress = run_resource_stress_case()
+                if !stress.ok { ok = false }
+            }
+        }
+    }
+    scale_json.push("]")
+    let out = std.text.with_capacity(4096u64)
+    out.push("{\"ok\":${if ok { "true" } else { "false" }},\"native\":${WorkloadNativeReport.json(native)},\"scale\":${scale_json},\"capacity\":${CapacityReport.json(capacity)},\"stress\":${ResourceStressReport.json(stress)}}\n")
+    std.sys.Stdio.write_out(out) ?? return 1u8
+    if ok { 0u8 } else { 1u8 }
+}

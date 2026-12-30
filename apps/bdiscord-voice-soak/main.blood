@@ -145,19 +145,76 @@ priv layer SoakEncoder: bdiscord_voice.AudioEncoder, bdiscord_voice.AudioCodecCo
     fn max_active() -> u64 { std.sync.Mutex.with<SoakCodecState, u64>(state, |mut s: SoakCodecState| -> u64 { s.max_active }) }
 }
 
-@derive(Copy)
+@derive(Eq, Show)
+priv struct SoakDriftStats {
+    pub samples: u64 = 0u64,
+    pub median_ms: u64 = 0u64,
+    pub p95_ms: u64 = 0u64,
+    pub p99_ms: u64 = 0u64,
+    pub max_ms: u64 = 0u64,
+    pub late_frames: u64 = 0u64,
+    pub missed_deadlines: u64 = 0u64,
+    pub max_consecutive_late: u64 = 0u64,
+    pub cadence_samples: u64 = 0u64,
+    pub cadence_avg_ms: u64 = 0u64,
+    pub cadence_max_gap_ms: u64 = 0u64,
+}
+
 priv struct SoakSinkState {
     pushes: u64 = 0u64,
     bytes: u64 = 0u64,
     state_changes: u64 = 0u64,
+    tick_ms: u64 = 0u64,
+    drift_counts: Vec<u64> = [],
+    drift_samples: u64 = 0u64,
+    drift_max_ms: u64 = 0u64,
+    late_frames: u64 = 0u64,
+    missed_deadlines: u64 = 0u64,
+    max_consecutive_late: u64 = 0u64,
+    cadence_samples: u64 = 0u64,
+    cadence_total_ms: u64 = 0u64,
+    cadence_max_gap_ms: u64 = 0u64,
+    last_push_ms: Vec<(str, u64)> = [],
+    consecutive_late: Vec<(str, u64)> = [],
 }
 
 priv fn soak_sink_shutdown(move state: std.sync.Mutex<SoakSinkState>) {
     let _ = std.sync.Mutex.into_inner(move state)
 }
 
+priv fn soak_percentile_ms(counts: Vec<u64>, total: u64, pct: u64) -> u64 {
+    if total == 0u64 || counts.len() == 0u64 { return 0u64 }
+    let target = (total * pct + 99u64) / 100u64
+    let want = if target == 0u64 { 1u64 } else { target }
+    let acc = 0u64
+    for i in 0..counts.len() {
+        acc += counts[i]
+        if acc >= want { return i }
+    }
+    counts.len() - 1u64
+}
+
+priv fn soak_pair_get(entries: Vec<(str, u64)>, key: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].0 == key { return .Some(entries[i].1) }
+    }
+    .None
+}
+
+priv fn soak_pair_put(mut entries: Vec<(str, u64)>, key: str, value: u64) {
+    for i in 0..entries.len() {
+        if entries[i].0 == key {
+            entries[i].1 = value
+            return
+        }
+    }
+    entries.push((key.clone(), value))
+}
+
 priv service SoakSinkCtl {
     fn reset();
+    fn set_tick_ms(ms: u64);
+    fn drift_stats() -> SoakDriftStats;
     fn pushes() -> u64;
     fn bytes() -> u64;
     fn state_changes() -> u64;
@@ -168,12 +225,43 @@ priv layer SoakSink: bdiscord_voice.AudioSink, SoakSinkCtl {
     defer soak_sink_shutdown(move state)
 
     fn push(guild_id: str, frame: [u8], samples: u32, due_ms: u64) -> bdiscord_voice.SinkResult {
-        let _ = guild_id
         let _ = samples
-        let _ = due_ms
         std.sync.Mutex.with<SoakSinkState, bdiscord_voice.SinkResult>(state, |mut s: SoakSinkState| -> bdiscord_voice.SinkResult {
             s.pushes += 1u64
             s.bytes += frame.len()
+            if guild_id != "1099" {
+                let lateness = if s.tick_ms > due_ms { s.tick_ms - due_ms } else { 0u64 }
+                let bucket = if lateness > 100u64 { 100u64 } else { lateness }
+                if s.drift_counts.len() == 0u64 { s.drift_counts = Vec.filled(101u64, 0u64) }
+                if bucket < s.drift_counts.len() { s.drift_counts[bucket] += 1u64 }
+                s.drift_samples += 1u64
+                if lateness > s.drift_max_ms { s.drift_max_ms = lateness }
+                let prev_consecutive = match soak_pair_get(s.consecutive_late, guild_id) {
+                    .Some(v) => v,
+                    .None => 0u64,
+                }
+                if lateness > 0u64 {
+                    s.late_frames += 1u64
+                    if lateness >= 20u64 { s.missed_deadlines += 1u64 }
+                    let next_consecutive = prev_consecutive + 1u64
+                    soak_pair_put(mut s.consecutive_late, guild_id, next_consecutive)
+                    if next_consecutive > s.max_consecutive_late { s.max_consecutive_late = next_consecutive }
+                } else {
+                    soak_pair_put(mut s.consecutive_late, guild_id, 0u64)
+                }
+                match soak_pair_get(s.last_push_ms, guild_id) {
+                    .Some(prev) => {
+                        if s.tick_ms >= prev {
+                            let gap = s.tick_ms - prev
+                            s.cadence_samples += 1u64
+                            s.cadence_total_ms += gap
+                            if gap > s.cadence_max_gap_ms { s.cadence_max_gap_ms = gap }
+                        }
+                    },
+                    .None => (),
+                }
+                soak_pair_put(mut s.last_push_ms, guild_id, s.tick_ms)
+            }
             .Accepted
         })
     }
@@ -188,6 +276,39 @@ priv layer SoakSink: bdiscord_voice.AudioSink, SoakSinkCtl {
             s.pushes = 0u64
             s.bytes = 0u64
             s.state_changes = 0u64
+            s.tick_ms = 0u64
+            s.drift_counts = Vec.filled(101u64, 0u64)
+            s.drift_samples = 0u64
+            s.drift_max_ms = 0u64
+            s.late_frames = 0u64
+            s.missed_deadlines = 0u64
+            s.max_consecutive_late = 0u64
+            s.cadence_samples = 0u64
+            s.cadence_total_ms = 0u64
+            s.cadence_max_gap_ms = 0u64
+            s.last_push_ms.clear()
+            s.consecutive_late.clear()
+        })
+    }
+    fn set_tick_ms(ms: u64) {
+        std.sync.Mutex.with<SoakSinkState, ()>(state, |mut s: SoakSinkState| { s.tick_ms = ms })
+    }
+    fn drift_stats() -> SoakDriftStats {
+        std.sync.Mutex.with<SoakSinkState, SoakDriftStats>(state, |mut s: SoakSinkState| -> SoakDriftStats {
+            let cadence_avg = if s.cadence_samples > 0u64 { s.cadence_total_ms / s.cadence_samples } else { 0u64 }
+            SoakDriftStats {
+                samples: s.drift_samples,
+                median_ms: soak_percentile_ms(s.drift_counts, s.drift_samples, 50u64),
+                p95_ms: soak_percentile_ms(s.drift_counts, s.drift_samples, 95u64),
+                p99_ms: soak_percentile_ms(s.drift_counts, s.drift_samples, 99u64),
+                max_ms: s.drift_max_ms,
+                late_frames: s.late_frames,
+                missed_deadlines: s.missed_deadlines,
+                max_consecutive_late: s.max_consecutive_late,
+                cadence_samples: s.cadence_samples,
+                cadence_avg_ms: cadence_avg,
+                cadence_max_gap_ms: s.cadence_max_gap_ms,
+            }
         })
     }
     fn pushes() -> u64 { std.sync.Mutex.with<SoakSinkState, u64>(state, |mut s: SoakSinkState| -> u64 { s.pushes }) }
@@ -249,6 +370,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
     let sink_pushes = 0u64
     let sink_bytes = 0u64
     let sink_state_changes = 0u64
+    let drift_stats = SoakDriftStats {}
 
     provide {
         std.sys.SystemFs,
@@ -303,6 +425,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         while std.sys.Clock.now() / 1_000_000u64 < deadline_ms {
             let tick_start_ns = std.perf.now_ns()
             let now_ms = tick_start_ns / 1_000_000u64
+            SoakSinkCtl.set_tick_ms(now_ms)
             pm.tick(now_ms)
             loop_ticks += 1u64
             let active = SoakCodecCtl.active()
@@ -435,6 +558,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         sink_pushes = SoakSinkCtl.pushes()
         sink_bytes = SoakSinkCtl.bytes()
         sink_state_changes = SoakSinkCtl.state_changes()
+        drift_stats = SoakSinkCtl.drift_stats()
     }
 
     let heap_end = std.perf.heap_bytes()
@@ -452,6 +576,9 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
     out.push(",\"contexts_opened\":${contexts_opened},\"contexts_closed\":${contexts_closed},\"contexts_resets\":${contexts_resets}")
     out.push(",\"contexts_max_active\":${contexts_max_active},\"contexts_active_final\":${contexts_active_final}")
     out.push(",\"sink_pushes\":${sink_pushes},\"sink_bytes\":${sink_bytes},\"sink_state_changes\":${sink_state_changes}")
+    out.push(",\"drift_samples\":${drift_stats.samples},\"drift_median_ms\":${drift_stats.median_ms},\"drift_p95_ms\":${drift_stats.p95_ms},\"drift_p99_ms\":${drift_stats.p99_ms},\"drift_max_ms\":${drift_stats.max_ms}")
+    out.push(",\"late_frames\":${drift_stats.late_frames},\"missed_deadlines\":${drift_stats.missed_deadlines},\"max_consecutive_late_frames\":${drift_stats.max_consecutive_late}")
+    out.push(",\"cadence_samples\":${drift_stats.cadence_samples},\"cadence_avg_ms\":${drift_stats.cadence_avg_ms},\"cadence_max_gap_ms\":${drift_stats.cadence_max_gap_ms}")
     out.push(",\"rss_start_bytes\":${rss_start},\"rss_peak_bytes\":${rss_peak},\"rss_end_bytes\":${rss_end}")
     out.push(",\"heap_start_bytes\":${heap_start},\"heap_end_bytes\":${heap_end},\"heap_delta_bytes\":${heap_end - heap_start}")
     out.push(",\"heap_allocs_delta\":${allocs_end - allocs_start}}\n")

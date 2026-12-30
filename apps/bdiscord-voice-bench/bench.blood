@@ -377,3 +377,74 @@ pub fn bench_music_snapshot_json(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
+// ---------------------------------------------------------------------------------------------
+// M6 reliability benchmarks (bounded backpressure, reordered media, runtime diagnostics, stale
+// checked-move rejection). Existing 83 benchmarks are preserved unchanged.
+// ---------------------------------------------------------------------------------------------
+
+pub fn bench_voice_outbound_queue_backpressure(mut b: std.perf.Bencher) -> u64 {
+    let acc = 0u64
+    while b.step() {
+        let q = bdiscord_voice.VoiceOutboundQueue.new(2u64)
+        let _ = bdiscord_voice.VoiceOutboundQueue.push_text(mut q, "a")
+        let _ = bdiscord_voice.VoiceOutboundQueue.push_text(mut q, "b")
+        if !bdiscord_voice.VoiceOutboundQueue.push_text(mut q, "c") {
+            acc = acc.wrapping_add(bdiscord_voice.VoiceOutboundQueue.backpressure(q) + 1u64)
+        }
+        if bdiscord_voice.VoiceOutboundQueue.pop(mut q) is .Some(_) { acc = acc.wrapping_add(1u64) }
+    }
+    acc
+}
+
+pub fn bench_voice_media_open_reordered(mut b: std.perf.Bencher) -> u64 {
+    let key: [u8; 32] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8]
+    let .Ok(sender) = bdiscord_voice.MediaTransport.new("aead_aes256_gcm_rtpsize", key, 77u32, 0u16, 0u32) else { return 0u64 }
+    let payload: Vec<u8> = [0xF8u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+    let .Ok(p0) = sender.seal_opus(payload.view_of(), 960u32) else { return 0u64 }
+    let .Ok(p1) = sender.seal_opus(payload.view_of(), 960u32) else { return 0u64 }
+    let .Ok(p2) = sender.seal_opus(payload.view_of(), 960u32) else { return 0u64 }
+    let acc = 0u64
+    while b.step() {
+        let .Ok(rx) = bdiscord_voice.MediaTransport.new("aead_aes256_gcm_rtpsize", key, 77u32, 0u16, 0u32) else { break }
+        match rx.open_packet(p0.view_of()) {
+            .Ok(packet) => { acc = acc.wrapping_add(packet.sequence.to_u64() + packet.payload.len()) },
+            .Err(_) => (),
+        }
+        match rx.open_packet(p2.view_of()) {
+            .Ok(packet) => { acc = acc.wrapping_add(packet.sequence.to_u64() + packet.payload.len()) },
+            .Err(_) => (),
+        }
+        match rx.open_packet(p1.view_of()) {
+            .Ok(packet) => { acc = acc.wrapping_add(packet.sequence.to_u64() + packet.payload.len()) },
+            .Err(_) => (),
+        }
+    }
+    acc
+}
+
+pub fn bench_voice_music_runtime_diagnostics_json(mut b: std.perf.Bencher) -> u64 {
+    let d = bdiscord_voice.MusicRuntimeDiagnostics {
+        players: bdiscord_voice.PlayerManagerDiagnostics { players: 3u64, playing: 2u64, paused: 1u64, queued_tracks: 7u64, tracks_started: 12u64, tracks_ended: 9u64 },
+        voice: bdiscord_voice.VoiceDiagnostics { joins: 3u64, leaves: 0u64, active_sessions: 3u64, open_ws: 3u64, open_udp: 3u64, media_frames_sent: 1200u64 },
+        closed: false,
+    }
+    let acc = 0u64
+    while b.step() {
+        let j = bdiscord_voice.MusicRuntimeDiagnostics.json(d)
+        acc = acc.wrapping_add(j.len())
+    }
+    acc
+}
+
+pub fn bench_music_checked_move_stale_reject(mut b: std.perf.Bencher) -> u64 {
+    let q = bdiscord_voice.MusicQueue.new(16u64, 4u64)
+    let _ = q.enqueue(bdiscord_voice.MusicTrack.synthetic("one", 960u64, 440u32, 6000i16))
+    let _ = q.enqueue(bdiscord_voice.MusicTrack.synthetic("two", 960u64, 440u32, 6000i16))
+    let acc = 0u64
+    while b.step() {
+        if q.move_track_checked(0u64, 1u64, "stale-id") is .Err(bdiscord_voice.PlayerError.StaleControl) {
+            acc = acc.wrapping_add(1u64)
+        }
+    }
+    acc
+}
