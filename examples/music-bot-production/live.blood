@@ -16,7 +16,7 @@ pub fn production_state_cfg() -> bdiscord.StateBackendConfig {
 /// and MusicRuntime are always joined/shut down before returning.
 pub fn run_production_live_until(token: str, config: ProductionConfig, self_user_id: str, control: bdiscord.RunControl) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net,
-    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks,
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls,
     bdiscord_voice.DaveProvider, bdiscord_voice.AudioEncoder, bdiscord_voice.AudioCodecContexts,
     bdiscord_voice_opus.LibOpusDiagnostics,
 } {
@@ -171,7 +171,7 @@ pub fn production_signal_watch(control: bdiscord.RunControl, done: std.sync.Atom
 /// user, then run until the bounded runtime completes or the cooperative control stops it.
 pub fn run_production_live_main() -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net,
-    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks,
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls,
     std.sys.Signals, bdiscord_voice_opus.LibOpusShim, bdiscord_voice_dave.LibDaveShim,
 } {
     let .Some((token, config)) = production_config_from_env() else { return 2 }

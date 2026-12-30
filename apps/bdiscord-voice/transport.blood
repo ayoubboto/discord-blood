@@ -137,7 +137,7 @@ priv struct LiveVoiceTransportState {
     ids: Vec<u64> = [],
 }
 
-priv fn live_voice_shutdown(move state: std.sync.Mutex<LiveVoiceTransportState>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn live_voice_shutdown(move state: std.sync.Mutex<LiveVoiceTransportState>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let inner = std.sync.Mutex.into_inner(move state)
     let LiveVoiceTransportState { next_id, conns, ids } = inner
     let _ = next_id
@@ -172,7 +172,7 @@ priv fn live_voice_connect(
     allow_insecure_loopback: bool,
     url: str,
     now_ms: u64,
-) -> Result<u64, VoiceTransportError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+) -> Result<u64, VoiceTransportError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let _ = now_ms
     if allow_insecure_loopback {
         if !is_loopback_ws_url(url) {
@@ -206,7 +206,7 @@ priv fn live_voice_connect(
     }
 }
 
-priv fn live_voice_send_text(state: std.sync.Mutex<LiveVoiceTransportState>, id: u64, text: str, deadline_ms: u64) -> Result<(), VoiceTransportError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn live_voice_send_text(state: std.sync.Mutex<LiveVoiceTransportState>, id: u64, text: str, deadline_ms: u64) -> Result<(), VoiceTransportError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let slot: Option<http.WsConn> = std.sync.Mutex.with<LiveVoiceTransportState, Option<http.WsConn>>(state, |mut s: LiveVoiceTransportState| -> Option<http.WsConn> {
         let .Some(idx) = live_slot(id, s.ids) else { return Option.None }
         std.mem.take(mut s.conns[idx])
@@ -232,7 +232,7 @@ priv fn live_voice_send_text(state: std.sync.Mutex<LiveVoiceTransportState>, id:
     }
 }
 
-priv fn live_voice_send_binary(state: std.sync.Mutex<LiveVoiceTransportState>, id: u64, bytes: [u8], deadline_ms: u64) -> Result<(), VoiceTransportError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn live_voice_send_binary(state: std.sync.Mutex<LiveVoiceTransportState>, id: u64, bytes: [u8], deadline_ms: u64) -> Result<(), VoiceTransportError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let slot: Option<http.WsConn> = std.sync.Mutex.with<LiveVoiceTransportState, Option<http.WsConn>>(state, |mut s: LiveVoiceTransportState| -> Option<http.WsConn> {
         let .Some(idx) = live_slot(id, s.ids) else { return Option.None }
         std.mem.take(mut s.conns[idx])
@@ -258,7 +258,7 @@ priv fn live_voice_send_binary(state: std.sync.Mutex<LiveVoiceTransportState>, i
     }
 }
 
-priv fn live_voice_next_event(state: std.sync.Mutex<LiveVoiceTransportState>, id: u64, deadline_ms: u64) -> Result<Option<VoiceEvent>, VoiceTransportError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn live_voice_next_event(state: std.sync.Mutex<LiveVoiceTransportState>, id: u64, deadline_ms: u64) -> Result<Option<VoiceEvent>, VoiceTransportError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let slot: Option<http.WsConn> = std.sync.Mutex.with<LiveVoiceTransportState, Option<http.WsConn>>(state, |mut s: LiveVoiceTransportState| -> Option<http.WsConn> {
         let .Some(idx) = live_slot(id, s.ids) else { return Option.None }
         std.mem.take(mut s.conns[idx])
@@ -295,7 +295,7 @@ priv fn live_voice_next_event(state: std.sync.Mutex<LiveVoiceTransportState>, id
     }
 }
 
-priv fn live_voice_close(state: std.sync.Mutex<LiveVoiceTransportState>, id: u64, code: u16, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn live_voice_close(state: std.sync.Mutex<LiveVoiceTransportState>, id: u64, code: u16, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let slot: Option<http.WsConn> = std.sync.Mutex.with<LiveVoiceTransportState, Option<http.WsConn>>(state, |mut s: LiveVoiceTransportState| -> Option<http.WsConn> {
         let .Some(idx) = live_slot(id, s.ids) else { return Option.None }
         let conn = std.mem.take(mut s.conns[idx])
@@ -326,7 +326,7 @@ priv fn live_voice_close(state: std.sync.Mutex<LiveVoiceTransportState>, id: u64
     }
 }
 
-priv fn live_voice_abort(state: std.sync.Mutex<LiveVoiceTransportState>, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn live_voice_abort(state: std.sync.Mutex<LiveVoiceTransportState>, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let slot: Option<http.WsConn> = std.sync.Mutex.with<LiveVoiceTransportState, Option<http.WsConn>>(state, |mut s: LiveVoiceTransportState| -> Option<http.WsConn> {
         let .Some(idx) = live_slot(id, s.ids) else { return Option.None }
         let conn = std.mem.take(mut s.conns[idx])
@@ -357,7 +357,7 @@ priv fn live_voice_abort(state: std.sync.Mutex<LiveVoiceTransportState>, id: u64
 /// Production voice WebSocket transport backed by maintained `http.WsConn`. It is a thin I/O
 /// adapter; all protocol state lives in the voice session state machine. Production requires
 /// `wss://`; it never accepts cleartext WebSocket URLs.
-pub layer VoiceTransport.Live: VoiceTransport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+pub layer VoiceTransport.Live: VoiceTransport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let state: std.sync.Mutex<LiveVoiceTransportState> = std.sync.Mutex.new(LiveVoiceTransportState {})
     defer live_voice_shutdown(move state)
 
@@ -384,7 +384,7 @@ pub layer VoiceTransport.Live: VoiceTransport needs { std.sys.Net, std.sys.Poll,
 /// Test-only loopback adapter using the same live `http.WsConn` code path. It accepts only
 /// cleartext `ws://` URLs on literal loopback hosts and is never used by `VoiceManager` in
 /// production; `VoiceTransport.Live` remains wss-only.
-pub layer VoiceTransport.LiveLoopback: VoiceTransport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+pub layer VoiceTransport.LiveLoopback: VoiceTransport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let state: std.sync.Mutex<LiveVoiceTransportState> = std.sync.Mutex.new(LiveVoiceTransportState {})
     defer live_voice_shutdown(move state)
 

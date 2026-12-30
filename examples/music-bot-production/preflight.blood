@@ -30,7 +30,7 @@ pub fn ProductionPreflightReport.json(r: ProductionPreflightReport) -> str {
 }
 
 pub fn production_preflight_blood_version_ok(output: str) -> bool {
-    output.contains("blood 0.0.26")
+    output.contains("blood 0.0.28")
 }
 
 pub fn production_preflight_version_ok(core_pkg: str, voice_pkg: str, prod_pkg: str) -> bool {
@@ -238,9 +238,9 @@ pub fn run_production_preflight_main() -> u8 needs {
     match preflight_run(blood_exe, ["--version"], 10_000_000_000u64) {
         .Ok(out) => {
             let ok = production_preflight_blood_version_ok(out.stdout)
-            checks.push(ProductionPreflightCheck { name: "blood_compiler", ok, detail: if ok { "blood 0.0.26" } else { "expected Blood 0.0.26; install/use Blood 0.0.26" } })
+            checks.push(ProductionPreflightCheck { name: "blood_compiler", ok, detail: if ok { "blood 0.0.28" } else { "expected Blood 0.0.28; install/use Blood 0.0.28" } })
         },
-        .Err(kind) => checks.push(ProductionPreflightCheck { name: "blood_compiler", ok: false, detail: "blood --version failed (${kind}); set M7_BLOOD_EXE or add Blood 0.0.26 to PATH" }),
+        .Err(kind) => checks.push(ProductionPreflightCheck { name: "blood_compiler", ok: false, detail: "blood --version failed (${kind}); set M7_BLOOD_EXE or add Blood 0.0.28 to PATH" }),
     }
 
     // 2. Expected SDK versions from package manifests.

@@ -92,7 +92,7 @@ priv fn live_find_slot(id: u64, ids: Vec<u64>) -> Option<u64> {
     .None
 }
 
-priv fn live_remove_slot(mut s: LiveTransportState, idx: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn live_remove_slot(mut s: LiveTransportState, idx: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let old_conns = move s.conns
     let old_ids = move s.ids
     let kept_conns: Vec<Option<http.WsConn>> = []
@@ -118,7 +118,7 @@ priv fn live_remove_slot(mut s: LiveTransportState, idx: u64) needs { std.sys.Ne
     s.ids = kept_ids
 }
 
-priv fn live_transport_shutdown(move state: std.sync.Mutex<LiveTransportState>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn live_transport_shutdown(move state: std.sync.Mutex<LiveTransportState>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let inner = std.sync.Mutex.into_inner(move state)
     let LiveTransportState { next_id, conns, ids } = inner
     let _ = next_id
@@ -134,7 +134,7 @@ priv fn live_transport_shutdown(move state: std.sync.Mutex<LiveTransportState>) 
 /// Production transport backed by `http.WsConn`. The mutex is held only around the in-memory
 /// connection slot, never across a blocking socket operation: the slot is taken out, the socket
 /// call runs without the lock, and the slot is put back before returning.
-pub layer GatewayTransport.Live: GatewayTransport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+pub layer GatewayTransport.Live: GatewayTransport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let state: std.sync.Mutex<LiveTransportState> = std.sync.Mutex.new(LiveTransportState {})
     defer live_transport_shutdown(move state)
 

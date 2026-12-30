@@ -1,0 +1,70 @@
+namespace bdiscord;
+
+/// Blood 0.0.28 requires an explicit `tls.Tls` provider for HTTP/WebSocket transports.
+/// These regressions verify the pure-Blood Unaudited provider works with the standard client
+/// layer and the fail-closed Disabled provider surfaces the Disabled TLS category without
+/// weakening certificate or transport checks.
+test "Blood 0.0.28 explicit TLS providers wire ClientFetch and Disabled fails closed" {
+    // Disabled provider: TCP peer is reachable, but the TLS handshake must fail closed.
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, tls.Disabled, http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_private_ips: true }),
+    } {
+        let listen_res: Result<std.os.Fd, str> = try {
+            .Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?)
+        } catch { e => { let _ = e; .Err("listen failed") } }
+        let .Ok(listener) = listen_res else { assert false; return }
+        defer std.sys.Net.close_quiet(move listener)
+        let port_res: Result<u16, str> = try { .Ok(std.sys.Net.local_port(listener)?) } catch { e => { let _ = e; .Err("port failed") } }
+        let .Ok(port) = port_res else { assert false; return }
+        let saw_disabled = try {
+            let _ = http.Client.get("https://127.0.0.1:${port}/")?
+            false
+        } catch {
+            http.ClientError.Request { kind: http.RequestError.Tls { kind: http.TlsErrorKind.Disabled, .. }, .. } => true,
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => false,
+        }
+        assert saw_disabled
+    }
+
+    // Unaudited pure-Blood provider: standard ClientFetch layer completes a local request.
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, tls.Unaudited, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let listen_res: Result<std.os.Fd, str> = try {
+            .Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?)
+        } catch { e => { let _ = e; .Err("listen failed") } }
+        let .Ok(listener) = listen_res else { assert false; return }
+        defer std.sys.Net.close_quiet(move listener)
+        let port_res: Result<u16, str> = try { .Ok(std.sys.Net.local_port(listener)?) } catch { e => { let _ = e; .Err("port failed") } }
+        let .Ok(port) = port_res else { assert false; return }
+        let ok = scope {
+            let server = fork {
+                let ok = try {
+                    let conn = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move conn)
+                    let buf = std.bytes.Bytes.new()
+                    let header_done = false
+                    while !header_done {
+                        let n = std.sys.Net.recv_upto(conn, mut buf, 4096u64)?
+                        if n == 0u64 { break }
+                        if std.bytes.rfind(buf.view_of(), b"\r\n\r\n") is .Some(_) { header_done = true }
+                    }
+                    let response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    std.sys.Net.send(conn, std.bytes.of_str(response))? 
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                ok
+            }
+            defer { let _ = std.tasks.Task.join(move server) }
+            let r = http.Client.get("http://127.0.0.1:${port}/")?
+            r.status == 200u16 && std.text.from_utf8_lossy(r.body.view_of()) == "ok"
+        }
+        assert ok
+    }
+}

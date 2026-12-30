@@ -27,7 +27,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live,
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
         std.sys.Signals.Live,
-        http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()),
+        http.DnsLookup, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig.default()),
         std.tasks.Tasks = std.tasks.PoolTasks,
         bdiscord_voice_opus.LibOpusShim, bdiscord_voice_dave.LibDaveShim,
         ProductionManifestWriter.File,

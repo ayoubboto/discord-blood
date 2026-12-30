@@ -3,7 +3,7 @@ namespace hello;
 /// Explicit diagnostic for a dedicated test bot. No registration or REST actions.
 priv fn resume_check() -> u8 needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
-    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls
 } {
     let .Some(token) = bdiscord.bot_token() else {std.sys.Stdio.eprintln("Missing DISCORD_BOT_TOKEN");return 2}
     let gate = std.sync.Channel.new<bdiscord.StartGate>(1)

@@ -1395,7 +1395,7 @@ test "voice command runtime checks cancellation and deadlines and drops cancelle
 // M2 follow-up: real local socket adapter tests (clearly separate from fake-seam tests)
 // ---------------------------------------------------------------------------------------------
 
-priv fn loopback_ws_echo_server(listener: std.os.Fd, dl: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn loopback_ws_echo_server(listener: std.os.Fd, dl: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let accepted: Result<std.os.Fd, str> = try {
         .Ok(std.sys.Net.accept(listener)?)
     } catch {
@@ -1515,6 +1515,7 @@ test "live WebSocket loopback adapter exchanges text binary and close with a loc
         std.sys.Clock.Live,
         std.sys.Random.Live,
         std.sys.TlsRoots.Empty,
+        tls.Unaudited,
         http.LiteralLookup,
         std.tasks.Tasks = std.tasks.PoolTasks,
     } {

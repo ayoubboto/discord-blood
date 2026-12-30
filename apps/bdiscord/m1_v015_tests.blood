@@ -161,7 +161,7 @@ test "ack queue saturation is counted" {
 test "pooled reactor exposes dials and reports connection failure" {
     provide {
         std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
-        std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.TlsRoots.Empty, tls.Unaudited, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks,
         http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)),
         HttpPoolMetrics.Reactor,
     } {
