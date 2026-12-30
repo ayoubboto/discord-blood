@@ -44,6 +44,8 @@ priv struct Session {
     ssrc: u32 = 0u32,
     udp_ip: str = "",
     udp_port: u16 = 0u16,
+    discovered_ip: str = "",
+    discovered_port: u16 = 0u16,
     selected_mode: str = "",
     select_protocol_sent: bool = false,
     media: Option<MediaTransport> = .None,
@@ -1160,6 +1162,8 @@ priv fn reset_transport_fields(mut s: Session) {
     s.ssrc = 0u32
     s.udp_ip = ""
     s.udp_port = 0u16
+    s.discovered_ip = ""
+    s.discovered_port = 0u16
     s.selected_mode = ""
     s.select_protocol_sent = false
     wipe_session_media(mut s)
@@ -1495,8 +1499,10 @@ priv fn pump_session(mut m: VoiceManager, idx: u64, now_ms: u64) needs { VoiceTr
                         return
                     }
                     m.sessions[idx].select_protocol_sent = true
-                    m.sessions[idx].udp_ip = parsed.address.clone()
-                    m.sessions[idx].udp_port = parsed.port
+                    // IP discovery returns the client's external address/port for Select Protocol.
+                    // The UDP media destination remains the voice server address/port from Ready.
+                    m.sessions[idx].discovered_ip = parsed.address.clone()
+                    m.sessions[idx].discovered_port = parsed.port
                     let payload = select_protocol_payload(parsed.address, parsed.port, m.sessions[idx].selected_mode)
                     if !VoiceOutboundQueue.push_text(mut m.sessions[idx].outbound, payload) {
                         m.diagnostics.backpressure_events += 1u64
