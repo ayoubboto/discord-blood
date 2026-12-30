@@ -303,7 +303,8 @@ priv fn dave_ensure_session(mut m: VoiceManager, idx: u64, version: u16, recreat
         return false
     }
     let self_id = dave_self_user_id(m.sessions[idx], m.config)
-    let group_id = std.num.parse_u64(m.sessions[idx].guild_id) ?? 0u64
+    // DAVE MLS group ID is the voice channel snowflake (not the guild snowflake).
+    let group_id = std.num.parse_u64(m.sessions[idx].channel_id) ?? 0u64
     if group_id == 0u64 || !bdiscord.valid_id(self_id) {
         dave_fail(mut m, idx, "missing_self_user")
         return false
@@ -452,7 +453,8 @@ priv fn dave_recover_invalid(mut m: VoiceManager, idx: u64, transition_id: u16) 
     let .Some(id) = m.sessions[idx].dave_session else { return }
     let version = m.sessions[idx].dave_protocol_version
     let self_id = dave_self_user_id(m.sessions[idx], m.config)
-    let group_id = std.num.parse_u64(m.sessions[idx].guild_id) ?? 0u64
+    // DAVE MLS group ID is the voice channel snowflake (not the guild snowflake).
+    let group_id = std.num.parse_u64(m.sessions[idx].channel_id) ?? 0u64
     if version == 0u16 || group_id == 0u64 || !bdiscord.valid_id(self_id) { return }
     match DaveProvider.reset_session(id) {
         .Ok(_) => (),

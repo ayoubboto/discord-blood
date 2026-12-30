@@ -351,10 +351,10 @@ priv layer ProdGateway: bdiscord.GatewayTransport, ProdGatewayCtl needs { std.sy
                     if frame.len() > 1u64 && frame[0u64] == 26u8 {
                         let kp: Vec<u8> = []
                         for i in 1..frame.len() { kp.push(frame[i]) }
-                        let .Ok(peer) = bdiscord_voice.DaveProvider.create_session(10u64, 1u16, "2000", .None) else { return .Err(bdiscord.GatewayTransportError { detail: "peer create failed", kind: .Protocol }) }
+                        let .Ok(peer) = bdiscord_voice.DaveProvider.create_session(20u64, 1u16, "2000", .None) else { return .Err(bdiscord.GatewayTransportError { detail: "peer create failed", kind: .Protocol }) }
                         s.peer_session = peer
                         let _ = bdiscord_voice.DaveProvider.add_recognized_user(peer, "1000")
-                        let add_args: Vec<str> = ["scripts/libdave-interop-fixture.mjs", "add", "10", prod_hex_encode(kp.view_of())]
+                        let add_args: Vec<str> = ["scripts/libdave-interop-fixture.mjs", "add", "20", prod_hex_encode(kp.view_of())]
                         let .Some(add_out) = prod_fixture_run(add_args) else { return .Err(bdiscord.GatewayTransportError { detail: "fixture add failed", kind: .Protocol }) }
                         let .Some(ext_hex) = prod_fixture_field(add_out, "external_sender") else { return .Err(bdiscord.GatewayTransportError { detail: "missing external sender", kind: .Protocol }) }
                         let .Some(prop_hex) = prod_fixture_field(add_out, "proposal") else { return .Err(bdiscord.GatewayTransportError { detail: "missing proposal", kind: .Protocol }) }
