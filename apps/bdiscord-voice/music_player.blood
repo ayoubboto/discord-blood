@@ -221,12 +221,17 @@ pub fn MusicPlayer.move_track(mut p: MusicPlayer, from: u64, to: u64) -> Result<
     p.queue.move_track(from, to)
 }
 
+pub fn MusicPlayer.move_track_checked(mut p: MusicPlayer, from: u64, to: u64, expected_id: str) -> Result<(), PlayerError> {
+    if p.destroyed { return .Err(.InvalidState) }
+    p.queue.move_track_checked(from, to, expected_id)
+}
+
 pub fn MusicPlayer.clear_upcoming(mut p: MusicPlayer) -> u64 {
     let n = p.queue.clear_upcoming()
     n
 }
 
-pub fn MusicPlayer.clear_queue(mut p: MusicPlayer, now_ms: u64) -> u64 needs { AudioStreamProvider } {
+pub fn MusicPlayer.clear_queue(mut p: MusicPlayer, now_ms: u64) -> u64 needs { AudioStreamProvider, AudioCodecContexts } {
     let n = p.queue.total_len()
     p.engine.stop(now_ms)
     p.queue.clear()
@@ -267,7 +272,7 @@ priv fn music_map_audio_error(e: PlaybackError) -> PlayerError {
     .AudioFailure
 }
 
-priv fn music_start_current(mut p: MusicPlayer, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider } {
+priv fn music_start_current(mut p: MusicPlayer, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
     let .Some(track) = p.queue.current() else { return .Err(.QueueEmpty) }
     if MusicTrack.validate(track) is .Err(_) {
         p.last_error = PlayerError.name(.InvalidTrack)
@@ -324,7 +329,7 @@ priv fn music_drop_failed_current(mut p: MusicPlayer) -> bool {
     }
 }
 
-priv fn music_after_start_failure(mut p: MusicPlayer, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider } {
+priv fn music_after_start_failure(mut p: MusicPlayer, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
     p.consecutive_failures += 1u64
     let _ = music_drop_failed_current(mut p)
     if p.consecutive_failures >= p.config.max_consecutive_failures {
@@ -356,7 +361,7 @@ priv fn music_after_start_failure(mut p: MusicPlayer, now_ms: u64) -> Result<Mus
     .Err(.QueueEmpty)
 }
 
-pub fn MusicPlayer.play(mut p: MusicPlayer, move track: MusicTrack, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider } {
+pub fn MusicPlayer.play(mut p: MusicPlayer, move track: MusicTrack, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
     if p.destroyed { return .Err(.InvalidState) }
     let was_empty = p.queue.is_empty()
     let stored = p.queue.enqueue(move track)?
@@ -377,7 +382,7 @@ pub fn MusicPlayer.play(mut p: MusicPlayer, move track: MusicTrack, now_ms: u64)
     }
 }
 
-pub fn MusicPlayer.start_queued(mut p: MusicPlayer, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider } {
+pub fn MusicPlayer.start_queued(mut p: MusicPlayer, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
     if p.destroyed { return .Err(.InvalidState) }
     if p.queue.current() is .None { return .Err(.QueueEmpty) }
     if p.engine.loaded() && (p.state is .Playing || p.state is .Paused) { return .Ok(p.queue.current() ?? MusicTrack {}) }
@@ -404,10 +409,12 @@ pub fn MusicPlayer.pause(mut p: MusicPlayer, now_ms: u64) -> Result<(), PlayerEr
     .Ok(())
 }
 
-pub fn MusicPlayer.resume(mut p: MusicPlayer, now_ms: u64) -> Result<(), PlayerError> needs { AudioStreamProvider } {
+pub fn MusicPlayer.resume(mut p: MusicPlayer, now_ms: u64) -> Result<(), PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
     if p.destroyed { return .Err(.InvalidState) }
     if p.queue.current() is .None { return .Err(.NotPlaying) }
+    if p.state is .Playing { return .Err(.NotPaused) }
     if p.engine.loaded() {
+        if !(p.state is .Paused) { return .Err(.NotPaused) }
         match p.engine.resume(now_ms) {
             .Ok(_) => {
                 p.state = .Playing
@@ -428,7 +435,7 @@ pub fn MusicPlayer.resume(mut p: MusicPlayer, now_ms: u64) -> Result<(), PlayerE
     }
 }
 
-pub fn MusicPlayer.stop(mut p: MusicPlayer, now_ms: u64) -> Result<(), PlayerError> needs { AudioStreamProvider } {
+pub fn MusicPlayer.stop(mut p: MusicPlayer, now_ms: u64) -> Result<(), PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
     if p.destroyed { return .Err(.InvalidState) }
     let had_current = p.queue.current() is .Some(_)
     if had_current {
@@ -447,7 +454,7 @@ pub fn MusicPlayer.stop(mut p: MusicPlayer, now_ms: u64) -> Result<(), PlayerErr
     .Ok(())
 }
 
-pub fn MusicPlayer.skip(mut p: MusicPlayer, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider } {
+pub fn MusicPlayer.skip(mut p: MusicPlayer, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
     if p.destroyed { return .Err(.InvalidState) }
     let .Some(cur) = p.queue.current() else { return .Err(.QueueEmpty) }
     music_emit(mut p, PlayerEvent.TrackSkipped { guild_id: p.guild_id.clone(), track_id: cur.id.clone(), title: cur.title.clone() })
@@ -469,14 +476,12 @@ pub fn MusicPlayer.skip(mut p: MusicPlayer, now_ms: u64) -> Result<MusicTrack, P
     }
 }
 
-pub fn MusicPlayer.previous(mut p: MusicPlayer, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider } {
+pub fn MusicPlayer.previous(mut p: MusicPlayer, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
     if p.destroyed { return .Err(.InvalidState) }
+    if p.queue.history_len() == 0u64 { return .Err(.NoPrevious) }
     p.engine.stop(now_ms)
     p.engine.destroy()
-    let .Some(prev) = p.queue.previous() else {
-        p.state = if p.queue.current() is .Some(_) { .Stopped } else { .Idle }
-        return .Err(.NoPrevious)
-    }
+    let .Some(prev) = p.queue.previous() else { return .Err(.NoPrevious) }
     match music_start_current(mut p, now_ms) {
         .Ok(t) => .Ok(t),
         .Err(e) => {
@@ -486,7 +491,7 @@ pub fn MusicPlayer.previous(mut p: MusicPlayer, now_ms: u64) -> Result<MusicTrac
     }
 }
 
-pub fn MusicPlayer.seek(mut p: MusicPlayer, position_ms: u64, now_ms: u64) -> Result<(), PlayerError> needs { AudioStreamProvider } {
+pub fn MusicPlayer.seek(mut p: MusicPlayer, position_ms: u64, now_ms: u64) -> Result<(), PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
     if p.destroyed { return .Err(.InvalidState) }
     if p.queue.current() is .None || !p.engine.loaded() { return .Err(.NotPlaying) }
     if !p.engine.seekable() { return .Err(.UnsupportedSeek) }
@@ -512,7 +517,7 @@ priv fn music_finish_queue(mut p: MusicPlayer, now_ms: u64) {
     music_emit(mut p, PlayerEvent.QueueFinished { guild_id: p.guild_id.clone() })
 }
 
-priv fn music_on_engine_completed(mut p: MusicPlayer, now_ms: u64) -> Result<(), PlayerError> needs { AudioStreamProvider } {
+priv fn music_on_engine_completed(mut p: MusicPlayer, now_ms: u64) -> Result<(), PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
     let .Some(cur) = p.queue.current() else { music_finish_queue(mut p, now_ms); return .Ok(()) }
     music_emit(mut p, PlayerEvent.TrackEnded { guild_id: p.guild_id.clone(), track_id: cur.id.clone(), title: cur.title.clone() })
     p.engine.stop(now_ms)
@@ -543,7 +548,7 @@ priv fn music_on_engine_completed(mut p: MusicPlayer, now_ms: u64) -> Result<(),
     }
 }
 
-priv fn music_on_engine_failed(mut p: MusicPlayer, now_ms: u64) -> Result<(), PlayerError> needs { AudioStreamProvider } {
+priv fn music_on_engine_failed(mut p: MusicPlayer, now_ms: u64) -> Result<(), PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
     let .Some(cur) = p.queue.current() else { music_finish_queue(mut p, now_ms); return .Ok(()) }
     p.engine.destroy()
     p.consecutive_failures += 1u64
@@ -564,7 +569,7 @@ priv fn music_on_engine_failed(mut p: MusicPlayer, now_ms: u64) -> Result<(), Pl
     }
 }
 
-pub fn MusicPlayer.tick(mut p: MusicPlayer, now_ms: u64) -> PlaybackPumpReport needs { AudioStreamProvider, AudioEncoder, AudioSink, std.tasks.Tasks } {
+pub fn MusicPlayer.tick(mut p: MusicPlayer, now_ms: u64) -> PlaybackPumpReport needs { AudioStreamProvider, AudioCodecContexts, AudioSink, std.tasks.Tasks } {
     p.last_now_ms = now_ms
     if p.destroyed { return PlaybackPumpReport { state: p.state } }
     if p.queue.current() is .None || p.state is .Paused || p.state is .Stopped || p.state is .Idle || p.state is .Completed || p.state is .Failed {
@@ -582,7 +587,7 @@ pub fn MusicPlayer.tick(mut p: MusicPlayer, now_ms: u64) -> PlaybackPumpReport n
     report
 }
 
-pub fn MusicPlayer.tick_voice(mut p: MusicPlayer, mut manager: VoiceManager, now_ms: u64) -> PlaybackPumpReport needs { VoiceTransport, VoiceUdp, DaveProvider, AudioStreamProvider, AudioEncoder, std.tasks.Tasks } {
+pub fn MusicPlayer.tick_voice(mut p: MusicPlayer, mut manager: VoiceManager, now_ms: u64) -> PlaybackPumpReport needs { VoiceTransport, VoiceUdp, DaveProvider, AudioStreamProvider, AudioCodecContexts, std.tasks.Tasks } {
     p.last_now_ms = now_ms
     if p.destroyed { return PlaybackPumpReport { state: p.state } }
     let status = VoiceManager.status(manager, p.guild_id)
@@ -662,7 +667,7 @@ pub fn MusicPlayer.tick_voice(mut p: MusicPlayer, mut manager: VoiceManager, now
     PlaybackPumpReport { state: p.state, underruns: p.engine.metrics().underruns, overruns: p.engine.metrics().overruns }
 }
 
-pub fn MusicPlayer.destroy(mut p: MusicPlayer, now_ms: u64) needs { AudioStreamProvider } {
+pub fn MusicPlayer.destroy(mut p: MusicPlayer, now_ms: u64) needs { AudioStreamProvider, AudioCodecContexts } {
     if p.destroyed { return }
     let _ = now_ms
     p.engine.destroy()

@@ -178,6 +178,61 @@ test "M5 voice reconnect pauses and resumes playback while session replacement s
     }
 }
 
+test "M5.6 MusicRuntime join capacity leave while buffering and shutdown active cleanup" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, FakeVoiceTransport, FakeVoiceUdp, bdiscord_voice.DaveProvider.Unavailable, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        TestSinkCtl.reset()
+        TestCodecCtl.reset()
+        let bridge = bdiscord.GatewayBridge.new()
+        let shared = bdiscord.GatewayBridge.share(bridge)
+        let vm = VoiceManager.with_bridge(VoiceConfig { media_transport_enabled: true }, move shared)
+        let runtime_cfg = MusicRuntimeConfig {
+            player: MusicPlayerConfig { volume: 0.5f32, audio: AudioPlayerConfig { max_frames_per_pump: 1u64 } },
+            max_players: 1u64,
+        }
+        provide { MusicRuntime.Live(move vm, runtime_cfg) } {
+            // Leave while still awaiting the gateway handshake cleans up the buffered session.
+            assert MusicRuntime.join("910", "9100", JoinOptions {}, 0u64, .None) is .Ok(_)
+            assert MusicRuntime.voice_status("910") is .Some(s) && s.phase is ConnectionPhase.AwaitingGateway
+            assert MusicRuntime.leave("910", 5u64) is .Ok(_)
+            assert MusicRuntime.voice_status("910") is .None
+            assert MusicRuntime.snapshot("910") is .None
+            // Capacity is checked before creating a voice session; the rejected guild leaves no session.
+            assert MusicRuntime.join("911", "9110", JoinOptions {}, 10u64, .None) is .Ok(_)
+            assert MusicRuntime.join("912", "9120", JoinOptions {}, 11u64, .None) is .Err(PlayerError.Capacity)
+            assert MusicRuntime.voice_status("912") is .None
+            assert MusicRuntime.join("911", "9110", JoinOptions {}, 12u64, .None) is .Err(PlayerError.InvalidState)
+            // Complete the handshake for guild 911 and start playback with volume conversion.
+            bdiscord.GatewayBridge.push_voice_event(bridge, bdiscord.GatewayVoiceEvent.VoiceState {
+                guild: "911", channel: "9110", user_id: "1000", session_id: "sess-911", self_mute: false, self_deaf: false,
+            })
+            bdiscord.GatewayBridge.push_voice_event(bridge, bdiscord.GatewayVoiceEvent.VoiceServer {
+                guild: "911", token: "voice-token-911", endpoint: "voice-911.example.test:443",
+            })
+            FakeVoiceCtl.push_text(hello_text(1_000u64))
+            FakeVoiceCtl.push_text(ready_text(911u32, "[\"aead_aes256_gcm_rtpsize\"]"))
+            let _ = MusicRuntime.pump(20u64)
+            FakeVoiceCtl.push_text(session_text("aead_aes256_gcm_rtpsize", 0u16))
+            let _ = MusicRuntime.pump(21u64)
+            assert MusicRuntime.voice_status("911") is .Some(s) && s.phase is ConnectionPhase.Ready
+            assert MusicRuntime.play("911", music_test_track("runtime-codec", 1920u64), 22u64, .None) is .Ok(_)
+            let .Ok(extra1) = MusicRuntime.enqueue("911", music_test_track("extra1", 960u64)) else { assert false; return }
+            let .Ok(_extra2) = MusicRuntime.enqueue("911", music_test_track("extra2", 960u64)) else { assert false; return }
+            assert MusicRuntime.move_track_checked("911", 0u64, 1u64, "stale") is .Err(PlayerError.StaleControl)
+            assert MusicRuntime.move_track_checked("911", 0u64, 1u64, extra1.id) is .Ok(_)
+            let _ = MusicRuntime.pump(22u64)
+            assert TestCodecCtl.active() >= 2u64
+            // Shutdown while actively playing destroys players (closing codec contexts) before voice.
+            let d = MusicRuntime.shutdown(30u64)
+            assert d.closed && d.players.players == 0u64 && d.voice.active_sessions == 0u64
+            assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+        }
+        bdiscord.GatewayBridge.close(move bridge)
+        assert FakeVoiceCtl.active() == 0u64 && FakeUdpCtl.active() == 0u64
+    }
+}
+
 
 
 

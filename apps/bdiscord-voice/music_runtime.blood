@@ -31,6 +31,7 @@ pub service MusicRuntime {
     fn play_next(guild_id: str, move track: MusicTrack) -> Result<MusicTrack, PlayerError>;
     fn remove(guild_id: str, id: str) -> Result<MusicTrack, PlayerError>;
     fn move_track(guild_id: str, from: u64, to: u64) -> Result<(), PlayerError>;
+    fn move_track_checked(guild_id: str, from: u64, to: u64, expected_id: str) -> Result<(), PlayerError>;
     fn clear_upcoming(guild_id: str) -> Result<u64, PlayerError>;
     fn clear_queue(guild_id: str, now_ms: u64) -> Result<u64, PlayerError>;
     fn pause(guild_id: str, now_ms: u64) -> Result<(), PlayerError>;
@@ -71,10 +72,11 @@ priv fn music_map_voice_error(e: VoiceError) -> PlayerError {
     .InvalidState
 }
 
-priv fn music_runtime_shutdown_state(move state: std.sync.Mutex<MusicRuntimeState>) needs { VoiceTransport, VoiceUdp, DaveProvider } {
+priv fn music_runtime_shutdown_state(move state: std.sync.Mutex<MusicRuntimeState>) needs { VoiceTransport, VoiceUdp, DaveProvider, AudioStreamProvider, AudioCodecContexts } {
     let inner = std.sync.Mutex.into_inner(move state)
     let MusicRuntimeState { manager, players, closed: _closed } = move inner
-    let _ = players
+    let players_mut = players
+    players_mut.shutdown(0u64)
     let _ = VoiceManager.shutdown_with_dave(move manager, 0u64)
 }
 
@@ -85,7 +87,7 @@ priv fn music_runtime_state_new(move manager: VoiceManager, config: MusicRuntime
     })
 }
 
-pub layer MusicRuntime.Live(move manager: VoiceManager, config: MusicRuntimeConfig): MusicRuntime needs { VoiceTransport, VoiceUdp, DaveProvider, AudioStreamProvider, AudioEncoder, std.tasks.Tasks } {
+pub layer MusicRuntime.Live(move manager: VoiceManager, config: MusicRuntimeConfig): MusicRuntime needs { VoiceTransport, VoiceUdp, DaveProvider, AudioStreamProvider, AudioEncoder, AudioCodecContexts, std.tasks.Tasks } {
     let state: std.sync.Mutex<MusicRuntimeState> = music_runtime_state_new(move manager, config)
     defer music_runtime_shutdown_state(move state)
 
@@ -97,11 +99,26 @@ pub layer MusicRuntime.Live(move manager: VoiceManager, config: MusicRuntimeConf
                 .None => false,
             }
             if cancelled { return .Err(.Cancelled) }
+            let had_session = VoiceManager.status(s.manager, guild_id) is .Some(_)
+            if !s.players.has_player(guild_id) && s.players.player_count() >= s.players.max_players() {
+                return .Err(.Capacity)
+            }
             match VoiceManager.join_at_with_dave(mut s.manager, guild_id, channel_id, options, now_ms) {
                 .Ok(_) => (),
                 .Err(e) => return .Err(music_map_voice_error(e)),
             }
-            s.players.ensure_player(guild_id)
+            match s.players.ensure_player(guild_id) {
+                .Ok(_) => .Ok(()),
+                .Err(e) => {
+                    if !had_session {
+                        match VoiceManager.leave_at_with_dave(mut s.manager, guild_id, now_ms) {
+                            .Ok(_) => (),
+                            .Err(_) => (),
+                        }
+                    }
+                    .Err(e)
+                },
+            }
         })
     }
 
@@ -191,6 +208,13 @@ pub layer MusicRuntime.Live(move manager: VoiceManager, config: MusicRuntimeConf
         std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
             if s.closed { return .Err(.InvalidState) }
             s.players.move_track(guild_id, from, to)
+        })
+    }
+
+    fn move_track_checked(guild_id: str, from: u64, to: u64, expected_id: str) -> Result<(), PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            s.players.move_track_checked(guild_id, from, to, expected_id)
         })
     }
 

@@ -150,7 +150,7 @@ pub fn PlayerManager.play_next(mut pm: PlayerManager, guild_id: str, move track:
     result
 }
 
-pub fn PlayerManager.play(mut pm: PlayerManager, guild_id: str, move track: MusicTrack, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider } {
+pub fn PlayerManager.play(mut pm: PlayerManager, guild_id: str, move track: MusicTrack, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
     pm.ensure_player(guild_id)?
     let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
     let result = pm.players[i].play(move track, now_ms)
@@ -158,7 +158,7 @@ pub fn PlayerManager.play(mut pm: PlayerManager, guild_id: str, move track: Musi
     result
 }
 
-pub fn PlayerManager.start_queued(mut pm: PlayerManager, guild_id: str, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider } {
+pub fn PlayerManager.start_queued(mut pm: PlayerManager, guild_id: str, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
     let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
     let result = pm.players[i].start_queued(now_ms)
     manager_merge_player_events(mut pm, i)
@@ -177,12 +177,17 @@ pub fn PlayerManager.move_track(mut pm: PlayerManager, guild_id: str, from: u64,
     pm.players[i].move_track(from, to)
 }
 
+pub fn PlayerManager.move_track_checked(mut pm: PlayerManager, guild_id: str, from: u64, to: u64, expected_id: str) -> Result<(), PlayerError> {
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    pm.players[i].move_track_checked(from, to, expected_id)
+}
+
 pub fn PlayerManager.clear_upcoming(mut pm: PlayerManager, guild_id: str) -> Result<u64, PlayerError> {
     let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
     .Ok(pm.players[i].clear_upcoming())
 }
 
-pub fn PlayerManager.clear_queue(mut pm: PlayerManager, guild_id: str, now_ms: u64) -> Result<u64, PlayerError> needs { AudioStreamProvider } {
+pub fn PlayerManager.clear_queue(mut pm: PlayerManager, guild_id: str, now_ms: u64) -> Result<u64, PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
     let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
     let n = pm.players[i].clear_queue(now_ms)
     manager_merge_player_events(mut pm, i)
@@ -196,35 +201,35 @@ pub fn PlayerManager.pause(mut pm: PlayerManager, guild_id: str, now_ms: u64) ->
     result
 }
 
-pub fn PlayerManager.resume(mut pm: PlayerManager, guild_id: str, now_ms: u64) -> Result<(), PlayerError> needs { AudioStreamProvider } {
+pub fn PlayerManager.resume(mut pm: PlayerManager, guild_id: str, now_ms: u64) -> Result<(), PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
     let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
     let result = pm.players[i].resume(now_ms)
     manager_merge_player_events(mut pm, i)
     result
 }
 
-pub fn PlayerManager.stop(mut pm: PlayerManager, guild_id: str, now_ms: u64) -> Result<(), PlayerError> needs { AudioStreamProvider } {
+pub fn PlayerManager.stop(mut pm: PlayerManager, guild_id: str, now_ms: u64) -> Result<(), PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
     let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
     let result = pm.players[i].stop(now_ms)
     manager_merge_player_events(mut pm, i)
     result
 }
 
-pub fn PlayerManager.skip(mut pm: PlayerManager, guild_id: str, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider } {
+pub fn PlayerManager.skip(mut pm: PlayerManager, guild_id: str, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
     let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
     let result = pm.players[i].skip(now_ms)
     manager_merge_player_events(mut pm, i)
     result
 }
 
-pub fn PlayerManager.previous(mut pm: PlayerManager, guild_id: str, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider } {
+pub fn PlayerManager.previous(mut pm: PlayerManager, guild_id: str, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
     let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
     let result = pm.players[i].previous(now_ms)
     manager_merge_player_events(mut pm, i)
     result
 }
 
-pub fn PlayerManager.seek(mut pm: PlayerManager, guild_id: str, position_ms: u64, now_ms: u64) -> Result<(), PlayerError> needs { AudioStreamProvider } {
+pub fn PlayerManager.seek(mut pm: PlayerManager, guild_id: str, position_ms: u64, now_ms: u64) -> Result<(), PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
     let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
     pm.players[i].seek(position_ms, now_ms)
 }
@@ -251,7 +256,7 @@ pub fn PlayerManager.shuffle(mut pm: PlayerManager, guild_id: str) -> Result<(),
     .Ok(())
 }
 
-pub fn PlayerManager.destroy_player(mut pm: PlayerManager, guild_id: str, now_ms: u64) -> Result<(), PlayerError> needs { AudioStreamProvider } {
+pub fn PlayerManager.destroy_player(mut pm: PlayerManager, guild_id: str, now_ms: u64) -> Result<(), PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
     let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
     pm.players[i].destroy(now_ms)
     manager_merge_player_events(mut pm, i)
@@ -259,7 +264,7 @@ pub fn PlayerManager.destroy_player(mut pm: PlayerManager, guild_id: str, now_ms
     .Ok(())
 }
 
-pub fn PlayerManager.tick(mut pm: PlayerManager, now_ms: u64) needs { AudioStreamProvider, AudioEncoder, AudioSink, std.tasks.Tasks } {
+pub fn PlayerManager.tick(mut pm: PlayerManager, now_ms: u64) needs { AudioStreamProvider, AudioCodecContexts, AudioSink, std.tasks.Tasks } {
     pm.diagnostics.ticks += 1u64
     let i = 0u64
     while i < pm.players.len() {
@@ -269,7 +274,7 @@ pub fn PlayerManager.tick(mut pm: PlayerManager, now_ms: u64) needs { AudioStrea
     }
 }
 
-pub fn PlayerManager.tick_voice(mut pm: PlayerManager, mut manager: VoiceManager, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider, AudioStreamProvider, AudioEncoder, std.tasks.Tasks } {
+pub fn PlayerManager.tick_voice(mut pm: PlayerManager, mut manager: VoiceManager, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider, AudioStreamProvider, AudioCodecContexts, std.tasks.Tasks } {
     pm.diagnostics.ticks += 1u64
     let i = 0u64
     while i < pm.players.len() {
@@ -279,7 +284,7 @@ pub fn PlayerManager.tick_voice(mut pm: PlayerManager, mut manager: VoiceManager
     }
 }
 
-pub fn PlayerManager.shutdown(mut pm: PlayerManager, now_ms: u64) needs { AudioStreamProvider } {
+pub fn PlayerManager.shutdown(mut pm: PlayerManager, now_ms: u64) needs { AudioStreamProvider, AudioCodecContexts } {
     let i = 0u64
     while i < pm.players.len() {
         pm.players[i].destroy(now_ms)
@@ -289,7 +294,7 @@ pub fn PlayerManager.shutdown(mut pm: PlayerManager, now_ms: u64) needs { AudioS
     pm.players.clear()
 }
 
-pub fn PlayerManager.shutdown_voice(mut pm: PlayerManager, mut manager: VoiceManager, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider, AudioStreamProvider } {
+pub fn PlayerManager.shutdown_voice(mut pm: PlayerManager, mut manager: VoiceManager, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider, AudioStreamProvider, AudioCodecContexts } {
     let i = 0u64
     while i < pm.players.len() {
         if pm.players[i].connected() {

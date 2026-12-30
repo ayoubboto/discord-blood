@@ -300,6 +300,111 @@ test "M5 music player voice tick idle disconnect events and cleanup" {
     }
 }
 
+test "M5.6 queue enqueue_many duplicate ids stay atomic and checked move rejects stale ids" {
+    let q = MusicQueue.new(8u64, 4u64)
+    let .Ok(cur) = q.enqueue(music_test_track("current", 960u64)) else { assert false; return }
+    let a = music_test_track("a", 960u64)
+    a.id = "a"
+    let b = music_test_track("b", 960u64)
+    b.id = "b"
+    let dup = music_test_track("dup", 960u64)
+    dup.id = "dup"
+    let batch: Vec<MusicTrack> = [a.clone(), dup.clone(), b.clone(), dup.clone()]
+    assert q.enqueue_many(move batch) is .Err(PlayerError.InvalidTrack)
+    assert q.total_len() == 1u64 && q.upcoming_len() == 0u64
+    // The failed batch consumed no generated ids; the next generated id is t-2.
+    let existing_dup = music_test_track("existing-dup", 960u64)
+    existing_dup.id = cur.id.clone()
+    let batch2: Vec<MusicTrack> = [existing_dup, music_test_track("new", 960u64)]
+    assert q.enqueue_many(move batch2) is .Err(PlayerError.InvalidTrack)
+    assert q.total_len() == 1u64 && q.upcoming_len() == 0u64
+    let ok_batch: Vec<MusicTrack> = [music_test_track("ok", 960u64)]
+    let .Ok(stored) = q.enqueue_many(move ok_batch) else { assert false; return }
+    assert stored.len() == 1u64 && stored[0u64].id == "t-2"
+    assert q.total_len() == 2u64
+
+    let q2 = MusicQueue.new(8u64, 4u64)
+    let .Ok(_) = q2.enqueue(music_test_track("cur", 960u64)) else { assert false; return }
+    let .Ok(u1) = q2.enqueue(music_test_track("u1", 960u64)) else { assert false; return }
+    let .Ok(u2) = q2.enqueue(music_test_track("u2", 960u64)) else { assert false; return }
+    let .Ok(u3) = q2.enqueue(music_test_track("u3", 960u64)) else { assert false; return }
+    assert q2.move_track_checked(0u64, 2u64, "stale") is .Err(PlayerError.StaleControl)
+    let before = q2.upcoming()
+    assert before[0u64].id == u1.id && before[1u64].id == u2.id && before[2u64].id == u3.id
+    assert q2.move_track_checked(0u64, 2u64, u1.id) is .Ok(_)
+    let after = q2.upcoming()
+    assert after[0u64].id == u2.id && after[1u64].id == u3.id && after[2u64].id == u1.id
+    assert q2.move_track_checked(9u64, 0u64, u1.id) is .Err(PlayerError.NotFound)
+    assert q2.upcoming_at(0u64) is .Some(t) && t.id == u2.id
+    assert q2.upcoming_at(9u64) is .None
+    let pm = PlayerManager.new(MusicPlayerConfig.default())
+    let .Ok(p1) = pm.enqueue("130", music_test_track("pm1", 960u64)) else { assert false; return }
+    let .Ok(p2) = pm.enqueue("130", music_test_track("pm2", 960u64)) else { assert false; return }
+    let .Ok(p3) = pm.enqueue("130", music_test_track("pm3", 960u64)) else { assert false; return }
+    assert pm.move_track_checked("130", 0u64, 1u64, "stale") is .Err(PlayerError.StaleControl)
+    assert pm.move_track_checked("130", 0u64, 1u64, p2.id) is .Ok(_)
+    assert pm.move_track_checked("130", 9u64, 0u64, p3.id) is .Err(PlayerError.NotFound)
+    assert pm.queue("130") is .Some(qm) && qm.upcoming_at(1u64) is .Some(t) && t.id == p2.id
+    let _ = p1
+}
+
+test "M5.6 music player previous with empty history and resume while playing stay side-effect free" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        TestCodecCtl.reset()
+        let p = MusicPlayer.new(MusicPlayerConfig { volume: 0.5f32, audio: AudioPlayerConfig { max_frames_per_pump: 1u64 } }, "120")
+        let .Ok(track) = p.play(music_test_track("only", 1920u64), 0u64) else { assert false; return }
+        assert p.tick(0u64).frames_sent == 1u64
+        assert TestCodecCtl.active() >= 1u64
+        let _ = p.take_events()
+        let active_before = TestCodecCtl.active()
+        let state_before = p.state()
+        let pos_before = p.position_ms()
+        assert p.previous(10u64) is .Err(PlayerError.NoPrevious)
+        assert p.state() == state_before && p.current_id() == track.id && p.position_ms() == pos_before
+        assert TestCodecCtl.active() == active_before && active_before >= 2u64
+        assert p.resume(10u64) is .Err(PlayerError.NotPaused)
+        let events = p.take_events()
+        for e in events.view_of() {
+            assert PlayerEvent.kind(e) != "playback_resumed"
+        }
+        assert p.state() == PlaybackState.Playing
+        assert p.stop(20u64) is .Ok(_)
+        assert TestCodecCtl.active() == 0u64
+        p.destroy(30u64)
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+    }
+}
+
+test "M5.6 player manager isolates codec contexts per guild and releases on destroy and shutdown" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        TestCodecCtl.reset()
+        let pm = PlayerManager.new(MusicPlayerConfig { volume: 0.5f32, audio: AudioPlayerConfig { max_frames_per_pump: 1u64 } })
+        assert pm.play("1000", music_test_track("a", 3840u64), 0u64) is .Ok(_)
+        assert pm.play("2000", music_test_track("b", 3840u64), 0u64) is .Ok(_)
+        assert TestCodecCtl.active() == 2u64
+        pm.tick(0u64)
+        assert TestCodecCtl.active() == 4u64 && TestCodecCtl.max_active() >= 4u64
+        let live = TestCodecCtl.active_handles()
+        assert live.len() == 4u64
+        for i in 0..live.len() {
+            for j in (i + 1u64)..live.len() {
+                assert live[i] != live[j]
+            }
+        }
+        pm.tick(20u64)
+        assert pm.player_snapshot("1000") is .Some(s) && s.state == PlaybackState.Playing
+        assert pm.player_snapshot("2000") is .Some(s) && s.state == PlaybackState.Playing
+        assert pm.destroy_player("1000", 30u64) is .Ok(_)
+        assert TestCodecCtl.active() == 2u64
+        assert pm.player_snapshot("2000") is .Some(s) && s.state == PlaybackState.Playing
+        pm.shutdown(40u64)
+        assert pm.player_count() == 0u64 && TestCodecCtl.active() == 0u64
+        assert TestCodecCtl.opened() == TestCodecCtl.closed()
+    }
+}
+
 
 
 

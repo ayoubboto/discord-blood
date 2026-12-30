@@ -36,6 +36,7 @@ pub struct MusicQueue {
     priv upcoming: Vec<MusicTrack> = [],
     priv history: Vec<MusicTrack> = [],
     priv next_id: u64 = 1u64,
+    priv has_custom_ids: bool = false,
     priv rng: u64 = 0x9e3779b97f4a7c15u64,
 }
 
@@ -120,15 +121,28 @@ priv fn queue_has_id(q: MusicQueue, id: str) -> bool {
     false
 }
 
+priv fn queue_assigned_has_id(tracks: Vec<MusicTrack>, id: str) -> bool {
+    for i in 0..tracks.len() {
+        if tracks[i].id == id { return true }
+    }
+    false
+}
+
 priv fn queue_assign_id(mut q: MusicQueue, move track: MusicTrack) -> Result<MusicTrack, PlayerError> {
     if track.id.len() > 0u64 {
         if queue_has_id(q, track.id) { return .Err(.InvalidTrack) }
+        q.has_custom_ids = true
         return .Ok(track)
     }
-    let id = "t-${q.next_id}"
-    q.next_id += 1u64
-    track.id = id
-    .Ok(track)
+    while true {
+        let id = "t-${q.next_id}"
+        q.next_id += 1u64
+        if !q.has_custom_ids || !queue_has_id(q, id) {
+            track.id = id
+            return .Ok(track)
+        }
+    }
+    .Err(.InvalidTrack)
 }
 
 priv fn queue_push_history(mut q: MusicQueue, move track: MusicTrack) {
@@ -158,10 +172,35 @@ pub fn MusicQueue.enqueue_many(mut q: MusicQueue, move tracks: Vec<MusicTrack>) 
         add_bytes += b
     }
     if !queue_source_within_limit(q, add_bytes) { return .Err(.QueueFull) }
-    let out: Vec<MusicTrack> = []
+    // Pre-assign and validate every id before mutating the queue so a duplicate id discovered
+    // partway through a batch cannot leave a partial batch behind.
+    let assigned: Vec<MusicTrack> = []
+    let next_id = q.next_id
+    let batch_custom = false
     for i in 0..tracks.len() {
         let t = tracks[i].clone()
-        let stored = queue_assign_id(mut q, move t)?
+        if t.id.len() > 0u64 {
+            if queue_has_id(q, t.id) || queue_assigned_has_id(assigned, t.id) { return .Err(.InvalidTrack) }
+            batch_custom = true
+            assigned.push(t)
+        } else {
+            let chosen = false
+            while !chosen {
+                let candidate = "t-${next_id}"
+                next_id += 1u64
+                if !queue_has_id(q, candidate) && !queue_assigned_has_id(assigned, candidate) {
+                    t.id = candidate
+                    assigned.push(t.clone())
+                    chosen = true
+                }
+            }
+        }
+    }
+    q.next_id = next_id
+    if batch_custom { q.has_custom_ids = true }
+    let out: Vec<MusicTrack> = []
+    for i in 0..assigned.len() {
+        let stored = assigned[i].clone()
         out.push(stored.clone())
         if q.current is .None { q.current = .Some(stored) } else { q.upcoming.push(stored) }
     }
@@ -213,6 +252,19 @@ pub fn MusicQueue.move_track(mut q: MusicQueue, from: u64, to: u64) -> Result<()
     let .Some(track) = q.upcoming.try_remove(from) else { return .Err(.NotFound) }
     let _ = q.upcoming.insert(to, track) catch { std.NotFound { .. } => return .Err(.InvalidState) }
     .Ok(())
+}
+
+/// Stable-id checked move: fails with StaleControl if the source position no longer holds the
+/// authorized track (for example because another control changed the queue first).
+pub fn MusicQueue.move_track_checked(mut q: MusicQueue, from: u64, to: u64, expected_id: str) -> Result<(), PlayerError> {
+    if from >= q.upcoming.len() || to >= q.upcoming.len() { return .Err(.NotFound) }
+    if q.upcoming[from].id != expected_id { return .Err(.StaleControl) }
+    q.move_track(from, to)
+}
+
+pub fn MusicQueue.upcoming_at(q: MusicQueue, position: u64) -> Option<MusicTrack> {
+    if position >= q.upcoming.len() { return .None }
+    .Some(q.upcoming[position].clone())
 }
 
 pub fn MusicQueue.clear(mut q: MusicQueue) {
