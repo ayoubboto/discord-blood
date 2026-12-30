@@ -245,6 +245,9 @@ pub struct VoiceStatus {
     pub last_close_code: u16 = 0u16,
     pub last_error: str = "",
     pub queue_len: u64 = 0u64,
+    pub dave_error: str = "",
+    pub dave_external_sender_seen: bool = false,
+    pub dave_recognized_users: u64 = 0u64,
 }
 
 pub fn VoiceStatus.transport_ready(s: VoiceStatus) -> bool { s.readiness.transport_ready }
@@ -276,6 +279,20 @@ pub struct VoiceDiagnostics {
     pub open_ws: u64 = 0u64,
     pub open_udp: u64 = 0u64,
     pub queued_outbound: u64 = 0u64,
+    pub dave_sessions_created: u64 = 0u64,
+    pub dave_sessions_destroyed: u64 = 0u64,
+    pub dave_init_failures: u64 = 0u64,
+    pub dave_key_packages_sent: u64 = 0u64,
+    pub dave_external_senders: u64 = 0u64,
+    pub dave_proposals_sent: u64 = 0u64,
+    pub dave_commits_processed: u64 = 0u64,
+    pub dave_welcomes_processed: u64 = 0u64,
+    pub dave_transition_ready_sent: u64 = 0u64,
+    pub dave_invalid_commit_welcome_sent: u64 = 0u64,
+    pub dave_execute_transitions: u64 = 0u64,
+    pub dave_ready_events: u64 = 0u64,
+    pub dave_failures: u64 = 0u64,
+    pub dave_passthrough_downgrades: u64 = 0u64,
 }
 
 pub fn VoiceDiagnostics.json(d: VoiceDiagnostics) -> str {
@@ -284,7 +301,12 @@ pub fn VoiceDiagnostics.json(d: VoiceDiagnostics) -> str {
     out.push(",\"heartbeats_sent\":${d.heartbeats_sent},\"heartbeats_acked\":${d.heartbeats_acked},\"resumes_sent\":${d.resumes_sent},\"resumes_succeeded\":${d.resumes_succeeded}")
     out.push(",\"reconnects\":${d.reconnects},\"close_frames\":${d.close_frames},\"aborted_sockets\":${d.aborted_sockets},\"gateway_requests\":${d.gateway_requests}")
     out.push(",\"events_ignored\":${d.events_ignored},\"events_stale\":${d.events_stale},\"outbound_dropped\":${d.outbound_dropped},\"backpressure_events\":${d.backpressure_events}")
-    out.push(",\"media_sends_blocked\":${d.media_sends_blocked},\"active_sessions\":${d.active_sessions},\"open_ws\":${d.open_ws},\"open_udp\":${d.open_udp},\"queued_outbound\":${d.queued_outbound}}")
+    out.push(",\"media_sends_blocked\":${d.media_sends_blocked},\"active_sessions\":${d.active_sessions},\"open_ws\":${d.open_ws},\"open_udp\":${d.open_udp},\"queued_outbound\":${d.queued_outbound}")
+    out.push(",\"dave_sessions_created\":${d.dave_sessions_created},\"dave_sessions_destroyed\":${d.dave_sessions_destroyed},\"dave_init_failures\":${d.dave_init_failures}")
+    out.push(",\"dave_key_packages_sent\":${d.dave_key_packages_sent},\"dave_external_senders\":${d.dave_external_senders},\"dave_proposals_sent\":${d.dave_proposals_sent}")
+    out.push(",\"dave_commits_processed\":${d.dave_commits_processed},\"dave_welcomes_processed\":${d.dave_welcomes_processed},\"dave_transition_ready_sent\":${d.dave_transition_ready_sent}")
+    out.push(",\"dave_invalid_commit_welcome_sent\":${d.dave_invalid_commit_welcome_sent},\"dave_execute_transitions\":${d.dave_execute_transitions},\"dave_ready_events\":${d.dave_ready_events}")
+    out.push(",\"dave_failures\":${d.dave_failures},\"dave_passthrough_downgrades\":${d.dave_passthrough_downgrades}}")
     out
 }
 

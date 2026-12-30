@@ -1208,3 +1208,497 @@ test "live WebSocket loopback adapter exchanges text binary and close with a loc
         assert cli_err == "" && srv_err == ""
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// M3 mock provider: deterministic VoiceManager DAVE state-machine tests (not native libdave)
+// ---------------------------------------------------------------------------------------------
+
+priv struct MockDaveSession {
+    id: u64 = 0u64,
+    group_id: u64 = 0u64,
+    version: u16 = 0u16,
+    self_user: str = "",
+    external_sender: bool = false,
+    established: bool = false,
+    ratchet: bool = false,
+    users: Vec<str> = [],
+    key_packages: u64 = 0u64,
+    proposals: u64 = 0u64,
+    commits: u64 = 0u64,
+    welcomes: u64 = 0u64,
+    resets: u64 = 0u64,
+    inits: u64 = 0u64,
+}
+
+priv struct MockDaveState {
+    next_id: u64 = 1u64,
+    sessions: Vec<MockDaveSession> = [],
+    created: u64 = 0u64,
+    destroyed: u64 = 0u64,
+    init_failures: u64 = 0u64,
+    cancellations: u64 = 0u64,
+    external_senders: u64 = 0u64,
+    key_packages: u64 = 0u64,
+    proposals: u64 = 0u64,
+    commits: u64 = 0u64,
+    welcomes: u64 = 0u64,
+    resets: u64 = 0u64,
+    inits: u64 = 0u64,
+    commit_outcome: DaveCommitOutcome = DaveCommitOutcome.Applied,
+    welcome_outcome: DaveWelcomeOutcome = DaveWelcomeOutcome.Joined,
+    proposal_output: Option<Vec<u8>> = .None,
+    fail_key_package: bool = false,
+}
+
+priv fn mock_dave_slot(s: MockDaveState, id: u64) -> Option<u64> {
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv service MockDaveCtl {
+    fn reset();
+    fn set_commit_outcome(outcome: DaveCommitOutcome);
+    fn set_welcome_outcome(outcome: DaveWelcomeOutcome);
+    fn set_proposal_output(bytes: Option<Vec<u8>>);
+    fn set_fail_key_package(on: bool);
+    fn session_count() -> u64;
+    fn key_package_count() -> u64;
+    fn external_sender_seen() -> bool;
+    fn recognized_count() -> u64;
+    fn commit_count() -> u64;
+    fn welcome_count() -> u64;
+    fn reset_count() -> u64;
+    fn init_count() -> u64;
+    fn protocol_version() -> u16;
+    fn established() -> bool;
+    fn ratchet() -> bool;
+}
+
+priv layer MockDaveProvider: DaveProvider, MockDaveCtl needs { std.tasks.Tasks } {
+    let state: std.sync.Mutex<MockDaveState> = std.sync.Mutex.new(MockDaveState {})
+    defer mock_dave_shutdown(move state)
+
+    fn available() -> bool { true }
+    fn info() -> DaveProviderInfo { DaveProviderInfo { available: true, integrity_verified: true, library_loaded: true, max_protocol_version: 1u16 } }
+    fn diagnostics() -> DaveDiagnostics {
+        std.sync.Mutex.with<MockDaveState, DaveDiagnostics>(state, |mut s: MockDaveState| -> DaveDiagnostics {
+            let d = DaveDiagnostics {}
+            d.sessions_created = s.created
+            d.sessions_destroyed = s.destroyed
+            d.active_sessions = s.sessions.len()
+            d.init_failures = s.init_failures
+            d.cancellations = s.cancellations
+            d.external_sender_applied = s.external_senders
+            d.key_packages_generated = s.key_packages
+            d.proposals_processed = s.proposals
+            d.commits_applied = s.commits
+            d.welcomes_joined = s.welcomes
+            d
+        })
+    }
+    fn create_session(group_id: u64, protocol_version: u16, self_user_id: str, cancel: Option<std.tasks.CancelToken>) -> Result<u64, DaveError> {
+        std.sync.Mutex.with<MockDaveState, Result<u64, DaveError>>(state, |mut s: MockDaveState| -> Result<u64, DaveError> {
+            let cancelled = match cancel { .Some(t) => t.is_cancelled(), .None => false }
+            if cancelled { s.cancellations += 1u64; return .Err(.Cancelled) }
+            let id = s.next_id
+            s.next_id += 1u64
+            s.sessions.push(MockDaveSession { id, group_id, version: protocol_version, self_user: self_user_id.clone() })
+            s.created += 1u64
+            .Ok(id)
+        })
+    }
+    fn init_session(session_id: u64, group_id: u64, protocol_version: u16, self_user_id: str, cancel: Option<std.tasks.CancelToken>) -> Result<(), DaveError> {
+        std.sync.Mutex.with<MockDaveState, Result<(), DaveError>>(state, |mut s: MockDaveState| -> Result<(), DaveError> {
+            let cancelled = match cancel { .Some(t) => t.is_cancelled(), .None => false }
+            if cancelled { s.cancellations += 1u64; return .Err(.Cancelled) }
+            let .Some(i) = mock_dave_slot(s, session_id) else { return .Err(.NotInitialized) }
+            s.sessions[i].group_id = group_id
+            s.sessions[i].version = protocol_version
+            s.sessions[i].self_user = self_user_id.clone()
+            s.sessions[i].established = false
+            s.sessions[i].ratchet = false
+            s.sessions[i].inits += 1u64
+            s.inits += 1u64
+            .Ok(())
+        })
+    }
+    fn destroy_session(session_id: u64) -> Result<(), DaveError> {
+        std.sync.Mutex.with<MockDaveState, Result<(), DaveError>>(state, |mut s: MockDaveState| -> Result<(), DaveError> {
+            let .Some(i) = mock_dave_slot(s, session_id) else { return .Err(.NotInitialized) }
+            let _ = s.sessions.remove(i) catch { std.NotFound { .. } => { return .Err(.Internal) } }
+            s.destroyed += 1u64
+            .Ok(())
+        })
+    }
+    fn reset_session(session_id: u64) -> Result<(), DaveError> {
+        std.sync.Mutex.with<MockDaveState, Result<(), DaveError>>(state, |mut s: MockDaveState| -> Result<(), DaveError> {
+            let .Some(i) = mock_dave_slot(s, session_id) else { return .Err(.NotInitialized) }
+            s.sessions[i].established = false
+            s.sessions[i].ratchet = false
+            s.sessions[i].resets += 1u64
+            s.resets += 1u64
+            .Ok(())
+        })
+    }
+    fn set_protocol_version(session_id: u64, version: u16) -> Result<(), DaveError> {
+        std.sync.Mutex.with<MockDaveState, Result<(), DaveError>>(state, |mut s: MockDaveState| -> Result<(), DaveError> {
+            let .Some(i) = mock_dave_slot(s, session_id) else { return .Err(.NotInitialized) }
+            s.sessions[i].version = version
+            .Ok(())
+        })
+    }
+    fn session_protocol_version(session_id: u64) -> Result<u16, DaveError> {
+        std.sync.Mutex.with<MockDaveState, Result<u16, DaveError>>(state, |mut s: MockDaveState| -> Result<u16, DaveError> {
+            let .Some(i) = mock_dave_slot(s, session_id) else { return .Err(.NotInitialized) }
+            .Ok(s.sessions[i].version)
+        })
+    }
+    fn set_external_sender(session_id: u64, bytes: [u8]) -> Result<(), DaveError> {
+        std.sync.Mutex.with<MockDaveState, Result<(), DaveError>>(state, |mut s: MockDaveState| -> Result<(), DaveError> {
+            let .Some(i) = mock_dave_slot(s, session_id) else { return .Err(.NotInitialized) }
+            if bytes.len() == 0u64 { return .Err(.MlsFailure) }
+            s.sessions[i].external_sender = true
+            s.external_senders += 1u64
+            .Ok(())
+        })
+    }
+    fn add_recognized_user(session_id: u64, user_id: str) -> Result<(), DaveError> {
+        std.sync.Mutex.with<MockDaveState, Result<(), DaveError>>(state, |mut s: MockDaveState| -> Result<(), DaveError> {
+            let .Some(i) = mock_dave_slot(s, session_id) else { return .Err(.NotInitialized) }
+            let found = false
+            for j in 0..s.sessions[i].users.len() { if s.sessions[i].users[j] == user_id { found = true } }
+            if !found { s.sessions[i].users.push(user_id.clone()) }
+            .Ok(())
+        })
+    }
+    fn remove_recognized_user(session_id: u64, user_id: str) -> Result<(), DaveError> {
+        std.sync.Mutex.with<MockDaveState, Result<(), DaveError>>(state, |mut s: MockDaveState| -> Result<(), DaveError> {
+            let .Some(i) = mock_dave_slot(s, session_id) else { return .Err(.NotInitialized) }
+            for j in 0..s.sessions[i].users.len() {
+                if s.sessions[i].users[j] == user_id {
+                    let _ = s.sessions[i].users.try_remove(j)
+                    break
+                }
+            }
+            .Ok(())
+        })
+    }
+    fn key_package(session_id: u64) -> Result<Vec<u8>, DaveError> {
+        std.sync.Mutex.with<MockDaveState, Result<Vec<u8>, DaveError>>(state, |mut s: MockDaveState| -> Result<Vec<u8>, DaveError> {
+            if s.fail_key_package { return .Err(.KeyPackageFailed) }
+            let .Some(i) = mock_dave_slot(s, session_id) else { return .Err(.NotInitialized) }
+            s.sessions[i].key_packages += 1u64
+            s.key_packages += 1u64
+            let out: Vec<u8> = [0xAAu8, 0xBBu8, s.sessions[i].version.to_u8()]
+            .Ok(out)
+        })
+    }
+    fn process_proposals(session_id: u64, bytes: [u8]) -> Result<Option<Vec<u8>>, DaveError> {
+        std.sync.Mutex.with<MockDaveState, Result<Option<Vec<u8>>, DaveError>>(state, |mut s: MockDaveState| -> Result<Option<Vec<u8>>, DaveError> {
+            let .Some(i) = mock_dave_slot(s, session_id) else { return .Err(.NotInitialized) }
+            if bytes.len() == 0u64 { return .Err(.MlsFailure) }
+            s.sessions[i].proposals += 1u64
+            s.proposals += 1u64
+            match s.proposal_output {
+                .Some(out) => .Ok(.Some(out.clone())),
+                .None => .Ok(.None),
+            }
+        })
+    }
+    fn process_commit(session_id: u64, bytes: [u8]) -> Result<DaveCommitOutcome, DaveError> {
+        std.sync.Mutex.with<MockDaveState, Result<DaveCommitOutcome, DaveError>>(state, |mut s: MockDaveState| -> Result<DaveCommitOutcome, DaveError> {
+            let .Some(i) = mock_dave_slot(s, session_id) else { return .Err(.NotInitialized) }
+            if bytes.len() == 0u64 { return .Err(.MlsFailure) }
+            s.sessions[i].commits += 1u64
+            s.commits += 1u64
+            let outcome = s.commit_outcome
+            if outcome is .Applied {
+                s.sessions[i].established = true
+                s.sessions[i].ratchet = true
+            }
+            .Ok(outcome)
+        })
+    }
+    fn process_welcome(session_id: u64, bytes: [u8]) -> Result<DaveWelcomeOutcome, DaveError> {
+        std.sync.Mutex.with<MockDaveState, Result<DaveWelcomeOutcome, DaveError>>(state, |mut s: MockDaveState| -> Result<DaveWelcomeOutcome, DaveError> {
+            let .Some(i) = mock_dave_slot(s, session_id) else { return .Err(.NotInitialized) }
+            if bytes.len() == 0u64 { return .Err(.MlsFailure) }
+            s.sessions[i].welcomes += 1u64
+            s.welcomes += 1u64
+            let outcome = s.welcome_outcome
+            if outcome is .Joined {
+                s.sessions[i].established = true
+                s.sessions[i].ratchet = true
+            }
+            .Ok(outcome)
+        })
+    }
+    fn has_key_ratchet(session_id: u64, user_id: str) -> Result<bool, DaveError> {
+        std.sync.Mutex.with<MockDaveState, Result<bool, DaveError>>(state, |mut s: MockDaveState| -> Result<bool, DaveError> {
+            let .Some(i) = mock_dave_slot(s, session_id) else { return .Err(.NotInitialized) }
+            let _ = user_id
+            .Ok(s.sessions[i].ratchet)
+        })
+    }
+    fn is_established(session_id: u64) -> Result<bool, DaveError> {
+        std.sync.Mutex.with<MockDaveState, Result<bool, DaveError>>(state, |mut s: MockDaveState| -> Result<bool, DaveError> {
+            let .Some(i) = mock_dave_slot(s, session_id) else { return .Err(.NotInitialized) }
+            .Ok(s.sessions[i].established)
+        })
+    }
+    fn probe_media_fail_closed() -> Result<bool, DaveError> { .Ok(true) }
+
+    fn reset() {
+        std.sync.Mutex.with<MockDaveState, ()>(state, |mut s: MockDaveState| {
+            s.sessions.clear()
+            s.created = 0u64
+            s.destroyed = 0u64
+            s.init_failures = 0u64
+            s.cancellations = 0u64
+            s.external_senders = 0u64
+            s.key_packages = 0u64
+            s.proposals = 0u64
+            s.commits = 0u64
+            s.welcomes = 0u64
+            s.resets = 0u64
+            s.inits = 0u64
+            s.commit_outcome = DaveCommitOutcome.Applied
+            s.welcome_outcome = DaveWelcomeOutcome.Joined
+            s.proposal_output = .None
+            s.fail_key_package = false
+        })
+    }
+    fn set_commit_outcome(outcome: DaveCommitOutcome) {
+        std.sync.Mutex.with<MockDaveState, ()>(state, |mut s: MockDaveState| { s.commit_outcome = outcome })
+    }
+    fn set_welcome_outcome(outcome: DaveWelcomeOutcome) {
+        std.sync.Mutex.with<MockDaveState, ()>(state, |mut s: MockDaveState| { s.welcome_outcome = outcome })
+    }
+    fn set_proposal_output(bytes: Option<Vec<u8>>) {
+        std.sync.Mutex.with<MockDaveState, ()>(state, |mut s: MockDaveState| { s.proposal_output = bytes.clone() })
+    }
+    fn set_fail_key_package(on: bool) {
+        std.sync.Mutex.with<MockDaveState, ()>(state, |mut s: MockDaveState| { s.fail_key_package = on })
+    }
+    fn session_count() -> u64 {
+        std.sync.Mutex.with<MockDaveState, u64>(state, |mut s: MockDaveState| -> u64 { s.sessions.len() })
+    }
+    fn key_package_count() -> u64 {
+        std.sync.Mutex.with<MockDaveState, u64>(state, |mut s: MockDaveState| -> u64 { s.key_packages })
+    }
+    fn external_sender_seen() -> bool {
+        std.sync.Mutex.with<MockDaveState, bool>(state, |mut s: MockDaveState| -> bool {
+            if s.sessions.len() == 0u64 { return false }
+            s.sessions[0].external_sender
+        })
+    }
+    fn recognized_count() -> u64 {
+        std.sync.Mutex.with<MockDaveState, u64>(state, |mut s: MockDaveState| -> u64 {
+            if s.sessions.len() == 0u64 { return 0u64 }
+            s.sessions[0].users.len()
+        })
+    }
+    fn commit_count() -> u64 { std.sync.Mutex.with<MockDaveState, u64>(state, |mut s: MockDaveState| -> u64 { s.commits }) }
+    fn welcome_count() -> u64 { std.sync.Mutex.with<MockDaveState, u64>(state, |mut s: MockDaveState| -> u64 { s.welcomes }) }
+    fn reset_count() -> u64 { std.sync.Mutex.with<MockDaveState, u64>(state, |mut s: MockDaveState| -> u64 { s.resets }) }
+    fn init_count() -> u64 { std.sync.Mutex.with<MockDaveState, u64>(state, |mut s: MockDaveState| -> u64 { s.inits }) }
+    fn protocol_version() -> u16 {
+        std.sync.Mutex.with<MockDaveState, u16>(state, |mut s: MockDaveState| -> u16 {
+            if s.sessions.len() == 0u64 { return 0u16 }
+            s.sessions[0].version
+        })
+    }
+    fn established() -> bool {
+        std.sync.Mutex.with<MockDaveState, bool>(state, |mut s: MockDaveState| -> bool {
+            if s.sessions.len() == 0u64 { return false }
+            s.sessions[0].established
+        })
+    }
+    fn ratchet() -> bool {
+        std.sync.Mutex.with<MockDaveState, bool>(state, |mut s: MockDaveState| -> bool {
+            if s.sessions.len() == 0u64 { return false }
+            s.sessions[0].ratchet
+        })
+    }
+}
+
+priv fn mock_dave_shutdown(move state: std.sync.Mutex<MockDaveState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv fn dave_server_frame(seq: u16, opcode: u8, payload: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_byte(((seq >> 8u16) & 0xFFu16).to_u8())
+    out.push_byte((seq & 0xFFu16).to_u8())
+    out.push_byte(opcode)
+    out.push_bytes(payload.view_of())
+    out
+}
+
+priv fn connect_ready_dave(mut m: VoiceManager, guild: str, channel: str, ssrc: u32, now_ms: u64) needs { FakeVoiceCtl, VoiceTransport, VoiceUdp, DaveProvider } {
+    let _ = m.join_at_with_dave(guild, channel, JoinOptions {}, now_ms)
+    push_steps(hello_ready_steps(1_000u64, ssrc))
+    m.on_gateway_event_with_dave(voice_state_event(guild, channel, "1000", "sess-${guild}"), now_ms)
+    m.on_gateway_event_with_dave(voice_server_event(guild, "voice-token-${guild}", "voice-${guild}.example.test:443"), now_ms)
+    m.pump_at_with_dave(now_ms + 10u64)
+    FakeVoiceCtl.push_text(session_text("aead_aes256_gcm_rtpsize", 1u16))
+    m.pump_at_with_dave(now_ms + 20u64)
+}
+
+priv fn sent_has_text(fragment: str) -> bool needs { FakeVoiceCtl } {
+    for t in FakeVoiceCtl.sent_text() { if t.contains(fragment) { return true } }
+    false
+}
+
+priv fn sent_has_binary_opcode(opcode: u8) -> bool needs { FakeVoiceCtl } {
+    for b in FakeVoiceCtl.sent_binary() { if b.len() > 0u64 && b[0] == opcode { return true } }
+    false
+}
+
+test "M3 mock DAVE provider drives transitions readiness and invalid commit recovery" {
+    provide { FakeVoiceTransport, FakeVoiceUdp, MockDaveProvider, std.tasks.Tasks = std.tasks.PoolTasks } {
+        MockDaveCtl.reset()
+        let m = VoiceManager.new(VoiceConfig.default())
+        connect_ready_dave(mut m, "60", "600", 60u32, 0u64)
+        let st = m.status("60")
+        assert st is .Some(s) && s.phase == .Ready && s.readiness.dave_required && !s.readiness.dave_ready
+        assert st is .Some(s) && s.dave_error == "" && s.dave_recognized_users == 0u64
+        assert MockDaveCtl.session_count() == 1u64 && MockDaveCtl.key_package_count() == 1u64
+        assert sent_has_binary_opcode(26u8)
+        // Client connect/disconnect tracking.
+        FakeVoiceCtl.push_text("{\"op\":11,\"d\":{\"user_ids\":[\"1000\",\"2000\",\"3000\"]}}")
+        FakeVoiceCtl.push_text("{\"op\":13,\"d\":{\"user_id\":\"3000\"}}")
+        m.pump_at_with_dave(30u64)
+        assert MockDaveCtl.recognized_count() == 2u64
+        assert m.status("60") is .Some(s) && s.dave_recognized_users == 2u64
+        // External sender (opcode 25) and proposals (27 -> client 28).
+        FakeVoiceCtl.push_binary(dave_server_frame(1u16, 25u8, [9u8, 8u8, 7u8]))
+        MockDaveCtl.set_proposal_output(.Some([4u8, 5u8, 6u8]))
+        FakeVoiceCtl.push_binary(dave_server_frame(2u16, 27u8, [0u8, 1u8, 2u8]))
+        m.pump_at_with_dave(40u64)
+        assert MockDaveCtl.external_sender_seen() && sent_has_binary_opcode(28u8)
+        assert m.status("60") is .Some(s) && s.dave_external_sender_seen
+        // Commit transition (29) -> client 23 ready -> execute (22) -> DAVE ready, media still blocked.
+        FakeVoiceCtl.push_binary(dave_server_frame(3u16, 29u8, [0u8, 7u8, 0xCCu8, 0xDDu8]))
+        m.pump_at_with_dave(50u64)
+        assert sent_has_text("\"op\":23") && sent_has_text("\"transition_id\":7")
+        assert m.status("60") is .Some(s) && !s.readiness.dave_ready && !s.readiness.media_ready
+        FakeVoiceCtl.push_text("{\"op\":22,\"d\":{\"transition_id\":7}}")
+        m.pump_at_with_dave(60u64)
+        assert m.status("60") is .Some(s) && s.readiness.dave_ready && !s.readiness.media_ready && s.readiness.audio_ready == false
+        assert (m.send_audio("60", [1u8, 2u8, 3u8])) is .Err(VoiceError.MediaNotReady)
+        assert m.diagnostics().media_sends_blocked == 1u64
+        // Welcome transition (30) -> ready -> execute.
+        FakeVoiceCtl.push_binary(dave_server_frame(4u16, 30u8, [0u8, 8u8, 0xEEu8]))
+        m.pump_at_with_dave(70u64)
+        assert sent_has_text("\"transition_id\":8")
+        FakeVoiceCtl.push_text("{\"op\":22,\"d\":{\"transition_id\":8}}")
+        m.pump_at_with_dave(80u64)
+        assert m.status("60") is .Some(s) && s.readiness.dave_ready
+        // Invalid commit: opcode 31, reset/re-init, fresh key package, readiness drops.
+        let kp_before = MockDaveCtl.key_package_count()
+        MockDaveCtl.set_commit_outcome(DaveCommitOutcome.Failed)
+        FakeVoiceCtl.push_binary(dave_server_frame(5u16, 29u8, [0u8, 9u8, 0x01u8]))
+        m.pump_at_with_dave(90u64)
+        assert sent_has_text("\"op\":31") && sent_has_text("\"transition_id\":9")
+        assert MockDaveCtl.reset_count() == 1u64 && MockDaveCtl.init_count() == 1u64
+        assert MockDaveCtl.key_package_count() == kp_before + 1u64
+        assert m.status("60") is .Some(s) && !s.readiness.dave_ready
+        // Invalid welcome recovery.
+        MockDaveCtl.set_welcome_outcome(DaveWelcomeOutcome.Failed)
+        FakeVoiceCtl.push_binary(dave_server_frame(6u16, 30u8, [0u8, 10u8, 0x02u8]))
+        m.pump_at_with_dave(100u64)
+        assert sent_has_text("\"transition_id\":10")
+        assert MockDaveCtl.reset_count() == 2u64 && MockDaveCtl.init_count() == 2u64
+        // Downgrade prepare/execute to protocol 0.
+        FakeVoiceCtl.push_text("{\"op\":21,\"d\":{\"protocol_version\":0,\"transition_id\":11}}")
+        m.pump_at_with_dave(110u64)
+        assert sent_has_text("\"transition_id\":11")
+        FakeVoiceCtl.push_text("{\"op\":22,\"d\":{\"transition_id\":11}}")
+        m.pump_at_with_dave(120u64)
+        let d = m.diagnostics()
+        assert d.dave_invalid_commit_welcome_sent == 2u64 && d.dave_passthrough_downgrades == 1u64
+        assert m.status("60") is .Some(s) && !s.readiness.dave_required && !s.readiness.dave_ready
+        let _ = m.shutdown_with_dave(130u64)
+        assert MockDaveCtl.session_count() == 0u64
+    }
+}
+
+test "M3 mock DAVE provider handles epoch reinit version change and client-only opcodes fail closed" {
+    provide { FakeVoiceTransport, FakeVoiceUdp, MockDaveProvider, std.tasks.Tasks = std.tasks.PoolTasks } {
+        MockDaveCtl.reset()
+        let m = VoiceManager.new(VoiceConfig.default())
+        connect_ready_dave(mut m, "61", "610", 61u32, 0u64)
+        // Prepare epoch 1 re-creates the group and sends a fresh key package.
+        let kp_before = MockDaveCtl.key_package_count()
+        FakeVoiceCtl.push_text("{\"op\":24,\"d\":{\"protocol_version\":1,\"epoch\":1}}")
+        m.pump_at_with_dave(30u64)
+        assert MockDaveCtl.init_count() == 1u64 && MockDaveCtl.key_package_count() == kp_before + 1u64
+        assert m.status("61") is .Some(s) && s.readiness.dave_required && !s.readiness.dave_ready
+        // Establish readiness then change version with retained group (epoch > 1).
+        FakeVoiceCtl.push_binary(dave_server_frame(1u16, 29u8, [0u8, 20u8, 0xAAu8]))
+        m.pump_at_with_dave(40u64)
+        FakeVoiceCtl.push_text("{\"op\":22,\"d\":{\"transition_id\":20}}")
+        m.pump_at_with_dave(50u64)
+        assert m.status("61") is .Some(s) && s.readiness.dave_ready
+        FakeVoiceCtl.push_text("{\"op\":24,\"d\":{\"protocol_version\":1,\"epoch\":2}}")
+        m.pump_at_with_dave(60u64)
+        assert MockDaveCtl.protocol_version() == 1u16 && m.status("61") is .Some(s) && s.readiness.dave_ready
+        // Client-only opcodes received from server fail closed.
+        FakeVoiceCtl.push_text("{\"op\":23,\"d\":{\"transition_id\":1}}")
+        m.pump_at_with_dave(70u64)
+        assert m.status("61") is .Some(s) && s.phase == .Failed && s.last_error == "protocol_error"
+        assert MockDaveCtl.session_count() == 0u64
+        let _ = m.shutdown_with_dave(80u64)
+    }
+}
+
+test "M3 mock DAVE provider fails closed when key package generation fails and cleans up" {
+    provide { FakeVoiceTransport, FakeVoiceUdp, MockDaveProvider, std.tasks.Tasks = std.tasks.PoolTasks } {
+        MockDaveCtl.reset()
+        MockDaveCtl.set_fail_key_package(true)
+        let m = VoiceManager.new(VoiceConfig.default())
+        connect_ready_dave(mut m, "62", "620", 62u32, 0u64)
+        let st = m.status("62")
+        assert st is .Some(s) && s.phase == .Ready && s.readiness.dave_required && !s.readiness.dave_ready
+        assert st is .Some(s) && s.dave_error == "key_package_failed"
+        assert MockDaveCtl.session_count() == 0u64
+        assert (m.send_audio("62", [1u8])) is .Err(VoiceError.DAVEUnavailable)
+        let d = m.diagnostics()
+        assert d.dave_init_failures == 0u64 && d.dave_failures >= 1u64 && d.media_sends_blocked == 1u64
+        let _ = m.shutdown_with_dave(70u64)
+    }
+}
+
+test "M3 voice command runtime with DAVE provider owns and cleans up manager session" {
+    provide { FakeVoiceTransport, FakeVoiceUdp, MockDaveProvider, std.tasks.Tasks = std.tasks.PoolTasks } {
+        MockDaveCtl.reset()
+        let bridge = bdiscord.GatewayBridge.new()
+        let shared = bdiscord.GatewayBridge.share(bridge)
+        let m = VoiceManager.with_bridge(VoiceConfig.default(), move shared)
+        provide { VoiceCommandRuntime.LiveWithDave(move m) } {
+            assert VoiceCommandRuntime.submit(VoiceCommand.Join { guild_id: "63", channel_id: "630", options: JoinOptions {} }, 0u64, .None) is .Ok(_)
+            let _ = VoiceCommandRuntime.pump(10u64)
+            assert VoiceCommandRuntime.status("63") is .Some(s) && s.phase == .AwaitingGateway
+            bdiscord.GatewayBridge.push_voice_event(bridge, bdiscord.GatewayVoiceEvent.VoiceState {
+                guild: "63", channel: "630", user_id: "1000", session_id: "s63", self_mute: false, self_deaf: false,
+            })
+            bdiscord.GatewayBridge.push_voice_event(bridge, bdiscord.GatewayVoiceEvent.VoiceServer {
+                guild: "63", token: "tok63", endpoint: "voice63.example.test:443",
+            })
+            push_steps(hello_ready_steps(1_000u64, 63u32))
+            let _ = VoiceCommandRuntime.pump(20u64)
+            FakeVoiceCtl.push_text(session_text("aead_aes256_gcm_rtpsize", 1u16))
+            let _ = VoiceCommandRuntime.pump(30u64)
+            assert VoiceCommandRuntime.status("63") is .Some(s) && s.readiness.dave_required && !s.readiness.dave_ready
+            assert MockDaveCtl.session_count() == 1u64 && sent_has_binary_opcode(26u8)
+            let _ = VoiceCommandRuntime.submit(VoiceCommand.Leave { guild_id: "63" }, 0u64, .None)
+            let _ = VoiceCommandRuntime.pump(40u64)
+            assert VoiceCommandRuntime.status("63") is .None && MockDaveCtl.session_count() == 0u64
+            let _ = VoiceCommandRuntime.shutdown(50u64)
+        }
+        bdiscord.GatewayBridge.close(move bridge)
+    }
+}

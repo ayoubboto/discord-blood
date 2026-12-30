@@ -1,0 +1,28 @@
+/// `bdiscord_voice_dave`: optional official `discord/libdave` provider for `bdiscord_voice`.
+///
+/// The package compiles a small C ABI shim that dynamically loads the official libdave shared
+/// library at runtime. No libdave binary is linked into core `bdiscord` or the pure-Blood
+/// `bdiscord_voice` package. The provider verifies the installed library's SHA-256, checks the
+/// supported protocol version and fails closed when the library is missing or incompatible.
+Package {
+    name: "bdiscord_voice_dave"
+    version: "0.17.0"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep {
+            name: "bdiscord"
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "bdiscord_voice"
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+    ]
+    ffi: Ffi {
+        symbols: ["bdave_*"]
+        common: Link {
+            c_sources: ["shim.c"]
+        }
+    }
+}
