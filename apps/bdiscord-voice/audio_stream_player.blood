@@ -403,6 +403,9 @@ pub fn StreamingAudioPlayer.pump_voice(mut p: StreamingAudioPlayer, mut manager:
                 },
             }
         }
+        if p.state is .Playing && p.queue.len() == 0u64 && p.stream_ended {
+            p.state = .Completed
+        }
         if p.state is .Completed || p.state is .Failed {
             stream_player_close(p)
             p.stream = .None
@@ -447,6 +450,7 @@ pub fn StreamingAudioPlayer.run_wall_clock_voice(mut p: StreamingAudioPlayer, mu
     }
     report
 }
+
 
 
 

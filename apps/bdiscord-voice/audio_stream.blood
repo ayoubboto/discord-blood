@@ -561,7 +561,7 @@ priv fn stream_refill_wav_frames(mut slot: StreamSlot, max_frames: u64) -> Resul
     while slot.frames_pending.len() < max_frames && !slot.ended {
         if slot.pcm_pending.len() >= 1920u64 {
             let chunk = stream_take_pcm_frame(mut slot)
-            let .Ok(frames) = AudioEncoder.encode_pcm_48k_stereo(chunk.view_of(), 960u32) else { return .Err(.EncoderFailed) }
+            let frames = match AudioEncoder.encode_pcm_48k_stereo(chunk.view_of(), 960u32) { .Ok(f) => f, .Err(e) => return .Err(e) }
             for i in 0..frames.len() { slot.frames_pending.push(frames[i].clone()) }
             continue
         }
@@ -569,7 +569,7 @@ priv fn stream_refill_wav_frames(mut slot: StreamSlot, max_frames: u64) -> Resul
         // Source exhausted: flush any trailing partial PCM frame through the encoder.
         if slot.pcm_pending.len() > 0u64 {
             let chunk = stream_take_pcm_frame(mut slot)
-            let .Ok(frames) = AudioEncoder.encode_pcm_48k_stereo(chunk.view_of(), 960u32) else { return .Err(.EncoderFailed) }
+            let frames = match AudioEncoder.encode_pcm_48k_stereo(chunk.view_of(), 960u32) { .Ok(f) => f, .Err(e) => return .Err(e) }
             for i in 0..frames.len() { slot.frames_pending.push(frames[i].clone()) }
         }
         slot.ended = true
@@ -591,7 +591,7 @@ priv fn stream_refill_synthetic(mut slot: StreamSlot, max_frames: u64) -> Result
             pcm.push(base.to_i16())
             pcm.push((base / 2i32).to_i16())
         }
-        let .Ok(frames) = AudioEncoder.encode_pcm_48k_stereo(pcm.view_of(), 960u32) else { return .Err(.EncoderFailed) }
+        let frames = match AudioEncoder.encode_pcm_48k_stereo(pcm.view_of(), 960u32) { .Ok(f) => f, .Err(e) => return .Err(e) }
         for i in 0..frames.len() { slot.frames_pending.push(frames[i].clone()) }
         slot.synth_next_frame += 1u64
     }
@@ -826,6 +826,7 @@ pub layer AudioStreamProvider.Builtin: AudioStreamProvider needs { std.sys.Fs, A
         })
     }
 }
+
 
 
 

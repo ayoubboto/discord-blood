@@ -1,0 +1,183 @@
+/// M5.2 policy, runtime, reconnect and session-replacement tests.
+namespace bdiscord_voice;
+
+priv fn policy_actor(user: str, channel: str, perms: u64, roles: Vec<str>) -> MusicActor {
+    MusicActor { guild_id: "10", user_id: user.clone(), voice_channel_id: channel.clone(), permissions: perms, role_ids: roles.clone() }
+}
+
+test "M5 policy voice membership permissions ownership DJ moderator cooldown clear confirmation and stale generation" {
+    let p = MusicPolicy { dj_role_id: "dj-role", moderator_permission: bdiscord.PERM_MANAGE_MESSAGES, command_cooldown_ms: 100u64, max_tracks_per_user: 1u64, require_clear_confirmation: true }
+    let member = policy_actor("100", "voice-1", PERMISSION_CONNECT | PERMISSION_SPEAK, [])
+    let no_connect = policy_actor("101", "voice-1", PERMISSION_SPEAK, [])
+    let no_speak = policy_actor("102", "voice-1", PERMISSION_CONNECT, [])
+    let not_in_voice = policy_actor("103", "", PERMISSION_CONNECT | PERMISSION_SPEAK, [])
+    let other_channel = policy_actor("104", "voice-2", PERMISSION_CONNECT | PERMISSION_SPEAK, [])
+    let moderator = policy_actor("105", "voice-1", PERMISSION_CONNECT | PERMISSION_SPEAK | bdiscord.PERM_MANAGE_MESSAGES, [])
+    let dj = policy_actor("106", "voice-1", PERMISSION_CONNECT | PERMISSION_SPEAK, ["dj-role"])
+    assert p.authorize(member, .Play, "", "voice-1", 0u64, 10u64, false) is .Ok(_)
+    assert p.authorize(member, .Play, "", "voice-1", 10u64, 50u64, false) is .Err(PlayerError.Cooldown)
+    assert p.authorize(member, .Play, "", "voice-1", 10u64, 110u64, false) is .Ok(_)
+    assert p.authorize(no_connect, .Play, "", "voice-1", 0u64, 10u64, false) is .Err(PlayerError.Unauthorized)
+    assert p.authorize(no_speak, .Play, "", "voice-1", 0u64, 10u64, false) is .Err(PlayerError.Unauthorized)
+    assert p.authorize(not_in_voice, .Play, "", "voice-1", 0u64, 10u64, false) is .Err(PlayerError.NotInVoiceChannel)
+    assert p.authorize(other_channel, .Play, "", "voice-1", 0u64, 10u64, false) is .Err(PlayerError.NotSameVoiceChannel)
+    assert p.authorize(member, .Shuffle, "", "voice-1", 0u64, 10u64, false) is .Err(PlayerError.Unauthorized)
+    assert p.authorize(dj, .Shuffle, "", "voice-1", 0u64, 10u64, false) is .Ok(_)
+    assert p.authorize(moderator, .Volume, "", "voice-1", 0u64, 10u64, false) is .Ok(_)
+    // Requester ownership for track controls.
+    assert p.authorize(member, .Skip, "100", "voice-1", 0u64, 10u64, false) is .Ok(_)
+    assert p.authorize(member, .Skip, "999", "voice-1", 0u64, 10u64, false) is .Err(PlayerError.Unauthorized)
+    assert p.authorize(moderator, .Skip, "999", "voice-1", 0u64, 10u64, false) is .Ok(_)
+    // Destructive clear requires moderator and confirmation.
+    assert p.authorize(member, .Clear, "", "voice-1", 0u64, 10u64, true) is .Err(PlayerError.Unauthorized)
+    assert p.authorize(moderator, .Clear, "", "voice-1", 0u64, 10u64, false) is .Err(PlayerError.ConfirmationRequired)
+    assert p.authorize(moderator, .Clear, "", "voice-1", 0u64, 10u64, true) is .Ok(_)
+    assert p.authorize(member, .Join, "", "", 0u64, 10u64, false) is .Ok(_)
+    assert p.authorize(member, .Play, "", "", 0u64, 10u64, false) is .Err(PlayerError.NotConnected)
+    // Per-user queue limit and stale panel generation.
+    let q = MusicQueue.new(10u64, 5u64)
+    let t1 = MusicTrack { title: "u1", requester_id: "100", source: AudioSourceSpec.synthetic(960u64, 440u32, 1000i16), duration_ms: 20u64, seekable: true }
+    let t2 = MusicTrack { title: "u1b", requester_id: "100", source: AudioSourceSpec.synthetic(960u64, 440u32, 1000i16), duration_ms: 20u64, seekable: true }
+    let _ = q.enqueue(t1)
+    assert p.check_user_queue_limit(q, "100") is .Err(PlayerError.QueueFull)
+    assert p.check_user_queue_limit(q, "200") is .Ok(_)
+    let _ = t2
+    assert MusicPolicy.check_panel_generation(1u64, 1u64) is .Ok(_)
+    assert MusicPolicy.check_panel_generation(1u64, 2u64) is .Err(PlayerError.StaleControl)
+    assert MusicPolicy.refresh_allowed(0u64, 0u64, 2000u64)
+    assert !MusicPolicy.refresh_allowed(1000u64, 2500u64, 2000u64)
+    assert MusicPolicy.refresh_allowed(1000u64, 3000u64, 2000u64)
+}
+
+test "M5 MusicRuntime joins plays controls snapshots events diagnostics and shuts down" {
+    provide { std.sys.SystemFs, FakeVoiceTransport, FakeVoiceUdp, bdiscord_voice.DaveProvider.Unavailable, TestAudioEncoder, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        let bridge = bdiscord.GatewayBridge.new()
+        let shared = bdiscord.GatewayBridge.share(bridge)
+        let vm = VoiceManager.with_bridge(VoiceConfig { media_transport_enabled: true }, move shared)
+        provide { MusicRuntime.Live(move vm, MusicRuntimeConfig.default()) } {
+            assert MusicRuntime.join("700", "7000", JoinOptions {}, 0u64, .None) is .Ok(_)
+            bdiscord.GatewayBridge.push_voice_event(bridge, bdiscord.GatewayVoiceEvent.VoiceState {
+                guild: "700", channel: "7000", user_id: "1000", session_id: "sess-700", self_mute: false, self_deaf: false,
+            })
+            bdiscord.GatewayBridge.push_voice_event(bridge, bdiscord.GatewayVoiceEvent.VoiceServer {
+                guild: "700", token: "voice-token-700", endpoint: "voice-700.example.test:443",
+            })
+            FakeVoiceCtl.push_text(hello_text(1_000u64))
+            FakeVoiceCtl.push_text(ready_text(700u32, "[\"aead_aes256_gcm_rtpsize\"]"))
+            let _ = MusicRuntime.pump(10u64)
+            FakeVoiceCtl.push_text(session_text("aead_aes256_gcm_rtpsize", 0u16))
+            let _ = MusicRuntime.pump(20u64)
+            assert MusicRuntime.voice_status("700") is .Some(s) && s.phase == .Ready
+            let _ = MusicRuntime.set_repeat("700", RepeatMode.All)
+            let _ = MusicRuntime.set_volume("700", 0.75f32)
+            assert MusicRuntime.snapshot("700") is .Some(s) && s.volume == 0.75f32 && s.repeat_mode is .All
+            assert MusicRuntime.set_repeat("700", RepeatMode.Off) is .Ok(_)
+            let .Ok(track) = MusicRuntime.play("700", MusicTrack.synthetic("runtime-song", 1920u64, 440u32, 6000i16), 30u64, .None) else { assert false; return }
+            assert track.title == "runtime-song"
+            let d0 = MusicRuntime.pump(30u64)
+            assert d0.players.players == 1u64 && d0.players.playing == 1u64
+            assert MusicRuntime.snapshot("700") is .Some(s) && s.position_ms == 20u64
+            let _ = MusicRuntime.pump(50u64)
+            assert MusicRuntime.snapshot("700") is .Some(s) && s.state == PlaybackState.Completed
+            assert MusicRuntime.diagnostics().voice.media_frames_sent >= 2u64
+            let evs = MusicRuntime.events()
+            let started = 0u64
+            let ended = 0u64
+            let finished = 0u64
+            for e in evs {
+                let k = PlayerEvent.kind(e)
+                if k == "track_started" { started += 1u64 }
+                if k == "track_ended" { ended += 1u64 }
+                if k == "queue_finished" { finished += 1u64 }
+            }
+            assert started >= 1u64 && ended >= 1u64 && finished >= 1u64
+            let .Some(page) = MusicRuntime.queue_page("700", 0u64, 5u64) else { assert false; return }
+            assert page.total == 0u64
+            assert MusicRuntime.take_events().len() == evs.len()
+            let d = MusicRuntime.shutdown(100u64)
+            assert d.closed && d.players.players == 0u64 && d.voice.active_sessions == 0u64
+        }
+        bdiscord.GatewayBridge.close(move bridge)
+    }
+}
+
+test "M5 voice reconnect pauses and resumes playback while session replacement stops and allows explicit resume" {
+    provide { std.sys.SystemFs, FakeVoiceTransport, FakeVoiceUdp, bdiscord_voice.DaveProvider.Unavailable, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        TestSinkCtl.reset()
+        let vm = VoiceManager.new(VoiceConfig { media_transport_enabled: true, reconnect_base_ms: 10u64, reconnect_max_ms: 50u64 })
+        connect_ready_plain(mut vm, "800", "8000", 800u32, "aead_aes256_gcm_rtpsize", 0u16, 0u64)
+        assert vm.set_audio_ready("800", true) is .Ok(_)
+        let pm = PlayerManager.new(MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64 } })
+        let .Ok(track) = pm.play("800", music_test_track("reconnect-song", 1920u64), 0u64) else { assert false; return }
+        pm.tick_voice(mut vm, 0u64)
+        assert pm.player_snapshot("800") is .Some(s) && s.state == PlaybackState.Playing && s.position_ms == 20u64
+        // Transport interruption triggers reconnect; playback pauses while voice is unavailable.
+        FakeVoiceCtl.push_transport_error()
+        vm.pump_at_with_dave(10u64)
+        pm.tick_voice(mut vm, 15u64)
+        assert pm.player_snapshot("800") is .Some(s) && s.state == PlaybackState.Paused && s.position_ms == 20u64
+        // Resume handshake completes on the same generation; playback resumes.
+        vm.pump_at_with_dave(20u64)
+        FakeVoiceCtl.push_text(hello_text(1_000u64))
+        vm.pump_at_with_dave(21u64)
+        FakeVoiceCtl.push_text("{\"op\":9,\"d\":null}")
+        vm.pump_at_with_dave(22u64)
+        assert vm.status("800") is .Some(s) && s.phase == .Ready
+        pm.tick_voice(mut vm, 25u64)
+        assert pm.player_snapshot("800") is .Some(s) && s.state == PlaybackState.Completed
+        let evs = pm.take_events()
+        let disconnected = 0u64
+        let resumed = 0u64
+        for e in evs {
+            let k = PlayerEvent.kind(e)
+            if k == "player_disconnected" { disconnected += 1u64 }
+            if k == "playback_resumed" { resumed += 1u64 }
+        }
+        assert disconnected >= 1u64 && resumed >= 1u64
+
+        // Session replacement: leave and rejoin a new generation while a track is playing.
+        let .Ok(track2) = pm.play("800", music_test_track("replace-song", 1920u64), 100u64) else { assert false; return }
+        pm.tick_voice(mut vm, 100u64)
+        assert pm.player_snapshot("800") is .Some(s) && s.state == PlaybackState.Playing && s.current is .Some(t) && t.id == track2.id
+        assert vm.leave_at_with_dave("800", 110u64) is .Ok(_)
+        let _ = vm.join_at_with_dave("800", "8000", JoinOptions {}, 120u64)
+        FakeVoiceCtl.push_text(hello_text(1_000u64))
+        FakeVoiceCtl.push_text(ready_text(800u32, "[\"aead_aes256_gcm_rtpsize\"]"))
+        vm.on_gateway_event_with_dave(voice_state_event("800", "8000", "1000", "sess-new-800"), 121u64)
+        vm.on_gateway_event_with_dave(voice_server_event("800", "voice-token-800", "voice-800.example.test:443"), 122u64)
+        vm.pump_at_with_dave(123u64)
+        FakeVoiceCtl.push_text(session_text("aead_aes256_gcm_rtpsize", 0u16))
+        vm.pump_at_with_dave(124u64)
+        assert vm.set_audio_ready("800", true) is .Ok(_)
+        pm.tick_voice(mut vm, 130u64)
+        assert pm.player_snapshot("800") is .Some(s) && s.state == PlaybackState.Stopped
+        let evs2 = pm.take_events()
+        let replaced = false
+        for e in evs2 {
+            match e {
+                .PlayerDisconnected { reason, .. } => if reason == "session_replaced" { replaced = true },
+                _ => (),
+            }
+        }
+        assert replaced
+        // Explicit resume restarts the current track after replacement.
+        assert pm.resume("800", 140u64) is .Ok(_)
+        assert pm.player_snapshot("800") is .Some(s) && s.state == PlaybackState.Playing
+        pm.tick_voice(mut vm, 140u64)
+        assert pm.player_snapshot("800") is .Some(s) && s.state == PlaybackState.Playing
+        pm.tick_voice(mut vm, 160u64)
+        assert pm.player_snapshot("800") is .Some(s) && s.state == PlaybackState.Completed
+        pm.shutdown_voice(mut vm, 200u64)
+        let _ = vm.shutdown_with_dave(210u64)
+        assert FakeUdpCtl.active() == 0u64
+        let _ = track
+    }
+}
+
+
+
+

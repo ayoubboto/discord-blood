@@ -844,6 +844,9 @@ pub fn event_from(t: str, d: std.json.Value, prefix: str) -> Option<Event> {
         }
         e.permissions = member_permissions(d)
         e.app_permissions = app_permissions(d)
+        if json_field(d, "member") is .Some(member_json) {
+            e.member_data = Member.parse(json_str(d, "guild_id"), member_json)
+        }
         e.application_id = json_str(d, "application_id")
         e.interaction_type = strict_decimal(json_number(d, "type"))
         e.locale = json_str(d, "locale")
