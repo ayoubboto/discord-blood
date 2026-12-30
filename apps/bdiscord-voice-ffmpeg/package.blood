@@ -1,0 +1,21 @@
+/// `bdiscord_voice_ffmpeg`: optional FFmpeg CLI bridge for decoding local authorized/synthetic
+/// audio files into 48 kHz stereo PCM16 WAV bytes accepted by `bdiscord_voice.AudioSource`.
+///
+/// This package does not bundle or link FFmpeg. It invokes the user's installed FFmpeg process
+/// with bounded output/time and fails closed when the program is missing or decoding fails.
+Package {
+    name: "bdiscord_voice_ffmpeg"
+    version: "0.17.0"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep {
+            name: "bdiscord"
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "bdiscord_voice"
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+    ]
+}

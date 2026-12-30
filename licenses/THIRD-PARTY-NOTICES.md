@@ -532,3 +532,17 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
+
+## Xiph.Org libopus 1.6.1 — BSD License (optional provider)
+
+The optional `apps/bdiscord-voice-opus` provider dynamically loads an installed official
+Xiph.Org libopus 1.6.1 shared library; no libopus binary is committed or linked into core
+packages. libopus is Copyright 2001-2023 Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin,
+Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding, Erik de Castro Lopo, Mozilla
+and Amazon, and is licensed under the BSD 3-Clause license. The full license text and patent
+notice are in [opus-COPYING.txt](opus-COPYING.txt). Source archive SHA-256:
+`6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1`; verified Windows x64
+DLL SHA-256: `00fdbcf1b0397c0c56d92cda3df15e84f89644cdb777be75c9858c543b83b4be`.
+
+The optional `apps/bdiscord-voice-ffmpeg` bridge invokes a user-installed FFmpeg executable and
+does not bundle or link FFmpeg. FFmpeg licensing depends on the user's build (LGPL/GPL).

@@ -1,0 +1,197 @@
+/// Offline tests for the optional official libopus provider. The tests load the locally built
+/// official Xiph.Org libopus 1.6.1 shared library from the ignored vendor directory, verify its
+/// SHA-256 and exercise real encode/decode plus the Blood AudioEncoder/AudioTrack integration.
+namespace bdiscord_voice_opus;
+
+priv fn official_config() -> LibOpusConfig {
+    LibOpusConfig.official("apps/bdiscord-voice-opus/vendor/${libopus_platform_filename()}")
+}
+
+priv fn pcm_pattern(frames: u64) -> Vec<i16> {
+    let pcm: Vec<i16> = []
+    for i in 0..frames {
+        let phase = (i % 160u64).to_i32()
+        let tri = if phase < 80i32 { phase * 200i32 } else { (160i32 - phase) * 200i32 }
+        let v = (tri - 8000i32).to_i16()
+        pcm.push(v)
+        pcm.push((tri / 2i32 - 4000i32).to_i16())
+    }
+    pcm
+}
+
+priv fn pcm_energy(pcm: [i16]) -> u64 {
+    let sum = 0u64
+    for s in pcm {
+        let v = s.to_i32()
+        let a = if v < 0i32 { (-v).to_u64() } else { v.to_u64() }
+        sum += a
+    }
+    sum
+}
+
+test "libopus provider verifies official library and roundtrips real Opus frames" {
+    provide { std.sys.SystemFs, LibOpusShim, LibOpus.Live(official_config()) } {
+        let info = LibOpusDiagnostics.info()
+        if !info.available {
+            assert info.error == "library_unreadable" || info.error == "unsupported_platform"
+            return
+        }
+        assert info.available && info.integrity_verified && info.library_loaded
+        assert info.library == "xiph/opus" && info.library_version == "1.6.1"
+        assert info.native_version.contains("1.6.1")
+        assert info.error == ""
+        let json = LibOpusInfo.json(info)
+        assert json.contains("\"available\":true") && json.contains("integrity_verified")
+        assert !json.contains("vendor") && !json.contains("libopus.dll") && !json.contains("secret")
+        assert bdiscord_voice.AudioEncoder.available()
+        assert bdiscord_voice.AudioEncoder.name() == "libopus"
+
+        let pcm = pcm_pattern(4u64 * 960u64)
+        let .Ok(frames) = bdiscord_voice.AudioEncoder.encode_pcm_48k_stereo(pcm.view_of(), 960u32) else { assert false; return }
+        assert frames.len() == 4u64
+        let total_energy = 0u64
+        for frame in frames {
+            assert frame.samples == 960u32 && frame.bytes.len() > 0u64 && frame.bytes.len() <= 4096u64
+            assert bdiscord_voice.opus_packet_samples(frame.bytes.view_of()) is .Ok(960u32)
+            let .Ok(decoded) = bdiscord_voice.AudioEncoder.decode_opus_48k_stereo(frame.bytes.view_of(), 960u32) else { assert false; return }
+            assert decoded.len() == 1920u64
+            total_energy += pcm_energy(decoded.view_of())
+        }
+        assert total_energy > 100_000u64
+        let after = LibOpusDiagnostics.info()
+        assert after.frames_encoded == 4u64 && after.frames_decoded == 4u64
+        assert after.encode_failures == 0u64 && after.decode_failures == 0u64
+    }
+}
+
+test "libopus provider integrates with WAV AudioTrack volume and AudioPlayer" {
+    provide { std.sys.SystemFs, LibOpusShim, LibOpus.Live(official_config()), bdiscord_voice.AudioSink.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if !bdiscord_voice.AudioEncoder.available() { return }
+        // 960 stereo frames at 48 kHz = exactly one 20 ms Opus frame.
+        let pcm = pcm_pattern(960u64)
+        let data: Vec<u8> = []
+        for s in pcm {
+            let v = s.to_u16()
+            data.push_byte((v & 0xffu16).to_u8())
+            data.push_byte(((v >> 8u16) & 0xffu16).to_u8())
+        }
+        let wav: Vec<u8> = []
+        push_tag(mut wav, "RIFF")
+        push_u32_le(mut wav, (36u64 + data.len()).to_u32())
+        push_tag(mut wav, "WAVE")
+        push_tag(mut wav, "fmt ")
+        push_u32_le(mut wav, 16u32)
+        push_u16_le(mut wav, 1u16)
+        push_u16_le(mut wav, 2u16)
+        push_u32_le(mut wav, 48000u32)
+        push_u32_le(mut wav, 192000u32)
+        push_u16_le(mut wav, 4u16)
+        push_u16_le(mut wav, 16u16)
+        push_tag(mut wav, "data")
+        push_u32_le(mut wav, data.len().to_u32())
+        wav.push_bytes(data.view_of())
+
+        let .Ok(track) = bdiscord_voice.AudioTrack.from_wav(wav.view_of()) else { assert false; return }
+        assert track.kind == "wav" && track.frames.len() == 1u64 && track.duration_ms == 20u64
+        let .Ok(scaled) = bdiscord_voice.AudioTrack.from_wav(wav.view_of()) else { assert false; return }
+        assert bdiscord_voice.AudioTrack.apply_volume(mut scaled, 0.5f32) is .Ok(_)
+        assert scaled.frames.len() == 1u64
+        let .Ok(half_pcm) = bdiscord_voice.AudioEncoder.decode_opus_48k_stereo(scaled.frames[0u64].bytes.view_of(), 960u32) else { assert false; return }
+        assert half_pcm.len() == 1920u64 && pcm_energy(half_pcm.view_of()) > 1000u64
+
+        let p = bdiscord_voice.AudioPlayer.new(bdiscord_voice.AudioPlayerConfig.default())
+        p.bind_guild("guild-opus")
+        assert p.load(track) is .Ok(_)
+        assert p.play(0u64) is .Ok(_)
+        let report = p.pump(0u64, .None)
+        assert report.frames_sent == 1u64 && report.state == bdiscord_voice.PlaybackState.Completed
+        assert p.metrics().frames_played == 1u64 && p.metrics().underruns == 0u64
+    }
+}
+
+test "libopus provider handles partial frames invalid input and fail-closed configuration" {
+    provide { std.sys.SystemFs, LibOpusShim, LibOpus.Live(official_config()) } {
+        if !bdiscord_voice.AudioEncoder.available() {
+            assert bdiscord_voice.AudioEncoder.encode_pcm_48k_stereo([1i16, 2i16], 960u32) is .Err(bdiscord_voice.PlaybackError.MissingDependency)
+            return
+        }
+        // Partial trailing frame is padded with silence and still yields full Opus frames.
+        let pcm = pcm_pattern(960u64)
+        let partial: Vec<i16> = []
+        for i in 0..100u64 { partial.push(pcm[i]) }
+        let .Ok(frames) = bdiscord_voice.AudioEncoder.encode_pcm_48k_stereo(partial.view_of(), 960u32) else { assert false; return }
+        assert frames.len() == 1u64 && frames[0u64].samples == 960u32
+        assert bdiscord_voice.AudioEncoder.encode_pcm_48k_stereo([], 960u32) is .Err(bdiscord_voice.PlaybackError.InvalidAudio)
+        assert bdiscord_voice.AudioEncoder.encode_pcm_48k_stereo(pcm.view_of(), 1000u32) is .Err(bdiscord_voice.PlaybackError.InvalidAudio)
+        assert bdiscord_voice.AudioEncoder.encode_pcm_48k_stereo([1i16], 960u32) is .Err(bdiscord_voice.PlaybackError.InvalidAudio)
+        assert bdiscord_voice.AudioEncoder.decode_opus_48k_stereo([], 960u32) is .Err(bdiscord_voice.PlaybackError.InvalidAudio)
+        assert bdiscord_voice.AudioEncoder.decode_opus_48k_stereo([0xF8u8, 1u8], 6000u32) is .Err(bdiscord_voice.PlaybackError.InvalidAudio)
+        assert bdiscord_voice.AudioEncoder.decode_opus_48k_stereo([0xFFu8, 0xFFu8, 0xFFu8], 960u32) is .Err(bdiscord_voice.PlaybackError.DecoderFailed)
+        let diag = LibOpusDiagnostics.info()
+        assert diag.encode_failures == 3u64 && diag.decode_failures == 3u64
+    }
+    provide { std.sys.SystemFs, LibOpusShim } {
+        let missing = LibOpusConfig.official("apps/bdiscord-voice-opus/vendor/not-installed-libopus")
+        provide { LibOpus.Live(missing) } {
+            provide { bdiscord_voice.AudioEncoder.Unavailable } { assert !bdiscord_voice.AudioEncoder.available() }
+            assert LibOpusDiagnostics.info().error == "library_unreadable"
+            assert bdiscord_voice.AudioEncoder.encode_pcm_48k_stereo([1i16, 2i16], 960u32) is .Err(bdiscord_voice.PlaybackError.MissingDependency)
+        }
+        let wrong = LibOpusConfig {
+            library_path: official_config().library_path,
+            expected_sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        }
+        provide { LibOpus.Live(wrong) } {
+            provide { bdiscord_voice.AudioEncoder.Unavailable } { assert !bdiscord_voice.AudioEncoder.available() }
+            let info = LibOpusDiagnostics.info()
+            assert info.error == "integrity_failed" && !info.integrity_verified
+            assert bdiscord_voice.AudioEncoder.decode_opus_48k_stereo([0xF8u8, 1u8], 960u32) is .Err(bdiscord_voice.PlaybackError.MissingDependency)
+        }
+        let bad_expected = LibOpusConfig { library_path: official_config().library_path, expected_sha256: "short" }
+        provide { LibOpus.Live(bad_expected) } {
+            assert LibOpusDiagnostics.info().error == "unsupported_platform"
+        }
+    }
+}
+
+test "libopus provider survives repeated layers and frame loops without native leaks" {
+    let heap_before = std.perf.heap_bytes()
+    provide { std.sys.SystemFs, LibOpusShim } {
+        let pcm = pcm_pattern(1u64)
+        for _ in 0..8u64 {
+            provide { LibOpus.Live(official_config()) } {
+                if !bdiscord_voice.AudioEncoder.available() { return }
+                assert bdiscord_voice.AudioEncoder.available()
+                let .Ok(frames) = bdiscord_voice.AudioEncoder.encode_pcm_48k_stereo(pcm.view_of(), 960u32) else { assert false; return }
+                for _ in 0..25u64 {
+                    let .Ok(decoded) = bdiscord_voice.AudioEncoder.decode_opus_48k_stereo(frames[0u64].bytes.view_of(), 960u32) else { assert false; return }
+                    assert decoded.len() == 1920u64
+                }
+            }
+            // After scope exit the native provider is released.
+            provide { bdiscord_voice.AudioEncoder.Unavailable } { assert !bdiscord_voice.AudioEncoder.available() }
+        }
+    }
+    let heap_after = std.perf.heap_bytes()
+    assert heap_after <= heap_before + 8_388_608u64
+}
+
+priv fn push_tag(mut out: Vec<u8>, tag: str) {
+    for i in 0..4u64 { out.push_byte(tag.byte(i)) }
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push_byte((v & 0xffu16).to_u8())
+    out.push_byte(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push_byte((v & 0xffu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xffu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xffu32).to_u8())
+    out.push_byte(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+
+
+

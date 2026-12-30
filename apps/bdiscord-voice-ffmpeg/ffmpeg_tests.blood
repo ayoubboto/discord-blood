@@ -1,0 +1,92 @@
+/// Offline tests for the optional FFmpeg CLI bridge. Tests use a synthetic local WAV fixture
+/// created in a temporary directory; no user audio, network or Discord service is involved.
+namespace bdiscord_voice_ffmpeg;
+
+priv fn push_tag(mut out: Vec<u8>, tag: str) {
+    for i in 0..4u64 { out.push_byte(tag.byte(i)) }
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push_byte((v & 0xffu16).to_u8())
+    out.push_byte(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push_byte((v & 0xffu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xffu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xffu32).to_u8())
+    out.push_byte(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn synthetic_wav() -> Vec<u8> {
+    // 8000 Hz mono 16-bit, 800 frames = 100 ms.
+    let data: Vec<u8> = []
+    for i in 0..800u64 {
+        let v = (((i % 80u64) * 100u64).to_i32() - 4000i32).to_i16()
+        push_u16_le(mut data, v.to_u16())
+    }
+    let out: Vec<u8> = []
+    push_tag(mut out, "RIFF")
+    push_u32_le(mut out, (36u64 + data.len()).to_u32())
+    push_tag(mut out, "WAVE")
+    push_tag(mut out, "fmt ")
+    push_u32_le(mut out, 16u32)
+    push_u16_le(mut out, 1u16)
+    push_u16_le(mut out, 1u16)
+    push_u32_le(mut out, 8000u32)
+    push_u32_le(mut out, 16000u32)
+    push_u16_le(mut out, 2u16)
+    push_u16_le(mut out, 16u16)
+    push_tag(mut out, "data")
+    push_u32_le(mut out, data.len().to_u32())
+    out.push_bytes(data.view_of())
+    out
+}
+
+test "ffmpeg optional bridge fails closed when missing and validates configuration" {
+    provide { std.sys.SystemProcess } {
+        assert !Ffmpeg.available("bdiscord-ffmpeg-not-installed") && !Ffmpeg.available("")
+        let missing = Ffmpeg.decode_to_wav_with_program("bdiscord-ffmpeg-not-installed", FfmpegConfig.default(), "synthetic.wav")
+        assert missing is .Err(bdiscord_voice.PlaybackError.MissingDependency)
+        assert Ffmpeg.decode_to_wav(FfmpegConfig.default(), "") is .Err(bdiscord_voice.PlaybackError.InvalidAudio)
+        assert Ffmpeg.decode_to_wav(FfmpegConfig { timeout_ms: 0u64 }, "x.wav") is .Err(bdiscord_voice.PlaybackError.InvalidAudio)
+        assert Ffmpeg.decode_to_wav(FfmpegConfig { max_output_bytes: 10u64 }, "x.wav") is .Err(bdiscord_voice.PlaybackError.InvalidAudio)
+        assert Ffmpeg.decode_to_wav(FfmpegConfig { timeout_ms: MAX_TIMEOUT_MS + 1u64 }, "x.wav") is .Err(bdiscord_voice.PlaybackError.InvalidAudio)
+        let info = Ffmpeg.info("bdiscord-ffmpeg-not-installed")
+        assert !info.available && info.error == "missing_dependency"
+        let json = FfmpegInfo.json(info)
+        assert json.contains("\"available\":false") && json.contains("missing_dependency")
+    }
+}
+
+test "ffmpeg optional bridge decodes a synthetic local fixture when installed" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let wav = synthetic_wav()
+        if !Ffmpeg.available("ffmpeg") {
+            assert Ffmpeg.decode_to_wav(FfmpegConfig.default(), "synthetic.wav") is .Err(bdiscord_voice.PlaybackError.MissingDependency)
+            return
+        }
+        let info = Ffmpeg.info("ffmpeg")
+        assert info.available && info.version.contains("ffmpeg")
+        let version = Ffmpeg.version("ffmpeg")
+        assert version is .Ok(v) && v.contains("ffmpeg")
+        std.test.with_temp_dir("bdiscord-ffmpeg-", |dir| {
+            let input = "${dir}/input.wav"
+            std.sys.Fs.write(input, wav.clone()) catch { _ => { assert false; return } }
+            let decoded = Ffmpeg.decode_to_wav(FfmpegConfig.default(), input)
+            assert decoded is .Ok(_)
+            let .Ok(decoded_bytes) = decoded else { return }
+            let clip = bdiscord_voice.decode_wav(decoded_bytes.view_of())
+            assert clip is .Ok(c) && c.sample_rate == 48000u32 && c.channels == 2u16 && c.samples.len() > 0u64
+            // Missing input file is a decoder failure, not a silent success.
+            assert Ffmpeg.decode_to_wav(FfmpegConfig.default(), "${dir}/missing.wav") is .Err(bdiscord_voice.PlaybackError.DecoderFailed)
+            // Too-small output cap is rejected.
+            assert Ffmpeg.decode_to_wav(FfmpegConfig { max_output_bytes: 44u64 }, input) is .Err(bdiscord_voice.PlaybackError.InvalidAudio)
+            let _ = std.sys.Fs.remove(input) catch { std.sys.IoError { .. } => { assert false } }
+        })?
+    }
+}
+
+
+
+

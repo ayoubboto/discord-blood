@@ -1,0 +1,375 @@
+/// Independently compiling offline M4 audio examples.
+///
+/// The demo runs all eight scenarios without any live Discord connection or user audio:
+/// local WAV encoding/playback (optional official libopus provider), authorized/synthetic
+/// pre-encoded Opus frames, start/pause/resume/stop, volume, cancellation, missing encoder
+/// dependency, invalid audio input and fake voice transport media delivery.
+namespace voice_audio;
+
+// ---------------------------------------------------------------------------------------------
+// Minimal deterministic fake VoiceTransport / VoiceUdp layers
+// ---------------------------------------------------------------------------------------------
+
+priv struct ExTransportState {
+    next_id: u64 = 1u64,
+    active: u64 = 0u64,
+    connects: u64 = 0u64,
+    steps: Vec<str> = [],
+    sent_text: Vec<str> = [],
+}
+
+priv fn ex_transport_shutdown(move state: std.sync.Mutex<ExTransportState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv service ExTransportCtl {
+    fn push_text(text: str);
+    fn sent_text_count() -> u64;
+    fn clear();
+}
+
+priv layer ExTransport: bdiscord_voice.VoiceTransport, ExTransportCtl {
+    let state: std.sync.Mutex<ExTransportState> = std.sync.Mutex.new(ExTransportState {})
+    defer ex_transport_shutdown(move state)
+
+    fn connect(url: str, now_ms: u64) -> Result<u64, bdiscord_voice.VoiceTransportError> {
+        let _ = url
+        let _ = now_ms
+        std.sync.Mutex.with<ExTransportState, Result<u64, bdiscord_voice.VoiceTransportError>>(state, |mut s: ExTransportState| -> Result<u64, bdiscord_voice.VoiceTransportError> {
+            let id = s.next_id
+            s.next_id += 1u64
+            s.connects += 1u64
+            s.active += 1u64
+            .Ok(id)
+        })
+    }
+    fn send_text(id: u64, text: str, deadline_ms: u64) -> Result<(), bdiscord_voice.VoiceTransportError> {
+        let _ = id
+        let _ = deadline_ms
+        std.sync.Mutex.with<ExTransportState, Result<(), bdiscord_voice.VoiceTransportError>>(state, |mut s: ExTransportState| -> Result<(), bdiscord_voice.VoiceTransportError> {
+            s.sent_text.push(text.clone())
+            .Ok(())
+        })
+    }
+    fn send_binary(id: u64, bytes: [u8], deadline_ms: u64) -> Result<(), bdiscord_voice.VoiceTransportError> {
+        let _ = id
+        let _ = bytes
+        let _ = deadline_ms
+        .Ok(())
+    }
+    fn next_event(id: u64, deadline_ms: u64) -> Result<Option<bdiscord_voice.VoiceEvent>, bdiscord_voice.VoiceTransportError> {
+        let _ = id
+        let _ = deadline_ms
+        std.sync.Mutex.with<ExTransportState, Result<Option<bdiscord_voice.VoiceEvent>, bdiscord_voice.VoiceTransportError>>(state, |mut s: ExTransportState| -> Result<Option<bdiscord_voice.VoiceEvent>, bdiscord_voice.VoiceTransportError> {
+            match s.steps.try_remove(0u64) {
+                .Some(text) => .Ok(.Some(bdiscord_voice.VoiceEvent.Text { text })),
+                .None => .Err(bdiscord_voice.VoiceTransportError { kind: .Timeout, detail: "offline example timeout" }),
+            }
+        })
+    }
+    fn close(id: u64, code: u16, timeout_ms: u64) {
+        let _ = id
+        let _ = code
+        let _ = timeout_ms
+        std.sync.Mutex.with<ExTransportState, ()>(state, |mut s: ExTransportState| { if s.active > 0u64 { s.active -= 1u64 } })
+    }
+    fn abort(id: u64) {
+        let _ = id
+        std.sync.Mutex.with<ExTransportState, ()>(state, |mut s: ExTransportState| { if s.active > 0u64 { s.active -= 1u64 } })
+    }
+    fn push_text(text: str) {
+        std.sync.Mutex.with<ExTransportState, ()>(state, |mut s: ExTransportState| { s.steps.push(text.clone()) })
+    }
+    fn sent_text_count() -> u64 {
+        std.sync.Mutex.with<ExTransportState, u64>(state, |mut s: ExTransportState| -> u64 { s.sent_text.len() })
+    }
+    fn clear() {
+        std.sync.Mutex.with<ExTransportState, ()>(state, |mut s: ExTransportState| {
+            s.steps.clear()
+            s.sent_text.clear()
+        })
+    }
+}
+
+priv struct ExUdpState {
+    next_id: u64 = 1u64,
+    active: u64 = 0u64,
+    opened: u64 = 0u64,
+    sent_count: u64 = 0u64,
+    sent_bytes: u64 = 0u64,
+    recv: Vec<Vec<u8>> = [],
+}
+
+priv fn ex_udp_shutdown(move state: std.sync.Mutex<ExUdpState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv service ExUdpCtl {
+    fn sent_count() -> u64;
+    fn sent_bytes() -> u64;
+    fn active() -> u64;
+    fn clear();
+}
+
+priv layer ExUdp: bdiscord_voice.VoiceUdp, ExUdpCtl {
+    let state: std.sync.Mutex<ExUdpState> = std.sync.Mutex.new(ExUdpState {})
+    defer ex_udp_shutdown(move state)
+
+    fn open() -> Result<u64, bdiscord_voice.VoiceUdpError> {
+        std.sync.Mutex.with<ExUdpState, Result<u64, bdiscord_voice.VoiceUdpError>>(state, |mut s: ExUdpState| -> Result<u64, bdiscord_voice.VoiceUdpError> {
+            let id = s.next_id
+            s.next_id += 1u64
+            s.opened += 1u64
+            s.active += 1u64
+            .Ok(id)
+        })
+    }
+    fn send_to(id: u64, address: str, port: u16, bytes: [u8]) -> Result<(), bdiscord_voice.VoiceUdpError> {
+        let _ = id
+        let _ = address
+        let _ = port
+        std.sync.Mutex.with<ExUdpState, Result<(), bdiscord_voice.VoiceUdpError>>(state, |mut s: ExUdpState| -> Result<(), bdiscord_voice.VoiceUdpError> {
+            s.sent_count += 1u64
+            s.sent_bytes += bytes.len()
+            let parsed = bdiscord_voice.parse_discovery_request(bytes) catch { e => { let _ = e.kind; return .Ok(()) } }
+            let response = bdiscord_voice.build_discovery_response(parsed, "203.0.113.9", 40000u16) catch { e => { let _ = e.kind; return .Ok(()) } }
+            s.recv.push(response)
+            .Ok(())
+        })
+    }
+    fn recv_from(id: u64, max_bytes: u64, timeout_ms: u64) -> Result<Option<Vec<u8>>, bdiscord_voice.VoiceUdpError> {
+        let _ = id
+        let _ = max_bytes
+        let _ = timeout_ms
+        std.sync.Mutex.with<ExUdpState, Result<Option<Vec<u8>>, bdiscord_voice.VoiceUdpError>>(state, |mut s: ExUdpState| -> Result<Option<Vec<u8>>, bdiscord_voice.VoiceUdpError> {
+            match s.recv.try_remove(0u64) {
+                .Some(bytes) => .Ok(.Some(bytes)),
+                .None => .Ok(.None),
+            }
+        })
+    }
+    fn close(id: u64) {
+        let _ = id
+        std.sync.Mutex.with<ExUdpState, ()>(state, |mut s: ExUdpState| { if s.active > 0u64 { s.active -= 1u64 } })
+    }
+    fn sent_count() -> u64 { std.sync.Mutex.with<ExUdpState, u64>(state, |mut s: ExUdpState| -> u64 { s.sent_count }) }
+    fn sent_bytes() -> u64 { std.sync.Mutex.with<ExUdpState, u64>(state, |mut s: ExUdpState| -> u64 { s.sent_bytes }) }
+    fn active() -> u64 { std.sync.Mutex.with<ExUdpState, u64>(state, |mut s: ExUdpState| -> u64 { s.active }) }
+    fn clear() {
+        std.sync.Mutex.with<ExUdpState, ()>(state, |mut s: ExUdpState| {
+            s.sent_count = 0u64
+            s.sent_bytes = 0u64
+            s.recv.clear()
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Synthetic fixtures
+// ---------------------------------------------------------------------------------------------
+
+priv fn opus_frames(count: u64) -> Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError> {
+    let frames: Vec<bdiscord_voice.OpusFrame> = []
+    for i in 0..count {
+        let bytes: Vec<u8> = [0xF8u8, (i & 0xffu64).to_u8(), 0x5Au8]
+        let .Ok(f) = bdiscord_voice.OpusFrame.new(bytes, 960u32) else { return .Err(.InvalidAudio) }
+        frames.push(f)
+    }
+    .Ok(frames)
+}
+
+priv fn synthetic_wav() -> Vec<u8> {
+    let data: Vec<u8> = []
+    for i in 0..1920u64 {
+        let phase = (i % 160u64).to_i32()
+        let tri = if phase < 80i32 { phase * 200i32 } else { (160i32 - phase) * 200i32 }
+        let v = (tri - 8000i32).to_i16().to_u16()
+        data.push_byte((v & 0xffu16).to_u8())
+        data.push_byte(((v >> 8u16) & 0xffu16).to_u8())
+    }
+    let out: Vec<u8> = []
+    push_tag(mut out, "RIFF")
+    push_u32_le(mut out, (36u64 + data.len()).to_u32())
+    push_tag(mut out, "WAVE")
+    push_tag(mut out, "fmt ")
+    push_u32_le(mut out, 16u32)
+    push_u16_le(mut out, 1u16)
+    push_u16_le(mut out, 2u16)
+    push_u32_le(mut out, 48000u32)
+    push_u32_le(mut out, 192000u32)
+    push_u16_le(mut out, 4u16)
+    push_u16_le(mut out, 16u16)
+    push_tag(mut out, "data")
+    push_u32_le(mut out, data.len().to_u32())
+    out.push_bytes(data.view_of())
+    out
+}
+
+priv fn push_tag(mut out: Vec<u8>, tag: str) {
+    for i in 0..4u64 { out.push_byte(tag.byte(i)) }
+}
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push_byte((v & 0xffu16).to_u8())
+    out.push_byte(((v >> 8u16) & 0xffu16).to_u8())
+}
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push_byte((v & 0xffu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xffu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xffu32).to_u8())
+    out.push_byte(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scenarios
+// ---------------------------------------------------------------------------------------------
+
+priv fn demo_libopus() -> bdiscord_voice_opus.LibOpusConfig {
+    bdiscord_voice_opus.LibOpusConfig.official("apps/bdiscord-voice-opus/vendor/${bdiscord_voice_opus.libopus_platform_filename()}")
+}
+
+
+@derive(Copy, Eq, Show)
+priv struct DemoResults {
+    pub libopus_available: bool = false,
+    pub local_wav: bool = false,
+    pub volume: bool = false,
+    pub opus_source: bool = false,
+    pub start_stop: bool = false,
+    pub cancellation: bool = false,
+    pub missing_dependency: bool = false,
+    pub invalid_audio: bool = false,
+    pub fake_voice_transport: bool = false,
+}
+
+pub fn DemoResults.json(r: DemoResults) -> str {
+    "{\"local_wav\":${if r.local_wav { "true" } else { "false" }},\"libopus_available\":${if r.libopus_available { "true" } else { "false" }},\"opus_source\":${if r.opus_source { "true" } else { "false" }},\"start_stop\":${if r.start_stop { "true" } else { "false" }},\"volume\":${if r.volume { "true" } else { "false" }},\"cancellation\":${if r.cancellation { "true" } else { "false" }},\"missing_dependency\":${if r.missing_dependency { "true" } else { "false" }},\"invalid_audio\":${if r.invalid_audio { "true" } else { "false" }},\"fake_voice_transport\":${if r.fake_voice_transport { "true" } else { "false" }}}"
+}
+
+priv fn run_libopus_part(mut r: DemoResults) -> () needs { bdiscord_voice_opus.LibOpusShim, bdiscord_voice_opus.LibOpusDiagnostics, bdiscord_voice.AudioEncoder, bdiscord_voice.AudioSink, std.tasks.Tasks } {
+    let wav = synthetic_wav()
+    r.libopus_available = bdiscord_voice_opus.LibOpusDiagnostics.info().available
+    if !r.libopus_available { return }
+    let p = bdiscord_voice.AudioPlayer.new(bdiscord_voice.AudioPlayerConfig.default())
+    p.bind_guild("guild-wav")
+    if p.load_source(bdiscord_voice.AudioSource.wav(wav.clone())) is .Ok(_) && p.play(0u64) is .Ok(_) {
+        let report = p.pump(0u64, .None)
+        r.local_wav = report.frames_sent >= 1u64 && p.metrics().frames_played >= 1u64
+    }
+    let pv = bdiscord_voice.AudioPlayer.new(bdiscord_voice.AudioPlayerConfig.default())
+    pv.bind_guild("guild-volume")
+    if pv.load_source(bdiscord_voice.AudioSource.wav(wav.clone())) is .Ok(_) && pv.set_volume(0.5f32) is .Ok(_) {
+        r.volume = pv.volume() == 0.5f32 && pv.track_loaded() && pv.buffered_frames() > 0u64
+    }
+}
+
+priv fn run_encoder_independent_part(mut r: DemoResults) -> () needs { bdiscord_voice.AudioEncoder, bdiscord_voice.AudioSink, std.tasks.Tasks } {
+    let wav = synthetic_wav()
+    let .Ok(frames) = opus_frames(3u64) else { return }
+    // Pre-encoded Opus frames need no encoder at all (unity volume).
+    let p = bdiscord_voice.AudioPlayer.new(bdiscord_voice.AudioPlayerConfig { max_frames_per_pump: 1u64 })
+    p.bind_guild("guild-opus")
+    if p.load_source(bdiscord_voice.AudioSource.opus_frames(frames.clone())) is .Ok(_) && p.play(0u64) is .Ok(_) {
+        let a = p.pump(0u64, .None)
+        let b = p.pump(20u64, .None)
+        let c = p.pump(40u64, .None)
+        r.opus_source = a.frames_sent == 1u64 && b.frames_sent == 1u64 && c.frames_sent == 1u64 && c.state == bdiscord_voice.PlaybackState.Completed
+    }
+    // Start / pause / resume / stop lifecycle.
+    let ps = bdiscord_voice.AudioPlayer.new(bdiscord_voice.AudioPlayerConfig { max_frames_per_pump: 1u64 })
+    ps.bind_guild("guild-lifecycle")
+    if ps.load_source(bdiscord_voice.AudioSource.opus_frames(frames.clone())) is .Ok(_) && ps.play(0u64) is .Ok(_) && ps.pump(0u64, .None).frames_sent == 1u64 && ps.pause(10u64) is .Ok(_) && ps.pump(100u64, .None).frames_sent == 0u64 && ps.play(100u64) is .Ok(_) && ps.pump(100u64, .None).frames_sent == 1u64 {
+        let _ = ps.stop(110u64)
+        r.start_stop = ps.state() == bdiscord_voice.PlaybackState.Stopped && !ps.track_loaded() && ps.buffered_frames() == 0u64
+    }
+    // Cancellation via token.
+    let pc = bdiscord_voice.AudioPlayer.new(bdiscord_voice.AudioPlayerConfig { max_frames_per_pump: 1u64 })
+    pc.bind_guild("guild-cancel")
+    if pc.load_source(bdiscord_voice.AudioSource.opus_frames(frames.clone())) is .Ok(_) && pc.play(0u64) is .Ok(_) {
+        let _ = pc.pump(0u64, .None)
+        let src = std.tasks.CancelSource.new()
+        let tok = src.token()
+        src.cancel()
+        let report = pc.pump(20u64, .Some(tok))
+        std.tasks.CancelSource.close(move src)
+        r.cancellation = report.frames_sent == 0u64 && pc.state() == bdiscord_voice.PlaybackState.Stopped && pc.metrics().cancellations == 1u64 && !pc.track_loaded()
+    }
+    // Missing encoder dependency is reported distinctly.
+    let missing = bdiscord_voice.AudioTrack.from_wav(wav.view_of())
+    r.missing_dependency = missing is .Err(bdiscord_voice.PlaybackError.MissingDependency)
+    // Invalid audio is rejected safely.
+    let bad_wav: Vec<u8> = [1u8, 2u8, 3u8]
+    let bad_ogg: Vec<u8> = [4u8, 5u8, 6u8]
+    let pbad = bdiscord_voice.AudioPlayer.new(bdiscord_voice.AudioPlayerConfig.default())
+    let r1 = pbad.load_source(bdiscord_voice.AudioSource.wav(bad_wav))
+    let r2 = pbad.load_source(bdiscord_voice.AudioSource.ogg_opus(bad_ogg))
+    r.invalid_audio = r1 is .Err(bdiscord_voice.PlaybackError.InvalidAudio) && r2 is .Err(bdiscord_voice.PlaybackError.InvalidAudio)
+}
+
+priv fn run_fake_transport_part(mut r: DemoResults) -> () needs { ExTransportCtl, ExUdpCtl, bdiscord_voice.VoiceTransport, bdiscord_voice.VoiceUdp, bdiscord_voice.DaveProvider, bdiscord_voice.AudioEncoder, std.tasks.Tasks } {
+    ExTransportCtl.clear()
+    ExUdpCtl.clear()
+    let m = bdiscord_voice.VoiceManager.new(bdiscord_voice.VoiceConfig { media_transport_enabled: true })
+    let _ = m.join_at("10", "20", bdiscord_voice.JoinOptions {}, 0u64)
+    m.on_gateway_event(bdiscord.GatewayVoiceEvent.VoiceState { guild: "10", channel: "20", user_id: "1000", session_id: "sess-demo", self_mute: false, self_deaf: false }, 1u64)
+    m.on_gateway_event(bdiscord.GatewayVoiceEvent.VoiceServer { guild: "10", token: "offline-token", endpoint: "voice.example.test:443" }, 2u64)
+    ExTransportCtl.push_text("{\"op\":8,\"d\":{\"heartbeat_interval\":1000,\"v\":8}}")
+    ExTransportCtl.push_text("{\"op\":2,\"d\":{\"ssrc\":10,\"ip\":\"127.0.0.1\",\"port\":5000,\"modes\":[\"aead_aes256_gcm_rtpsize\"]}}")
+    m.pump_at(10u64)
+    ExTransportCtl.push_text("{\"op\":4,\"d\":{\"mode\":\"aead_aes256_gcm_rtpsize\",\"secret_key\":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32],\"dave_protocol_version\":0}}")
+    m.pump_at(20u64)
+    let _ = m.set_audio_ready("10", true)
+    ExUdpCtl.clear()
+    match opus_frames(2u64) {
+        .Ok(frames) => {
+            let p = bdiscord_voice.AudioPlayer.new(bdiscord_voice.AudioPlayerConfig { max_frames_per_pump: 1u64 })
+            p.bind_guild("10")
+            if p.load_source(bdiscord_voice.AudioSource.opus_frames(frames)) is .Ok(_) && p.play(0u64) is .Ok(_) {
+                let a = p.pump_voice(mut m, 0u64, .None)
+                let b = p.pump_voice(mut m, 20u64, .None)
+                r.fake_voice_transport = a.frames_sent == 1u64 && b.frames_sent == 1u64 && b.state == bdiscord_voice.PlaybackState.Completed && ExUdpCtl.sent_count() == 2u64 && ExUdpCtl.sent_bytes() > 0u64
+            }
+        },
+        .Err(_) => (),
+    }
+    let diag = m.shutdown(30u64)
+    r.fake_voice_transport = r.fake_voice_transport && diag.active_sessions == 0u64 && diag.open_udp == 0u64 && ExUdpCtl.active() == 0u64
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let r = DemoResults {}
+    provide { std.sys.SystemFs, bdiscord_voice_opus.LibOpusShim, bdiscord_voice_opus.LibOpus.Live(demo_libopus()), bdiscord_voice.AudioSink.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
+        run_libopus_part(mut r)
+    }
+    provide { bdiscord_voice.AudioEncoder.Unavailable, bdiscord_voice.AudioSink.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
+        run_encoder_independent_part(mut r)
+    }
+    provide { ExTransport, ExUdp, bdiscord_voice.DaveProvider.Unavailable, bdiscord_voice.AudioEncoder.Unavailable, std.tasks.Tasks = std.tasks.PoolTasks } {
+        run_fake_transport_part(mut r)
+    }
+    let summary = DemoResults.json(r)
+    std.sys.Stdio.write_out("${summary}\n") ?? return 1u8
+    if r.opus_source && r.start_stop && r.cancellation && r.missing_dependency && r.invalid_audio && r.fake_voice_transport && (!r.libopus_available || (r.local_wav && r.volume)) {
+        0u8
+    } else {
+        1u8
+    }
+}
+
+test "voice audio examples run all offline scenarios" {
+    let r = DemoResults {}
+    provide { std.sys.SystemFs, bdiscord_voice_opus.LibOpusShim, bdiscord_voice_opus.LibOpus.Live(demo_libopus()), bdiscord_voice.AudioSink.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
+        run_libopus_part(mut r)
+    }
+    provide { bdiscord_voice.AudioEncoder.Unavailable, bdiscord_voice.AudioSink.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
+        run_encoder_independent_part(mut r)
+    }
+    provide { ExTransport, ExUdp, bdiscord_voice.DaveProvider.Unavailable, bdiscord_voice.AudioEncoder.Unavailable, std.tasks.Tasks = std.tasks.PoolTasks } {
+        run_fake_transport_part(mut r)
+    }
+    assert r.opus_source && r.start_stop && r.cancellation && r.missing_dependency && r.invalid_audio && r.fake_voice_transport
+    if r.libopus_available { assert r.local_wav && r.volume }
+    let summary = DemoResults.json(r)
+    assert summary.contains("\"opus_source\":true") && summary.contains("\"fake_voice_transport\":true")
+}
+
+

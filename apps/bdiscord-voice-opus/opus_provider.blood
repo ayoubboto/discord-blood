@@ -1,0 +1,264 @@
+/// Optional official libopus provider implementation (`bdiscord_voice_opus`).
+///
+/// FFI is isolated in `shim.c`; this module verifies the installed library, owns the Blood-side
+/// state and metrics, propagates redacted errors, and implements `bdiscord_voice.AudioEncoder`.
+/// No codec or cryptography is implemented here.
+namespace bdiscord_voice_opus;
+
+pub const LIBOPUS_VERSION: str = "1.6.1";
+pub const LIBOPUS_ORIGIN: str = "xiph/opus";
+pub const LIBOPUS_SOURCE_SHA256: str = "6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1";
+pub const LIBOPUS_WINDOWS_X64_SHA256: str = "00fdbcf1b0397c0c56d92cda3df15e84f89644cdb777be75c9858c543b83b4be";
+pub const MAX_OPUS_PACKET_BYTES: u64 = 4096u64;
+
+@derive(Eq, Show)
+pub struct LibOpusConfig {
+    pub library_path: str = "",
+    pub expected_sha256: str = "",
+}
+
+pub fn libopus_platform_filename() -> str {
+    match std.os.target() {
+        .Windows => "libopus.dll",
+        .Linux => "libopus.so",
+        .MacOs => "libopus.dylib",
+        _ => "",
+    }
+}
+
+pub fn libopus_official_sha256() -> str {
+    match std.os.target() {
+        .Windows => {
+            if std.os.host_cpu() is .X86_64 { LIBOPUS_WINDOWS_X64_SHA256 } else { "" }
+        },
+        _ => "",
+    }
+}
+
+pub fn LibOpusConfig.default() -> LibOpusConfig {
+    LibOpusConfig { library_path: libopus_platform_filename(), expected_sha256: libopus_official_sha256() }
+}
+
+/// Configure the official library path. The expected hash is pinned for the verified Windows x64
+/// build; other platforms must pass an explicit `expected_sha256`.
+pub fn LibOpusConfig.official(path: str) -> LibOpusConfig {
+    LibOpusConfig { library_path: path.clone(), expected_sha256: libopus_official_sha256() }
+}
+
+extern service LibOpusShim {
+    fn acquire(path: [u8]) -> i32 = "bopus_acquire";
+    fn release() -> i32 = "bopus_release";
+    fn is_loaded() -> i32 = "bopus_is_loaded";
+    fn version(mut out: [u8]) -> i32 = "bopus_version";
+    fn encode(pcm: [i16], frame_samples: i32, mut out: [u8], mut out_len: std.ffi.CSize) -> i32 = "bopus_encode";
+    fn decode(data: [u8], frame_samples: i32, mut out: [i16], mut out_samples: std.ffi.CSize) -> i32 = "bopus_decode";
+}
+
+@derive(Eq, Show)
+pub struct LibOpusInfo {
+    pub available: bool = false,
+    pub integrity_verified: bool = false,
+    pub library_loaded: bool = false,
+    pub library: str = LIBOPUS_ORIGIN,
+    pub library_version: str = LIBOPUS_VERSION,
+    pub native_version: str = "",
+    pub frames_encoded: u64 = 0u64,
+    pub frames_decoded: u64 = 0u64,
+    pub encode_failures: u64 = 0u64,
+    pub decode_failures: u64 = 0u64,
+    pub error: str = "",
+}
+
+pub fn LibOpusInfo.json(i: LibOpusInfo) -> str {
+    "{\"available\":${if i.available { "true" } else { "false" }},\"integrity_verified\":${if i.integrity_verified { "true" } else { "false" }},\"library_loaded\":${if i.library_loaded { "true" } else { "false" }},\"library\":${bdiscord.json_string(i.library)},\"library_version\":${bdiscord.json_string(i.library_version)},\"native_version\":${bdiscord.json_string(i.native_version)},\"frames_encoded\":${i.frames_encoded},\"frames_decoded\":${i.frames_decoded},\"encode_failures\":${i.encode_failures},\"decode_failures\":${i.decode_failures},\"error\":${bdiscord.json_string(i.error)}}"
+}
+
+pub service LibOpusDiagnostics default LibOpusDiagnostics.Unavailable {
+    fn info() -> LibOpusInfo;
+}
+
+pub layer LibOpusDiagnostics.Unavailable: LibOpusDiagnostics {
+    fn info() -> LibOpusInfo {
+        LibOpusInfo { error: "provider_unavailable" }
+    }
+}
+
+priv struct LibOpusState {
+    pub available: bool = false,
+    pub acquired: bool = false,
+    pub integrity_verified: bool = false,
+    pub library_loaded: bool = false,
+    pub native_version: str = "",
+    pub error: str = "",
+    pub frames_encoded: u64 = 0u64,
+    pub frames_decoded: u64 = 0u64,
+    pub encode_failures: u64 = 0u64,
+    pub decode_failures: u64 = 0u64,
+}
+
+priv fn libopus_valid_frame_samples(frame_samples: u32) -> bool {
+    frame_samples == 120u32 || frame_samples == 240u32 || frame_samples == 480u32 || frame_samples == 960u32 || frame_samples == 1920u32 || frame_samples == 2880u32
+}
+
+priv fn libopus_state_new(config: LibOpusConfig) -> LibOpusState needs { std.sys.Fs, LibOpusShim } {
+    let state = LibOpusState {}
+    if config.library_path.len() == 0u64 {
+        state.error = "library_path_missing"
+        return state
+    }
+    let expected = if config.expected_sha256.len() > 0u64 { config.expected_sha256.clone() } else { libopus_official_sha256() }
+    if expected.len() != 64u64 {
+        state.error = "unsupported_platform"
+        return state
+    }
+    let read_res: Result<Vec<u8>, str> = try {
+        .Ok(std.sys.Fs.read(config.library_path)?)
+    } catch {
+        e => { let _ = e; .Err("library_unreadable") },
+    }
+    let .Ok(bytes) = read_res else {
+        state.error = "library_unreadable"
+        return state
+    }
+    let digest = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    if digest != expected {
+        state.error = "integrity_failed"
+        return state
+    }
+    state.integrity_verified = true
+    let path_bytes: [u8] = config.library_path
+    let rc = LibOpusShim.acquire(path_bytes)
+    if rc != 0i32 {
+        state.error = match rc {
+            -1i32 => "library_load_failed",
+            -2i32 => "missing_symbols",
+            -3i32 => "invalid_path",
+            -4i32 => "library_path_mismatch",
+            -5i32 => "codec_init_failed",
+            _ => "library_load_failed",
+        }
+        return state
+    }
+    state.acquired = true
+    state.library_loaded = true
+    let ver_buf = Vec.filled(64u64, 0u8)
+    let n = LibOpusShim.version(mut ver_buf)
+    if n <= 0i32 {
+        let _ = LibOpusShim.release()
+        state.acquired = false
+        state.library_loaded = false
+        state.error = "version_unavailable"
+        return state
+    }
+    state.native_version = ver_buf.slice(0u64, n.to_u64()).into_str_lossy()
+    if !state.native_version.contains("1.6.1") {
+        let _ = LibOpusShim.release()
+        state.acquired = false
+        state.library_loaded = false
+        state.error = "incompatible_version"
+        return state
+    }
+    state.available = true
+    state
+}
+
+priv fn libopus_state_drop(move s: LibOpusState) needs { LibOpusShim } {
+    if s.acquired {
+        let _ = LibOpusShim.release()
+    }
+}
+
+priv fn libopus_layer_state(config: LibOpusConfig) -> std.sync.Shared<std.sync.Mutex<LibOpusState>> needs { std.sys.Fs, LibOpusShim } {
+    std.sync.Shared.new_mutex<LibOpusState>(libopus_state_new(config))
+}
+
+priv fn libopus_layer_shutdown(move state: std.sync.Shared<std.sync.Mutex<LibOpusState>>) needs { LibOpusShim } {
+    std.sync.Shared.release_mutex_with<LibOpusState>(move state, |move s: LibOpusState| {
+        libopus_state_drop(move s)
+    })
+}
+
+/// Optional official libopus provider layer implementing the `AudioEncoder` seam. The layer
+/// verifies and acquires the library once, serializes access to the native encoder/decoder and
+/// releases native resources on scope exit.
+pub layer LibOpus.Live(config: LibOpusConfig): bdiscord_voice.AudioEncoder, LibOpusDiagnostics needs { std.sys.Fs, LibOpusShim } {
+    let state: std.sync.Shared<std.sync.Mutex<LibOpusState>> = libopus_layer_state(config)
+    defer libopus_layer_shutdown(move state)
+
+    fn available() -> bool {
+        std.sync.Shared.with_mutex<LibOpusState, bool>(state, |mut s: LibOpusState| -> bool {
+            s.available && LibOpusShim.is_loaded() == 1i32
+        })
+    }
+
+    fn name() -> str { "libopus" }
+
+    fn info() -> LibOpusInfo {
+        std.sync.Shared.with_mutex<LibOpusState, LibOpusInfo>(state, |mut s: LibOpusState| -> LibOpusInfo {
+            LibOpusInfo {
+                available: s.available && LibOpusShim.is_loaded() == 1i32,
+                integrity_verified: s.integrity_verified,
+                library_loaded: LibOpusShim.is_loaded() == 1i32,
+                native_version: s.native_version.clone(),
+                frames_encoded: s.frames_encoded,
+                frames_decoded: s.frames_decoded,
+                encode_failures: s.encode_failures,
+                decode_failures: s.decode_failures,
+                error: s.error.clone(),
+            }
+        })
+    }
+
+    fn encode_pcm_48k_stereo(pcm: [i16], frame_samples: u32) -> Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError> {
+        std.sync.Shared.with_mutex<LibOpusState, Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError>>(state, |mut s: LibOpusState| -> Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError> {
+            if !s.available || LibOpusShim.is_loaded() != 1i32 { return .Err(.MissingDependency) }
+            if !libopus_valid_frame_samples(frame_samples) { s.encode_failures += 1u64; return .Err(.InvalidAudio) }
+            if pcm.len() == 0u64 || pcm.len() % 2u64 != 0u64 { s.encode_failures += 1u64; return .Err(.InvalidAudio) }
+            let frames: Vec<bdiscord_voice.OpusFrame> = []
+            let at = 0u64
+            let left = pcm.len()
+            let frame_i16 = frame_samples.to_u64() * 2u64
+            while left > 0u64 {
+                let frame_pcm = Vec.filled(frame_i16, 0i16)
+                let take = if left < frame_i16 { left } else { frame_i16 }
+                for i in 0..take { frame_pcm[i] = pcm[at + i] }
+                let out_buf = Vec.filled(MAX_OPUS_PACKET_BYTES, 0u8)
+                let out_len = std.ffi.CSize.from_u64(0u64)
+                let rc = LibOpusShim.encode(frame_pcm.view_of(), frame_samples.to_i32(), mut out_buf, mut out_len)
+                let n = out_len.to_u64()
+                if rc != 0i32 || n == 0u64 || n > MAX_OPUS_PACKET_BYTES {
+                    s.encode_failures += 1u64
+                    return .Err(.EncoderFailed)
+                }
+                let .Ok(frame) = bdiscord_voice.OpusFrame.new(out_buf.slice(0u64, n), frame_samples) else {
+                    s.encode_failures += 1u64
+                    return .Err(.EncoderFailed)
+                }
+                frames.push(frame)
+                s.frames_encoded += 1u64
+                at += take
+                left -= take
+            }
+            if frames.len() == 0u64 { return .Err(.InvalidAudio) }
+            .Ok(frames)
+        })
+    }
+
+    fn decode_opus_48k_stereo(frame: [u8], frame_samples: u32) -> Result<Vec<i16>, bdiscord_voice.PlaybackError> {
+        std.sync.Shared.with_mutex<LibOpusState, Result<Vec<i16>, bdiscord_voice.PlaybackError>>(state, |mut s: LibOpusState| -> Result<Vec<i16>, bdiscord_voice.PlaybackError> {
+            if !s.available || LibOpusShim.is_loaded() != 1i32 { return .Err(.MissingDependency) }
+            if frame.len() == 0u64 || frame.len() > MAX_OPUS_PACKET_BYTES { s.decode_failures += 1u64; return .Err(.InvalidAudio) }
+            if frame_samples == 0u32 || frame_samples > bdiscord_voice.MAX_OPUS_FRAME_SAMPLES { s.decode_failures += 1u64; return .Err(.InvalidAudio) }
+            let pcm = Vec.filled(frame_samples.to_u64() * 2u64, 0i16)
+            let out_samples = std.ffi.CSize.from_u64(0u64)
+            let rc = LibOpusShim.decode(frame, frame_samples.to_i32(), mut pcm, mut out_samples)
+            let n = out_samples.to_u64()
+            if rc != 0i32 || n == 0u64 || n > frame_samples.to_u64() {
+                s.decode_failures += 1u64
+                return .Err(.DecoderFailed)
+            }
+            s.frames_decoded += 1u64
+            .Ok(pcm.slice(0u64, n * 2u64))
+        })
+    }
+}

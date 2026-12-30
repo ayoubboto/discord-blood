@@ -1,0 +1,26 @@
+Package {
+    name: "voice_audio"
+    version: "0.17.0"
+    entry: "voice_audio.main"
+    deps: [
+        Dep {
+            name: "bdiscord"
+            source: .Path { path: "../../apps/bdiscord" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "bdiscord_voice"
+            source: .Path { path: "../../apps/bdiscord-voice" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "bdiscord_voice_opus"
+            source: .Path { path: "../../apps/bdiscord-voice-opus" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+            allow_ffi: true
+        }
+    ]
+    ffi: Ffi {
+        symbols: ["bopus_*"]
+    }
+}
