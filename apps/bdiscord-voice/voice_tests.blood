@@ -517,6 +517,58 @@ test "voice session description without dave_protocol_version reaches transport 
     }
 }
 
+test "voice session description adopts supported server-selected mode and rejects unsupported mode" {
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        let m = VoiceManager.new(VoiceConfig.default())
+        let _ = m.join_at("22", "220", JoinOptions {}, 0u64)
+        m.on_gateway_event(voice_state_event("22", "220", "1000", "sess-22"), 1u64)
+        m.on_gateway_event(voice_server_event("22", "tok-22", "voice.example.test:443"), 2u64)
+        push_steps(hello_ready_steps(1_000u64, 79u32))
+        m.pump_at(10u64)
+        // Ready offered both AEAD variants; server returns the other supported variant.
+        FakeVoiceCtl.push_text(session_text("aead_xchacha20_poly1305_rtpsize", 1u16))
+        m.pump_at(20u64)
+        let .Some(s) = m.status("22") else { assert false; return }
+        assert s.phase == .Ready && s.selected_mode == "aead_xchacha20_poly1305_rtpsize"
+        let _ = m.shutdown(30u64)
+    }
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        let m = VoiceManager.new(VoiceConfig.default())
+        let _ = m.join_at("23", "230", JoinOptions {}, 0u64)
+        m.on_gateway_event(voice_state_event("23", "230", "1000", "sess-23"), 1u64)
+        m.on_gateway_event(voice_server_event("23", "tok-23", "voice.example.test:443"), 2u64)
+        push_steps(hello_ready_steps(1_000u64, 80u32))
+        m.pump_at(10u64)
+        FakeVoiceCtl.push_text(session_text("xsalsa20_poly1305", 1u16))
+        m.pump_at(20u64)
+        assert m.status("23") is .Some(s) && s.phase == .Failed && s.last_error == "unsupported_encryption_mode"
+        let _ = m.shutdown(30u64)
+    }
+}
+
+test "undocumented informational server voice opcodes are ignored during handshake" {
+    provide { FakeVoiceTransport, FakeVoiceUdp } {
+        let m = VoiceManager.new(VoiceConfig.default())
+        let _ = m.join_at("24", "240", JoinOptions {}, 0u64)
+        m.on_gateway_event(voice_state_event("24", "240", "1000", "sess-24"), 1u64)
+        m.on_gateway_event(voice_server_event("24", "tok-24", "voice.example.test:443"), 2u64)
+        push_steps(hello_ready_steps(1_000u64, 81u32))
+        m.pump_at(10u64)
+        assert m.status("24") is .Some(s) && s.phase == .AwaitingSession
+        FakeVoiceCtl.push_text("{\"op\":14,\"d\":{}}")
+        FakeVoiceCtl.push_text("{\"op\":15,\"d\":{\"any\":0}}")
+        FakeVoiceCtl.push_text("{\"op\":18,\"d\":{}}")
+        FakeVoiceCtl.push_text("{\"op\":20,\"d\":{}}")
+        m.pump_at(15u64)
+        assert m.status("24") is .Some(s) && s.phase == .AwaitingSession
+        FakeVoiceCtl.push_text(session_text("aead_aes256_gcm_rtpsize", 1u16))
+        m.pump_at(20u64)
+        let .Some(s) = m.status("24") else { assert false; return }
+        assert s.phase == .Ready && s.readiness.transport_ready && s.dave_protocol_version == 1u16
+        let _ = m.shutdown(30u64)
+    }
+}
+
 test "stale duplicate and wrong-guild events are ignored or rejected" {
     provide { FakeVoiceTransport, FakeVoiceUdp } {
         let cfg = VoiceConfig { self_user_id: "1000", ..VoiceConfig.default() }
