@@ -117,6 +117,10 @@ pub struct PcmFormat {
 pub struct OpusFrame {
     pub bytes: Vec<u8> = [],
     pub samples: u32 = DEFAULT_OPUS_FRAME_SAMPLES,
+    /// True when `samples` is a metadata-trimmed subset of the packet's decoded duration
+    /// (for example an Ogg Opus pre-skip/final-granule boundary packet). Such frames cannot be
+    /// volume-re-encoded one packet at a time without changing packet duration.
+    pub trimmed: bool = false,
 }
 
 pub fn OpusFrame.new(move bytes: Vec<u8>, samples: u32) -> Result<OpusFrame, PlaybackError> {
@@ -155,7 +159,33 @@ pub service AudioEncoder default AudioEncoder.Unavailable {
     fn decode_opus_48k_stereo(frame: [u8], frame_samples: u32) -> Result<Vec<i16>, PlaybackError>;
 }
 
-pub layer AudioEncoder.Unavailable: AudioEncoder {
+/// Explicit per-stream codec context seam. `AudioEncoder` is the stateless/convenience
+/// interface; players and stream providers acquire one context per independent track/stream/guild
+/// so stateful Opus encoder/decoder processing is never shared. Contexts are owned by the caller,
+/// reset explicitly between unrelated tracks or seeks, and closed on stop/cancel/failure/destroy.
+pub service AudioCodecContexts default AudioCodecContexts.Unavailable {
+    fn contexts_available() -> bool;
+    fn contexts_open() -> Result<u64, PlaybackError>;
+    fn contexts_close(handle: u64);
+    fn contexts_reset(handle: u64) -> Result<(), PlaybackError>;
+    fn contexts_encode(handle: u64, pcm: [i16], frame_samples: u32) -> Result<Vec<OpusFrame>, PlaybackError>;
+    fn contexts_decode(handle: u64, frame: [u8], frame_samples: u32) -> Result<Vec<i16>, PlaybackError>;
+}
+
+pub layer AudioCodecContexts.Unavailable: AudioCodecContexts {
+    fn contexts_available() -> bool { false }
+    fn contexts_open() -> Result<u64, PlaybackError> { .Err(.MissingDependency) }
+    fn contexts_close(handle: u64) { let _ = handle }
+    fn contexts_reset(handle: u64) -> Result<(), PlaybackError> { let _ = handle; .Err(.MissingDependency) }
+    fn contexts_encode(handle: u64, pcm: [i16], frame_samples: u32) -> Result<Vec<OpusFrame>, PlaybackError> {
+        let _ = handle; let _ = pcm; let _ = frame_samples; .Err(.MissingDependency)
+    }
+    fn contexts_decode(handle: u64, frame: [u8], frame_samples: u32) -> Result<Vec<i16>, PlaybackError> {
+        let _ = handle; let _ = frame; let _ = frame_samples; .Err(.MissingDependency)
+    }
+}
+
+pub layer AudioEncoder.Unavailable: AudioEncoder, AudioCodecContexts {
     fn available() -> bool { false }
     fn name() -> str { "unavailable" }
     fn encode_pcm_48k_stereo(pcm: [i16], frame_samples: u32) -> Result<Vec<OpusFrame>, PlaybackError> {
@@ -167,6 +197,16 @@ pub layer AudioEncoder.Unavailable: AudioEncoder {
         let _ = frame
         let _ = frame_samples
         .Err(.MissingDependency)
+    }
+    fn contexts_available() -> bool { false }
+    fn contexts_open() -> Result<u64, PlaybackError> { .Err(.MissingDependency) }
+    fn contexts_close(handle: u64) { let _ = handle }
+    fn contexts_reset(handle: u64) -> Result<(), PlaybackError> { let _ = handle; .Err(.MissingDependency) }
+    fn contexts_encode(handle: u64, pcm: [i16], frame_samples: u32) -> Result<Vec<OpusFrame>, PlaybackError> {
+        let _ = handle; let _ = pcm; let _ = frame_samples; .Err(.MissingDependency)
+    }
+    fn contexts_decode(handle: u64, frame: [u8], frame_samples: u32) -> Result<Vec<i16>, PlaybackError> {
+        let _ = handle; let _ = frame; let _ = frame_samples; .Err(.MissingDependency)
     }
 }
 
@@ -352,6 +392,15 @@ pub struct OggOpusClip {
     pub input_sample_rate: u32 = 48000u32,
     pub granule_position: u64 = 0u64,
     pub playable_samples: u64 = 0u64,
+    /// Per kept frame trim offsets into the original decoded packet (samples per channel).
+    pub frame_trim_starts: Vec<u32> = [],
+    pub frame_trim_ends: Vec<u32> = [],
+    /// Leading frames dropped entirely before pre-skip (kept only to advance decoder state).
+    pub leading_frames: Vec<OpusFrame> = [],
+    /// True when a boundary packet was partially trimmed; `AudioTrack.from_ogg_opus` carries
+    /// metadata-accurate sample counts in that case, while `decode_ogg_opus_pcm` performs exact
+    /// decoded PCM trimming with an official codec context.
+    pub partial_trim: bool = false,
 }
 
 pub fn parse_ogg_opus(bytes: [u8]) -> Result<OggOpusClip, PlaybackError> {
@@ -458,25 +507,47 @@ pub fn parse_ogg_opus_limited(bytes: [u8], max_bytes: u64, max_frames: u64, max_
     }
     if !has_head || !has_tags || !saw_eos || current.len() != 0u64 || frames.len() == 0u64 { return .Err(.InvalidAudio) }
     if final_granule == 0u64 || final_granule > total_samples || final_granule <= pre_skip.to_u64() { return .Err(.InvalidAudio) }
-    // Trim pre-skip and final-granule padding to the effective playable frame range.
+    // Trim pre-skip and final-granule padding to the effective playable frame range while
+    // retaining per-frame offsets for exact decoded-PCM trimming via `decode_ogg_opus_pcm`.
     let trimmed: Vec<OpusFrame> = []
+    let trim_starts: Vec<u32> = []
+    let trim_ends: Vec<u32> = []
+    let leading: Vec<OpusFrame> = []
+    let partial_trim = false
     let cursor = 0u64
     for frame in move frames {
+        let original_samples = frame.samples.to_u64()
         let start = cursor
-        let end = cursor + frame.samples.to_u64()
+        let end = cursor + original_samples
         cursor = end
         let from = if start > pre_skip.to_u64() { start } else { pre_skip.to_u64() }
         let to = if end < final_granule { end } else { final_granule }
         if to > from {
+            let trim_start = (from - start).to_u32()
+            let trim_end = (to - start).to_u32()
             let effective = (to - from).to_u32()
+            if trim_start != 0u32 || trim_end != frame.samples { partial_trim = true }
+            let original_samples = match opus_packet_samples(frame.bytes.view_of()) { .Ok(s) => s, .Err(_) => frame.samples }
             let kept = frame
             kept.samples = effective
+            if trim_start != 0u32 || trim_end != original_samples {
+                kept.trimmed = true
+            }
+            trim_starts.push(trim_start)
+            trim_ends.push(trim_end)
             trimmed.push(move kept)
+        } else if end <= pre_skip.to_u64() {
+            leading.push(frame)
         }
     }
     if trimmed.len() == 0u64 { return .Err(.InvalidAudio) }
     let playable = final_granule - pre_skip.to_u64()
-    .Ok(OggOpusClip { frames: trimmed, pre_skip, channels, input_sample_rate: input_rate, granule_position: final_granule, playable_samples: playable })
+    .Ok(OggOpusClip {
+        frames: trimmed, pre_skip, channels, input_sample_rate: input_rate,
+        granule_position: final_granule, playable_samples: playable,
+        frame_trim_starts: trim_starts, frame_trim_ends: trim_ends,
+        leading_frames: leading, partial_trim,
+    })
 }
 
 @derive(Copy, Eq, Show)
@@ -536,6 +607,61 @@ priv fn ogg_crc_byte(crc_in: u32, byte: u8) -> u32 {
         }
     }
     crc
+}
+
+/// Decode an Ogg Opus clip to interleaved 48 kHz stereo PCM with exact pre-skip and final
+/// granule trimming. This requires an `AudioCodecContexts` provider (for example the official
+/// libopus provider) and returns `MissingDependency` when unavailable. The context is opened,
+/// reset, used sequentially for every packet (including leading pre-skip packets so decoder
+/// state is accurate), and closed on every return path.
+pub fn decode_ogg_opus_pcm(bytes: [u8]) -> Result<Vec<i16>, PlaybackError> needs { AudioCodecContexts } {
+    let clip = parse_ogg_opus(bytes)?
+    if !AudioCodecContexts.contexts_available() { return .Err(.MissingDependency) }
+    let handle = AudioCodecContexts.contexts_open()?
+    let res = decode_ogg_opus_clip_pcm(clip, handle)
+    AudioCodecContexts.contexts_close(handle)
+    res
+}
+
+/// Decode a local Ogg Opus file to accurately trimmed PCM. Bounded by the same whole-file
+/// in-memory source budget; use `AudioStreamProvider` for long streaming playback.
+pub fn decode_ogg_opus_file_pcm(path: str) -> Result<Vec<i16>, PlaybackError> needs { std.sys.Fs, AudioCodecContexts } {
+    let read_res: Result<Vec<u8>, PlaybackError> = try {
+        let bytes = std.sys.Fs.read(path)?
+        if bytes.len() > MAX_IN_MEMORY_AUDIO_BYTES { return .Err(.InvalidAudio) }
+        .Ok(bytes)
+    } catch {
+        std.sys.IoError { .. } => .Err(.Io),
+    }
+    let bytes = match read_res {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    decode_ogg_opus_pcm(bytes.view_of())
+}
+
+priv fn decode_ogg_opus_clip_pcm(clip: OggOpusClip, handle: u64) -> Result<Vec<i16>, PlaybackError> needs { AudioCodecContexts } {
+    if AudioCodecContexts.contexts_reset(handle) is .Err(_) { return .Err(.EncoderFailed) }
+    let out: Vec<i16> = []
+    for i in 0..clip.leading_frames.len() {
+        let f = clip.leading_frames[i]
+        let .Ok(samples) = opus_packet_samples(f.bytes.view_of()) else { return .Err(.InvalidAudio) }
+        let .Ok(_) = AudioCodecContexts.contexts_decode(handle, f.bytes.view_of(), samples) else { return .Err(.DecoderFailed) }
+    }
+    for i in 0..clip.frames.len() {
+        let f = clip.frames[i]
+        let .Ok(samples) = opus_packet_samples(f.bytes.view_of()) else { return .Err(.InvalidAudio) }
+        let pcm = match AudioCodecContexts.contexts_decode(handle, f.bytes.view_of(), samples) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        let start = clip.frame_trim_starts[i].to_u64() * 2u64
+        let end = clip.frame_trim_ends[i].to_u64() * 2u64
+        if end > pcm.len() || start > end { return .Err(.InvalidAudio) }
+        for j in start..end { out.push(pcm[j]) }
+    }
+    if out.len() != clip.playable_samples * 2u64 { return .Err(.InvalidAudio) }
+    .Ok(out)
 }
 
 /// Returns the number of 48 kHz samples per channel represented by an Opus packet.
@@ -604,6 +730,16 @@ pub struct AudioTrack {
     pub duration_ms: u64 = 0u64,
     pub pre_skip: u16 = 0u16,
     pub frames: Vec<OpusFrame> = [],
+    /// True when Ogg boundary packets were only metadata-trimmed; callers needing exact decoded
+    /// PCM trimming must use `decode_ogg_opus_pcm` with an official codec provider.
+    pub metadata_only_trim: bool = false,
+    /// Per-kept-frame trim offsets into the original decoded packet (Ogg Opus only). Volume
+    /// re-encoding uses these to repack exact playable PCM into fresh Opus frames.
+    pub frame_trim_starts: Vec<u32> = [],
+    pub frame_trim_ends: Vec<u32> = [],
+    /// Leading Ogg packets dropped before pre-skip, retained so stateful codec decode can prime
+    /// decoder state before volume re-encoding of boundary packets.
+    pub leading_frames: Vec<OpusFrame> = [],
 }
 
 pub fn AudioTrack.from_opus_frames(move frames: Vec<OpusFrame>) -> Result<AudioTrack, PlaybackError> {
@@ -629,11 +765,15 @@ pub fn AudioTrack.from_ogg_opus(bytes: [u8]) -> Result<AudioTrack, PlaybackError
         .Ok(c) => c,
         .Err(e) => return .Err(e),
     }
-    let src_rate = clip.input_sample_rate
-    let src_ch = clip.channels.to_u16()
-    let pre = clip.pre_skip
-    let playable = clip.playable_samples
-    let track = match AudioTrack.from_opus_frames(clip.frames) {
+    let OggOpusClip {
+        frames, pre_skip, channels, input_sample_rate, granule_position: _, playable_samples,
+        frame_trim_starts, frame_trim_ends, leading_frames, partial_trim,
+    } = clip
+    let src_rate = input_sample_rate
+    let src_ch = channels.to_u16()
+    let pre = pre_skip
+    let playable = playable_samples
+    let track = match AudioTrack.from_opus_frames(move frames) {
         .Ok(t) => t,
         .Err(e) => return .Err(e),
     }
@@ -642,7 +782,8 @@ pub fn AudioTrack.from_ogg_opus(bytes: [u8]) -> Result<AudioTrack, PlaybackError
         kind: "ogg_opus", source_sample_rate: src_rate, source_channels: src_ch,
         sample_rate: AUDIO_SAMPLE_RATE, channels: 2u16, total_samples: total,
         duration_ms: (playable * 1000u64 + 24000u64) / 48000u64, pre_skip: pre,
-        frames: track.frames,
+        frames: track.frames, metadata_only_trim: partial_trim,
+        frame_trim_starts, frame_trim_ends, leading_frames,
     })
 }
 
@@ -701,11 +842,136 @@ pub fn AudioTrack.from_pcm16_with_frame_samples(sample_rate: u32, channels: u16,
     })
 }
 
+/// Context-scoped volume re-encode. The caller owns the codec context and may reset it between
+/// unrelated tracks; the context is never shared with another player/stream.
+pub fn AudioTrack.apply_volume_with_context(mut track: AudioTrack, volume: f32, context: u64) -> Result<(), PlaybackError> needs { AudioCodecContexts } {
+    if !(volume >= 0.0f32 && volume <= 2.0f32) { return .Err(.InvalidVolume) }
+    if !AudioCodecContexts.contexts_available() { return .Err(.MissingDependency) }
+    if track.metadata_only_trim {
+        // Boundary Ogg packets are metadata-trimmed; decode full packets (priming state with
+        // leading packets), keep only the exact playable PCM range, scale, and repack into fresh
+        // Opus frames so packet duration and scheduling stay consistent.
+        if track.frame_trim_starts.len() != track.frames.len() || track.frame_trim_ends.len() != track.frames.len() {
+            return .Err(.InvalidAudio)
+        }
+        for lf in track.leading_frames.view_of() {
+            let .Ok(ls) = opus_packet_samples(lf.bytes.view_of()) else { return .Err(.InvalidAudio) }
+            match AudioCodecContexts.contexts_decode(context, lf.bytes.view_of(), ls) {
+                .Ok(_) => (),
+                .Err(_) => return .Err(.DecoderFailed),
+            }
+        }
+        let playable: Vec<i16> = []
+        for i in 0..track.frames.len() {
+            let frame = track.frames[i]
+            let .Ok(original) = opus_packet_samples(frame.bytes.view_of()) else { return .Err(.InvalidAudio) }
+            let pcm = match AudioCodecContexts.contexts_decode(context, frame.bytes.view_of(), original) {
+                .Ok(p) => p,
+                .Err(e) => return .Err(e),
+            }
+            let start = track.frame_trim_starts[i].to_u64() * 2u64
+            let end = track.frame_trim_ends[i].to_u64() * 2u64
+            if end > pcm.len() || start > end { return .Err(.InvalidAudio) }
+            for j in start..end { playable.push(pcm[j]) }
+        }
+        if playable.len() == 0u64 { return .Err(.InvalidAudio) }
+        for i in 0..playable.len() {
+            let v = playable[i].to_f32() * volume
+            playable[i] = if v > 32767.0f32 { 32767i16 } else if v < -32768.0f32 { -32768i16 } else { v.to_i16() }
+        }
+        if AudioCodecContexts.contexts_reset(context) is .Err(_) { return .Err(.EncoderFailed) }
+        let encoded = match AudioCodecContexts.contexts_encode(context, playable.view_of(), DEFAULT_OPUS_FRAME_SAMPLES) {
+            .Ok(f) => f,
+            .Err(e) => return .Err(e),
+        }
+        if encoded.len() == 0u64 { return .Err(.EncoderFailed) }
+        let total = 0u64
+        for f in encoded.view_of() { total += f.samples.to_u64() }
+        track.frames = encoded
+        track.total_samples = total
+        track.duration_ms = (total * 1000u64 + 24000u64) / 48000u64
+        track.pre_skip = 0u16
+        track.metadata_only_trim = false
+        track.frame_trim_starts = []
+        track.frame_trim_ends = []
+        track.leading_frames = []
+        return .Ok(())
+    }
+    for lf in track.leading_frames.view_of() {
+        let .Ok(ls) = opus_packet_samples(lf.bytes.view_of()) else { return .Err(.InvalidAudio) }
+        match AudioCodecContexts.contexts_decode(context, lf.bytes.view_of(), ls) {
+            .Ok(_) => (),
+            .Err(_) => return .Err(.DecoderFailed),
+        }
+    }
+    let scaled: Vec<OpusFrame> = []
+    for frame in track.frames {
+        let pcm = match AudioCodecContexts.contexts_decode(context, frame.bytes.view_of(), frame.samples) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        for i in 0..pcm.len() {
+            let v = pcm[i].to_f32() * volume
+            pcm[i] = if v > 32767.0f32 { 32767i16 } else if v < -32768.0f32 { -32768i16 } else { v.to_i16() }
+        }
+        let encoded = match AudioCodecContexts.contexts_encode(context, pcm.view_of(), frame.samples) {
+            .Ok(f) => f,
+            .Err(e) => return .Err(e),
+        }
+        if encoded.len() != 1u64 { return .Err(.EncoderFailed) }
+        scaled.push(encoded[0u64].clone())
+    }
+    track.frames = scaled
+    track.frame_trim_starts = []
+    track.frame_trim_ends = []
+    track.leading_frames = []
+    .Ok(())
+}
+
 /// Re-encode every frame at `volume` (0.0..=2.0) through the optional maintained encoder.
 /// Pre-encoded/Ogg tracks therefore require an available decoder/encoder provider.
 pub fn AudioTrack.apply_volume(mut track: AudioTrack, volume: f32) -> Result<(), PlaybackError> needs { AudioEncoder } {
     if !(volume >= 0.0f32 && volume <= 2.0f32) { return .Err(.InvalidVolume) }
     if !AudioEncoder.available() { return .Err(.MissingDependency) }
+    if track.metadata_only_trim {
+        if track.frame_trim_starts.len() != track.frames.len() || track.frame_trim_ends.len() != track.frames.len() {
+            return .Err(.InvalidAudio)
+        }
+        let playable: Vec<i16> = []
+        for i in 0..track.frames.len() {
+            let frame = track.frames[i]
+            let .Ok(original) = opus_packet_samples(frame.bytes.view_of()) else { return .Err(.InvalidAudio) }
+            let pcm = match AudioEncoder.decode_opus_48k_stereo(frame.bytes.view_of(), original) {
+                .Ok(p) => p,
+                .Err(e) => return .Err(e),
+            }
+            let start = track.frame_trim_starts[i].to_u64() * 2u64
+            let end = track.frame_trim_ends[i].to_u64() * 2u64
+            if end > pcm.len() || start > end { return .Err(.InvalidAudio) }
+            for j in start..end { playable.push(pcm[j]) }
+        }
+        if playable.len() == 0u64 { return .Err(.InvalidAudio) }
+        for i in 0..playable.len() {
+            let v = playable[i].to_f32() * volume
+            playable[i] = if v > 32767.0f32 { 32767i16 } else if v < -32768.0f32 { -32768i16 } else { v.to_i16() }
+        }
+        let encoded = match AudioEncoder.encode_pcm_48k_stereo(playable.view_of(), DEFAULT_OPUS_FRAME_SAMPLES) {
+            .Ok(f) => f,
+            .Err(e) => return .Err(e),
+        }
+        if encoded.len() == 0u64 { return .Err(.EncoderFailed) }
+        let total = 0u64
+        for f in encoded.view_of() { total += f.samples.to_u64() }
+        track.frames = encoded
+        track.total_samples = total
+        track.duration_ms = (total * 1000u64 + 24000u64) / 48000u64
+        track.pre_skip = 0u16
+        track.metadata_only_trim = false
+        track.frame_trim_starts = []
+        track.frame_trim_ends = []
+        track.leading_frames = []
+        return .Ok(())
+    }
     let scaled: Vec<OpusFrame> = []
     for frame in track.frames {
         let pcm = match AudioEncoder.decode_opus_48k_stereo(frame.bytes.view_of(), frame.samples) {
@@ -724,6 +990,9 @@ pub fn AudioTrack.apply_volume(mut track: AudioTrack, volume: f32) -> Result<(),
         scaled.push(encoded[0u64].clone())
     }
     track.frames = scaled
+    track.frame_trim_starts = []
+    track.frame_trim_ends = []
+    track.leading_frames = []
     .Ok(())
 }
 

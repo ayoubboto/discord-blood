@@ -215,6 +215,123 @@ test "M4.1 StreamingAudioPlayer schedules variable durations pause resume seek c
     }
 }
 
+test "M5.6 stream provider 1000 lifecycle cycles reuse no handles and bound memory" {
+    provide { std.sys.MemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        let heap_before = std.perf.heap_bytes()
+        let first_id = 0u64
+        let last_id = 0u64
+        for i in 0..1000u64 {
+            let .Ok(h) = AudioStreamProvider.open(AudioSourceSpec.synthetic(1920u64, 440u32, 6000i16)) else { assert false; return }
+            if i == 0u64 { first_id = h }
+            last_id = h
+            let .Ok(chunk) = AudioStreamProvider.next_frames(h, 1u64) else { assert false; return }
+            assert chunk.frames.len() == 1u64
+            AudioStreamProvider.close(h)
+            AudioStreamProvider.close(h)
+            assert AudioStreamProvider.info(h) is .Err(PlaybackError.InvalidState)
+            assert AudioStreamProvider.next_frames(h, 1u64) is .Err(PlaybackError.InvalidState)
+            assert AudioStreamProvider.seek(h, 0u64) is .Err(PlaybackError.InvalidState)
+        }
+        assert last_id == first_id + 999u64
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == 1000u64
+        assert TestCodecCtl.opened() == TestCodecCtl.closed()
+
+        // WAV file open/read/close cycles exercise descriptor cleanup through the same provider.
+        let wav = wav_pcm16(48000u32, 2u16, stream_test_pcm_frames(4800u64))
+        std.sys.Fs.write("/cycle.wav", wav) catch { std.sys.IoError { .. } => { assert false; return } }
+        let wav_opened = TestCodecCtl.opened()
+        for _ in 0..1000u64 {
+            let .Ok(h) = AudioStreamProvider.open(AudioSourceSpec.wav_file("/cycle.wav")) else { assert false; return }
+            let .Ok(chunk) = AudioStreamProvider.next_frames(h, 2u64) else { assert false; return }
+            assert chunk.frames.len() == 2u64
+            AudioStreamProvider.close(h)
+            assert AudioStreamProvider.info(h) is .Err(PlaybackError.InvalidState)
+        }
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == wav_opened + 1000u64
+        assert TestCodecCtl.opened() == TestCodecCtl.closed()
+
+        // Failed streaming decode leaves no stale slot after close.
+        std.sys.Fs.write("/bad.ogg", [1u8, 2u8, 3u8]) catch { std.sys.IoError { .. } => { assert false; return } }
+        let .Ok(bad) = AudioStreamProvider.open(AudioSourceSpec.ogg_opus_file("/bad.ogg")) else { assert false; return }
+        assert AudioStreamProvider.next_frames(bad, 1u64) is .Err(PlaybackError.InvalidAudio)
+        AudioStreamProvider.close(bad)
+        assert AudioStreamProvider.info(bad) is .Err(PlaybackError.InvalidState)
+        assert TestCodecCtl.active() == 0u64
+        // Heap counters are cumulative allocations, not live RSS: bound the cumulative cost of
+        // 2000 bounded open/read/close cycles while state cleanup is asserted above.
+        let heap_after = std.perf.heap_bytes()
+        assert heap_after <= heap_before + 268_435_456u64
+    }
+}
+
+test "M5.6 long synthetic streaming stays bounded and multi-handle cancellation cleans up" {
+    provide { std.sys.MemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        let heap_before = std.perf.heap_bytes()
+        let total_samples = 28_800_000u64 // 10 minutes at 48 kHz
+        let .Ok(h) = AudioStreamProvider.open(AudioSourceSpec.synthetic(total_samples, 440u32, 6000i16)) else { assert false; return }
+        let .Ok(info) = AudioStreamProvider.info(h) else { assert false; return }
+        assert info.kind == "synthetic" && info.duration_ms == 600_000u64 && info.total_samples == total_samples
+        let pulled = 0u64
+        let chunks = 0u64
+        let max_chunk = 0u64
+        let ended = false
+        let .Ok(first_chunk) = AudioStreamProvider.next_frames(h, 64u64) else { assert false; return }
+        // A 10-minute source must be generated incrementally: opening and pulling the first
+        // bounded chunk cannot allocate the whole 115 MB PCM source up front.
+        let heap_open = std.perf.heap_bytes()
+        assert heap_open <= heap_before + 4_194_304u64
+        if first_chunk.frames.len() > max_chunk { max_chunk = first_chunk.frames.len() }
+        pulled += first_chunk.frames.len()
+        chunks += 1u64
+        ended = first_chunk.ended
+        while !ended && chunks < 10_000u64 {
+            let .Ok(c) = AudioStreamProvider.next_frames(h, 64u64) else { assert false; return }
+            if c.frames.len() > max_chunk { max_chunk = c.frames.len() }
+            pulled += c.frames.len()
+            chunks += 1u64
+            ended = c.ended
+            assert c.frames.len() <= 64u64
+        }
+        assert ended && pulled == 30_000u64 && max_chunk <= 64u64 && chunks <= 10_000u64
+        AudioStreamProvider.close(h)
+        assert TestCodecCtl.active() == 0u64
+
+        // Four independent handles interleaved, closed out of order, stale handles rejected.
+        let handles: Vec<u64> = []
+        for i in 0..4u64 {
+            let .Ok(hi) = AudioStreamProvider.open(AudioSourceSpec.synthetic(9600u64, (440u32 + i.to_u32() * 110u32), 6000i16)) else { assert false; return }
+            handles.push(hi)
+        }
+        for hi in handles.view_of() {
+            let .Ok(c) = AudioStreamProvider.next_frames(hi, 4u64) else { assert false; return }
+            assert c.frames.len() == 4u64
+        }
+        assert TestCodecCtl.active() == 4u64
+        let removed = handles[1u64]
+        AudioStreamProvider.close(removed)
+        assert TestCodecCtl.active() == 3u64
+        assert AudioStreamProvider.info(removed) is .Err(PlaybackError.InvalidState)
+        AudioStreamProvider.close(handles[0u64])
+        AudioStreamProvider.close(handles[2u64])
+        AudioStreamProvider.close(handles[3u64])
+        assert TestCodecCtl.active() == 0u64
+
+        // Cancellation while playing closes both the stream-slot context and the volume context.
+        let p = StreamingAudioPlayer.new(AudioPlayerConfig { volume: 0.5f32, max_frames_per_pump: 1u64 })
+        assert p.load_source(AudioSourceSpec.synthetic(3840u64, 520u32, 6000i16)) is .Ok(_)
+        assert p.play(0u64) is .Ok(_)
+        assert p.pump(0u64, .None).frames_sent == 1u64
+        assert TestCodecCtl.active() == 2u64
+        let _ = p.cancel(20u64)
+        assert TestCodecCtl.active() == 0u64 && !p.loaded()
+        assert TestCodecCtl.opened() == TestCodecCtl.closed()
+    }
+}
+
 
 
 

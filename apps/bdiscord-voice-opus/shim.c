@@ -58,6 +58,7 @@ typedef int (*fn_encoder_ctl)(OpusEncoder*, int, ...);
 typedef int (*fn_encode)(OpusEncoder*, const int16_t*, int, uint8_t*, int);
 typedef OpusDecoder* (*fn_decoder_create)(int, int, int*);
 typedef void (*fn_decoder_destroy)(OpusDecoder*);
+typedef int (*fn_decoder_ctl)(OpusDecoder*, int, ...);
 typedef int (*fn_decode)(OpusDecoder*, const uint8_t*, int, int16_t*, int, int);
 typedef const char* (*fn_get_version_string)(void);
 
@@ -67,6 +68,7 @@ static fn_encoder_ctl p_encoder_ctl;
 static fn_encode p_encode;
 static fn_decoder_create p_decoder_create;
 static fn_decoder_destroy p_decoder_destroy;
+static fn_decoder_ctl p_decoder_ctl;
 static fn_decode p_decode;
 static fn_get_version_string p_get_version_string;
 
@@ -74,6 +76,7 @@ static fn_get_version_string p_get_version_string;
 #define BOPUS_MAX_CONTEXTS 64
 #define BOPUS_APPLICATION_AUDIO 2049
 #define BOPUS_SET_BITRATE_REQUEST 4002
+#define BOPUS_RESET_STATE 4028
 
 typedef struct {
     int in_use;
@@ -155,6 +158,7 @@ int bopus_acquire(const uint8_t* path, size_t len) {
     BOPUS_LOAD(p_encode, "opus_encode");
     BOPUS_LOAD(p_decoder_create, "opus_decoder_create");
     BOPUS_LOAD(p_decoder_destroy, "opus_decoder_destroy");
+    BOPUS_LOAD(p_decoder_ctl, "opus_decoder_ctl");
     BOPUS_LOAD(p_decode, "opus_decode");
     BOPUS_LOAD(p_get_version_string, "opus_get_version_string");
     memset(g_contexts, 0, sizeof(g_contexts));
@@ -221,6 +225,14 @@ int bopus_context_close(uint64_t token) {
     bopus_context* ctx = bopus_resolve(token);
     if (!ctx) return -1;
     bopus_destroy_context(ctx);
+    return 0;
+}
+
+int bopus_context_reset(uint64_t token) {
+    bopus_context* ctx = bopus_resolve(token);
+    if (!ctx || !ctx->encoder || !ctx->decoder) return -1;
+    if (p_encoder_ctl(ctx->encoder, BOPUS_RESET_STATE) != 0) return -3;
+    if (p_decoder_ctl(ctx->decoder, BOPUS_RESET_STATE) != 0) return -3;
     return 0;
 }
 

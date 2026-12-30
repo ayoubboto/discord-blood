@@ -136,6 +136,8 @@ priv struct StreamSlot {
     ogg_decoded_samples: u64 = 0u64,
     ogg_audio_frames: u64 = 0u64,
     ogg_page_frames: Vec<OpusFrame> = [],
+    // per-stream isolated codec context (WAV/PCM/synthetic encoding and volume conversion)
+    codec: Option<u64> = .None,
 }
 
 priv struct StreamProviderState {
@@ -143,10 +145,30 @@ priv struct StreamProviderState {
     slots: Vec<StreamSlot> = [],
 }
 
-priv fn stream_shutdown(move state: std.sync.Mutex<StreamProviderState>) needs { std.sys.Fs } {
+priv fn stream_shutdown(move state: std.sync.Mutex<StreamProviderState>) needs { std.sys.Fs, AudioCodecContexts } {
     let inner = std.sync.Mutex.into_inner(move state)
     for slot in move inner.slots {
         if slot.fd_raw >= 0i32 { std.sys.Fs.close_quiet(move std.os.from_raw(slot.fd_raw)) }
+        match slot.codec {
+            .Some(h) => AudioCodecContexts.contexts_close(h),
+            .None => (),
+        }
+    }
+}
+
+priv fn stream_slot_codec(mut slot: StreamSlot) -> Result<u64, PlaybackError> needs { AudioCodecContexts } {
+    match slot.codec {
+        .Some(h) => .Ok(h),
+        .None => {
+            if !AudioCodecContexts.contexts_available() { return .Err(.MissingDependency) }
+            let h = AudioCodecContexts.contexts_open()?
+            match AudioCodecContexts.contexts_reset(h) {
+                .Ok(_) => (),
+                .Err(e) => { AudioCodecContexts.contexts_close(h); return .Err(e) },
+            }
+            slot.codec = .Some(h)
+            .Ok(h)
+        },
     }
 }
 
@@ -522,6 +544,7 @@ priv fn stream_ogg_next_frame(mut slot: StreamSlot) -> Result<Option<OpusFrame>,
                     let effective = (to - from).to_u32()
                     let kept = frame
                     kept.samples = effective
+                    if effective != samples { kept.trimmed = true }
                     slot.ogg_page_frames.push(move kept)
                 }
             }
@@ -621,11 +644,12 @@ priv fn stream_take_pcm_frame(mut slot: StreamSlot) -> Vec<i16> {
     out
 }
 
-priv fn stream_refill_wav_frames(mut slot: StreamSlot, max_frames: u64) -> Result<(), PlaybackError> needs { std.sys.Fs, AudioEncoder } {
+priv fn stream_refill_wav_frames(mut slot: StreamSlot, max_frames: u64) -> Result<(), PlaybackError> needs { std.sys.Fs, AudioCodecContexts } {
+    let codec = stream_slot_codec(mut slot)?
     while slot.frames_pending.len() < max_frames && !slot.ended {
         if slot.pcm_pending.len() >= 1920u64 {
             let chunk = stream_take_pcm_frame(mut slot)
-            let frames = match AudioEncoder.encode_pcm_48k_stereo(chunk.view_of(), 960u32) { .Ok(f) => f, .Err(e) => return .Err(e) }
+            let frames = match AudioCodecContexts.contexts_encode(codec, chunk.view_of(), 960u32) { .Ok(f) => f, .Err(e) => return .Err(e) }
             for i in 0..frames.len() { slot.frames_pending.push(frames[i].clone()) }
             continue
         }
@@ -633,7 +657,7 @@ priv fn stream_refill_wav_frames(mut slot: StreamSlot, max_frames: u64) -> Resul
         // Source exhausted: flush any trailing partial PCM frame through the encoder.
         if slot.pcm_pending.len() > 0u64 {
             let chunk = stream_take_pcm_frame(mut slot)
-            let frames = match AudioEncoder.encode_pcm_48k_stereo(chunk.view_of(), 960u32) { .Ok(f) => f, .Err(e) => return .Err(e) }
+            let frames = match AudioCodecContexts.contexts_encode(codec, chunk.view_of(), 960u32) { .Ok(f) => f, .Err(e) => return .Err(e) }
             for i in 0..frames.len() { slot.frames_pending.push(frames[i].clone()) }
         }
         slot.ended = true
@@ -641,7 +665,8 @@ priv fn stream_refill_wav_frames(mut slot: StreamSlot, max_frames: u64) -> Resul
     .Ok(())
 }
 
-priv fn stream_refill_synthetic(mut slot: StreamSlot, max_frames: u64) -> Result<(), PlaybackError> needs { AudioEncoder } {
+priv fn stream_refill_synthetic(mut slot: StreamSlot, max_frames: u64) -> Result<(), PlaybackError> needs { AudioCodecContexts } {
+    let codec = stream_slot_codec(mut slot)?
     while slot.frames_pending.len() < max_frames && slot.synth_next_frame * 960u64 < slot.synth_total_frames {
         let pcm: Vec<i16> = []
         let frame_start = slot.synth_next_frame * 960u64
@@ -655,7 +680,7 @@ priv fn stream_refill_synthetic(mut slot: StreamSlot, max_frames: u64) -> Result
             pcm.push(base.to_i16())
             pcm.push((base / 2i32).to_i16())
         }
-        let frames = match AudioEncoder.encode_pcm_48k_stereo(pcm.view_of(), 960u32) { .Ok(f) => f, .Err(e) => return .Err(e) }
+        let frames = match AudioCodecContexts.contexts_encode(codec, pcm.view_of(), 960u32) { .Ok(f) => f, .Err(e) => return .Err(e) }
         for i in 0..frames.len() { slot.frames_pending.push(frames[i].clone()) }
         slot.synth_next_frame += 1u64
     }
@@ -685,7 +710,6 @@ priv fn stream_prepare_opus_frames(mut slot: StreamSlot, move frames: Vec<OpusFr
     slot.frame_cursor = 0u64
     slot.samples_emitted = 0u64
     slot.duration_ms = duration_ms
-    slot.duration_ms = duration_ms
     slot.out_total_frames = total_samples
     slot.seekable = true
     slot.ended = false
@@ -708,13 +732,18 @@ priv fn stream_slot_info(slot: StreamSlot) -> AudioStreamInfo {
     }
 }
 
-priv fn stream_close_slot(mut slot: StreamSlot) needs { std.sys.Fs } {
+priv fn stream_close_slot(mut slot: StreamSlot) needs { std.sys.Fs, AudioCodecContexts } {
     slot.active = false
     slot.frames.clear()
     slot.frames_pending.clear()
     slot.ogg_page_frames.clear()
     slot.pcm_pending.clear()
     slot.src_buffer.clear()
+    let old_codec = std.mem.take(mut slot.codec)
+    match old_codec {
+        .Some(h) => AudioCodecContexts.contexts_close(h),
+        .None => (),
+    }
     if slot.fd_raw >= 0i32 {
         std.sys.Fs.close_quiet(move std.os.from_raw(slot.fd_raw))
         slot.fd_raw = -1i32
@@ -722,8 +751,10 @@ priv fn stream_close_slot(mut slot: StreamSlot) needs { std.sys.Fs } {
 }
 
 /// Built-in streaming source provider. WAV files and synthetic sources are produced
-/// incrementally; in-memory sources are prepared lazily from caller-owned bytes/frames.
-pub layer AudioStreamProvider.Builtin: AudioStreamProvider needs { std.sys.Fs, AudioEncoder } {
+/// incrementally with one isolated codec context per active stream; in-memory sources are
+/// prepared lazily from caller-owned bytes/frames. Closed slots are removed immediately and
+/// handles are never reused, so stale handles fail with InvalidState.
+pub layer AudioStreamProvider.Builtin: AudioStreamProvider needs { std.sys.Fs, AudioEncoder, AudioCodecContexts } {
     let state: std.sync.Mutex<StreamProviderState> = std.sync.Mutex.new(StreamProviderState {})
     defer stream_shutdown(move state)
 
@@ -812,92 +843,107 @@ pub layer AudioStreamProvider.Builtin: AudioStreamProvider needs { std.sys.Fs, A
         if max_frames == 0u64 || max_frames > 64u64 { return .Err(.InvalidAudio) }
         std.sync.Mutex.with<StreamProviderState, Result<StreamChunk, PlaybackError>>(state, |mut s: StreamProviderState| -> Result<StreamChunk, PlaybackError> {
             let .Some(i) = stream_find(s.slots, handle) else { return .Err(.InvalidState) }
-            let slot = s.slots[i].clone()
-            if slot.kind == "wav_file" {
-                stream_refill_wav_frames(mut slot, max_frames)?
-                s.slots[i] = slot
-            } else if slot.kind == "synthetic" {
-                stream_refill_synthetic(mut slot, max_frames)?
-                s.slots[i] = slot
-            } else if slot.kind == "ogg_opus_file" {
-                while slot.frames_pending.len() < max_frames && !slot.ended {
-                    match stream_ogg_next_frame(mut slot)? {
-                        .Some(f) => slot.frames_pending.push(f),
-                        .None => slot.ended = true,
-                    }
-                }
-                s.slots[i] = slot
-            } else if slot.frames_pending.len() < max_frames && slot.frame_cursor < slot.frames.len() {
-                while slot.frames_pending.len() < max_frames && slot.frame_cursor < slot.frames.len() {
-                    let f = slot.frames[slot.frame_cursor].clone()
-                    slot.frame_cursor += 1u64
-                    slot.frames_pending.push(f)
-                }
-                if slot.frame_cursor >= slot.frames.len() { slot.ended = true }
-                s.slots[i] = slot
-            }
-            let chunk = StreamChunk { ended: s.slots[i].ended, position_ms: (s.slots[i].samples_emitted * 1000u64 + 24000u64) / 48000u64 }
-            let take = if s.slots[i].frames_pending.len() < max_frames { s.slots[i].frames_pending.len() } else { max_frames }
-            for _ in 0..take {
-                let .Some(f) = s.slots[i].frames_pending.try_remove(0u64) else { break }
-                s.slots[i].samples_emitted += f.samples.to_u64()
-                chunk.frames.push(f)
-            }
-            chunk.position_ms = (s.slots[i].samples_emitted * 1000u64 + 24000u64) / 48000u64
-            chunk.ended = s.slots[i].ended && s.slots[i].frames_pending.len() == 0u64
-            .Ok(chunk)
+            let slot = std.mem.replace(mut s.slots[i], StreamSlot {})
+            let res = stream_next_frames_slot(mut slot, max_frames)
+            s.slots[i] = slot
+            res
         })
     }
 
     fn seek(handle: u64, position_ms: u64) -> Result<(), PlaybackError> {
         std.sync.Mutex.with<StreamProviderState, Result<(), PlaybackError>>(state, |mut s: StreamProviderState| -> Result<(), PlaybackError> {
             let .Some(i) = stream_find(s.slots, handle) else { return .Err(.InvalidState) }
-            let slot = s.slots[i].clone()
-            if !slot.seekable { return .Err(.UnsupportedFormat) }
-            let target_samples = position_ms * 48u64
-            if slot.duration_ms > 0u64 && position_ms > slot.duration_ms { return .Err(.InvalidAudio) }
-            if slot.kind == "wav_file" {
-                let target = if target_samples > slot.out_total_frames { slot.out_total_frames } else { target_samples }
-                slot.next_out_frame = target
-                slot.samples_emitted = target
-                slot.src_read_pos = 0u64
-                slot.src_buffer_start = 0u64
-                slot.src_buffer.clear()
-                slot.pcm_pending.clear()
-                slot.frames_pending.clear()
-                slot.ended = false
-            } else if slot.kind == "synthetic" {
-                slot.synth_next_frame = target_samples / 960u64
-                slot.samples_emitted = slot.synth_next_frame * 960u64
-                slot.frames_pending.clear()
-                slot.ended = false
-            } else if slot.kind == "opus_frames" || slot.kind == "ogg_opus" || slot.kind == "wav" || slot.kind == "pcm" {
-                let cursor = 0u64
-                let sum = 0u64
-                while cursor < slot.frames.len() && sum + slot.frames[cursor].samples.to_u64() <= target_samples {
-                    sum += slot.frames[cursor].samples.to_u64()
-                    cursor += 1u64
-                }
-                slot.frame_cursor = cursor
-                slot.samples_emitted = sum
-                slot.frames_pending.clear()
-                slot.ended = false
-            } else if slot.kind == "ogg_opus_file" {
-                return .Err(.UnsupportedFormat)
-            }
+            let slot = std.mem.replace(mut s.slots[i], StreamSlot {})
+            let res = stream_seek_slot(mut slot, position_ms)
             s.slots[i] = slot
-            .Ok(())
+            res
         })
     }
 
     fn close(handle: u64) {
         std.sync.Mutex.with<StreamProviderState, ()>(state, |mut s: StreamProviderState| {
             let .Some(i) = stream_find(s.slots, handle) else { return }
-            let slot = s.slots[i].clone()
+            let .Some(slot) = s.slots.try_remove(i) else { return }
             stream_close_slot(mut slot)
-            s.slots[i] = slot
         })
     }
+}
+
+priv fn stream_next_frames_slot(mut slot: StreamSlot, max_frames: u64) -> Result<StreamChunk, PlaybackError> needs { std.sys.Fs, AudioCodecContexts } {
+    if slot.kind == "wav_file" {
+        stream_refill_wav_frames(mut slot, max_frames)?
+    } else if slot.kind == "synthetic" {
+        stream_refill_synthetic(mut slot, max_frames)?
+    } else if slot.kind == "ogg_opus_file" {
+        while slot.frames_pending.len() < max_frames && !slot.ended {
+            match stream_ogg_next_frame(mut slot)? {
+                .Some(f) => slot.frames_pending.push(f),
+                .None => slot.ended = true,
+            }
+        }
+    } else if slot.frames_pending.len() < max_frames && slot.frame_cursor < slot.frames.len() {
+        while slot.frames_pending.len() < max_frames && slot.frame_cursor < slot.frames.len() {
+            let f = slot.frames[slot.frame_cursor].clone()
+            slot.frame_cursor += 1u64
+            slot.frames_pending.push(f)
+        }
+        if slot.frame_cursor >= slot.frames.len() { slot.ended = true }
+    }
+    let chunk = StreamChunk { ended: slot.ended, position_ms: (slot.samples_emitted * 1000u64 + 24000u64) / 48000u64 }
+    let take = if slot.frames_pending.len() < max_frames { slot.frames_pending.len() } else { max_frames }
+    for _ in 0..take {
+        let .Some(f) = slot.frames_pending.try_remove(0u64) else { break }
+        slot.samples_emitted += f.samples.to_u64()
+        chunk.frames.push(f)
+    }
+    chunk.position_ms = (slot.samples_emitted * 1000u64 + 24000u64) / 48000u64
+    chunk.ended = slot.ended && slot.frames_pending.len() == 0u64
+    .Ok(chunk)
+}
+
+priv fn stream_seek_slot(mut slot: StreamSlot, position_ms: u64) -> Result<(), PlaybackError> needs { AudioCodecContexts } {
+    if !slot.seekable { return .Err(.UnsupportedFormat) }
+    let target_samples = position_ms * 48u64
+    if slot.duration_ms > 0u64 && position_ms > slot.duration_ms { return .Err(.InvalidAudio) }
+    if slot.kind == "wav_file" {
+        let target = if target_samples > slot.out_total_frames { slot.out_total_frames } else { target_samples }
+        slot.next_out_frame = target
+        slot.samples_emitted = target
+        slot.src_read_pos = 0u64
+        slot.src_buffer_start = 0u64
+        slot.src_buffer.clear()
+        slot.pcm_pending.clear()
+        slot.frames_pending.clear()
+        slot.ended = false
+    } else if slot.kind == "synthetic" {
+        slot.synth_next_frame = target_samples / 960u64
+        slot.samples_emitted = slot.synth_next_frame * 960u64
+        slot.frames_pending.clear()
+        slot.ended = false
+    } else if slot.kind == "opus_frames" || slot.kind == "ogg_opus" || slot.kind == "wav" || slot.kind == "pcm" {
+        let cursor = 0u64
+        let sum = 0u64
+        while cursor < slot.frames.len() && sum + slot.frames[cursor].samples.to_u64() <= target_samples {
+            sum += slot.frames[cursor].samples.to_u64()
+            cursor += 1u64
+        }
+        slot.frame_cursor = cursor
+        slot.samples_emitted = sum
+        slot.frames_pending.clear()
+        slot.ended = false
+    } else if slot.kind == "ogg_opus_file" {
+        return .Err(.UnsupportedFormat)
+    }
+    match slot.codec {
+        .Some(h) => {
+            match AudioCodecContexts.contexts_reset(h) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(e),
+            }
+        },
+        .None => (),
+    }
+    .Ok(())
 }
 
 

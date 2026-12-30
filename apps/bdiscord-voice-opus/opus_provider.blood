@@ -52,6 +52,7 @@ extern service LibOpusShim {
     fn version(mut out: [u8]) -> i32 = "bopus_version";
     fn context_open(mut out_token: u64) -> i32 = "bopus_context_open";
     fn context_close(token: u64) -> i32 = "bopus_context_close";
+    fn context_reset(token: u64) -> i32 = "bopus_context_reset";
     fn encode(token: u64, pcm: [i16], frame_samples: i32, mut out: [u8], mut out_len: std.ffi.CSize) -> i32 = "bopus_encode";
     fn decode(token: u64, data: [u8], frame_samples: i32, mut out: [i16], mut out_samples: std.ffi.CSize) -> i32 = "bopus_decode";
 }
@@ -68,11 +69,15 @@ pub struct LibOpusInfo {
     pub frames_decoded: u64 = 0u64,
     pub encode_failures: u64 = 0u64,
     pub decode_failures: u64 = 0u64,
+    pub contexts_opened: u64 = 0u64,
+    pub contexts_closed: u64 = 0u64,
+    pub active_contexts: u64 = 0u64,
+    pub context_failures: u64 = 0u64,
     pub error: str = "",
 }
 
 pub fn LibOpusInfo.json(i: LibOpusInfo) -> str {
-    "{\"available\":${if i.available { "true" } else { "false" }},\"integrity_verified\":${if i.integrity_verified { "true" } else { "false" }},\"library_loaded\":${if i.library_loaded { "true" } else { "false" }},\"library\":${bdiscord.json_string(i.library)},\"library_version\":${bdiscord.json_string(i.library_version)},\"native_version\":${bdiscord.json_string(i.native_version)},\"frames_encoded\":${i.frames_encoded},\"frames_decoded\":${i.frames_decoded},\"encode_failures\":${i.encode_failures},\"decode_failures\":${i.decode_failures},\"error\":${bdiscord.json_string(i.error)}}"
+    "{\"available\":${if i.available { "true" } else { "false" }},\"integrity_verified\":${if i.integrity_verified { "true" } else { "false" }},\"library_loaded\":${if i.library_loaded { "true" } else { "false" }},\"library\":${bdiscord.json_string(i.library)},\"library_version\":${bdiscord.json_string(i.library_version)},\"native_version\":${bdiscord.json_string(i.native_version)},\"frames_encoded\":${i.frames_encoded},\"frames_decoded\":${i.frames_decoded},\"encode_failures\":${i.encode_failures},\"decode_failures\":${i.decode_failures},\"contexts_opened\":${i.contexts_opened},\"contexts_closed\":${i.contexts_closed},\"active_contexts\":${i.active_contexts},\"context_failures\":${i.context_failures},\"error\":${bdiscord.json_string(i.error)}}"
 }
 
 pub service LibOpusDiagnostics default LibOpusDiagnostics.Unavailable {
@@ -93,11 +98,15 @@ priv struct LibOpusState {
     pub native_version: str = "",
     pub context: u64 = 0u64,
     pub context_open: bool = false,
+    pub contexts: Vec<u64> = [],
     pub error: str = "",
     pub frames_encoded: u64 = 0u64,
     pub frames_decoded: u64 = 0u64,
     pub encode_failures: u64 = 0u64,
     pub decode_failures: u64 = 0u64,
+    pub contexts_opened: u64 = 0u64,
+    pub contexts_closed: u64 = 0u64,
+    pub context_failures: u64 = 0u64,
 }
 
 priv fn libopus_valid_frame_samples(frame_samples: u32) -> bool {
@@ -182,12 +191,81 @@ priv fn libopus_state_new(config: LibOpusConfig) -> LibOpusState needs { std.sys
 }
 
 priv fn libopus_state_drop(move s: LibOpusState) needs { LibOpusShim } {
+    for i in 0..s.contexts.len() {
+        let _ = LibOpusShim.context_close(s.contexts[i])
+    }
     if s.context_open && s.context != 0u64 {
         let _ = LibOpusShim.context_close(s.context)
     }
     if s.acquired {
         let _ = LibOpusShim.release()
     }
+}
+
+priv fn libopus_context_known(s: LibOpusState, token: u64) -> bool {
+    for i in 0..s.contexts.len() {
+        if s.contexts[i] == token { return true }
+    }
+    false
+}
+
+priv fn libopus_remove_context(mut s: LibOpusState, token: u64) -> bool {
+    for i in 0..s.contexts.len() {
+        if s.contexts[i] == token {
+            let _ = s.contexts.try_remove(i)
+            return true
+        }
+    }
+    false
+}
+
+priv fn libopus_encode_on(mut s: LibOpusState, token: u64, pcm: [i16], frame_samples: u32) -> Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError> needs { LibOpusShim } {
+    if !s.available || LibOpusShim.is_loaded() != 1i32 { return .Err(.MissingDependency) }
+    if !libopus_valid_frame_samples(frame_samples) { s.encode_failures += 1u64; return .Err(.InvalidAudio) }
+    if pcm.len() == 0u64 || pcm.len() % 2u64 != 0u64 { s.encode_failures += 1u64; return .Err(.InvalidAudio) }
+    let frames: Vec<bdiscord_voice.OpusFrame> = []
+    let at = 0u64
+    let left = pcm.len()
+    let frame_i16 = frame_samples.to_u64() * 2u64
+    while left > 0u64 {
+        let frame_pcm = Vec.filled(frame_i16, 0i16)
+        let take = if left < frame_i16 { left } else { frame_i16 }
+        for i in 0..take { frame_pcm[i] = pcm[at + i] }
+        let out_buf = Vec.filled(MAX_OPUS_PACKET_BYTES, 0u8)
+        let out_len = std.ffi.CSize.from_u64(0u64)
+        let rc = LibOpusShim.encode(token, frame_pcm.view_of(), frame_samples.to_i32(), mut out_buf, mut out_len)
+        let n = out_len.to_u64()
+        if rc != 0i32 || n == 0u64 || n > MAX_OPUS_PACKET_BYTES {
+            s.encode_failures += 1u64
+            return .Err(.EncoderFailed)
+        }
+        let .Ok(frame) = bdiscord_voice.OpusFrame.new(out_buf.slice(0u64, n), frame_samples) else {
+            s.encode_failures += 1u64
+            return .Err(.EncoderFailed)
+        }
+        frames.push(frame)
+        s.frames_encoded += 1u64
+        at += take
+        left -= take
+    }
+    if frames.len() == 0u64 { return .Err(.InvalidAudio) }
+    .Ok(frames)
+}
+
+priv fn libopus_decode_on(mut s: LibOpusState, token: u64, frame: [u8], frame_samples: u32) -> Result<Vec<i16>, bdiscord_voice.PlaybackError> needs { LibOpusShim } {
+    if !s.available || LibOpusShim.is_loaded() != 1i32 { return .Err(.MissingDependency) }
+    if frame.len() == 0u64 || frame.len() > MAX_OPUS_PACKET_BYTES { s.decode_failures += 1u64; return .Err(.InvalidAudio) }
+    if frame_samples == 0u32 || frame_samples > bdiscord_voice.MAX_OPUS_FRAME_SAMPLES { s.decode_failures += 1u64; return .Err(.InvalidAudio) }
+    let pcm = Vec.filled(frame_samples.to_u64() * 2u64, 0i16)
+    let out_samples = std.ffi.CSize.from_u64(0u64)
+    let rc = LibOpusShim.decode(token, frame, frame_samples.to_i32(), mut pcm, mut out_samples)
+    let n = out_samples.to_u64()
+    if rc != 0i32 || n == 0u64 || n > frame_samples.to_u64() {
+        s.decode_failures += 1u64
+        return .Err(.DecoderFailed)
+    }
+    s.frames_decoded += 1u64
+    .Ok(pcm.slice(0u64, n * 2u64))
 }
 
 priv fn libopus_layer_state(config: LibOpusConfig) -> std.sync.Shared<std.sync.Mutex<LibOpusState>> needs { std.sys.Fs, LibOpusShim } {
@@ -200,10 +278,11 @@ priv fn libopus_layer_shutdown(move state: std.sync.Shared<std.sync.Mutex<LibOpu
     })
 }
 
-/// Optional official libopus provider layer implementing the `AudioEncoder` seam. The layer
-/// verifies and acquires the library once, serializes access to the native encoder/decoder and
-/// releases native resources on scope exit.
-pub layer LibOpus.Live(config: LibOpusConfig): bdiscord_voice.AudioEncoder, LibOpusDiagnostics needs { std.sys.Fs, LibOpusShim } {
+/// Optional official libopus provider layer implementing the `AudioEncoder` convenience seam
+/// and explicit `AudioCodecContexts`. The layer verifies and acquires the library once, owns a
+/// bounded table of isolated per-stream contexts (opened by callers, reset explicitly, closed on
+/// stop/cancel/failure/destroy), serializes native access and releases all contexts on scope exit.
+pub layer LibOpus.Live(config: LibOpusConfig): bdiscord_voice.AudioEncoder, bdiscord_voice.AudioCodecContexts, LibOpusDiagnostics needs { std.sys.Fs, LibOpusShim } {
     let state: std.sync.Shared<std.sync.Mutex<LibOpusState>> = libopus_layer_state(config)
     defer libopus_layer_shutdown(move state)
 
@@ -226,6 +305,10 @@ pub layer LibOpus.Live(config: LibOpusConfig): bdiscord_voice.AudioEncoder, LibO
                 frames_decoded: s.frames_decoded,
                 encode_failures: s.encode_failures,
                 decode_failures: s.decode_failures,
+                contexts_opened: s.contexts_opened,
+                contexts_closed: s.contexts_closed,
+                active_contexts: s.contexts.len(),
+                context_failures: s.context_failures,
                 error: s.error.clone(),
             }
         })
@@ -234,53 +317,83 @@ pub layer LibOpus.Live(config: LibOpusConfig): bdiscord_voice.AudioEncoder, LibO
     fn encode_pcm_48k_stereo(pcm: [i16], frame_samples: u32) -> Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError> {
         std.sync.Shared.with_mutex<LibOpusState, Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError>>(state, |mut s: LibOpusState| -> Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError> {
             if !s.available || !s.context_open || LibOpusShim.is_loaded() != 1i32 { return .Err(.MissingDependency) }
-            if !libopus_valid_frame_samples(frame_samples) { s.encode_failures += 1u64; return .Err(.InvalidAudio) }
-            if pcm.len() == 0u64 || pcm.len() % 2u64 != 0u64 { s.encode_failures += 1u64; return .Err(.InvalidAudio) }
-            let frames: Vec<bdiscord_voice.OpusFrame> = []
-            let at = 0u64
-            let left = pcm.len()
-            let frame_i16 = frame_samples.to_u64() * 2u64
-            while left > 0u64 {
-                let frame_pcm = Vec.filled(frame_i16, 0i16)
-                let take = if left < frame_i16 { left } else { frame_i16 }
-                for i in 0..take { frame_pcm[i] = pcm[at + i] }
-                let out_buf = Vec.filled(MAX_OPUS_PACKET_BYTES, 0u8)
-                let out_len = std.ffi.CSize.from_u64(0u64)
-                let rc = LibOpusShim.encode(s.context, frame_pcm.view_of(), frame_samples.to_i32(), mut out_buf, mut out_len)
-                let n = out_len.to_u64()
-                if rc != 0i32 || n == 0u64 || n > MAX_OPUS_PACKET_BYTES {
-                    s.encode_failures += 1u64
-                    return .Err(.EncoderFailed)
-                }
-                let .Ok(frame) = bdiscord_voice.OpusFrame.new(out_buf.slice(0u64, n), frame_samples) else {
-                    s.encode_failures += 1u64
-                    return .Err(.EncoderFailed)
-                }
-                frames.push(frame)
-                s.frames_encoded += 1u64
-                at += take
-                left -= take
-            }
-            if frames.len() == 0u64 { return .Err(.InvalidAudio) }
-            .Ok(frames)
+            // Convenience API calls are independent: reset the dedicated context before each call.
+            let reset_rc = LibOpusShim.context_reset(s.context)
+            if reset_rc != 0i32 { s.encode_failures += 1u64; return .Err(.EncoderFailed) }
+            let token = s.context
+            libopus_encode_on(mut s, token, pcm, frame_samples)
         })
     }
 
     fn decode_opus_48k_stereo(frame: [u8], frame_samples: u32) -> Result<Vec<i16>, bdiscord_voice.PlaybackError> {
         std.sync.Shared.with_mutex<LibOpusState, Result<Vec<i16>, bdiscord_voice.PlaybackError>>(state, |mut s: LibOpusState| -> Result<Vec<i16>, bdiscord_voice.PlaybackError> {
             if !s.available || !s.context_open || LibOpusShim.is_loaded() != 1i32 { return .Err(.MissingDependency) }
-            if frame.len() == 0u64 || frame.len() > MAX_OPUS_PACKET_BYTES { s.decode_failures += 1u64; return .Err(.InvalidAudio) }
-            if frame_samples == 0u32 || frame_samples > bdiscord_voice.MAX_OPUS_FRAME_SAMPLES { s.decode_failures += 1u64; return .Err(.InvalidAudio) }
-            let pcm = Vec.filled(frame_samples.to_u64() * 2u64, 0i16)
-            let out_samples = std.ffi.CSize.from_u64(0u64)
-            let rc = LibOpusShim.decode(s.context, frame, frame_samples.to_i32(), mut pcm, mut out_samples)
-            let n = out_samples.to_u64()
-            if rc != 0i32 || n == 0u64 || n > frame_samples.to_u64() {
-                s.decode_failures += 1u64
-                return .Err(.DecoderFailed)
+            let reset_rc = LibOpusShim.context_reset(s.context)
+            if reset_rc != 0i32 { s.decode_failures += 1u64; return .Err(.DecoderFailed) }
+            let token = s.context
+            libopus_decode_on(mut s, token, frame, frame_samples)
+        })
+    }
+
+    fn contexts_available() -> bool {
+        std.sync.Shared.with_mutex<LibOpusState, bool>(state, |mut s: LibOpusState| -> bool {
+            s.available && s.context_open && LibOpusShim.is_loaded() == 1i32
+        })
+    }
+
+    fn contexts_open() -> Result<u64, bdiscord_voice.PlaybackError> {
+        std.sync.Shared.with_mutex<LibOpusState, Result<u64, bdiscord_voice.PlaybackError>>(state, |mut s: LibOpusState| -> Result<u64, bdiscord_voice.PlaybackError> {
+            if !s.available || LibOpusShim.is_loaded() != 1i32 { return .Err(.MissingDependency) }
+            let token = 0u64
+            let rc = LibOpusShim.context_open(mut token)
+            if rc != 0i32 || token == 0u64 {
+                s.context_failures += 1u64
+                if rc == -6i32 { return .Err(.BufferFull) }
+                return .Err(.EncoderFailed)
             }
-            s.frames_decoded += 1u64
-            .Ok(pcm.slice(0u64, n * 2u64))
+            let reset_rc = LibOpusShim.context_reset(token)
+            if reset_rc != 0i32 {
+                let _ = LibOpusShim.context_close(token)
+                s.context_failures += 1u64
+                return .Err(.EncoderFailed)
+            }
+            s.contexts.push(token)
+            s.contexts_opened += 1u64
+            .Ok(token)
+        })
+    }
+
+    fn contexts_close(handle: u64) {
+        std.sync.Shared.with_mutex<LibOpusState, ()>(state, |mut s: LibOpusState| {
+            if libopus_remove_context(mut s, handle) {
+                let _ = LibOpusShim.context_close(handle)
+                s.contexts_closed += 1u64
+            }
+        })
+    }
+
+    fn contexts_reset(handle: u64) -> Result<(), bdiscord_voice.PlaybackError> {
+        std.sync.Shared.with_mutex<LibOpusState, Result<(), bdiscord_voice.PlaybackError>>(state, |mut s: LibOpusState| -> Result<(), bdiscord_voice.PlaybackError> {
+            if !s.available || LibOpusShim.is_loaded() != 1i32 { return .Err(.MissingDependency) }
+            if !libopus_context_known(s, handle) { return .Err(.InvalidState) }
+            if LibOpusShim.context_reset(handle) != 0i32 { s.context_failures += 1u64; return .Err(.EncoderFailed) }
+            .Ok(())
+        })
+    }
+
+    fn contexts_encode(handle: u64, pcm: [i16], frame_samples: u32) -> Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError> {
+        std.sync.Shared.with_mutex<LibOpusState, Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError>>(state, |mut s: LibOpusState| -> Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError> {
+            if !s.available || LibOpusShim.is_loaded() != 1i32 { return .Err(.MissingDependency) }
+            if !libopus_context_known(s, handle) { s.context_failures += 1u64; return .Err(.InvalidState) }
+            libopus_encode_on(mut s, handle, pcm, frame_samples)
+        })
+    }
+
+    fn contexts_decode(handle: u64, frame: [u8], frame_samples: u32) -> Result<Vec<i16>, bdiscord_voice.PlaybackError> {
+        std.sync.Shared.with_mutex<LibOpusState, Result<Vec<i16>, bdiscord_voice.PlaybackError>>(state, |mut s: LibOpusState| -> Result<Vec<i16>, bdiscord_voice.PlaybackError> {
+            if !s.available || LibOpusShim.is_loaded() != 1i32 { return .Err(.MissingDependency) }
+            if !libopus_context_known(s, handle) { s.context_failures += 1u64; return .Err(.InvalidState) }
+            libopus_decode_on(mut s, handle, frame, frame_samples)
         })
     }
 }

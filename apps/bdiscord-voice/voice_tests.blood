@@ -1976,6 +1976,71 @@ test "M4 AudioPlayer pump_voice drives manager media transport and fails closed 
     }
 }
 
+test "M5.6 AudioPlayer manager-backed pause stop cancel destroy clear Speaking" {
+    provide { FakeVoiceTransport, FakeVoiceUdp, MockDaveProvider, TestAudioEncoder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        MockDaveCtl.reset()
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        let m = VoiceManager.new(VoiceConfig { media_transport_enabled: true })
+        connect_ready_dave(mut m, "78", "780", 78u32, 0u64)
+        establish_mock_dave(mut m, "78", 30u64)
+        assert m.set_audio_ready("78", true) is .Ok(_)
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+
+        let .Ok(track) = frames_track(3u64) else { assert false; return }
+        let p = AudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64 })
+        p.bind_guild("78")
+        assert p.load(track) is .Ok(_)
+        assert p.play(0u64) is .Ok(_)
+        assert p.pump_voice(mut m, 0u64, .None).frames_sent == 1u64
+        FakeVoiceCtl.clear_logs()
+        assert p.pause_voice(mut m, 10u64) is .Ok(_)
+        assert p.state() == PlaybackState.Paused
+        let paused_texts = FakeVoiceCtl.sent_text()
+        assert paused_texts.len() == 1u64 && paused_texts[0u64].contains("\"speaking\":0")
+        // Resume via play then stop through the manager-backed lifecycle helper.
+        assert p.play(10u64) is .Ok(_)
+        assert p.pump_voice(mut m, 10u64, .None).frames_sent == 1u64
+        FakeVoiceCtl.clear_logs()
+        let _ = p.stop_voice(mut m, 20u64)
+        assert p.state() == PlaybackState.Stopped && !p.track_loaded()
+        let stopped_texts = FakeVoiceCtl.sent_text()
+        assert stopped_texts.len() == 1u64 && stopped_texts[0u64].contains("\"speaking\":0")
+
+        let .Ok(track2) = frames_track(2u64) else { assert false; return }
+        let p2 = AudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64 })
+        p2.bind_guild("78")
+        assert p2.load(track2) is .Ok(_)
+        assert p2.play(30u64) is .Ok(_)
+        assert p2.pump_voice(mut m, 30u64, .None).frames_sent == 1u64
+        FakeVoiceCtl.clear_logs()
+        let cancel_metrics = p2.cancel_voice(mut m, 40u64)
+        assert cancel_metrics.cancellations == 1u64 && p2.state() == PlaybackState.Stopped
+        let cancelled_texts = FakeVoiceCtl.sent_text()
+        assert cancelled_texts.len() == 1u64 && cancelled_texts[0u64].contains("\"speaking\":0")
+
+        let .Ok(track3) = frames_track(2u64) else { assert false; return }
+        let p3 = AudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64 })
+        p3.bind_guild("78")
+        assert p3.load(track3) is .Ok(_)
+        assert p3.play(50u64) is .Ok(_)
+        assert p3.pump_voice(mut m, 50u64, .None).frames_sent == 1u64
+        FakeVoiceCtl.clear_logs()
+        p3.destroy_voice(mut m, 60u64)
+        assert p3.state() == PlaybackState.Stopped && !p3.track_loaded()
+        let destroyed_texts = FakeVoiceCtl.sent_text()
+        assert destroyed_texts.len() == 1u64 && destroyed_texts[0u64].contains("\"speaking\":0")
+        // Pause on an already stopped player fails without emitting extra Speaking frames.
+        FakeVoiceCtl.clear_logs()
+        assert p3.pause_voice(mut m, 61u64) is .Err(PlaybackError.InvalidState)
+        assert FakeVoiceCtl.sent_text().len() == 0u64
+
+        let _ = m.shutdown_with_dave(70u64)
+        assert MockDaveCtl.session_count() == 0u64 && FakeUdpCtl.active() == 0u64
+    }
+}
+
 test "M4 speaking ordering DAVE transition recovery binary control frames and cleanup" {
     provide { FakeVoiceTransport, FakeVoiceUdp, MockDaveProvider, TestAudioEncoder, std.tasks.Tasks = std.tasks.PoolTasks } {
         MockDaveCtl.reset()

@@ -195,6 +195,214 @@ test "libopus provider survives repeated layers and frame loops without native l
     assert heap_after <= heap_before + 8_388_608u64
 }
 
+@tag("native")
+test "libopus explicit codec contexts are bounded isolated and reject stale handles" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, LibOpusShim } {
+        let cfg = official_config()
+        provide { LibOpus.Live(cfg) } {
+            let handles: Vec<u64> = []
+            let .Ok(first) = bdiscord_voice.AudioCodecContexts.contexts_open() else { assert false; return }
+            handles.push(first)
+            let exhausted = false
+            while handles.len() < 100u64 {
+                match bdiscord_voice.AudioCodecContexts.contexts_open() {
+                    .Ok(h) => handles.push(h),
+                    .Err(e) => {
+                        assert e is bdiscord_voice.PlaybackError.BufferFull
+                        exhausted = true
+                        break
+                    },
+                }
+            }
+            assert exhausted && handles.len() == 63u64
+            let info = LibOpusDiagnostics.info()
+            assert info.active_contexts == 63u64 && info.contexts_opened == 63u64 && info.contexts_closed == 0u64
+
+            // Encode on one explicit context and decode on two distinct contexts.
+            let pcm = pcm_pattern(960u64)
+            let .Ok(encoded) = bdiscord_voice.AudioCodecContexts.contexts_encode(first, pcm.view_of(), 960u32) else { assert false; return }
+            assert encoded.len() == 1u64
+            assert bdiscord_voice.AudioCodecContexts.contexts_reset(first) is .Ok(_)
+            let .Ok(decoded_a) = bdiscord_voice.AudioCodecContexts.contexts_decode(first, encoded[0u64].bytes.view_of(), 960u32) else { assert false; return }
+            assert decoded_a.len() == 1920u64 && pcm_energy(decoded_a.view_of()) > 1000u64
+            let second = handles[1u64]
+            assert bdiscord_voice.AudioCodecContexts.contexts_reset(second) is .Ok(_)
+            let .Ok(decoded_b) = bdiscord_voice.AudioCodecContexts.contexts_decode(second, encoded[0u64].bytes.view_of(), 960u32) else { assert false; return }
+            assert decoded_b.len() == 1920u64
+
+            // Closing one handle invalidates its token even after the slot is reused by a new context.
+            bdiscord_voice.AudioCodecContexts.contexts_close(second)
+            assert LibOpusDiagnostics.info().active_contexts == 62u64
+            assert bdiscord_voice.AudioCodecContexts.contexts_reset(second) is .Err(bdiscord_voice.PlaybackError.InvalidState)
+            assert bdiscord_voice.AudioCodecContexts.contexts_decode(second, encoded[0u64].bytes.view_of(), 960u32) is .Err(bdiscord_voice.PlaybackError.InvalidState)
+            assert bdiscord_voice.AudioCodecContexts.contexts_encode(second, pcm.view_of(), 960u32) is .Err(bdiscord_voice.PlaybackError.InvalidState)
+            bdiscord_voice.AudioCodecContexts.contexts_close(second)
+            assert LibOpusDiagnostics.info().contexts_closed == 1u64
+            let .Ok(reused_slot) = bdiscord_voice.AudioCodecContexts.contexts_open() else { assert false; return }
+            assert reused_slot != second && LibOpusDiagnostics.info().active_contexts == 63u64
+            handles.push(reused_slot)
+
+            for h in handles.view_of() {
+                bdiscord_voice.AudioCodecContexts.contexts_close(h)
+            }
+            let after = LibOpusDiagnostics.info()
+            assert after.active_contexts == 0u64 && after.contexts_opened == 64u64 && after.contexts_closed == 64u64
+            assert after.context_failures >= 3u64
+        }
+    }
+}
+
+@tag("native")
+test "libopus decodes Ogg Opus with exact pre-skip final granule and multi-page trimming" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, LibOpusShim } {
+        let cfg = official_config()
+        provide { LibOpus.Live(cfg) } {
+            let p480 = opus_encode_test_packet(480u64, 11u64, false)
+            let p960a = opus_encode_test_packet(960u64, 12u64, false)
+            let p1920 = opus_encode_test_packet(1920u64, 13u64, false)
+            let p960b = opus_encode_test_packet(960u64, 14u64, false)
+            let packets: Vec<Vec<u8>> = [p480.clone(), p960a.clone(), p1920.clone(), p960b.clone()]
+            // Reference clip with no trimming: all packets decoded sequentially.
+            let reference_ogg = opus_build_clip(71u32, 0u16, packets, 4320u64)
+            let .Ok(reference_pcm) = bdiscord_voice.decode_ogg_opus_pcm(reference_ogg.view_of()) else { assert false; return }
+            assert reference_pcm.len() == 4320u64 * 2u64
+
+            // Pre-skip 700 trims the whole first 480-sample packet and 220 samples of the second;
+            // final granule 3970 trims 350 samples from the final 960-sample packet.
+            let trimmed_ogg = opus_build_clip(71u32, 700u16, packets, 3970u64)
+            let .Ok(clip) = bdiscord_voice.parse_ogg_opus(trimmed_ogg.view_of()) else { assert false; return }
+            assert clip.pre_skip == 700u16 && clip.playable_samples == 3270u64 && clip.partial_trim
+            assert clip.leading_frames.len() == 1u64 && clip.frames.len() == 3u64
+            assert clip.frame_trim_starts[0u64] == 220u32 && clip.frame_trim_ends[0u64] == 960u32
+            assert clip.frame_trim_starts[1u64] == 0u32 && clip.frame_trim_ends[1u64] == 1920u32
+            assert clip.frame_trim_starts[2u64] == 0u32 && clip.frame_trim_ends[2u64] == 610u32
+            let .Ok(track) = bdiscord_voice.AudioTrack.from_ogg_opus(trimmed_ogg.view_of()) else { assert false; return }
+            assert track.kind == "ogg_opus" && track.metadata_only_trim && track.duration_ms == 68u64
+            let .Ok(trimmed_pcm) = bdiscord_voice.decode_ogg_opus_pcm(trimmed_ogg.view_of()) else { assert false; return }
+            assert trimmed_pcm.len() == 3270u64 * 2u64
+            let offset = 700u64 * 2u64
+            for i in 0..trimmed_pcm.len() {
+                assert trimmed_pcm[i] == reference_pcm[offset + i]
+            }
+
+            // Multi-page audio packet: a 60 ms random-noise packet is split across two Ogg pages.
+            let big = opus_encode_test_packet(2880u64, 99u64, true)
+            assert big.len() > 255u64
+            let multi_packets: Vec<Vec<u8>> = [p480.clone(), big.clone(), p960b.clone()]
+            let multi_ref_ogg = opus_build_multipage_clip(72u32, 0u16, multi_packets, 4320u64)
+            let .Ok(multi_ref_pcm) = bdiscord_voice.decode_ogg_opus_pcm(multi_ref_ogg.view_of()) else { assert false; return }
+            assert multi_ref_pcm.len() == 4320u64 * 2u64
+            let multi_trim_ogg = opus_build_multipage_clip(72u32, 600u16, multi_packets, 4000u64)
+            let .Ok(mclip) = bdiscord_voice.parse_ogg_opus(multi_trim_ogg.view_of()) else { assert false; return }
+            assert mclip.frames.len() == 2u64 && mclip.leading_frames.len() == 1u64 && mclip.partial_trim
+            assert mclip.frame_trim_starts[0u64] == 120u32 && mclip.frame_trim_ends[0u64] == 2880u32
+            assert mclip.frame_trim_ends[1u64] == 640u32
+            let .Ok(multi_pcm) = bdiscord_voice.decode_ogg_opus_pcm(multi_trim_ogg.view_of()) else { assert false; return }
+            assert multi_pcm.len() == 3400u64 * 2u64
+            let moffset = 600u64 * 2u64
+            for i in 0..multi_pcm.len() {
+                assert multi_pcm[i] == multi_ref_pcm[moffset + i]
+            }
+
+            let info = LibOpusDiagnostics.info()
+            assert info.active_contexts == 0u64 && info.contexts_opened >= 4u64 && info.contexts_opened == info.contexts_closed
+            assert info.decode_failures == 0u64
+        }
+    }
+}
+
+@tag("native")
+test "libopus Ogg accurate decode reads files and fails closed on missing file codec or bad packet" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, LibOpusShim } {
+        let cfg = official_config()
+        provide { LibOpus.Live(cfg) } {
+            let p1 = opus_encode_test_packet(960u64, 21u64, false)
+            let p2 = opus_encode_test_packet(960u64, 22u64, false)
+            let packets: Vec<Vec<u8>> = [p1, p2]
+            let ogg = opus_build_clip(73u32, 312u16, packets, 1600u64)
+            let .Ok(byte_pcm) = bdiscord_voice.decode_ogg_opus_pcm(ogg.view_of()) else { assert false; return }
+            assert byte_pcm.len() == 1288u64 * 2u64
+            std.test.with_temp_dir("bdiscord-opus-ogg-", |dir| {
+                let path = "${dir}/trim.ogg"
+                std.sys.Fs.write(path, ogg.clone()) catch { std.sys.IoError { .. } => { assert false; return } }
+                let .Ok(file_pcm) = bdiscord_voice.decode_ogg_opus_file_pcm(path) else { assert false; return }
+                assert file_pcm.len() == byte_pcm.len()
+                for i in 0..byte_pcm.len() { assert file_pcm[i] == byte_pcm[i] }
+                assert bdiscord_voice.decode_ogg_opus_file_pcm("${dir}/missing.ogg") is .Err(bdiscord_voice.PlaybackError.Io)
+                let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => { assert false } }
+            })?;
+            let bad_packets: Vec<Vec<u8>> = [[0xFFu8, 0xFFu8, 0xFFu8]]
+            let bad_ogg = opus_build_clip(74u32, 0u16, bad_packets, 960u64)
+            assert bdiscord_voice.decode_ogg_opus_pcm(bad_ogg.view_of()) is .Err(bdiscord_voice.PlaybackError.InvalidAudio)
+            // A metadata-valid packet that libopus rejects must close its context on the failure path.
+            let undecodable: Vec<Vec<u8>> = [[0xFFu8, 0x82u8, 0xFFu8, 0x00u8]]
+            let undecodable_ogg = opus_build_clip(75u32, 0u16, undecodable, 1920u64)
+            let bad_res = bdiscord_voice.decode_ogg_opus_pcm(undecodable_ogg.view_of())
+            assert bad_res is .Err(bdiscord_voice.PlaybackError.DecoderFailed)
+            let info = LibOpusDiagnostics.info()
+            assert info.active_contexts == 0u64 && info.contexts_opened == info.contexts_closed
+            assert info.decode_failures >= 1u64
+        }
+    }
+}
+
+@tag("native")
+test "libopus partial-trim Ogg track volume repacks and streaming partial volume fails closed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, LibOpusShim } {
+        let cfg = official_config()
+        provide { LibOpus.Live(cfg), bdiscord_voice.AudioSink.Null, bdiscord_voice.AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+            let p1 = opus_encode_test_packet(960u64, 31u64, false)
+            let p2 = opus_encode_test_packet(960u64, 32u64, false)
+            let packets: Vec<Vec<u8>> = [p1, p2]
+            let ogg = opus_build_clip(77u32, 312u16, packets, 1600u64)
+            let .Ok(track) = bdiscord_voice.AudioTrack.from_ogg_opus(ogg.view_of()) else { assert false; return }
+            assert track.metadata_only_trim && track.frame_trim_starts.len() == 2u64 && track.leading_frames.len() == 0u64
+            let .Ok(handle) = bdiscord_voice.AudioCodecContexts.contexts_open() else { assert false; return }
+            assert track.apply_volume_with_context(0.5f32, handle) is .Ok(_)
+            assert !track.metadata_only_trim && track.frame_trim_starts.len() == 0u64 && track.leading_frames.len() == 0u64
+            assert track.total_samples == track.frames.len() * 960u64 && track.frames.len() >= 2u64
+            bdiscord_voice.AudioCodecContexts.contexts_close(handle)
+
+            let player = bdiscord_voice.AudioPlayer.new(bdiscord_voice.AudioPlayerConfig { volume: 0.5f32, max_frames_per_pump: 4u64 })
+            player.bind_guild("700")
+            let .Ok(track2) = bdiscord_voice.AudioTrack.from_ogg_opus(ogg.view_of()) else { assert false; return }
+            assert player.load(track2) is .Ok(_)
+            assert player.play(0u64) is .Ok(_)
+            let _ = player.pump(0u64, .None)
+            let done = player.pump(20u64, .None)
+            assert done.state == bdiscord_voice.PlaybackState.Completed && player.metrics().frames_played >= 2u64
+            player.destroy(40u64)
+
+            // Streaming partial-trim Ogg volume conversion fails closed with UnsupportedFormat.
+            std.test.with_temp_dir("bdiscord-opus-ogg-vol-", |dir| {
+                let path = "${dir}/partial.ogg"
+                std.sys.Fs.write(path, ogg.clone()) catch { std.sys.IoError { .. } => { assert false; return } }
+                let sp = bdiscord_voice.StreamingAudioPlayer.new(bdiscord_voice.AudioPlayerConfig { volume: 0.5f32, max_frames_per_pump: 1u64 })
+                assert sp.load_source(bdiscord_voice.AudioSourceSpec.ogg_opus_file(path)) is .Ok(_)
+                assert sp.play(0u64) is .Ok(_)
+                let failed = sp.pump(0u64, .None)
+                assert failed.state == bdiscord_voice.PlaybackState.Failed && sp.metrics().frames_dropped >= 1u64
+                assert !sp.loaded()
+                let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => { assert false } }
+            })?;
+            let info = LibOpusDiagnostics.info()
+            assert info.active_contexts == 0u64 && info.contexts_opened == info.contexts_closed
+        }
+    }
+}
+
+test "Ogg accurate decode requires an available codec context provider" {
+    let packets: Vec<Vec<u8>> = [[0xF8u8, 1u8]]
+    let ogg = opus_build_clip(76u32, 0u16, packets, 960u64)
+    provide { bdiscord_voice.AudioCodecContexts.Unavailable } {
+        assert bdiscord_voice.decode_ogg_opus_pcm(ogg.view_of()) is .Err(bdiscord_voice.PlaybackError.MissingDependency)
+    }
+    provide { std.sys.MemFs, bdiscord_voice.AudioCodecContexts.Unavailable } {
+        std.sys.Fs.write("/clip.ogg", ogg) catch { std.sys.IoError { .. } => { assert false; return } }
+        assert bdiscord_voice.decode_ogg_opus_file_pcm("/clip.ogg") is .Err(bdiscord_voice.PlaybackError.MissingDependency)
+    }
+}
+
 priv fn push_tag(mut out: Vec<u8>, tag: str) {
     for i in 0..4u64 { out.push_byte(tag.byte(i)) }
 }
@@ -209,6 +417,159 @@ priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
     out.push_byte(((v >> 8u32) & 0xffu32).to_u8())
     out.push_byte(((v >> 16u32) & 0xffu32).to_u8())
     out.push_byte(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    for i in 0..8u64 {
+        out.push_byte(((v >> (8u64 * i).to_u32()) & 0xffu64).to_u8())
+    }
+}
+
+priv fn opus_crc_byte(crc_in: u32, byte: u8) -> u32 {
+    let crc = crc_in ^ (byte.to_u32() << 24u32)
+    for _ in 0..8u64 {
+        if (crc & 0x8000_0000u32) != 0u32 {
+            crc = (crc << 1u32) ^ 0x04c1_1db7u32
+        } else {
+            crc = crc << 1u32
+        }
+    }
+    crc
+}
+
+priv fn opus_segments_for_len(n: u64) -> Vec<u8> {
+    let segs: Vec<u8> = []
+    if n == 0u64 {
+        segs.push_byte(0u8)
+        return segs
+    }
+    let left = n
+    while left >= 255u64 {
+        segs.push_byte(255u8)
+        left -= 255u64
+    }
+    segs.push_byte(left.to_u8())
+    segs
+}
+
+priv fn opus_raw_page(serial: u32, seq: u32, header_type: u8, granule: u64, segs: Vec<u8>, body: Vec<u8>) -> Vec<u8> {
+    let page: Vec<u8> = []
+    push_tag(mut page, "OggS")
+    page.push_byte(0u8)
+    page.push_byte(header_type)
+    push_u64_le(mut page, granule)
+    push_u32_le(mut page, serial)
+    push_u32_le(mut page, seq)
+    for _ in 0..4u64 { page.push_byte(0u8) }
+    page.push_byte(segs.len().to_u8())
+    page.push_bytes(segs.view_of())
+    page.push_bytes(body.view_of())
+    let crc = 0u32
+    for b in page { crc = opus_crc_byte(crc, b) }
+    page[22u64] = (crc & 0xffu32).to_u8()
+    page[23u64] = ((crc >> 8u32) & 0xffu32).to_u8()
+    page[24u64] = ((crc >> 16u32) & 0xffu32).to_u8()
+    page[25u64] = ((crc >> 24u32) & 0xffu32).to_u8()
+    page
+}
+
+priv fn opus_packet_page(serial: u32, seq: u32, header_type: u8, granule: u64, packet: Vec<u8>) -> Vec<u8> {
+    let segs = opus_segments_for_len(packet.len())
+    opus_raw_page(serial, seq, header_type, granule, segs, packet)
+}
+
+priv fn opus_head_packet(channels: u8, pre_skip: u16, rate: u32) -> Vec<u8> {
+    let p: Vec<u8> = []
+    push_tag(mut p, "Opus")
+    push_tag(mut p, "Head")
+    p.push_byte(1u8)
+    p.push_byte(channels)
+    push_u16_le(mut p, pre_skip)
+    push_u32_le(mut p, rate)
+    push_u16_le(mut p, 0u16)
+    p.push_byte(0u8)
+    p
+}
+
+priv fn opus_test_tags_packet() -> Vec<u8> {
+    let p: Vec<u8> = []
+    push_tag(mut p, "Opus")
+    push_tag(mut p, "Tags")
+    push_u32_le(mut p, 4u32)
+    push_tag(mut p, "test")
+    push_u32_le(mut p, 0u32)
+    p
+}
+
+priv fn opus_build_clip(serial: u32, pre_skip: u16, packets: Vec<Vec<u8>>, final_granule: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(opus_packet_page(serial, 0u32, 0x02u8, 0u64, opus_head_packet(2u8, pre_skip, 48000u32)).view_of())
+    out.push_bytes(opus_packet_page(serial, 1u32, 0x00u8, 0u64, opus_test_tags_packet()).view_of())
+    let seq = 2u32
+    let cumulative = 0u64
+    for i in 0..packets.len() {
+        let samples = match bdiscord_voice.opus_packet_samples(packets[i].view_of()) { .Ok(s) => s.to_u64(), .Err(_) => 960u64 }
+        cumulative += samples
+        let last = i + 1u64 == packets.len()
+        let flag = if last { 0x04u8 } else { 0x00u8 }
+        let granule = if last { final_granule } else { cumulative }
+        out.push_bytes(opus_packet_page(serial, seq, flag, granule, packets[i].clone()).view_of())
+        seq += 1u32
+    }
+    out
+}
+
+priv fn opus_build_multipage_clip(serial: u32, pre_skip: u16, packets: Vec<Vec<u8>>, final_granule: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(opus_packet_page(serial, 0u32, 0x02u8, 0u64, opus_head_packet(2u8, pre_skip, 48000u32)).view_of())
+    out.push_bytes(opus_packet_page(serial, 1u32, 0x00u8, 0u64, opus_test_tags_packet()).view_of())
+    let seq = 2u32
+    let cumulative = 0u64
+    for i in 0..packets.len() {
+        let packet = packets[i].clone()
+        let samples = match bdiscord_voice.opus_packet_samples(packet.view_of()) { .Ok(s) => s.to_u64(), .Err(_) => 960u64 }
+        cumulative += samples
+        let last = i + 1u64 == packets.len()
+        if i == 1u64 && packet.len() > 255u64 {
+            let head: Vec<u8> = []
+            for j in 0..255u64 { head.push_byte(packet[j]) }
+            let first_segs: Vec<u8> = [255u8]
+            out.push_bytes(opus_raw_page(serial, seq, 0x00u8, 0u64, first_segs, head).view_of())
+            seq += 1u32
+            let tail: Vec<u8> = []
+            for j in 255u64..packet.len() { tail.push_byte(packet[j]) }
+            let tail_segs = opus_segments_for_len(tail.len())
+            let cont_flag = if last { 0x05u8 } else { 0x01u8 }
+            let granule = if last { final_granule } else { cumulative }
+            out.push_bytes(opus_raw_page(serial, seq, cont_flag, granule, tail_segs, tail).view_of())
+            seq += 1u32
+        } else {
+            let flag = if last { 0x04u8 } else { 0x00u8 }
+            let granule = if last { final_granule } else { cumulative }
+            out.push_bytes(opus_packet_page(serial, seq, flag, granule, packet).view_of())
+            seq += 1u32
+        }
+    }
+    out
+}
+
+priv fn opus_encode_test_packet(samples: u64, seed: u64, noise: bool) -> Vec<u8> needs { bdiscord_voice.AudioEncoder } {
+    let pcm: Vec<i16> = []
+    if noise {
+        let x = seed
+        for _ in 0..samples {
+            x = x.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            pcm.push(((x >> 49u64).to_i32() - 16384i32).to_i16())
+            x = x.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            pcm.push(((x >> 49u64).to_i32() - 16384i32).to_i16())
+        }
+    } else {
+        let base = pcm_pattern(samples)
+        for v in base { pcm.push(v) }
+    }
+    let .Ok(frames) = bdiscord_voice.AudioEncoder.encode_pcm_48k_stereo(pcm.view_of(), samples.to_u32()) else { return [] }
+    if frames.len() != 1u64 { return [] }
+    frames[0u64].bytes.clone()
 }
 
 

@@ -106,6 +106,18 @@ priv fn frames_track(count: u64) -> Result<AudioTrack, PlaybackError> {
     AudioTrack.from_opus_frames(frames)
 }
 
+priv fn test_pcm_track(count: u64) -> Result<AudioTrack, PlaybackError> {
+    let pcm: Vec<i16> = []
+    for i in 0..(count * 960u64) {
+        let phase = (i % 160u64).to_i32()
+        let tri = if phase < 80i32 { phase * 180i32 } else { (160i32 - phase) * 180i32 }
+        pcm.push((tri - 7200i32).to_i16())
+        pcm.push((tri / 2i32 - 3600i32).to_i16())
+    }
+    let .Ok(frames) = test_audio_encode(pcm.view_of(), 960u32) else { return .Err(.EncoderFailed) }
+    AudioTrack.from_opus_frames(frames)
+}
+
 priv fn test_ogg_crc_byte(crc_in: u32, byte: u8) -> u32 {
     let crc = crc_in ^ (byte.to_u32() << 24u32)
     for _ in 0..8u64 {
@@ -228,43 +240,170 @@ priv fn build_ogg_opus(serial: u32, channels: u8, pre_skip: u16, rate: u32, fram
 // Deterministic test encoder (encodes frames as 0xAA 0x55 + raw PCM16 for volume/roundtrip tests)
 // ---------------------------------------------------------------------------------------------
 
-priv layer TestAudioEncoder: AudioEncoder {
+priv fn test_audio_encode(pcm: [i16], frame_samples: u32) -> Result<Vec<OpusFrame>, PlaybackError> {
+    if pcm.len() == 0u64 || frame_samples == 0u32 || frame_samples > MAX_OPUS_FRAME_SAMPLES { return .Err(.InvalidAudio) }
+    let frames: Vec<OpusFrame> = []
+    let at = 0u64
+    let left = pcm.len()
+    while left > 0u64 {
+        let samples = if left < frame_samples.to_u64() * 2u64 { (left / 2u64).to_u32() } else { frame_samples }
+        let raw: Vec<u8> = []
+        raw.push_byte(0xAAu8)
+        raw.push_byte(0x55u8)
+        for i in 0..(samples.to_u64() * 2u64) {
+            let v = pcm[at + i].to_u16()
+            push_u16_le(mut raw, v)
+        }
+        let .Ok(frame) = OpusFrame.new(raw, samples) else { return .Err(.EncoderFailed) }
+        frames.push(frame)
+        let consumed = samples.to_u64() * 2u64
+        at += consumed
+        left -= consumed
+    }
+    .Ok(frames)
+}
+
+priv fn test_audio_decode(frame: [u8], frame_samples: u32) -> Result<Vec<i16>, PlaybackError> {
+    let _ = frame_samples
+    if frame.len() < 4u64 || frame[0u64] != 0xAAu8 || frame[1u64] != 0x55u8 || (frame.len() - 2u64) % 4u64 != 0u64 {
+        return .Err(.DecoderFailed)
+    }
+    let pcm: Vec<i16> = []
+    let at = 2u64
+    while at < frame.len() {
+        pcm.push(std.bytes.load_i16_le(frame, at))
+        at += 2u64
+    }
+    .Ok(pcm)
+}
+
+priv struct TestCodecState {
+    next_handle: u64 = 1u64,
+    active: Vec<u64> = [],
+    opened: u64 = 0u64,
+    closed: u64 = 0u64,
+    resets: u64 = 0u64,
+    encodes: u64 = 0u64,
+    decodes: u64 = 0u64,
+    max_active: u64 = 0u64,
+    fail_open: bool = false,
+    fail_decode_at: u64 = 0u64,
+}
+
+priv fn test_codec_shutdown(move state: std.sync.Mutex<TestCodecState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv fn test_codec_contains(s: TestCodecState, handle: u64) -> bool {
+    for i in 0..s.active.len() {
+        if s.active[i] == handle { return true }
+    }
+    false
+}
+
+priv service TestCodecCtl {
+    fn reset();
+    fn fail_next_open();
+    fn fail_decode_at(n: u64);
+    fn opened() -> u64;
+    fn closed() -> u64;
+    fn active() -> u64;
+    fn max_active() -> u64;
+    fn resets() -> u64;
+    fn encodes() -> u64;
+    fn decodes() -> u64;
+    fn active_handles() -> Vec<u64>;
+}
+
+priv layer TestAudioEncoder: AudioEncoder, AudioCodecContexts, TestCodecCtl {
+    let state: std.sync.Mutex<TestCodecState> = std.sync.Mutex.new(TestCodecState {})
+    defer test_codec_shutdown(move state)
+
     fn available() -> bool { true }
+    fn contexts_available() -> bool { true }
+    fn contexts_open() -> Result<u64, PlaybackError> {
+        std.sync.Mutex.with<TestCodecState, Result<u64, PlaybackError>>(state, |mut s: TestCodecState| -> Result<u64, PlaybackError> {
+            if s.fail_open {
+                s.fail_open = false
+                return .Err(.EncoderFailed)
+            }
+            let id = s.next_handle
+            s.next_handle += 1u64
+            s.active.push(id)
+            s.opened += 1u64
+            if s.active.len() > s.max_active { s.max_active = s.active.len() }
+            .Ok(id)
+        })
+    }
+    fn contexts_close(handle: u64) {
+        std.sync.Mutex.with<TestCodecState, ()>(state, |mut s: TestCodecState| {
+            for i in 0..s.active.len() {
+                if s.active[i] == handle {
+                    let _ = s.active.try_remove(i)
+                    s.closed += 1u64
+                    return
+                }
+            }
+        })
+    }
+    fn contexts_reset(handle: u64) -> Result<(), PlaybackError> {
+        std.sync.Mutex.with<TestCodecState, Result<(), PlaybackError>>(state, |mut s: TestCodecState| -> Result<(), PlaybackError> {
+            if !test_codec_contains(s, handle) { return .Err(.InvalidState) }
+            s.resets += 1u64
+            .Ok(())
+        })
+    }
+    fn contexts_encode(handle: u64, pcm: [i16], frame_samples: u32) -> Result<Vec<OpusFrame>, PlaybackError> {
+        std.sync.Mutex.with<TestCodecState, Result<Vec<OpusFrame>, PlaybackError>>(state, |mut s: TestCodecState| -> Result<Vec<OpusFrame>, PlaybackError> {
+            if !test_codec_contains(s, handle) { return .Err(.InvalidState) }
+            s.encodes += 1u64
+            test_audio_encode(pcm, frame_samples)
+        })
+    }
+    fn contexts_decode(handle: u64, frame: [u8], frame_samples: u32) -> Result<Vec<i16>, PlaybackError> {
+        std.sync.Mutex.with<TestCodecState, Result<Vec<i16>, PlaybackError>>(state, |mut s: TestCodecState| -> Result<Vec<i16>, PlaybackError> {
+            if !test_codec_contains(s, handle) { return .Err(.InvalidState) }
+            s.decodes += 1u64
+            if s.fail_decode_at != 0u64 && s.decodes == s.fail_decode_at { return .Err(.DecoderFailed) }
+            test_audio_decode(frame, frame_samples)
+        })
+    }
     fn name() -> str { "test-pcm" }
     fn encode_pcm_48k_stereo(pcm: [i16], frame_samples: u32) -> Result<Vec<OpusFrame>, PlaybackError> {
-        if pcm.len() == 0u64 || frame_samples == 0u32 || frame_samples > MAX_OPUS_FRAME_SAMPLES { return .Err(.InvalidAudio) }
-        let frames: Vec<OpusFrame> = []
-        let at = 0u64
-        let left = pcm.len()
-        while left > 0u64 {
-            let samples = if left < frame_samples.to_u64() * 2u64 { (left / 2u64).to_u32() } else { frame_samples }
-            let raw: Vec<u8> = []
-            raw.push_byte(0xAAu8)
-            raw.push_byte(0x55u8)
-            for i in 0..(samples.to_u64() * 2u64) {
-                let v = pcm[at + i].to_u16()
-                push_u16_le(mut raw, v)
-            }
-            let .Ok(frame) = OpusFrame.new(raw, samples) else { return .Err(.EncoderFailed) }
-            frames.push(frame)
-            let consumed = samples.to_u64() * 2u64
-            at += consumed
-            left -= consumed
-        }
-        .Ok(frames)
+        test_audio_encode(pcm, frame_samples)
     }
     fn decode_opus_48k_stereo(frame: [u8], frame_samples: u32) -> Result<Vec<i16>, PlaybackError> {
-        let _ = frame_samples
-        if frame.len() < 4u64 || frame[0u64] != 0xAAu8 || frame[1u64] != 0x55u8 || (frame.len() - 2u64) % 4u64 != 0u64 {
-            return .Err(.DecoderFailed)
-        }
-        let pcm: Vec<i16> = []
-        let at = 2u64
-        while at < frame.len() {
-            pcm.push(std.bytes.load_i16_le(frame, at))
-            at += 2u64
-        }
-        .Ok(pcm)
+        test_audio_decode(frame, frame_samples)
+    }
+    fn reset() {
+        std.sync.Mutex.with<TestCodecState, ()>(state, |mut s: TestCodecState| {
+            s.next_handle = 1u64
+            s.active.clear()
+            s.opened = 0u64
+            s.closed = 0u64
+            s.resets = 0u64
+            s.encodes = 0u64
+            s.decodes = 0u64
+            s.max_active = 0u64
+            s.fail_open = false
+            s.fail_decode_at = 0u64
+        })
+    }
+    fn fail_next_open() {
+        std.sync.Mutex.with<TestCodecState, ()>(state, |mut s: TestCodecState| { s.fail_open = true })
+    }
+    fn fail_decode_at(n: u64) {
+        std.sync.Mutex.with<TestCodecState, ()>(state, |mut s: TestCodecState| { s.fail_decode_at = n })
+    }
+    fn opened() -> u64 { std.sync.Mutex.with<TestCodecState, u64>(state, |mut s: TestCodecState| -> u64 { s.opened }) }
+    fn closed() -> u64 { std.sync.Mutex.with<TestCodecState, u64>(state, |mut s: TestCodecState| -> u64 { s.closed }) }
+    fn active() -> u64 { std.sync.Mutex.with<TestCodecState, u64>(state, |mut s: TestCodecState| -> u64 { s.active.len() }) }
+    fn max_active() -> u64 { std.sync.Mutex.with<TestCodecState, u64>(state, |mut s: TestCodecState| -> u64 { s.max_active }) }
+    fn resets() -> u64 { std.sync.Mutex.with<TestCodecState, u64>(state, |mut s: TestCodecState| -> u64 { s.resets }) }
+    fn encodes() -> u64 { std.sync.Mutex.with<TestCodecState, u64>(state, |mut s: TestCodecState| -> u64 { s.encodes }) }
+    fn decodes() -> u64 { std.sync.Mutex.with<TestCodecState, u64>(state, |mut s: TestCodecState| -> u64 { s.decodes }) }
+    fn active_handles() -> Vec<u64> {
+        std.sync.Mutex.with<TestCodecState, Vec<u64>>(state, |mut s: TestCodecState| -> Vec<u64> { s.active.clone() })
     }
 }
 
@@ -966,6 +1105,99 @@ test "M4 AudioPlayer bounded continuous playback stress repeated lifecycle and m
         assert p2.pump(20u64, .None).state == PlaybackState.Playing
         assert p2.pump(40u64, .None).state == PlaybackState.Completed
         assert p1.guild_id() == "guild-a" && p2.guild_id() == "guild-b"
+    }
+}
+
+test "M5.6 AudioPlayer lifecycle opens resets and closes isolated codec contexts" {
+    provide { TestAudioEncoder, TestAudioSink, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        TestCodecCtl.reset()
+        let p = AudioPlayer.new(AudioPlayerConfig { volume: 0.5f32, max_frames_per_pump: 1u64 })
+        let .Ok(t1) = test_pcm_track(2u64) else { assert false; return }
+        assert p.load(t1) is .Ok(_)
+        assert TestCodecCtl.active() == 1u64 && TestCodecCtl.opened() == 1u64
+        // Loading another track closes the old context before opening a new one.
+        let .Ok(t2) = test_pcm_track(2u64) else { assert false; return }
+        assert p.load(t2) is .Ok(_)
+        assert TestCodecCtl.active() == 1u64 && TestCodecCtl.opened() == 2u64 && TestCodecCtl.closed() == 1u64
+        // Volume change resets and reuses the owned context.
+        assert p.set_volume(0.25f32) is .Ok(_)
+        assert TestCodecCtl.active() == 1u64 && TestCodecCtl.resets() >= 1u64
+        assert TestCodecCtl.decodes() >= 2u64 && TestCodecCtl.encodes() >= 2u64
+        assert p.play(0u64) is .Ok(_)
+        assert p.pump(0u64, .None).frames_sent == 1u64
+        assert p.pump(20u64, .None).state == PlaybackState.Completed
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.closed() == 2u64
+        // Explicit cancel and destroy close owned contexts.
+        let .Ok(t3) = test_pcm_track(2u64) else { assert false; return }
+        assert p.load(t3) is .Ok(_) && TestCodecCtl.active() == 1u64
+        let _ = p.cancel(30u64)
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.closed() == 3u64
+        let .Ok(t4) = test_pcm_track(2u64) else { assert false; return }
+        assert p.load(t4) is .Ok(_) && TestCodecCtl.active() == 1u64
+        p.destroy(40u64)
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.closed() == 4u64
+        // Cancellation token during pump closes the context.
+        let .Ok(t5) = test_pcm_track(2u64) else { assert false; return }
+        assert p.load(t5) is .Ok(_)
+        assert p.play(50u64) is .Ok(_)
+        let src = std.tasks.CancelSource.new()
+        let tok = src.token()
+        src.cancel()
+        let stopped = p.pump(50u64, .Some(tok))
+        src.close()
+        assert stopped.state == PlaybackState.Stopped && TestCodecCtl.active() == 0u64
+        // Context open failure propagates and leaves no active context.
+        let .Ok(t6) = test_pcm_track(2u64) else { assert false; return }
+        TestCodecCtl.fail_next_open()
+        assert p.load(t6) is .Err(PlaybackError.EncoderFailed)
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+    }
+}
+
+test "M5.6 StreamingAudioPlayer isolates contexts across sources and concurrent players" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        TestCodecCtl.reset()
+        let p = StreamingAudioPlayer.new(AudioPlayerConfig { volume: 0.5f32, max_frames_per_pump: 1u64 })
+        assert p.load_source(AudioSourceSpec.synthetic(1920u64, 440u32, 6000i16)) is .Ok(_)
+        // Provider slot owns its own encoding context before the player opens its volume context.
+        assert TestCodecCtl.active() == 1u64
+        assert p.play(0u64) is .Ok(_)
+        let first = p.pump(0u64, .None)
+        assert first.frames_sent == 1u64 && TestCodecCtl.active() == 2u64 && TestCodecCtl.max_active() >= 2u64
+        let handles = TestCodecCtl.active_handles()
+        assert handles.len() == 2u64 && handles[0u64] != handles[1u64]
+        let resets_before = TestCodecCtl.resets()
+        assert p.seek(0u64, 20u64) is .Ok(_)
+        assert TestCodecCtl.resets() > resets_before && TestCodecCtl.active() == 2u64
+        // Switching to an in-memory Opus source closes the old stream and volume contexts.
+        let .Ok(frames) = frames_track(2u64) else { assert false; return }
+        assert p.load_source(AudioSourceSpec.OpusFrames { frames: frames.frames }) is .Ok(_)
+        assert TestCodecCtl.active() == 0u64 && p.loaded()
+        p.destroy()
+        assert TestCodecCtl.active() == 0u64
+
+        // Two players each own a stream-slot context and a volume context.
+        let a = StreamingAudioPlayer.new(AudioPlayerConfig { volume: 0.5f32, max_frames_per_pump: 1u64 })
+        let b = StreamingAudioPlayer.new(AudioPlayerConfig { volume: 0.5f32, max_frames_per_pump: 1u64 })
+        assert a.load_source(AudioSourceSpec.synthetic(1920u64, 440u32, 6000i16)) is .Ok(_)
+        assert b.load_source(AudioSourceSpec.synthetic(1920u64, 660u32, 6000i16)) is .Ok(_)
+        assert a.play(0u64) is .Ok(_) && b.play(0u64) is .Ok(_)
+        assert a.pump(0u64, .None).frames_sent == 1u64
+        assert b.pump(0u64, .None).frames_sent == 1u64
+        assert TestCodecCtl.active() == 4u64
+        let live = TestCodecCtl.active_handles()
+        for i in 0..live.len() {
+            for j in (i + 1u64)..live.len() {
+                assert live[i] != live[j]
+            }
+        }
+        let _ = a.cancel(10u64)
+        assert TestCodecCtl.active() == 2u64
+        let _ = b.stop(10u64)
+        assert TestCodecCtl.active() == 0u64
+        assert TestCodecCtl.opened() == TestCodecCtl.closed()
     }
 }
 

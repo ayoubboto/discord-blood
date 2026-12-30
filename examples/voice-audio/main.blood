@@ -245,7 +245,7 @@ pub fn DemoResults.json(r: DemoResults) -> str {
     "{\"local_wav\":${if r.local_wav { "true" } else { "false" }},\"libopus_available\":${if r.libopus_available { "true" } else { "false" }},\"opus_source\":${if r.opus_source { "true" } else { "false" }},\"start_stop\":${if r.start_stop { "true" } else { "false" }},\"volume\":${if r.volume { "true" } else { "false" }},\"cancellation\":${if r.cancellation { "true" } else { "false" }},\"missing_dependency\":${if r.missing_dependency { "true" } else { "false" }},\"invalid_audio\":${if r.invalid_audio { "true" } else { "false" }},\"fake_voice_transport\":${if r.fake_voice_transport { "true" } else { "false" }}}"
 }
 
-priv fn run_libopus_part(mut r: DemoResults) -> () needs { bdiscord_voice_opus.LibOpusShim, bdiscord_voice_opus.LibOpusDiagnostics, bdiscord_voice.AudioEncoder, bdiscord_voice.AudioSink, std.tasks.Tasks } {
+priv fn run_libopus_part(mut r: DemoResults) -> () needs { bdiscord_voice_opus.LibOpusShim, bdiscord_voice_opus.LibOpusDiagnostics, bdiscord_voice.AudioEncoder, bdiscord_voice.AudioCodecContexts, bdiscord_voice.AudioSink, std.tasks.Tasks } {
     let wav = synthetic_wav()
     r.libopus_available = bdiscord_voice_opus.LibOpusDiagnostics.info().available
     if !r.libopus_available { return }
@@ -262,7 +262,7 @@ priv fn run_libopus_part(mut r: DemoResults) -> () needs { bdiscord_voice_opus.L
     }
 }
 
-priv fn run_encoder_independent_part(mut r: DemoResults) -> () needs { bdiscord_voice.AudioEncoder, bdiscord_voice.AudioSink, std.tasks.Tasks } {
+priv fn run_encoder_independent_part(mut r: DemoResults) -> () needs { bdiscord_voice.AudioEncoder, bdiscord_voice.AudioCodecContexts, bdiscord_voice.AudioSink, std.tasks.Tasks } {
     let wav = synthetic_wav()
     let .Ok(frames) = opus_frames(3u64) else { return }
     // Pre-encoded Opus frames need no encoder at all (unity volume).
@@ -305,7 +305,7 @@ priv fn run_encoder_independent_part(mut r: DemoResults) -> () needs { bdiscord_
     r.invalid_audio = r1 is .Err(bdiscord_voice.PlaybackError.InvalidAudio) && r2 is .Err(bdiscord_voice.PlaybackError.InvalidAudio)
 }
 
-priv fn run_fake_transport_part(mut r: DemoResults) -> () needs { ExTransportCtl, ExUdpCtl, bdiscord_voice.VoiceTransport, bdiscord_voice.VoiceUdp, bdiscord_voice.DaveProvider, bdiscord_voice.AudioEncoder, std.tasks.Tasks } {
+priv fn run_fake_transport_part(mut r: DemoResults) -> () needs { ExTransportCtl, ExUdpCtl, bdiscord_voice.VoiceTransport, bdiscord_voice.VoiceUdp, bdiscord_voice.DaveProvider, bdiscord_voice.AudioEncoder, bdiscord_voice.AudioCodecContexts, std.tasks.Tasks } {
     ExTransportCtl.clear()
     ExUdpCtl.clear()
     let m = bdiscord_voice.VoiceManager.new(bdiscord_voice.VoiceConfig { media_transport_enabled: true })

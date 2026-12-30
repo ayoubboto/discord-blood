@@ -83,7 +83,43 @@ pub struct AudioPlayer {
     priv total_scheduled_ms: u64 = 0u64,
     priv prev_drift_ms: i64 = 0i64,
     priv metrics: PlaybackMetrics = PlaybackMetrics {},
+    priv codec: Option<u64> = .None,
     pub guild_id: str = "",
+}
+
+priv fn audio_player_close_codec(mut p: AudioPlayer) needs { AudioCodecContexts } {
+    let old = std.mem.take(mut p.codec)
+    match old {
+        .Some(h) => AudioCodecContexts.contexts_close(h),
+        .None => (),
+    }
+}
+
+priv fn audio_player_open_codec(mut p: AudioPlayer) -> Result<u64, PlaybackError> needs { AudioCodecContexts } {
+    audio_player_close_codec(mut p)
+    if !AudioCodecContexts.contexts_available() { return .Err(.MissingDependency) }
+    let h = match AudioCodecContexts.contexts_open() {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    match AudioCodecContexts.contexts_reset(h) {
+        .Ok(_) => (),
+        .Err(e) => { AudioCodecContexts.contexts_close(h); return .Err(e) },
+    }
+    p.codec = .Some(h)
+    .Ok(h)
+}
+
+priv fn audio_player_ensure_codec(mut p: AudioPlayer) -> Result<u64, PlaybackError> needs { AudioCodecContexts } {
+    match p.codec {
+        .Some(h) => {
+            match AudioCodecContexts.contexts_reset(h) {
+                .Ok(_) => .Ok(h),
+                .Err(e) => .Err(e),
+            }
+        },
+        .None => audio_player_open_codec(mut p),
+    }
 }
 
 pub fn AudioPlayer.new(config: AudioPlayerConfig) -> AudioPlayer {
@@ -147,11 +183,14 @@ priv fn is_cancelled(cancel: Option<std.tasks.CancelToken>) -> bool needs { std.
     }
 }
 
-pub fn AudioPlayer.load(mut p: AudioPlayer, move track: AudioTrack) -> Result<(), PlaybackError> needs { AudioEncoder } {
+pub fn AudioPlayer.load(mut p: AudioPlayer, move track: AudioTrack) -> Result<(), PlaybackError> needs { AudioCodecContexts } {
     let loaded = track
     if loaded.frames.len() == 0u64 { return .Err(.InvalidAudio) }
     if p.volume != 1.0f32 {
-        loaded.apply_volume(p.volume)?
+        let ctx = audio_player_open_codec(mut p)?
+        loaded.apply_volume_with_context(p.volume, ctx)?
+    } else {
+        audio_player_close_codec(mut p)
     }
     let skipped_on_replace = p.queue.len()
     p.track = .Some(loaded)
@@ -169,7 +208,7 @@ pub fn AudioPlayer.load(mut p: AudioPlayer, move track: AudioTrack) -> Result<()
     .Ok(())
 }
 
-pub fn AudioPlayer.load_source(mut p: AudioPlayer, move source: AudioSource) -> Result<(), PlaybackError> needs { AudioEncoder } {
+pub fn AudioPlayer.load_source(mut p: AudioPlayer, move source: AudioSource) -> Result<(), PlaybackError> needs { AudioEncoder, AudioCodecContexts } {
     let track = match AudioTrack.from_source(source) {
         .Ok(t) => t,
         .Err(e) => return .Err(e),
@@ -177,12 +216,16 @@ pub fn AudioPlayer.load_source(mut p: AudioPlayer, move source: AudioSource) -> 
     p.load(track)
 }
 
-pub fn AudioPlayer.set_volume(mut p: AudioPlayer, volume: f32) -> Result<(), PlaybackError> needs { AudioEncoder } {
+pub fn AudioPlayer.set_volume(mut p: AudioPlayer, volume: f32) -> Result<(), PlaybackError> needs { AudioCodecContexts } {
     if !(volume >= 0.0f32 && volume <= 2.0f32) { return .Err(.InvalidVolume) }
     if p.track is .Some(_) && volume != p.volume {
         let old_track = std.mem.take(mut p.track)
         let .Some(track) = old_track else { p.volume = volume; return .Ok(()) }
-        let res = track.apply_volume(volume)
+        let ctx = match audio_player_ensure_codec(mut p) {
+            .Ok(c) => c,
+            .Err(e) => { p.track = .Some(track); return .Err(e) },
+        }
+        let res = track.apply_volume_with_context(volume, ctx)
         if res is .Err(_) {
             let .Err(e) = res else { return .Err(.EncoderFailed) }
             p.track = .Some(track)
@@ -226,17 +269,27 @@ pub fn AudioPlayer.pause(mut p: AudioPlayer, now_ms: u64) -> Result<(), Playback
     .Ok(())
 }
 
-pub fn AudioPlayer.stop(mut p: AudioPlayer, now_ms: u64) -> PlaybackMetrics {
+/// Manager-backed pause: pauses playback and clears Speaking on the owning voice session.
+pub fn AudioPlayer.pause_voice(mut p: AudioPlayer, mut manager: VoiceManager, now_ms: u64) -> Result<(), PlaybackError> needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    let res = p.pause(now_ms)
+    if res is .Ok(_) {
+        let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
+    }
+    res
+}
+
+pub fn AudioPlayer.stop(mut p: AudioPlayer, now_ms: u64) -> PlaybackMetrics needs { AudioCodecContexts } {
     p.last_now_ms = now_ms
     p.metrics.frames_skipped += p.queue.len()
     p.queue.clear()
     p.track = .None
     p.next_source_index = 0u64
     p.state = .Stopped
+    audio_player_close_codec(mut p)
     p.metrics.clone()
 }
 
-pub fn AudioPlayer.cancel(mut p: AudioPlayer, now_ms: u64) -> PlaybackMetrics {
+pub fn AudioPlayer.cancel(mut p: AudioPlayer, now_ms: u64) -> PlaybackMetrics needs { AudioCodecContexts } {
     p.last_now_ms = now_ms
     p.metrics.frames_skipped += p.queue.len()
     p.queue.clear()
@@ -244,12 +297,38 @@ pub fn AudioPlayer.cancel(mut p: AudioPlayer, now_ms: u64) -> PlaybackMetrics {
     p.next_source_index = 0u64
     p.state = .Stopped
     p.metrics.cancellations += 1u64
+    audio_player_close_codec(mut p)
     p.metrics.clone()
 }
 
-pub fn AudioPlayer.pump(mut p: AudioPlayer, now_ms: u64, cancel: Option<std.tasks.CancelToken>) -> PlaybackPumpReport needs { AudioSink, std.tasks.Tasks } {
+/// Explicit destruction closes any codec context and discards playback state.
+pub fn AudioPlayer.destroy(mut p: AudioPlayer, now_ms: u64) needs { AudioCodecContexts } {
+    let _ = p.stop(now_ms)
+    p.state = .Stopped
+}
+
+/// Manager-backed stop: clears Speaking on the owning voice session before stopping playback.
+pub fn AudioPlayer.stop_voice(mut p: AudioPlayer, mut manager: VoiceManager, now_ms: u64) -> PlaybackMetrics needs { VoiceTransport, VoiceUdp, DaveProvider, AudioCodecContexts } {
+    let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
+    p.stop(now_ms)
+}
+
+/// Manager-backed cancel: clears Speaking on the owning voice session before cancelling playback.
+pub fn AudioPlayer.cancel_voice(mut p: AudioPlayer, mut manager: VoiceManager, now_ms: u64) -> PlaybackMetrics needs { VoiceTransport, VoiceUdp, DaveProvider, AudioCodecContexts } {
+    let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
+    p.cancel(now_ms)
+}
+
+/// Manager-backed destruction: clears Speaking best-effort and closes codec/playback state.
+pub fn AudioPlayer.destroy_voice(mut p: AudioPlayer, mut manager: VoiceManager, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider, AudioCodecContexts } {
+    let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
+    p.destroy(now_ms)
+}
+
+pub fn AudioPlayer.pump(mut p: AudioPlayer, now_ms: u64, cancel: Option<std.tasks.CancelToken>) -> PlaybackPumpReport needs { AudioSink, AudioCodecContexts, std.tasks.Tasks } {
     let previous = p.state
     if is_cancelled(cancel) {
+        audio_player_close_codec(mut p)
         p.metrics.frames_skipped += p.queue.len()
         p.queue.clear()
         p.track = .None
@@ -326,6 +405,9 @@ pub fn AudioPlayer.pump(mut p: AudioPlayer, now_ms: u64, cancel: Option<std.task
         if p.state is .Playing && p.queue.len() == 0u64 && p.next_source_index >= track_total_frames(p) {
             p.state = .Completed
         }
+        if p.state is .Completed || p.state is .Failed {
+            audio_player_close_codec(mut p)
+        }
         refill_queue(mut p)
         if p.state != previous { emit_state(p) }
         return PlaybackPumpReport { state: p.state, frames_sent: sent, underruns: p.metrics.underruns, overruns: p.metrics.overruns, buffer_len: p.queue.len(), drift_ms: p.metrics.drift_ms }
@@ -336,10 +418,11 @@ pub fn AudioPlayer.pump(mut p: AudioPlayer, now_ms: u64, cancel: Option<std.task
 
 /// Drive the real `VoiceManager` media transport path with scheduled Opus frames. The manager
 /// performs DAVE frame encryption (when required/ready), transport encryption and UDP delivery.
-pub fn AudioPlayer.pump_voice(mut p: AudioPlayer, mut manager: VoiceManager, now_ms: u64, cancel: Option<std.tasks.CancelToken>) -> PlaybackPumpReport needs { VoiceTransport, VoiceUdp, DaveProvider, std.tasks.Tasks } {
+pub fn AudioPlayer.pump_voice(mut p: AudioPlayer, mut manager: VoiceManager, now_ms: u64, cancel: Option<std.tasks.CancelToken>) -> PlaybackPumpReport needs { VoiceTransport, VoiceUdp, DaveProvider, AudioCodecContexts, std.tasks.Tasks } {
     let previous = p.state
     if is_cancelled(cancel) {
         let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
+        audio_player_close_codec(mut p)
         p.metrics.frames_skipped += p.queue.len()
         p.queue.clear()
         p.track = .None
@@ -419,6 +502,7 @@ pub fn AudioPlayer.pump_voice(mut p: AudioPlayer, mut manager: VoiceManager, now
         }
         if p.state is .Completed || p.state is .Failed {
             let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
+            audio_player_close_codec(mut p)
         }
         refill_queue(mut p)
         return PlaybackPumpReport { state: p.state, frames_sent: sent, underruns: p.metrics.underruns, overruns: p.metrics.overruns, buffer_len: p.queue.len(), drift_ms: p.metrics.drift_ms }
