@@ -1,0 +1,240 @@
+# Offline music player, queue and controls (0.17.0 M5)
+
+`bdiscord_voice` now includes a bounded, deterministic music layer built on the M4.1 streaming
+engine: `MusicQueue`, `MusicTrack`, `MusicPlayer`, `MusicPlayerConfig`, `PlaybackSnapshot`,
+`RepeatMode`, `PlayerEvent`, `PlayerError`, `PlayerManager`, `MusicPolicy`/`MusicActor`/
+`MusicAction` and the `MusicRuntime` service. The independently compiling `examples/music-bot`
+shows the complete effectful bot pattern with 17 derived commands, a Components V2 control
+panel, configurable permissions/DJ/cooldown/limits/confirmation/stale-generation policy, an
+extensible track catalog and an offline simulator.
+
+No live Discord voice connection, authenticated Discord operation, real Discord audio
+transmission, user audio reception/recording or publication is claimed or required for this
+checkpoint.
+
+## Quick start (beginner)
+
+### 1. Requirements
+
+- [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
+- A native linker toolchain (MSVC on Windows, Clang/lld on Linux)
+- For the bundled offline example: **no native codec library is required**. The example uses a
+  small deterministic PCM demo encoder and synthetic/pre-encoded sources so it runs anywhere the
+  SDK builds. Production bots can provide the optional official libopus provider, official
+  libdave provider and/or local FFmpeg bridge.
+
+### 2. Run the offline music bot simulator
+
+From the repository root:
+
+```sh
+blood check examples/music-bot
+blood lint examples/music-bot
+blood test --engine native examples/music-bot
+blood run examples/music-bot
+```
+
+The executable prints one JSON summary line with all demo scenarios `true` and exits `0` when
+join, voice readiness, play, queue pagination, pause/resume, volume, repeat, shuffle, seek, move,
+remove, skip, now-playing, panel, refresh throttle, stale-generation rejection, clear, leave and
+resource cleanup all pass. Passing simulator arguments (`-- try ...`, `-- inspect --json`,
+`-- doctor --json`) uses the standard `bdiscord.simulator_exec_words` route instead.
+
+### 3. Use the music service in a bot
+
+```blood
+provide {
+    std.sys.SystemFs,
+    bdiscord_voice.VoiceTransport.Live,
+    bdiscord_voice.VoiceUdp.Live,
+    bdiscord_voice.AudioStreamProvider.Builtin,
+    bdiscord_voice.AudioEncoder.Unavailable, // or bdiscord_voice_opus.LibOpus.Live(...)
+    bdiscord_voice.DaveProvider.Unavailable, // or bdiscord_voice_dave.LibDave.Live(...)
+    std.tasks.Tasks = std.tasks.PoolTasks,
+} {
+    let bridge = bdiscord.GatewayBridge.new()
+    let shared = bdiscord.GatewayBridge.share(bridge)
+    let manager = bdiscord_voice.VoiceManager.with_bridge(
+        bdiscord_voice.VoiceConfig { media_transport_enabled: true },
+        move shared,
+    )
+    provide {
+        bdiscord_voice.MusicRuntime.Live(move manager, bdiscord_voice.MusicRuntimeConfig.default()),
+        music_bot.MusicPresence.Memory,
+        music_bot.MusicBotApp(music_bot.MusicBotConfig.default()),
+    } {
+        let client = music_bot.app()
+        // Run the effectful client entry point with the bridge-aware Gateway variant and pump
+        // MusicRuntime.pump(now_ms) from the application's periodic loop. Keep credentials in
+        // environment variables, never in source or logs.
+    }
+}
+```
+
+`MusicBotApp` is a normal `bdiscord.AppHandlers` layer; it does not introduce a second command
+framework. The client's pure derived handlers exist for schema/simulator tools, while the
+effectful runtime routes interactions and `VOICE_STATE_UPDATE` events to `MusicBotApp`.
+
+## Public API examples
+
+```blood
+// Queue and stable ids.
+let queue = bdiscord_voice.MusicQueue.new(100u64, 25u64)
+let .Ok(track) = queue.enqueue(
+    bdiscord_voice.MusicTrack.synthetic("demo", 240000u64, 440u32, 6000i16)
+        .with_metadata("Offline Synth", "1000", 5000u64, true),
+) else { return }
+// track.id is "t-1"; current/upcoming/history are bounded; pagination(offset, limit) is capped.
+
+// Player controls (requires AudioStreamProvider; tick also requires AudioSink/AudioEncoder/Tasks).
+let player = bdiscord_voice.MusicPlayer.new(
+    bdiscord_voice.MusicPlayerConfig { audio: bdiscord_voice.AudioPlayerConfig { max_frames_per_pump: 1u64 } },
+    "10",
+)
+let _ = player.play(track.clone(), 0u64)
+let _ = player.set_volume(0.75f32)
+let _ = player.pause(20u64)
+let _ = player.resume(40u64)
+let _ = player.seek(1000u64, 60u64)
+let _ = player.set_repeat(bdiscord_voice.RepeatMode.All)
+let _ = player.tick(60u64)
+let snapshot = player.snapshot()
+
+// Multi-guild manager, bounded events and diagnostics.
+let manager = bdiscord_voice.PlayerManager.new_with_limit(bdiscord_voice.MusicPlayerConfig.default(), 16u64)
+let _ = manager.play("10", bdiscord_voice.MusicTrack.synthetic("a", 1920u64, 440u32, 6000i16), 0u64)
+let events = manager.take_events()
+
+// Policy checks are caller-driven and never trust component ids for authorization.
+let policy = bdiscord_voice.MusicPolicy { dj_role_id: "dj-role", command_cooldown_ms: 1000u64, max_tracks_per_user: 5u64 }
+let actor = bdiscord_voice.MusicActor {
+    guild_id: "10",
+    user_id: "1000",
+    voice_channel_id: "20",
+    permissions: bdiscord_voice.PERMISSION_CONNECT | bdiscord_voice.PERMISSION_SPEAK,
+    role_ids: [],
+}
+let _ = policy.authorize(actor, bdiscord_voice.MusicAction.Play, "", "20", 0u64, 1000u64, false)
+let _ = policy.check_user_queue_limit(queue, "1000")
+let _ = bdiscord_voice.MusicPolicy.check_panel_generation(1u64, 1u64)
+let _ = bdiscord_voice.MusicPolicy.refresh_allowed(0u64, 1000u64, 2000u64)
+
+// Effectful runtime service.
+let _ = bdiscord_voice.MusicRuntime.join("10", "20", bdiscord_voice.JoinOptions {}, 0u64, .None)
+let _ = bdiscord_voice.MusicRuntime.play("10", track, 20u64, .None)
+let _ = bdiscord_voice.MusicRuntime.pump(40u64)
+let _ = bdiscord_voice.MusicRuntime.shutdown(100u64)
+```
+
+## Supported music commands
+
+The example declares all commands with `@derive(bdiscord.Command)` and dispatches them through
+`MusicBotApp.slash`:
+
+| Command | Options | Policy notes |
+| --- | --- | --- |
+| `/join` | `channel` optional channel ref | CONNECT/SPEAK + voice membership |
+| `/leave` | none | moderator/DJ by default |
+| `/play` | `query` catalog key/title | CONNECT/SPEAK + voice membership; per-user queue limit |
+| `/pause` | none | requester, moderator or DJ |
+| `/resume` | none | requester, moderator or DJ |
+| `/skip` | none | requester, moderator or DJ |
+| `/stop` | none | requester, moderator or DJ |
+| `/queue` | `page` 1..1000, `limit` 1..25 | CONNECT/SPEAK + same voice channel |
+| `/nowplaying` | none | CONNECT/SPEAK + same voice channel |
+| `/volume` | `level` 0..200 percent | moderator/DJ |
+| `/shuffle` | none | moderator/DJ |
+| `/repeat` | `mode` off/one/all (omit to cycle) | moderator/DJ |
+| `/remove` | `id` stable track id | requester, moderator or DJ |
+| `/move` | one-based `from`, `to` | requester, moderator or DJ |
+| `/clear` | `confirm` optional bool | moderator/DJ + confirmation required by default |
+| `/seek` | `seconds` 0..86400 | requester, moderator or DJ; seekable sources only |
+| `/panel` | none | opens the Components V2 control panel |
+
+## Queue and playback semantics
+
+- **Queue model:** one `current` track, bounded `upcoming` list and bounded `history` list. The
+  queue limit is configurable (default 100, max 1000); history is bounded separately (default 25).
+  `enqueue_many` is atomic with respect to the queue limit. IDs are stable `t-<n>` and are never
+  reused after removal. Removing the current track promotes the next upcoming track.
+- **Ordering:** `insert(position)`, `play_next`, `remove(id)`, `move_track(from, to)` (upcoming
+  indices), `clear_upcoming`, `clear_queue`, and pagination (`offset`, capped page size 25) are
+  deterministic. `previous` restores the latest history entry to `current` and keeps the old
+  current at the front of upcoming without exceeding the queue limit.
+- **Shuffle/repeat:** `shuffle` only permutes upcoming tracks using a seeded deterministic
+  Fisher-Yates; `repeat` supports `off`, `one` (replay current) and `all` (rotate current to the
+  end of upcoming). Repeat-one/all automatic progression emits typed events and respects the
+  bounded failure circuit (`max_consecutive_failures`, default 3).
+- **Player states:** `Idle`, `Buffering`, `Playing`, `Paused`, `Stopped`, `Completed`, `Failed`.
+  Volume is applied per output frame (0.0..2.0); volume changes require an `AudioEncoder` capable
+  of decode/re-encode, while unity-volume pre-encoded Opus frames do not call the codec.
+- **Voice integration:** `MusicPlayer.tick_voice` pauses playback and emits
+  `PlayerDisconnected{reason:"voice_unavailable"}` when voice drops; a same-generation reconnect
+  resumes playback automatically. A session replacement (new generation) stops the engine and
+  emits `PlayerDisconnected{reason:"session_replaced"}`; an explicit `resume` restarts the current
+  track. Idle timeout auto-disconnects and emits `PlayerDisconnected{reason:"idle"}`.
+- **Events:** bounded per-player/manager event history with `TrackQueued`, `TrackStarted`,
+  `TrackEnded`, `TrackSkipped`, `TrackFailed`, `PlaybackPaused`, `PlaybackResumed`,
+  `QueueFinished`, `PlayerDisconnected`, `PlayerDestroyed` and `PlaybackError`; `json()` is
+  credential-free.
+- **Cleanup:** stop/clear/destroy/shutdown close stream providers, clear queues/events and close
+  voice/UDP resources; `PlayerManager.shutdown_voice` destroys players and leaves voice sessions.
+
+## Components V2 control panel
+
+`/panel` renders a Components V2 container with now-playing/queue text and two action rows
+(Pause/Resume, Skip, Stop, Shuffle, Repeat, Previous, Refresh). Button custom IDs are
+`music:<guild>:<generation>:<action>`. The handler always checks:
+
+1. guild parameter matches the interaction guild;
+2. `MusicPolicy.check_panel_generation(expected, current)` rejects controls from an older playback
+   session (`StaleControl`);
+3. live actor permissions, voice membership/same channel, ownership/DJ/moderator rules and
+   cooldown are re-evaluated server-side (component IDs are routing data only);
+4. panel refresh is throttled by `panel_refresh_min_ms` (default 2000 ms).
+
+The example stores only bounded per-user cooldown and per-guild refresh timestamps in its state
+lock; all playback state lives in `MusicRuntime`.
+
+## Configuration, safety and extensibility
+
+- `MusicBotConfig` configures `MusicPolicy`, `MusicPlayerConfig`, `MusicRuntimeConfig`, the track
+  catalog, panel refresh interval and queue page size.
+- `MusicPolicy` is configurable for CONNECT/SPEAK permissions, voice membership, same channel,
+  requester ownership, DJ role, moderator permission, cooldown, per-user and global queue limits,
+  destructive-clear moderator requirement and confirmation requirement.
+- `MusicPresence` is the example's bounded actor voice-channel map. `MusicBotApp.event` updates
+  it from `VOICE_STATE_UPDATE` events; tests/simulators can seed it directly.
+- `MusicCatalogEntry` entries map a query key/title to any `AudioSourceSpec` (synthetic, PCM,
+  WAV/Ogg bytes, pre-encoded Opus frames, local WAV/Ogg files or custom provider/source ids).
+  Applications can extend the catalog or replace `AudioStreamProvider.Builtin` with their own
+  provider layer.
+
+## Native dependencies and missing codecs
+
+- The bundled example uses `MusicBotAudioEncoder`, a deterministic demo PCM codec, so it needs
+  no native library. It is not a production Opus encoder.
+- Production deployments should provide `bdiscord_voice_opus.LibOpus.Live` (verified official
+  libopus 1.6.1) for real PCM/WAV/volume encode/decode and `bdiscord_voice_dave.LibDave.Live`
+  (verified official libdave v1.3.0) for DAVE-required sessions. Both are optional packages; core
+  and pure `bdiscord_voice` consumers need neither native library nor FFI.
+- Missing encoder dependency is reported as `PlayerError.MissingDependency` / `PlaybackError.
+  MissingDependency` and fails closed without sending frames. Pre-encoded Opus frames at unity
+  volume play without invoking the encoder; changing volume or playing PCM/WAV requires a working
+  encoder.
+- The optional FFmpeg bridge only reads caller-authorized local paths with a strict protocol
+  whitelist, no shell evaluation, bounded timeout/output and cancellation cleanup; it is never
+  invoked for network URLs. Local WAV/Ogg files are bounded and streamed incrementally.
+
+## Platform limits and status
+
+- Windows x86-64 offline verification is complete for this checkpoint; Linux/macOS execution and
+  live Discord voice/media verification remain unavailable in this environment (GitHub Actions
+  remains billing-blocked). Install scripts pin hashes for other platforms but those hosts are
+  assessment-only until executed.
+- No live Discord voice connection, real Discord audio transmission, audio receive/recording,
+  authenticated Discord operation, publication, push, release tag or upstream Blood compiler
+  change is performed or claimed.
+- The music layer is bounded and deterministic, but not an audio CDN/streaming service: the
+  example catalog is local/synthetic and production source fetching (HTTP/YouTube/etc.) is
+  intentionally left to application-provided `AudioStreamProvider` layers.

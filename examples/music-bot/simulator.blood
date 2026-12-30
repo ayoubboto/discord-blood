@@ -1,0 +1,545 @@
+/// Independent offline music-bot simulator, deterministic audio encoder and fake voice seams.
+namespace music_bot;
+
+// ---------------------------------------------------------------------------------------------
+// Deterministic fake VoiceTransport and VoiceUdp
+// ---------------------------------------------------------------------------------------------
+
+priv fn sim_transport_shutdown(move state: std.sync.Mutex<SimTransportState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv struct SimTransportState {
+    next_id: u64 = 1u64,
+    connects: u64 = 0u64,
+    active: u64 = 0u64,
+    steps: Vec<str> = [],
+    sent_text: Vec<str> = [],
+}
+
+priv fn sim_transport_state_new() -> std.sync.Mutex<SimTransportState> {
+    std.sync.Mutex.new(SimTransportState {})
+}
+
+priv service MusicTransportCtl {
+    fn push_text(text: str);
+    fn next_id() -> u64;
+    fn active() -> u64;
+    fn sent_count() -> u64;
+    fn clear();
+}
+
+priv layer MusicTransport: bdiscord_voice.VoiceTransport, MusicTransportCtl {
+    let state: std.sync.Mutex<SimTransportState> = sim_transport_state_new()
+    defer sim_transport_shutdown(move state)
+
+    fn connect(url: str, now_ms: u64) -> Result<u64, bdiscord_voice.VoiceTransportError> {
+        let _ = url
+        let _ = now_ms
+        std.sync.Mutex.with<SimTransportState, Result<u64, bdiscord_voice.VoiceTransportError>>(state, |mut s: SimTransportState| -> Result<u64, bdiscord_voice.VoiceTransportError> {
+            let id = s.next_id
+            s.next_id += 1u64
+            s.connects += 1u64
+            s.active += 1u64
+            .Ok(id)
+        })
+    }
+    fn send_text(id: u64, text: str, deadline_ms: u64) -> Result<(), bdiscord_voice.VoiceTransportError> {
+        let _ = id
+        let _ = deadline_ms
+        std.sync.Mutex.with<SimTransportState, Result<(), bdiscord_voice.VoiceTransportError>>(state, |mut s: SimTransportState| -> Result<(), bdiscord_voice.VoiceTransportError> {
+            if s.active == 0u64 { return .Err(bdiscord_voice.VoiceTransportError { kind: .Closed, detail: "sim transport closed" }) }
+            s.sent_text.push(text.clone())
+            .Ok(())
+        })
+    }
+    fn send_binary(id: u64, bytes: [u8], deadline_ms: u64) -> Result<(), bdiscord_voice.VoiceTransportError> {
+        let _ = id
+        let _ = bytes
+        let _ = deadline_ms
+        .Ok(())
+    }
+    fn next_event(id: u64, deadline_ms: u64) -> Result<Option<bdiscord_voice.VoiceEvent>, bdiscord_voice.VoiceTransportError> {
+        let _ = id
+        let _ = deadline_ms
+        std.sync.Mutex.with<SimTransportState, Result<Option<bdiscord_voice.VoiceEvent>, bdiscord_voice.VoiceTransportError>>(state, |mut s: SimTransportState| -> Result<Option<bdiscord_voice.VoiceEvent>, bdiscord_voice.VoiceTransportError> {
+            if s.active == 0u64 { return .Err(bdiscord_voice.VoiceTransportError { kind: .Closed, detail: "sim transport closed" }) }
+            let .Some(text) = s.steps.try_remove(0u64) else {
+                return .Err(bdiscord_voice.VoiceTransportError { kind: .Timeout, detail: "sim timeout" })
+            }
+            .Ok(.Some(bdiscord_voice.VoiceEvent.Text { text }))
+        })
+    }
+    fn close(id: u64, code: u16, timeout_ms: u64) {
+        let _ = id
+        let _ = code
+        let _ = timeout_ms
+        std.sync.Mutex.with<SimTransportState, ()>(state, |mut s: SimTransportState| { if s.active > 0u64 { s.active -= 1u64 } })
+    }
+    fn abort(id: u64) {
+        let _ = id
+        std.sync.Mutex.with<SimTransportState, ()>(state, |mut s: SimTransportState| { if s.active > 0u64 { s.active -= 1u64 } })
+    }
+    fn push_text(text: str) {
+        std.sync.Mutex.with<SimTransportState, ()>(state, |mut s: SimTransportState| { s.steps.push(text.clone()) })
+    }
+    fn next_id() -> u64 {
+        std.sync.Mutex.with<SimTransportState, u64>(state, |mut s: SimTransportState| -> u64 { s.next_id })
+    }
+    fn active() -> u64 {
+        std.sync.Mutex.with<SimTransportState, u64>(state, |mut s: SimTransportState| -> u64 { s.active })
+    }
+    fn sent_count() -> u64 {
+        std.sync.Mutex.with<SimTransportState, u64>(state, |mut s: SimTransportState| -> u64 { s.sent_text.len() })
+    }
+    fn clear() {
+        std.sync.Mutex.with<SimTransportState, ()>(state, |mut s: SimTransportState| {
+            s.steps.clear()
+            s.sent_text.clear()
+        })
+    }
+}
+
+priv fn sim_udp_shutdown(move state: std.sync.Mutex<SimUdpState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv struct SimUdpState {
+    next_id: u64 = 1u64,
+    opened: u64 = 0u64,
+    active: u64 = 0u64,
+    sent_count: u64 = 0u64,
+    sent_bytes: u64 = 0u64,
+    recv: Vec<Vec<u8>> = [],
+}
+
+priv fn sim_udp_state_new() -> std.sync.Mutex<SimUdpState> {
+    std.sync.Mutex.new(SimUdpState {})
+}
+
+priv service MusicUdpCtl {
+    fn active() -> u64;
+    fn sent_count() -> u64;
+    fn sent_bytes() -> u64;
+    fn clear();
+}
+
+priv layer MusicUdp: bdiscord_voice.VoiceUdp, MusicUdpCtl {
+    let state: std.sync.Mutex<SimUdpState> = sim_udp_state_new()
+    defer sim_udp_shutdown(move state)
+
+    fn open() -> Result<u64, bdiscord_voice.VoiceUdpError> {
+        std.sync.Mutex.with<SimUdpState, Result<u64, bdiscord_voice.VoiceUdpError>>(state, |mut s: SimUdpState| -> Result<u64, bdiscord_voice.VoiceUdpError> {
+            let id = s.next_id
+            s.next_id += 1u64
+            s.opened += 1u64
+            s.active += 1u64
+            .Ok(id)
+        })
+    }
+    fn send_to(id: u64, address: str, port: u16, bytes: [u8]) -> Result<(), bdiscord_voice.VoiceUdpError> {
+        let _ = id
+        let _ = address
+        let _ = port
+        std.sync.Mutex.with<SimUdpState, Result<(), bdiscord_voice.VoiceUdpError>>(state, |mut s: SimUdpState| -> Result<(), bdiscord_voice.VoiceUdpError> {
+            s.sent_count += 1u64
+            s.sent_bytes += bytes.len()
+            let parsed = bdiscord_voice.parse_discovery_request(bytes) catch { e => { let _ = e.kind; return .Ok(()) } }
+            let response = bdiscord_voice.build_discovery_response(parsed, "203.0.113.9", 40000u16) catch { e => { let _ = e.kind; return .Ok(()) } }
+            s.recv.push(response)
+            .Ok(())
+        })
+    }
+    fn recv_from(id: u64, max_bytes: u64, timeout_ms: u64) -> Result<Option<Vec<u8>>, bdiscord_voice.VoiceUdpError> {
+        let _ = id
+        let _ = max_bytes
+        let _ = timeout_ms
+        std.sync.Mutex.with<SimUdpState, Result<Option<Vec<u8>>, bdiscord_voice.VoiceUdpError>>(state, |mut s: SimUdpState| -> Result<Option<Vec<u8>>, bdiscord_voice.VoiceUdpError> {
+            let .Some(bytes) = s.recv.try_remove(0u64) else { return .Ok(.None) }
+            .Ok(.Some(bytes))
+        })
+    }
+    fn close(id: u64) {
+        let _ = id
+        std.sync.Mutex.with<SimUdpState, ()>(state, |mut s: SimUdpState| { if s.active > 0u64 { s.active -= 1u64 } })
+    }
+    fn active() -> u64 { std.sync.Mutex.with<SimUdpState, u64>(state, |mut s: SimUdpState| -> u64 { s.active }) }
+    fn sent_count() -> u64 { std.sync.Mutex.with<SimUdpState, u64>(state, |mut s: SimUdpState| -> u64 { s.sent_count }) }
+    fn sent_bytes() -> u64 { std.sync.Mutex.with<SimUdpState, u64>(state, |mut s: SimUdpState| -> u64 { s.sent_bytes }) }
+    fn clear() {
+        std.sync.Mutex.with<SimUdpState, ()>(state, |mut s: SimUdpState| {
+            s.sent_count = 0u64
+            s.sent_bytes = 0u64
+            s.recv.clear()
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Offline PCM demo encoder (no native codec required). Production deployments can provide the
+// optional official libopus provider instead.
+// ---------------------------------------------------------------------------------------------
+
+priv fn sim_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push_byte((v & 0xffu16).to_u8())
+    out.push_byte(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv layer MusicBotAudioEncoder: bdiscord_voice.AudioEncoder {
+    fn available() -> bool { true }
+    fn name() -> str { "music-bot-demo-pcm" }
+    fn encode_pcm_48k_stereo(pcm: [i16], frame_samples: u32) -> Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError> {
+        if pcm.len() == 0u64 || frame_samples == 0u32 || frame_samples > bdiscord_voice.MAX_OPUS_FRAME_SAMPLES { return .Err(.InvalidAudio) }
+        let frames: Vec<bdiscord_voice.OpusFrame> = []
+        let at = 0u64
+        let left = pcm.len()
+        while left > 0u64 {
+            let samples = if left < frame_samples.to_u64() * 2u64 { (left / 2u64).to_u32() } else { frame_samples }
+            let raw: Vec<u8> = []
+            raw.push_byte(0xAAu8)
+            raw.push_byte(0x55u8)
+            for i in 0..(samples.to_u64() * 2u64) {
+                sim_push_u16_le(mut raw, pcm[at + i].to_u16())
+            }
+            let .Ok(frame) = bdiscord_voice.OpusFrame.new(raw, samples) else { return .Err(.EncoderFailed) }
+            frames.push(frame)
+            let consumed = samples.to_u64() * 2u64
+            at += consumed
+            left -= consumed
+        }
+        .Ok(frames)
+    }
+    fn decode_opus_48k_stereo(frame: [u8], frame_samples: u32) -> Result<Vec<i16>, bdiscord_voice.PlaybackError> {
+        let _ = frame_samples
+        if frame.len() < 4u64 || frame[0u64] != 0xAAu8 || frame[1u64] != 0x55u8 || (frame.len() - 2u64) % 4u64 != 0u64 {
+            return .Err(.DecoderFailed)
+        }
+        let pcm: Vec<i16> = []
+        let at = 2u64
+        while at < frame.len() {
+            pcm.push(std.bytes.load_i16_le(frame, at))
+            at += 2u64
+        }
+        .Ok(pcm)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Voice handshake fixtures and command context helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn sim_hello(interval_ms: u64) -> str {
+    "{\"op\":8,\"d\":{\"heartbeat_interval\":${interval_ms},\"v\":8}}"
+}
+
+priv fn sim_ready(ssrc: u32, modes: str) -> str {
+    "{\"op\":2,\"d\":{\"ssrc\":${ssrc},\"ip\":\"127.0.0.1\",\"port\":5000,\"modes\":${modes}}}"
+}
+
+priv fn sim_session(mode: str, dave_version: u16) -> str {
+    let key = "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32]"
+    "{\"op\":4,\"d\":{\"mode\":\"${mode}\",\"secret_key\":${key},\"dave_protocol_version\":${dave_version}}}"
+}
+
+priv fn sim_voice_ready(
+    bridge: bdiscord.GatewayBridge,
+    guild: str,
+    channel: str,
+    ssrc: u32,
+    now_ms: u64,
+) needs { MusicTransportCtl, bdiscord_voice.MusicRuntime } {
+    let conn = MusicTransportCtl.next_id()
+    bdiscord.GatewayBridge.push_voice_event(bridge, bdiscord.GatewayVoiceEvent.VoiceState {
+        guild: guild.clone(), channel: channel.clone(), user_id: "1000", session_id: "sess-${guild}", self_mute: false, self_deaf: false,
+    })
+    bdiscord.GatewayBridge.push_voice_event(bridge, bdiscord.GatewayVoiceEvent.VoiceServer {
+        guild: guild.clone(), token: "sim-token-${guild}", endpoint: "voice-${guild}.example.test:443",
+    })
+    MusicTransportCtl.push_text(sim_hello(1_000u64))
+    MusicTransportCtl.push_text(sim_ready(ssrc, "[\"aead_aes256_gcm_rtpsize\"]"))
+    let _ = bdiscord_voice.MusicRuntime.pump(now_ms + 10u64)
+    MusicTransportCtl.push_text(sim_session("aead_aes256_gcm_rtpsize", 0u16))
+    let _ = bdiscord_voice.MusicRuntime.pump(now_ms + 20u64)
+    let _ = conn
+}
+
+@derive(Eq, Show)
+pub struct MusicSimActor {
+    pub guild: str = "",
+    pub channel: str = "",
+    pub user_id: str = "",
+    pub permissions: u64 = 0u64,
+}
+
+pub fn music_sim_actor(guild: str, channel: str, user_id: str, permissions: u64) -> MusicSimActor {
+    MusicSimActor { guild: guild.clone(), channel: channel.clone(), user_id: user_id.clone(), permissions }
+}
+
+pub fn music_slash_ctx(
+    name: str,
+    actor: MusicSimActor,
+    options: Vec<(str, str)>,
+    now_ms: u64,
+) -> bdiscord.CommandContext {
+    let e = bdiscord.Event {
+        kind: "slash",
+        name: name.clone(),
+        guild: actor.guild.clone(),
+        channel: actor.channel.clone(),
+        user_id: actor.user_id.clone(),
+        permissions: actor.permissions,
+    }
+    let keys: Vec<str> = []
+    let values: Vec<str> = []
+    for pair in options {
+        keys.push(pair.0.clone())
+        values.push(pair.1.clone())
+    }
+    e.keys = keys
+    e.values = values
+    bdiscord.CommandContext {
+        event: e,
+        command: name.clone(),
+        options: bdiscord.CommandOptions { event: e.clone() },
+        now_ms,
+        cancel: .None,
+        deadline_ms: 5_000u64,
+    }
+}
+
+pub fn music_component_ctx(
+    guild: str,
+    channel: str,
+    user_id: str,
+    permissions: u64,
+    generation: u64,
+    action: str,
+    now_ms: u64,
+) -> bdiscord.ComponentContext {
+    let custom_id = music_panel_custom_id(guild, generation, action)
+    let e = bdiscord.Event {
+        kind: "button",
+        name: custom_id.clone(),
+        guild: guild.clone(),
+        channel: channel.clone(),
+        user_id: user_id.clone(),
+        permissions,
+        component_type: "2",
+    }
+    bdiscord.ComponentContext {
+        event: e,
+        kind: "button",
+        pattern: "music:{guild}:{generation}:{action}",
+        params: [("guild", guild.clone()), ("generation", "${generation}"), ("action", action.clone())],
+        owner_param: "",
+        now_ms,
+        cancel: .None,
+        deadline_ms: 5_000u64,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Offline demo scenario
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct MusicDemoResult {
+    pub joined: bool = false,
+    pub voice_ready: bool = false,
+    pub played: bool = false,
+    pub queued: bool = false,
+    pub queue_page: bool = false,
+    pub paused: bool = false,
+    pub resumed: bool = false,
+    pub volume: bool = false,
+    pub repeat: bool = false,
+    pub shuffled: bool = false,
+    pub seeked: bool = false,
+    pub moved: bool = false,
+    pub removed: bool = false,
+    pub skipped: bool = false,
+    pub nowplaying: bool = false,
+    pub panel: bool = false,
+    pub panel_throttled: bool = false,
+    pub stale_rejected: bool = false,
+    pub cleared: bool = false,
+    pub left: bool = false,
+    pub media_frames: u64 = 0u64,
+    pub udp_packets: u64 = 0u64,
+    pub active_udp: u64 = 0u64,
+    pub active_voice: u64 = 0u64,
+}
+
+pub fn MusicDemoResult.json(r: MusicDemoResult) -> str {
+    "{\"joined\":${if r.joined { "true" } else { "false" }},\"voice_ready\":${if r.voice_ready { "true" } else { "false" }},\"played\":${if r.played { "true" } else { "false" }},\"queued\":${if r.queued { "true" } else { "false" }},\"queue_page\":${if r.queue_page { "true" } else { "false" }},\"paused\":${if r.paused { "true" } else { "false" }},\"resumed\":${if r.resumed { "true" } else { "false" }},\"volume\":${if r.volume { "true" } else { "false" }},\"repeat\":${if r.repeat { "true" } else { "false" }},\"shuffled\":${if r.shuffled { "true" } else { "false" }},\"seeked\":${if r.seeked { "true" } else { "false" }},\"moved\":${if r.moved { "true" } else { "false" }},\"removed\":${if r.removed { "true" } else { "false" }},\"skipped\":${if r.skipped { "true" } else { "false" }},\"nowplaying\":${if r.nowplaying { "true" } else { "false" }},\"panel\":${if r.panel { "true" } else { "false" }},\"panel_throttled\":${if r.panel_throttled { "true" } else { "false" }},\"stale_rejected\":${if r.stale_rejected { "true" } else { "false" }},\"cleared\":${if r.cleared { "true" } else { "false" }},\"left\":${if r.left { "true" } else { "false" }},\"media_frames\":${r.media_frames},\"udp_packets\":${r.udp_packets},\"active_udp\":${r.active_udp},\"active_voice\":${r.active_voice}}"
+}
+
+priv fn demo_ok(r: Result<bdiscord.Reply, bdiscord.CommandError>) -> bool {
+    match r {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn demo_has(r: Result<bdiscord.Reply, bdiscord.CommandError>, needle: str) -> bool {
+    match r {
+        .Ok(reply) => reply.data.contains(needle),
+        .Err(_) => false,
+    }
+}
+
+priv fn run_music_demo(config: MusicBotConfig) -> MusicDemoResult needs {
+    std.tasks.Tasks,
+    MusicTransportCtl,
+    MusicUdpCtl,
+    bdiscord_voice.VoiceTransport,
+    bdiscord_voice.VoiceUdp,
+    bdiscord_voice.DaveProvider,
+    bdiscord_voice.AudioStreamProvider,
+    bdiscord_voice.AudioEncoder,
+} {
+    let result = MusicDemoResult {}
+    let bridge = bdiscord.GatewayBridge.new()
+    let shared = bdiscord.GatewayBridge.share(bridge)
+    let manager = bdiscord_voice.VoiceManager.with_bridge(
+        bdiscord_voice.VoiceConfig { media_transport_enabled: true },
+        move shared,
+    )
+    provide {
+        bdiscord_voice.MusicRuntime.Live(move manager, config.runtime.clone()),
+        MusicPresence.Memory,
+        MusicBotApp(config),
+    } {
+        let perms = bdiscord_voice.PERMISSION_CONNECT | bdiscord_voice.PERMISSION_SPEAK | bdiscord.PERM_MANAGE_MESSAGES
+        MusicPresence.set_voice_channel("10", "1000", "20")
+        let now = 100u64
+        let actor = music_sim_actor("10", "30", "1000", perms)
+
+        let join = bdiscord.AppHandlers.slash(music_slash_ctx("join", actor, [], now))
+        result.joined = demo_has(join, "Joined voice channel 20")
+        sim_voice_ready(bridge, "10", "20", 10u32, now + 10u64)
+        result.voice_ready = match bdiscord_voice.MusicRuntime.voice_status("10") {
+            .Some(st) => st.phase is bdiscord_voice.ConnectionPhase.Ready,
+            .None => false,
+        }
+
+        let play = bdiscord.AppHandlers.slash(music_slash_ctx("play", actor, [("query", "demo")], now + 40u64))
+        result.played = demo_has(play, "Demo Tone")
+        let _ = bdiscord_voice.MusicRuntime.pump(now + 40u64)
+        let _ = bdiscord.AppHandlers.slash(music_slash_ctx("play", actor, [("query", "ambient")], now + 50u64))
+        let enqueue = bdiscord.AppHandlers.slash(music_slash_ctx("play", actor, [("query", "pulse")], now + 60u64))
+        result.queued = demo_has(enqueue, "Pulse Loop")
+        let _ = bdiscord_voice.MusicRuntime.pump(now + 70u64)
+        let _ = bdiscord_voice.MusicRuntime.pump(now + 90u64)
+
+        let queue = bdiscord.AppHandlers.slash(music_slash_ctx("queue", actor, [("page", "1"), ("limit", "5")], now + 100u64))
+        result.queue_page = demo_has(queue, "Queue page 1") && demo_has(queue, "Demo Tone")
+        let np = bdiscord.AppHandlers.slash(music_slash_ctx("nowplaying", actor, [], now + 110u64))
+        result.nowplaying = demo_has(np, "Now playing:")
+        let _ = bdiscord.AppHandlers.slash(music_slash_ctx("volume", actor, [("level", "50")], now + 120u64))
+        result.volume = match bdiscord_voice.MusicRuntime.snapshot("10") {
+            .Some(s) => s.volume == 0.5f32,
+            .None => false,
+        }
+        let rep = bdiscord.AppHandlers.slash(music_slash_ctx("repeat", actor, [("mode", "all")], now + 130u64))
+        result.repeat = demo_has(rep, "all")
+        let _ = bdiscord.AppHandlers.slash(music_slash_ctx("repeat", actor, [("mode", "off")], now + 140u64))
+        let _ = bdiscord.AppHandlers.slash(music_slash_ctx("pause", actor, [], now + 150u64))
+        let _ = bdiscord_voice.MusicRuntime.pump(now + 150u64)
+        result.paused = match bdiscord_voice.MusicRuntime.snapshot("10") {
+            .Some(s) => s.state is bdiscord_voice.PlaybackState.Paused,
+            .None => false,
+        }
+        let res = bdiscord.AppHandlers.slash(music_slash_ctx("resume", actor, [], now + 160u64))
+        result.resumed = demo_has(res, "Resumed")
+        let _ = bdiscord_voice.MusicRuntime.pump(now + 170u64)
+
+        let seek = bdiscord.AppHandlers.slash(music_slash_ctx("seek", actor, [("seconds", "1.5")], now + 180u64))
+        result.seeked = demo_has(seek, "1.5")
+        let shuf = bdiscord.AppHandlers.slash(music_slash_ctx("shuffle", actor, [], now + 190u64))
+        result.shuffled = demo_has(shuf, "Shuffled")
+        let mv = bdiscord.AppHandlers.slash(music_slash_ctx("move", actor, [("from", "1"), ("to", "2")], now + 200u64))
+        result.moved = demo_has(mv, "Moved")
+        let rm = bdiscord.AppHandlers.slash(music_slash_ctx("remove", actor, [("id", "t-2")], now + 210u64))
+        result.removed = demo_has(rm, "Removed")
+        let skip = bdiscord.AppHandlers.slash(music_slash_ctx("skip", actor, [], now + 220u64))
+        result.skipped = demo_has(skip, "Skipped to")
+        let _ = bdiscord_voice.MusicRuntime.pump(now + 230u64)
+
+        let panel = bdiscord.AppHandlers.slash(music_slash_ctx("panel", actor, [], now + 240u64))
+        result.panel = demo_has(panel, "Music Player") && demo_has(panel, "music:10:")
+        let panel2 = bdiscord.AppHandlers.slash(music_slash_ctx("panel", actor, [], now + 250u64))
+        result.panel_throttled = demo_has(panel2, "throttled")
+        let gen = match bdiscord_voice.MusicRuntime.snapshot("10") {
+            .Some(s) => s.session_generation,
+            .None => 0u64,
+        }
+        let stale = bdiscord.AppHandlers.component(music_component_ctx("10", "30", "1000", perms, gen + 1u64, "pause", now + 260u64))
+        result.stale_rejected = stale is .Err(_)
+        let _ = bdiscord.AppHandlers.component(music_component_ctx("10", "30", "1000", perms, gen, "shuffle", now + 270u64))
+        let _ = bdiscord.AppHandlers.component(music_component_ctx("10", "30", "1000", perms, gen, "repeat", now + 280u64))
+        let _ = bdiscord_voice.MusicRuntime.pump(now + 290u64)
+
+        let clear = bdiscord.AppHandlers.slash(music_slash_ctx("clear", actor, [("confirm", "true")], now + 300u64))
+        result.cleared = demo_has(clear, "Cleared")
+        let leave = bdiscord.AppHandlers.slash(music_slash_ctx("leave", actor, [], now + 310u64))
+        result.left = demo_has(leave, "Left")
+        let d = bdiscord_voice.MusicRuntime.diagnostics()
+        result.media_frames = d.voice.media_frames_sent
+        result.udp_packets = MusicUdpCtl.sent_count()
+        let _ = bdiscord_voice.MusicRuntime.shutdown(now + 320u64)
+    }
+    result.active_udp = MusicUdpCtl.active()
+    result.active_voice = MusicTransportCtl.active()
+    bdiscord.GatewayBridge.close(move bridge)
+    result
+}
+
+pub fn run_music_demo_with_config(config: MusicBotConfig) -> MusicDemoResult needs {
+    std.tasks.Tasks,
+    MusicTransportCtl,
+    MusicUdpCtl,
+    bdiscord_voice.VoiceTransport,
+    bdiscord_voice.VoiceUdp,
+    bdiscord_voice.DaveProvider,
+    bdiscord_voice.AudioStreamProvider,
+    bdiscord_voice.AudioEncoder,
+} {
+    run_music_demo(config)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let args: Vec<std.bytes.Bytes> = std.os.args_bytes()
+    if args.len() > 0u64 {
+        let words: Vec<str> = Vec.with_capacity(args.len())
+        for a in args.view_of() {
+            words.push(std.text.from_utf8_lossy(a.view_of()))
+        }
+        return bdiscord.simulator_exec_words(words, app)
+    }
+    let result = provide {
+        std.sys.SystemFs,
+        MusicTransport,
+        MusicUdp,
+        bdiscord_voice.DaveProvider.Unavailable,
+        bdiscord_voice.AudioStreamProvider.Builtin,
+        MusicBotAudioEncoder,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        run_music_demo(MusicBotConfig.default())
+    }
+    std.sys.Stdio.write_out("${MusicDemoResult.json(result)}\n") ?? return 1u8
+    if result.joined && result.voice_ready && result.played && result.queued && result.queue_page
+        && result.paused && result.resumed && result.volume && result.repeat && result.shuffled
+        && result.seeked && result.moved && result.removed && result.skipped && result.nowplaying
+        && result.panel && result.panel_throttled && result.stale_rejected && result.cleared
+        && result.left && result.media_frames > 0u64 && result.udp_packets > 0u64
+        && result.active_udp == 0u64 && result.active_voice == 0u64 {
+        0u8
+    } else {
+        1u8
+    }
+}
+
+
+

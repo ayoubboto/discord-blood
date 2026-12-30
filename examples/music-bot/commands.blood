@@ -1,0 +1,119 @@
+/// Derived slash command declarations for the music bot example.
+namespace music_bot;
+
+/// Join a voice channel.
+@derive(bdiscord.Command)
+pub struct Join {
+    /// Optional voice channel; defaults to your current voice channel.
+    pub channel: Option<bdiscord.ChannelRef>,
+}
+
+/// Leave the bot voice channel.
+@derive(Copy, bdiscord.Command)
+pub struct Leave {
+}
+
+/// Queue a track from the configured catalog.
+@derive(bdiscord.Command)
+pub struct Play {
+    /// Catalog key or title to play.
+    @bdiscord.Command(min_length: 1, max_length: 100)
+    pub query: str,
+}
+
+/// Pause the current track.
+@derive(Copy, bdiscord.Command)
+pub struct Pause {
+}
+
+/// Resume paused playback.
+@derive(Copy, bdiscord.Command)
+pub struct Resume {
+}
+
+/// Skip to the next queued track.
+@derive(Copy, bdiscord.Command)
+pub struct Skip {
+}
+
+/// Stop playback and clear the queue.
+@derive(Copy, bdiscord.Command)
+pub struct Stop {
+}
+
+/// Show a page of the music queue.
+@derive(Copy, bdiscord.Command)
+pub struct Queue {
+    /// One-based page number.
+    @bdiscord.Command(min: 1, max: 1000)
+    pub page: Option<u64>,
+    /// Page size from 1 to 25.
+    @bdiscord.Command(min: 1, max: 25)
+    pub limit: Option<u64>,
+}
+
+/// Show the currently playing track and playback state.
+@derive(Copy, bdiscord.Command)
+@bdiscord.Command(name: "nowplaying")
+pub struct Nowplaying {
+}
+
+/// Set playback volume as a percentage (0-200).
+@derive(Copy, bdiscord.Command)
+pub struct Volume {
+    /// Volume percentage.
+    @bdiscord.Command(min: 0, max: 200)
+    pub level: f64,
+}
+
+/// Shuffle the upcoming queue.
+@derive(Copy, bdiscord.Command)
+pub struct Shuffle {
+}
+
+/// Set or cycle the repeat mode.
+@derive(bdiscord.Command)
+pub struct Repeat {
+    /// Repeat mode; omit to cycle.
+    @bdiscord.Command(choices: "off=Off,one=One,all=All")
+    pub mode: Option<str>,
+}
+
+/// Remove a track by stable id.
+@derive(bdiscord.Command)
+pub struct Remove {
+    /// Stable track id, for example t-2.
+    @bdiscord.Command(min_length: 1, max_length: 80)
+    pub id: str,
+}
+
+/// Move an upcoming track to another upcoming position.
+@derive(Copy, bdiscord.Command)
+pub struct Move {
+    /// One-based current upcoming position.
+    @bdiscord.Command(min: 1, max: 1000)
+    pub from: u64,
+    /// One-based destination upcoming position.
+    @bdiscord.Command(min: 1, max: 1000)
+    pub to: u64,
+}
+
+/// Clear the queue and stop playback.
+@derive(Copy, bdiscord.Command)
+pub struct Clear {
+    /// Confirm the destructive clear operation.
+    pub confirm: Option<bool>,
+}
+
+/// Seek the current seekable track by seconds.
+@derive(Copy, bdiscord.Command)
+pub struct Seek {
+    /// Target position in seconds.
+    @bdiscord.Command(min: 0, max: 86400)
+    pub seconds: f64,
+}
+
+/// Open the Components V2 music control panel.
+@derive(Copy, bdiscord.Command)
+pub struct Panel {
+}

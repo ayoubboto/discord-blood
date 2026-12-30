@@ -1,0 +1,613 @@
+/// Effectful `AppHandlers` router and client registration for the music bot example.
+namespace music_bot;
+
+priv const MAX_BOT_STATE_ENTRIES: u64 = 1024u64;
+
+priv struct MusicBotState {
+    last_action_ms: Vec<(str, u64)> = [],
+    last_refresh_ms: Vec<(str, u64)> = [],
+}
+
+priv fn music_bot_state_new() -> std.sync.Mutex<MusicBotState> {
+    std.sync.Mutex.new(MusicBotState {})
+}
+
+priv fn music_bot_state_shutdown(move state: std.sync.Mutex<MusicBotState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv fn bot_state_get(entries: Vec<(str, u64)>, key: str) -> u64 {
+    for i in 0..entries.len() {
+        if entries[i].0 == key { return entries[i].1 }
+    }
+    0u64
+}
+
+priv fn bot_state_put(mut entries: Vec<(str, u64)>, key: str, value: u64) {
+    for i in 0..entries.len() {
+        if entries[i].0 == key {
+            entries[i].1 = value
+            return
+        }
+    }
+    if entries.len() >= MAX_BOT_STATE_ENTRIES { entries.drop_front(1u64) }
+    entries.push((key.clone(), value))
+}
+
+priv fn music_bot_cancelled(cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    match cancel {
+        .Some(t) => t.is_cancelled(),
+        .None => false,
+    }
+}
+
+priv fn music_bot_internal(detail: str) -> bdiscord.CommandError {
+    let e = bdiscord.CommandError.internal()
+    e.with_detail(detail)
+}
+
+priv fn music_bot_error(e: bdiscord_voice.PlayerError) -> bdiscord.CommandError {
+    match e {
+        .Cancelled => bdiscord.CommandError.cancelled(),
+        .QueueFull => bdiscord.CommandError.capacity(),
+        .Unauthorized => bdiscord.CommandError.permission(bdiscord_voice.PlayerError.message(e)),
+        .Cooldown => bdiscord.CommandError.cooldown(0u64),
+        .StaleControl => bdiscord.CommandError.guard(bdiscord_voice.PlayerError.message(e)),
+        .ConfirmationRequired | .NotInVoiceChannel | .NotSameVoiceChannel | .NotConnected => bdiscord.CommandError.user(bdiscord_voice.PlayerError.message(e)),
+        .MissingDependency => bdiscord.CommandError.user("An optional audio dependency is unavailable."),
+        .InvalidTrack | .InvalidVolume
+        | .NotPlaying | .NotPaused | .UnsupportedSeek | .InvalidSeek | .NoPrevious | .QueueEmpty
+        | .NotFound | .InvalidState | .DuplicatePlayer | .Capacity => bdiscord.CommandError.validation("music", bdiscord_voice.PlayerError.message(e)),
+        .AudioFailure | .TransportFailed | .Io => music_bot_internal(bdiscord_voice.PlayerError.name(e)),
+    }
+}
+
+priv fn music_bot_require_guild(ctx: bdiscord.CommandContext) -> Result<str, bdiscord.CommandError> {
+    if !bdiscord.valid_id(ctx.event.guild) {
+        return .Err(bdiscord.CommandError.validation("guild", "Music commands require a guild."))
+    }
+    .Ok(ctx.event.guild.clone())
+}
+
+priv fn music_bot_actor(guild_id: str, event: bdiscord.Event) -> bdiscord_voice.MusicActor needs { MusicPresence } {
+    let channel = MusicPresence.voice_channel(guild_id, event.user_id)
+    let roles: Vec<str> = []
+    if bdiscord.Event.member(event) is .Some(m) {
+        for r in m.roles.view_of() { roles.push(r.clone()) }
+    }
+    if roles.len() == 0u64 {
+        if bdiscord.Event.resolved_member(event, event.user_id) is .Some(m) {
+            for r in m.roles.view_of() { roles.push(r.clone()) }
+        }
+    }
+    bdiscord_voice.MusicActor {
+        guild_id: guild_id.clone(),
+        user_id: event.user_id.clone(),
+        voice_channel_id: channel,
+        permissions: event.permissions,
+        role_ids: roles,
+    }
+}
+
+priv fn music_bot_actor_key(guild_id: str, user_id: str) -> str {
+    "${guild_id}:${user_id}"
+}
+
+priv fn music_bot_bot_channel(guild_id: str) -> str needs { bdiscord_voice.MusicRuntime } {
+    match bdiscord_voice.MusicRuntime.voice_status(guild_id) {
+        .Some(st) => st.channel_id,
+        .None => "",
+    }
+}
+
+priv fn music_bot_current_requester(guild_id: str) -> str needs { bdiscord_voice.MusicRuntime } {
+    match bdiscord_voice.MusicRuntime.snapshot(guild_id) {
+        .Some(s) => match s.current {
+            .Some(t) => t.requester_id,
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn music_bot_policy_check(
+    config: MusicBotConfig,
+    actor: bdiscord_voice.MusicActor,
+    action: bdiscord_voice.MusicAction,
+    target_requester_id: str,
+    bot_channel_id: str,
+    last_action_ms: u64,
+    now_ms: u64,
+    confirmed_clear: bool,
+) -> Result<(), bdiscord.CommandError> {
+    let policy = config.policy.clone()
+    match policy.authorize(actor, action, target_requester_id, bot_channel_id, last_action_ms, now_ms, confirmed_clear) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(music_bot_error(e)),
+    }
+}
+
+priv fn music_bot_last_action(state: std.sync.Mutex<MusicBotState>, key: str) -> u64 {
+    std.sync.Mutex.with<MusicBotState, u64>(state, |mut s: MusicBotState| -> u64 {
+        bot_state_get(s.last_action_ms, key)
+    })
+}
+
+priv fn music_bot_record_action(state: std.sync.Mutex<MusicBotState>, key: str, now_ms: u64) {
+    std.sync.Mutex.with<MusicBotState, ()>(state, |mut s: MusicBotState| {
+        bot_state_put(mut s.last_action_ms, key, now_ms)
+    })
+}
+
+priv fn music_bot_refresh_allowed(state: std.sync.Mutex<MusicBotState>, guild_id: str, now_ms: u64, min_interval_ms: u64) -> bool {
+    let last = std.sync.Mutex.with<MusicBotState, u64>(state, |mut s: MusicBotState| -> u64 {
+        bot_state_get(s.last_refresh_ms, guild_id)
+    })
+    if !bdiscord_voice.MusicPolicy.refresh_allowed(last, now_ms, min_interval_ms) { return false }
+    std.sync.Mutex.with<MusicBotState, ()>(state, |mut s: MusicBotState| {
+        bot_state_put(mut s.last_refresh_ms, guild_id, now_ms)
+    })
+    true
+}
+
+priv fn music_bot_panel_builder(config: MusicBotConfig, guild_id: str) -> bdiscord.PanelBuilder needs { bdiscord_voice.MusicRuntime } {
+    let snap = bdiscord_voice.MusicRuntime.snapshot(guild_id)
+    let voice = bdiscord_voice.MusicRuntime.voice_status(guild_id)
+    let limit = config.queue_page_size
+    let page = bdiscord_voice.MusicRuntime.queue_page(guild_id, 0u64, limit)
+    music_panel_build(config, guild_id, snap, voice, page)
+}
+
+priv fn music_bot_panel_reply(config: MusicBotConfig, guild_id: str) -> bdiscord.Reply needs { bdiscord_voice.MusicRuntime } {
+    let p = music_bot_panel_builder(config, guild_id)
+    p.reply()
+}
+
+priv fn music_bot_panel_update(config: MusicBotConfig, guild_id: str) -> bdiscord.Reply needs { bdiscord_voice.MusicRuntime } {
+    let p = music_bot_panel_builder(config, guild_id)
+    p.update()
+}
+
+priv fn music_bot_handle_slash(
+    state: std.sync.Mutex<MusicBotState>,
+    config: MusicBotConfig,
+    ctx: bdiscord.CommandContext,
+) -> Result<bdiscord.Reply, bdiscord.CommandError> needs { bdiscord_voice.MusicRuntime, MusicPresence, std.tasks.Tasks } {
+    if music_bot_cancelled(ctx.cancel) { return .Err(bdiscord.CommandError.cancelled()) }
+    let guild = music_bot_require_guild(ctx)?
+    let actor = music_bot_actor(guild, ctx.event)
+    let key = music_bot_actor_key(guild, ctx.event.user_id)
+    let last = music_bot_last_action(state, key)
+    let now = ctx.now_ms
+    let name = ctx.command.clone()
+    let bot_channel = music_bot_bot_channel(guild)
+    let current_requester = music_bot_current_requester(guild)
+    let target = if current_requester.len() > 0u64 { current_requester.clone() } else { actor.user_id.clone() }
+
+    if name == "join" {
+        let args = Join.from_context(ctx)?
+        let channel = match args.channel.clone() {
+            .Some(c) => c.id,
+            .None => actor.voice_channel_id.clone(),
+        }
+        if !bdiscord.valid_id(channel) {
+            return .Err(bdiscord.CommandError.validation("channel", "Join a voice channel first or provide a valid channel."))
+        }
+        music_bot_policy_check(config, actor, bdiscord_voice.MusicAction.Join, "", bot_channel, last, now, false)?
+        let options = bdiscord_voice.JoinOptions { permissions: .Some(actor.permissions) }
+        match bdiscord_voice.MusicRuntime.join(guild, channel, options, now, ctx.cancel) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(music_bot_error(e)),
+        }
+        if config.policy.command_cooldown_ms > 0u64 { music_bot_record_action(state, key, now) }
+        return .Ok(bdiscord.reply("Joined voice channel ${channel}. Voice handshake is in progress."))
+    }
+    if name == "leave" {
+        music_bot_policy_check(config, actor, bdiscord_voice.MusicAction.Leave, "", bot_channel, last, now, false)?
+        match bdiscord_voice.MusicRuntime.leave(guild, now) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(music_bot_error(e)),
+        }
+        if config.policy.command_cooldown_ms > 0u64 { music_bot_record_action(state, key, now) }
+        return .Ok(bdiscord.reply("Left the voice channel and cleared the player."))
+    }
+    if name == "play" {
+        let args = Play.from_context(ctx)?
+        music_bot_policy_check(config, actor, bdiscord_voice.MusicAction.Play, "", bot_channel, last, now, false)?
+        if bdiscord_voice.MusicRuntime.queue(guild) is .Some(q) {
+            let policy = config.policy.clone()
+            match policy.check_user_queue_limit(q, actor.user_id) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(music_bot_error(e)),
+            }
+        }
+        let track = match config.find_track(args.query, actor.user_id) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(music_bot_error(e)),
+        }
+        match bdiscord_voice.MusicRuntime.play(guild, move track, now, ctx.cancel) {
+            .Ok(stored) => {
+                if config.policy.command_cooldown_ms > 0u64 { music_bot_record_action(state, key, now) }
+                return .Ok(bdiscord.reply("Queued ${stored.title} [${stored.id}] (${stored.duration_ms} ms)."))
+            },
+            .Err(e) => return .Err(music_bot_error(e)),
+        }
+    }
+    if name == "pause" {
+        let _ = Pause.from_context(ctx)?
+        music_bot_policy_check(config, actor, bdiscord_voice.MusicAction.Pause, target, bot_channel, last, now, false)?
+        match bdiscord_voice.MusicRuntime.pause(guild, now) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(music_bot_error(e)),
+        }
+        if config.policy.command_cooldown_ms > 0u64 { music_bot_record_action(state, key, now) }
+        return .Ok(bdiscord.reply("Paused playback."))
+    }
+    if name == "resume" {
+        let _ = Resume.from_context(ctx)?
+        music_bot_policy_check(config, actor, bdiscord_voice.MusicAction.Resume, target, bot_channel, last, now, false)?
+        match bdiscord_voice.MusicRuntime.resume(guild, now) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(music_bot_error(e)),
+        }
+        if config.policy.command_cooldown_ms > 0u64 { music_bot_record_action(state, key, now) }
+        return .Ok(bdiscord.reply("Resumed playback."))
+    }
+    if name == "skip" {
+        let _ = Skip.from_context(ctx)?
+        music_bot_policy_check(config, actor, bdiscord_voice.MusicAction.Skip, target, bot_channel, last, now, false)?
+        match bdiscord_voice.MusicRuntime.skip(guild, now) {
+            .Ok(t) => {
+                if config.policy.command_cooldown_ms > 0u64 { music_bot_record_action(state, key, now) }
+                return .Ok(bdiscord.reply("Skipped to ${t.title} [${t.id}]."))
+            },
+            .Err(e) => return .Err(music_bot_error(e)),
+        }
+    }
+    if name == "stop" {
+        let _ = Stop.from_context(ctx)?
+        music_bot_policy_check(config, actor, bdiscord_voice.MusicAction.Stop, target, bot_channel, last, now, false)?
+        match bdiscord_voice.MusicRuntime.stop(guild, now) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(music_bot_error(e)),
+        }
+        if config.policy.command_cooldown_ms > 0u64 { music_bot_record_action(state, key, now) }
+        return .Ok(bdiscord.reply("Stopped playback and cleared the queue."))
+    }
+    if name == "queue" {
+        let args = Queue.from_context(ctx)?
+        music_bot_policy_check(config, actor, bdiscord_voice.MusicAction.Queue, "", bot_channel, last, now, false)?
+        let page_num = args.page ?? 1u64
+        let limit = args.limit ?? config.queue_page_size
+        let offset = (page_num - 1u64) * limit
+        let out = std.text.with_capacity(384u64)
+        match bdiscord_voice.MusicRuntime.queue_page(guild, offset, limit) {
+            .Some(p) => {
+                if p.total == 0u64 {
+                    out.push("Queue is empty.")
+                } else {
+                    out.push("Queue page ${page_num} (${p.offset + 1u64}-${p.offset + p.items.len()} of ${p.total}):\n")
+                    for i in 0..p.items.len() {
+                        let idx = p.offset + i
+                        let t = p.items[i]
+                        out.push("${idx + 1u64}. [${t.id}] ${t.title}")
+                        if t.artist.len() > 0u64 { out.push(" - ${t.artist}") }
+                        if t.requester_id.len() > 0u64 { out.push(" <@${t.requester_id}>") }
+                        out.push("\n")
+                    }
+                    if p.has_more { out.push("Next page: /queue page ${page_num + 1u64}") }
+                }
+            },
+            .None => out.push("Queue is empty."),
+        }
+        if config.policy.command_cooldown_ms > 0u64 { music_bot_record_action(state, key, now) }
+        return .Ok(bdiscord.reply(out))
+    }
+    if name == "nowplaying" {
+        let _ = Nowplaying.from_context(ctx)?
+        music_bot_policy_check(config, actor, bdiscord_voice.MusicAction.NowPlaying, "", bot_channel, last, now, false)?
+        let out = std.text.with_capacity(256u64)
+        match bdiscord_voice.MusicRuntime.snapshot(guild) {
+            .Some(s) => {
+                match s.current {
+                    .Some(t) => {
+                        out.push("Now playing: ${t.title}")
+                        if t.artist.len() > 0u64 { out.push(" - ${t.artist}") }
+                        out.push(" [${t.id}] state=${s.state.name()} position=${music_format_ms(s.position_ms)}/${music_format_ms(s.duration_ms)} volume=${s.volume} repeat=${s.repeat_mode.name()} queue=${s.queue_len} requester=<@${t.requester_id}>")
+                    },
+                    .None => out.push("Nothing is playing."),
+                }
+            },
+            .None => out.push("Nothing is playing."),
+        }
+        if config.policy.command_cooldown_ms > 0u64 { music_bot_record_action(state, key, now) }
+        return .Ok(bdiscord.reply(out))
+    }
+    if name == "volume" {
+        let args = Volume.from_context(ctx)?
+        music_bot_policy_check(config, actor, bdiscord_voice.MusicAction.Volume, "", bot_channel, last, now, false)?
+        let volume = args.level.to_f32() / 100.0f32
+        match bdiscord_voice.MusicRuntime.set_volume(guild, volume) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(music_bot_error(e)),
+        }
+        if config.policy.command_cooldown_ms > 0u64 { music_bot_record_action(state, key, now) }
+        return .Ok(bdiscord.reply("Volume set to ${args.level}%."))
+    }
+    if name == "shuffle" {
+        let _ = Shuffle.from_context(ctx)?
+        music_bot_policy_check(config, actor, bdiscord_voice.MusicAction.Shuffle, "", bot_channel, last, now, false)?
+        match bdiscord_voice.MusicRuntime.shuffle(guild) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(music_bot_error(e)),
+        }
+        if config.policy.command_cooldown_ms > 0u64 { music_bot_record_action(state, key, now) }
+        return .Ok(bdiscord.reply("Shuffled the upcoming queue."))
+    }
+    if name == "repeat" {
+        let args = Repeat.from_context(ctx)?
+        music_bot_policy_check(config, actor, bdiscord_voice.MusicAction.Repeat, "", bot_channel, last, now, false)?
+        let result: Result<bdiscord_voice.RepeatMode, bdiscord_voice.PlayerError> = match args.mode.clone() {
+            .Some(text) => match bdiscord_voice.RepeatMode.parse(text) {
+                .Ok(mode) => match bdiscord_voice.MusicRuntime.set_repeat(guild, mode) {
+                    .Ok(_) => .Ok(mode),
+                    .Err(e) => .Err(e),
+                },
+                .Err(e) => .Err(e),
+            },
+            .None => bdiscord_voice.MusicRuntime.cycle_repeat(guild),
+        }
+        match result {
+            .Ok(mode) => {
+                if config.policy.command_cooldown_ms > 0u64 { music_bot_record_action(state, key, now) }
+                return .Ok(bdiscord.reply("Repeat mode set to ${mode.name()}."))
+            },
+            .Err(e) => return .Err(music_bot_error(e)),
+        }
+    }
+    if name == "remove" {
+        let args = Remove.from_context(ctx)?
+        let track = match bdiscord_voice.MusicRuntime.queue(guild) {
+            .Some(q) => match q.find(args.id) {
+                .Some(t) => t,
+                .None => return .Err(music_bot_error(bdiscord_voice.PlayerError.NotFound)),
+            },
+            .None => return .Err(music_bot_error(bdiscord_voice.PlayerError.NotFound)),
+        }
+        let target_id = if track.requester_id.len() > 0u64 { track.requester_id.clone() } else { actor.user_id.clone() }
+        music_bot_policy_check(config, actor, bdiscord_voice.MusicAction.Remove, target_id, bot_channel, last, now, false)?
+        match bdiscord_voice.MusicRuntime.remove(guild, args.id) {
+            .Ok(removed) => {
+                if config.policy.command_cooldown_ms > 0u64 { music_bot_record_action(state, key, now) }
+                return .Ok(bdiscord.reply("Removed [${removed.id}] ${removed.title}."))
+            },
+            .Err(e) => return .Err(music_bot_error(e)),
+        }
+    }
+    if name == "move" {
+        let args = Move.from_context(ctx)?
+        if args.from == 0u64 || args.to == 0u64 {
+            return .Err(bdiscord.CommandError.validation("from", "Positions are one-based."))
+        }
+        music_bot_policy_check(config, actor, bdiscord_voice.MusicAction.Move, target, bot_channel, last, now, false)?
+        match bdiscord_voice.MusicRuntime.move_track(guild, args.from - 1u64, args.to - 1u64) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(music_bot_error(e)),
+        }
+        if config.policy.command_cooldown_ms > 0u64 { music_bot_record_action(state, key, now) }
+        return .Ok(bdiscord.reply("Moved upcoming track ${args.from} to ${args.to}."))
+    }
+    if name == "clear" {
+        let args = Clear.from_context(ctx)?
+        let confirmed = args.confirm ?? false
+        music_bot_policy_check(config, actor, bdiscord_voice.MusicAction.Clear, "", bot_channel, last, now, confirmed)?
+        match bdiscord_voice.MusicRuntime.clear_queue(guild, now) {
+            .Ok(n) => {
+                if config.policy.command_cooldown_ms > 0u64 { music_bot_record_action(state, key, now) }
+                return .Ok(bdiscord.reply("Cleared ${n} track(s) and stopped playback."))
+            },
+            .Err(e) => return .Err(music_bot_error(e)),
+        }
+    }
+    if name == "seek" {
+        let args = Seek.from_context(ctx)?
+        music_bot_policy_check(config, actor, bdiscord_voice.MusicAction.Seek, target, bot_channel, last, now, false)?
+        let ms = (args.seconds * 1000.0f64).to_i64()
+        if ms < 0i64 { return .Err(bdiscord.CommandError.validation("seconds", "Seek position must be non-negative.")) }
+        match bdiscord_voice.MusicRuntime.seek(guild, ms.to_u64(), now) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(music_bot_error(e)),
+        }
+        if config.policy.command_cooldown_ms > 0u64 { music_bot_record_action(state, key, now) }
+        return .Ok(bdiscord.reply("Seeked to ${args.seconds} seconds."))
+    }
+    if name == "panel" {
+        let _ = Panel.from_context(ctx)?
+        music_bot_policy_check(config, actor, bdiscord_voice.MusicAction.Panel, "", bot_channel, last, now, false)?
+        if !music_bot_refresh_allowed(state, guild, now, config.panel_refresh_min_ms) {
+            return .Ok(bdiscord.ephemeral("Panel refresh is throttled; try again shortly."))
+        }
+        if config.policy.command_cooldown_ms > 0u64 { music_bot_record_action(state, key, now) }
+        return .Ok(music_bot_panel_reply(config, guild))
+    }
+    .Err(bdiscord.CommandError.user("Unknown music command."))
+}
+
+priv fn music_bot_component_action(action: str) -> Result<bdiscord_voice.MusicAction, bdiscord.CommandError> {
+    if action == "pause" { return .Ok(bdiscord_voice.MusicAction.Pause) }
+    if action == "resume" { return .Ok(bdiscord_voice.MusicAction.Resume) }
+    if action == "skip" { return .Ok(bdiscord_voice.MusicAction.Skip) }
+    if action == "stop" { return .Ok(bdiscord_voice.MusicAction.Stop) }
+    if action == "previous" { return .Ok(bdiscord_voice.MusicAction.Previous) }
+    if action == "shuffle" { return .Ok(bdiscord_voice.MusicAction.Shuffle) }
+    if action == "repeat" { return .Ok(bdiscord_voice.MusicAction.Repeat) }
+    if action == "refresh" { return .Ok(bdiscord_voice.MusicAction.Refresh) }
+    .Err(bdiscord.CommandError.validation("action", "Unknown panel action."))
+}
+
+priv fn music_bot_handle_component(
+    state: std.sync.Mutex<MusicBotState>,
+    config: MusicBotConfig,
+    ctx: bdiscord.ComponentContext,
+) -> Result<bdiscord.Reply, bdiscord.CommandError> needs { bdiscord_voice.MusicRuntime, MusicPresence, std.tasks.Tasks } {
+    if music_bot_cancelled(ctx.cancel) { return .Err(bdiscord.CommandError.cancelled()) }
+    let guild = ctx.event.guild.clone()
+    if !bdiscord.valid_id(guild) {
+        return .Err(bdiscord.CommandError.validation("guild", "Music controls require a guild."))
+    }
+    let route_guild = ctx.required_param("guild")?
+    if route_guild != guild {
+        return .Err(bdiscord.CommandError.guard("Panel control guild mismatch."))
+    }
+    let expected_generation = std.num.parse_u64(ctx.required_param("generation")?) ?? 0u64
+    let action_name = ctx.required_param("action")?
+    let current_generation = match bdiscord_voice.MusicRuntime.snapshot(guild) {
+        .Some(s) => s.session_generation,
+        .None => 0u64,
+    }
+    match bdiscord_voice.MusicPolicy.check_panel_generation(expected_generation, current_generation) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(music_bot_error(e)),
+    }
+    let action = music_bot_component_action(action_name)?
+    if action is bdiscord_voice.MusicAction.Refresh {
+        if !music_bot_refresh_allowed(state, guild, ctx.now_ms, config.panel_refresh_min_ms) {
+            return .Ok(bdiscord.ephemeral("Panel refresh is throttled; try again shortly."))
+        }
+    }
+    let actor = music_bot_actor(guild, ctx.event)
+    let key = music_bot_actor_key(guild, ctx.event.user_id)
+    let last = music_bot_last_action(state, key)
+    let bot_channel = music_bot_bot_channel(guild)
+    let current_requester = music_bot_current_requester(guild)
+    let target = if current_requester.len() > 0u64 { current_requester.clone() } else { actor.user_id.clone() }
+    let target_for_policy = if action is bdiscord_voice.MusicAction.Refresh
+        || action is bdiscord_voice.MusicAction.Shuffle
+        || action is bdiscord_voice.MusicAction.Repeat {
+        ""
+    } else {
+        target
+    }
+    music_bot_policy_check(config, actor, action, target_for_policy, bot_channel, last, ctx.now_ms, false)?
+    if action is bdiscord_voice.MusicAction.Pause {
+        match bdiscord_voice.MusicRuntime.pause(guild, ctx.now_ms) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(music_bot_error(e)),
+        }
+    } else if action is bdiscord_voice.MusicAction.Resume {
+        match bdiscord_voice.MusicRuntime.resume(guild, ctx.now_ms) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(music_bot_error(e)),
+        }
+    } else if action is bdiscord_voice.MusicAction.Skip {
+        match bdiscord_voice.MusicRuntime.skip(guild, ctx.now_ms) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(music_bot_error(e)),
+        }
+    } else if action is bdiscord_voice.MusicAction.Stop {
+        match bdiscord_voice.MusicRuntime.stop(guild, ctx.now_ms) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(music_bot_error(e)),
+        }
+    } else if action is bdiscord_voice.MusicAction.Previous {
+        match bdiscord_voice.MusicRuntime.previous(guild, ctx.now_ms) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(music_bot_error(e)),
+        }
+    } else if action is bdiscord_voice.MusicAction.Shuffle {
+        match bdiscord_voice.MusicRuntime.shuffle(guild) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(music_bot_error(e)),
+        }
+    } else if action is bdiscord_voice.MusicAction.Repeat {
+        match bdiscord_voice.MusicRuntime.cycle_repeat(guild) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(music_bot_error(e)),
+        }
+    }
+    if config.policy.command_cooldown_ms > 0u64 { music_bot_record_action(state, key, ctx.now_ms) }
+    .Ok(music_bot_panel_update(config, guild))
+}
+
+pub layer MusicBotApp(config: MusicBotConfig): bdiscord.AppHandlers needs { bdiscord_voice.MusicRuntime, MusicPresence, std.tasks.Tasks } {
+    let state: std.sync.Mutex<MusicBotState> = music_bot_state_new()
+    defer music_bot_state_shutdown(move state)
+
+    fn slash(ctx: bdiscord.CommandContext) -> Result<bdiscord.Reply, bdiscord.CommandError> {
+        music_bot_handle_slash(state, config, ctx)
+    }
+    fn component(ctx: bdiscord.ComponentContext) -> Result<bdiscord.Reply, bdiscord.CommandError> {
+        music_bot_handle_component(state, config, ctx)
+    }
+    fn event(ctx: bdiscord.EventContext) -> Result<bdiscord.Reply, bdiscord.CommandError> {
+        if music_bot_cancelled(ctx.cancel) { return .Err(bdiscord.CommandError.cancelled()) }
+        if ctx.event.kind == "VOICE_STATE_UPDATE" && bdiscord.valid_id(ctx.event.guild) && bdiscord.valid_id(ctx.event.user_id) {
+            if bdiscord.valid_id(ctx.event.channel) {
+                MusicPresence.set_voice_channel(ctx.event.guild, ctx.event.user_id, ctx.event.channel)
+            } else {
+                MusicPresence.clear_voice_channel(ctx.event.guild, ctx.event.user_id)
+            }
+        }
+        .Ok(bdiscord.Reply {})
+    }
+}
+
+/// Pure placeholder handlers used only by the non-effectful simulator/schema tools. The live
+/// effectful runtime dispatches these routes to `MusicBotApp.slash`/`component` instead.
+priv fn music_decl_handler(ctx: bdiscord.CommandContext, state: bdiscord.StateStore) -> Result<bdiscord.Reply, bdiscord.CommandError> {
+    let _ = state.len()
+    let name = ctx.command.clone()
+    if name == "join" { let _ = Join.from_context(ctx)? }
+    else if name == "leave" { let _ = Leave.from_context(ctx)? }
+    else if name == "play" { let _ = Play.from_context(ctx)? }
+    else if name == "pause" { let _ = Pause.from_context(ctx)? }
+    else if name == "resume" { let _ = Resume.from_context(ctx)? }
+    else if name == "skip" { let _ = Skip.from_context(ctx)? }
+    else if name == "stop" { let _ = Stop.from_context(ctx)? }
+    else if name == "queue" { let _ = Queue.from_context(ctx)? }
+    else if name == "nowplaying" { let _ = Nowplaying.from_context(ctx)? }
+    else if name == "volume" { let _ = Volume.from_context(ctx)? }
+    else if name == "shuffle" { let _ = Shuffle.from_context(ctx)? }
+    else if name == "repeat" { let _ = Repeat.from_context(ctx)? }
+    else if name == "remove" { let _ = Remove.from_context(ctx)? }
+    else if name == "move" { let _ = Move.from_context(ctx)? }
+    else if name == "clear" { let _ = Clear.from_context(ctx)? }
+    else if name == "seek" { let _ = Seek.from_context(ctx)? }
+    else if name == "panel" { let _ = Panel.from_context(ctx)? }
+    .Ok(bdiscord.ephemeral("Command /${name} requires the effectful music runtime."))
+}
+
+priv fn music_component_stub(ctx: bdiscord.ComponentContext, state: bdiscord.StateStore) -> Result<bdiscord.Reply, bdiscord.CommandError> {
+    let _ = ctx
+    let _ = state.len()
+    .Ok(bdiscord.ephemeral("Music controls require the effectful music runtime."))
+}
+
+pub fn app() -> bdiscord.Client {
+    let bot = bdiscord.Client.new(bdiscord.ClientConfig {
+        intents: bdiscord.INTENT_GUILDS | bdiscord.INTENT_GUILD_VOICE_STATES,
+        effectful_events: true,
+    })
+    let _ = bot.command_decl<Join>(music_decl_handler)
+    let _ = bot.command_decl<Leave>(music_decl_handler)
+    let _ = bot.command_decl<Play>(music_decl_handler)
+    let _ = bot.command_decl<Pause>(music_decl_handler)
+    let _ = bot.command_decl<Resume>(music_decl_handler)
+    let _ = bot.command_decl<Skip>(music_decl_handler)
+    let _ = bot.command_decl<Stop>(music_decl_handler)
+    let _ = bot.command_decl<Queue>(music_decl_handler)
+    let _ = bot.command_decl<Nowplaying>(music_decl_handler)
+    let _ = bot.command_decl<Volume>(music_decl_handler)
+    let _ = bot.command_decl<Shuffle>(music_decl_handler)
+    let _ = bot.command_decl<Repeat>(music_decl_handler)
+    let _ = bot.command_decl<Remove>(music_decl_handler)
+    let _ = bot.command_decl<Move>(music_decl_handler)
+    let _ = bot.command_decl<Clear>(music_decl_handler)
+    let _ = bot.command_decl<Seek>(music_decl_handler)
+    let _ = bot.command_decl<Panel>(music_decl_handler)
+    let _ = bot.component_route(bdiscord.ComponentRoute.new("button", "music:{guild}:{generation}:{action}", music_component_stub))
+    bot
+}
+
+
+

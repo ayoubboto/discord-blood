@@ -1,0 +1,153 @@
+/// Configuration, catalog entries and actor voice-presence tracking for the music bot example.
+namespace music_bot;
+
+@derive(Eq, Show)
+pub struct MusicCatalogEntry {
+    pub key: str = "",
+    pub title: str = "",
+    pub artist: str = "",
+    pub source: bdiscord_voice.AudioSourceSpec = bdiscord_voice.AudioSourceSpec.Synthetic { frames: 0u64, tone_hz: 440u32, amplitude: 0i16 },
+    pub duration_ms: u64 = 0u64,
+    pub seekable: bool = true,
+}
+
+pub fn MusicCatalogEntry.synthetic(key: str, title: str, artist: str, frames: u64, tone_hz: u32, amplitude: i16) -> MusicCatalogEntry {
+    let duration = (frames * 1000u64 + 24000u64) / 48000u64
+    MusicCatalogEntry {
+        key: key.clone(),
+        title: title.clone(),
+        artist: artist.clone(),
+        source: bdiscord_voice.AudioSourceSpec.synthetic(frames, tone_hz, amplitude),
+        duration_ms: duration,
+        seekable: true,
+    }
+}
+
+pub fn default_music_catalog() -> Vec<MusicCatalogEntry> {
+    let out: Vec<MusicCatalogEntry> = []
+    out.push(MusicCatalogEntry.synthetic("demo", "Demo Tone", "Offline Synth", 240000u64, 440u32, 6000i16))
+    out.push(MusicCatalogEntry.synthetic("ambient", "Ambient Pad", "Offline Synth", 360000u64, 330u32, 4000i16))
+    out.push(MusicCatalogEntry.synthetic("pulse", "Pulse Loop", "Offline Synth", 180000u64, 550u32, 8000i16))
+    out
+}
+
+@derive(Eq, Show)
+pub struct MusicBotConfig {
+    pub policy: bdiscord_voice.MusicPolicy = bdiscord_voice.MusicPolicy {
+        require_voice_membership: true,
+        require_same_voice_channel: true,
+        require_connect_permission: true,
+        require_speak_permission: true,
+        allow_requester_track_control: true,
+        dj_role_id: "",
+        moderator_permission: bdiscord.PERM_MANAGE_MESSAGES,
+        destructive_requires_moderator: true,
+        command_cooldown_ms: 0u64,
+        max_queue_tracks: 100u64,
+        max_tracks_per_user: 5u64,
+        require_clear_confirmation: true,
+    },
+    pub player: bdiscord_voice.MusicPlayerConfig = bdiscord_voice.MusicPlayerConfig {
+        audio: bdiscord_voice.AudioPlayerConfig { max_frames_per_pump: 1u64, max_catchup_ms: 200u64 },
+    },
+    pub runtime: bdiscord_voice.MusicRuntimeConfig = bdiscord_voice.MusicRuntimeConfig {},
+    pub catalog: Vec<MusicCatalogEntry> = [],
+    pub panel_refresh_min_ms: u64 = 2000u64,
+    pub queue_page_size: u64 = 5u64,
+}
+
+pub fn MusicBotConfig.default() -> MusicBotConfig {
+    MusicBotConfig { catalog: default_music_catalog() }
+}
+
+pub fn MusicBotConfig.find_track(c: MusicBotConfig, query: str, requester_id: str) -> Result<bdiscord_voice.MusicTrack, bdiscord_voice.PlayerError> {
+    let q = query.trim()
+    if q.len() == 0u64 || q.len() > 200u64 { return .Err(.InvalidTrack) }
+    for e in c.catalog.view_of() {
+        if e.key == q || e.title == q {
+            return .Ok(bdiscord_voice.MusicTrack {
+                title: e.title.clone(),
+                artist: e.artist.clone(),
+                requester_id: requester_id.clone(),
+                source: e.source.clone(),
+                duration_ms: e.duration_ms,
+                seekable: e.seekable,
+            })
+        }
+    }
+    .Err(.NotFound)
+}
+
+/// Actor voice-channel presence map. The example updates it from VOICE_STATE_UPDATE
+/// effectful events and tests/simulators seed it directly. It is bounded and identifier-only.
+pub service MusicPresence {
+    fn set_voice_channel(guild_id: str, user_id: str, channel_id: str);
+    fn clear_voice_channel(guild_id: str, user_id: str);
+    fn voice_channel(guild_id: str, user_id: str) -> str;
+    fn clear();
+}
+
+priv const MAX_PRESENCE_ENTRIES: u64 = 4096u64;
+
+priv struct MusicPresenceState {
+    entries: Vec<(str, str, str)> = [],
+}
+
+priv fn music_presence_state_new() -> std.sync.Mutex<MusicPresenceState> {
+    std.sync.Mutex.new(MusicPresenceState {})
+}
+
+priv fn music_presence_shutdown(move state: std.sync.Mutex<MusicPresenceState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv fn presence_put(mut s: MusicPresenceState, guild_id: str, user_id: str, channel_id: str) {
+    for i in 0..s.entries.len() {
+        if s.entries[i].0 == guild_id && s.entries[i].1 == user_id {
+            s.entries[i].2 = channel_id.clone()
+            return
+        }
+    }
+    if s.entries.len() >= MAX_PRESENCE_ENTRIES { s.entries.drop_front(1u64) }
+    s.entries.push((guild_id.clone(), user_id.clone(), channel_id.clone()))
+}
+
+priv fn presence_remove(mut s: MusicPresenceState, guild_id: str, user_id: str) {
+    for i in 0..s.entries.len() {
+        if s.entries[i].0 == guild_id && s.entries[i].1 == user_id {
+            let _ = s.entries.try_remove(i)
+            return
+        }
+    }
+}
+
+priv fn presence_get(s: MusicPresenceState, guild_id: str, user_id: str) -> str {
+    for i in 0..s.entries.len() {
+        if s.entries[i].0 == guild_id && s.entries[i].1 == user_id {
+            return s.entries[i].2.clone()
+        }
+    }
+    ""
+}
+
+pub layer MusicPresence.Memory: MusicPresence {
+    let state: std.sync.Mutex<MusicPresenceState> = music_presence_state_new()
+    defer music_presence_shutdown(move state)
+
+    fn set_voice_channel(guild_id: str, user_id: str, channel_id: str) {
+        if !bdiscord.valid_id(guild_id) || !bdiscord.valid_id(user_id) { return }
+        std.sync.Mutex.with<MusicPresenceState, ()>(state, |mut s: MusicPresenceState| {
+            if bdiscord.valid_id(channel_id) { presence_put(mut s, guild_id, user_id, channel_id) }
+            else { presence_remove(mut s, guild_id, user_id) }
+        })
+    }
+    fn clear_voice_channel(guild_id: str, user_id: str) {
+        std.sync.Mutex.with<MusicPresenceState, ()>(state, |mut s: MusicPresenceState| { presence_remove(mut s, guild_id, user_id) })
+    }
+    fn voice_channel(guild_id: str, user_id: str) -> str {
+        std.sync.Mutex.with<MusicPresenceState, str>(state, |mut s: MusicPresenceState| -> str { presence_get(s, guild_id, user_id) })
+    }
+    fn clear() {
+        std.sync.Mutex.with<MusicPresenceState, ()>(state, |mut s: MusicPresenceState| { s.entries.clear() })
+    }
+}
