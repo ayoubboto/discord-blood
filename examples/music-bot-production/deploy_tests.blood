@@ -272,6 +272,13 @@ test "M7-C production manifest destination validation rejects unsafe locations a
             assert production_validate_manifest_destination(valid) is .Ok(_)
             std.sys.Fs.write(valid, std.bytes.of_str("{}")) catch { std.sys.IoError { .. } => { assert false; return } }
             assert production_validate_manifest_destination(valid) is .Ok(_)
+            // Native Windows backslash paths must validate identically (regression: parent
+            // lookup failed when std.path.parent only saw '/' separators).
+            let win_dir = dir.replace("/", "\\")
+            let win_valid = "${win_dir}\\manifest.json"
+            assert production_validate_manifest_destination(win_valid) is .Ok(_)
+            std.sys.Fs.write(win_valid, std.bytes.of_str("{}")) catch { std.sys.IoError { .. } => { assert false; return } }
+            assert production_validate_manifest_destination(win_valid) is .Ok(_)
         }
     })?;
     }

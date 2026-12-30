@@ -240,13 +240,16 @@ pub fn production_validate_manifest_destination(path: str) -> Result<str, str> n
     if !prod_is_abs_path(path) { return .Err("manifest path must be an absolute path outside the repository") }
     if prod_path_has_segment(path, "..") { return .Err("manifest path must not contain parent-directory segments") }
     if prod_path_has_segment(path, ".git") { return .Err("manifest path must not target .git") }
+    // std.path.parent/file_name on Windows only split on '/', so normalize backslash paths
+    // before querying path components; the resolved result is still a native host path.
+    let normalized = path.replace("\\", "/")
     let raw_parent = try {
-        std.path.parent(path)?
+        std.path.parent(normalized)?
     } catch {
         std.NotFound { .. } => return .Err("manifest path must include an existing parent directory"),
     }
     let raw_name = try {
-        std.path.file_name(path)?
+        std.path.file_name(normalized)?
     } catch {
         std.NotFound { .. } => return .Err("manifest path must include a file name"),
     }
