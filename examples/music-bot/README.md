@@ -72,7 +72,8 @@ The offline example package contains:
 (`mode`: `off`/`one`/`all`, omit to cycle), `/remove` (`id`), `/move` (`from`, `to`),
 `/clear` (`confirm`), `/seek` (`seconds`) and `/panel`.
 
-Default catalog keys: `demo`, `ambient`, `pulse`. Add `MusicCatalogEntry` values to
+Default catalog keys (longer quiet M7-C fixtures): `demo` Demo Tone 440 Hz 30 s, `ambient`
+Ambient Pad 330 Hz 40 s, `pulse` Pulse Loop 550 Hz 25 s. Add `MusicCatalogEntry` values to
 `MusicBotConfig.catalog` for local WAV/Ogg files, pre-encoded Opus frames, PCM or custom
 provider sources.
 
@@ -102,7 +103,12 @@ working encoder.
 
 ## Platform limits
 
-Verified offline on Windows x86-64 with Blood 0.0.26. Linux/macOS execution and live Discord
-voice/audio transmission, audio receive or recording are not verified in this checkpoint. See
-[`docs/MUSIC.md`](../../docs/MUSIC.md) for the full API and semantics guide and
-[`docs/VOICE.md`](../../docs/VOICE.md) for the voice/DAVE/audio pipeline.
+Verified offline on Windows x86-64 with Blood 0.0.26 (music-bot example **7/7** tests; full
+suite **918** tests: 896 pure + 22 strict native). M7-B minimal live verification passed at
+`ac2734b` (DAVE ready/encrypted audible generated tone/shutdown/cleanup); broader M7-C controls
+are prepared but not executed/authorized ([M7C checklist](../../docs/M7C-OWNER-TESTING-CHECKLIST.md)).
+Linux/macOS execution, GitHub Actions, audio receive/recording and broad live controls remain
+unverified. There is no `/previous` or `/next` slash command (`Previous` is panel-only; `/skip`
+is next); queue order changes via `/move`/`/remove`; default cooldown is 0 with no production
+environment override. See [`docs/MUSIC.md`](../../docs/MUSIC.md) for the full API and semantics
+guide and [`docs/VOICE.md`](../../docs/VOICE.md) for the voice/DAVE/audio pipeline.

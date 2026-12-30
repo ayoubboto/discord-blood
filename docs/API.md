@@ -2,12 +2,54 @@
 
 > **Packaging note:** the SDK is the `bdiscord` library package in `apps/bdiscord`; the `bdiscord` executable is built from the separate `apps/bdiscord-cli` package. Independent projects install the published library with `blood pkg add github:ayoubboto/discord-blood@v0.16.0-preview --path apps/bdiscord`; see [Installation](INSTALL.md). The public `bdiscord` namespace and API are additive from 0.12.1. Blood 0.0.26 is required for the current `v0.16.0-preview` release; the previous `v0.15.0-preview` release used Blood 0.0.25. See [QUICKSTART.md](QUICKSTART.md) for runnable examples. **Status:** `v0.16.0-preview` is the current published pre-release, integrated on Blood 0.0.26. Windows x86-64 offline verification completed with Blood 0.0.26 (**736** tests, **57** benchmarks); M7-B focused live verification executed on 2026-12-29 with live defects fixed and re-verified offline, followed by a focused guided retest against corrected implementation `e5cabf5` (supervised counters/latency captured for runtime-status, public/private echo and cooldown; remaining interactive steps confirmed in the earlier guided attempt), while focused live verification for v0.15.0-preview remains recorded on Blood 0.0.25. Linux and macOS remain unverified and GitHub Actions remains blocked by the existing billing restriction.
 
-## 0.17.0 M7-A offline live-verification preparation (unreleased)
+## 0.17.0 M7-B minimal live verification and M7-C offline preparation (unreleased)
+
+M7-B minimal live verification passed at `ac2734b` on existing dedicated test resources: official
+libdave reached `dave_required=true`/`dave_ready=true`/protocol 1, encrypted outbound
+generated-tone media was transmitted (`frames_played=250`, `frames_encrypted=250`,
+`frames_sent=250`, `bytes_sent=71613`), the owner confirmed the tone was audible, shutdown was
+bounded/clean with zero active resources, and two CreateOnly manifests were cleaned with guarded
+cleanup restoring the 14 pre-existing commands. Broader live controls remain unverified.
+
+M7-C offline preparation adds/fixes without unrelated rewrites:
+
+- **IPv6/UDP family:** bracketed IPv6 voice endpoint URL validation (`is_valid_ipv6_literal`),
+  bracketed Ready address handling and `VoiceUdp.open_for(address)` destination-family socket
+  opening (all repository `VoiceUdp` layers updated). Hostname/IPv4 behavior preserved.
+- **DAVE version validation:** Session Description validates the full `u64` before narrowing;
+  values >65535 return `transport_protocol` and valid values above supported/configured maximum
+  return `dave_unavailable`.
+- **Bounded multi-guild pump:** `VoiceManager.pump_at_with_dave` polls at most
+  `MAX_WS_POLL_SESSIONS_PER_PUMP = 4` WebSocket sessions per pump using round-robin rotation;
+  per-session event processing remains bounded at 64, timers/outbound/UDP still run for all
+  sessions. Production pump anchors to absolute `next_pump_ms` and defaults to
+  `max_frames_per_pump=4` (bounded catch-up burst).
+- **Recognized participant persistence (additive):**
+  `VoiceManager.replace_recognized_users`/`clear_recognized_users`/`recognized_user_count`,
+  `MusicRuntime.replace_recognized_users`/`clear_recognized_users`, and production
+  `ProductionSafety.channel_participants`. Recognized protocol users are remembered/re-seeded
+  across DAVE create/recreate/reconnect and cleared on leave/move/terminal failure/shutdown or
+  authoritative snapshot replacement; production authorization policy is unchanged and
+  independently fail-closed. General self identification prefers `gateway_user_id` when present.
+- **Default catalog fixtures:** `music_bot.default_music_catalog()` now has three quiet distinct
+  longer synthetic fixtures: `demo`/Demo Tone 440 Hz 30 s, `ambient`/Ambient Pad 330 Hz 40 s,
+  `pulse`/Pulse Loop 550 Hz 25 s.
+- **Verification:** **918** tests (**896** pure/offline + **22** strict `@tag("native")`), **87**
+  benchmarks preserved (57 core + 30 voice/DAVE/audio/music), production **26/26**, voice
+  **113/113**, music-bot **7/7**, workload/poll-budget `ok=true` (1/3/5/10/16/31 guilds: 0 missed
+  deadlines, 0 ms fairness spread, 21 ms max delivery gap, 1 ms max drift), 0 lint findings.
+  M7-C broader single-owner live controls are prepared in
+  [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md) but **not executed or
+  authorized**; no live operation occurred in this pass. Published `v0.16.0-preview` remains the
+  current release; 0.17.0 is unpublished development.
+
+## 0.17.0 M7-A offline live-verification preparation (historical checkpoint, unreleased)
 
 M7-A is additive and source-compatible; it preserves all 887 M6.1 tests, 87 benchmarks, public
 APIs, optional dependency boundaries, consumers and the 76-test standalone bot, and includes the
-final live-readiness corrections (total **908** tests at the correction commit `b46b3b1`). No live
-Discord operation, authenticated REST request, command deployment or user audio occurred.
+final live-readiness corrections (total **908** tests at the correction commit `b46b3b1`). At the
+M7-A checkpoint no live Discord operation, authenticated REST request, command deployment or user
+audio occurred; M7-B later passed minimally as recorded above.
 
 - **SDK event snapshot (additive):** `bdiscord.Guild.voice_states: Vec<VoiceState>` (default `[]`)
   is parsed from `GUILD_CREATE` `voice_states` payloads so production safety can know the initial

@@ -84,11 +84,18 @@ This is a concise engineering threat model for the `v0.16.0-preview` release and
 - **Resource cleanup:** bounded stress and real wall-clock soak verify contexts, sessions,
   players, transport/UDP handles and process memory/threads/handles return to baseline or stay
   bounded; cumulative heap counters are explicitly distinguished from live RSS/private memory.
-- **Live verification boundary:** the proposed M7 live verification plan
-  ([M7-LIVE-VERIFICATION-PLAN.md](M7-LIVE-VERIFICATION-PLAN.md)) was **not executed**. It requires
-  dedicated least-privilege test resources, environment-only credentials, generated-only audio,
-  explicit stop conditions, cleanup by recorded IDs and sanitized evidence. No live Discord
-  connection, authenticated operation, real audio transmission/reception or user audio occurred.
+- **Live verification boundary:** M7-B minimal live verification **passed at `ac2734b`** on
+  existing dedicated least-privilege test resources with process-scoped environment credentials,
+  generated-only synthetic audio, explicit stop conditions and guarded cleanup restoring 14
+  pre-existing commands: official libdave DAVE was ready (protocol 1), encrypted outbound
+  generated-tone media was transmitted and owner-confirmed audible, and shutdown/cleanup were
+  clean with zero active resources. **M7-C** broader single-owner controls are prepared in
+  [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md) but **not executed or
+  authorized**; reconnect/RESUME, second-participant/authorization transitions, moderator/DJ
+  roles, multi-guild live operation, audio receive/recording and Linux/macOS execution remain
+  unverified. No credentials were read by the agent, no live operation occurred in the M7-C
+  offline-preparation pass, and protocol participant recognition is separate from fail-closed
+  production authorization.
 
 ## M6.1 review reconciliation (unreleased 0.17.0)
 
@@ -113,7 +120,7 @@ This is a concise engineering threat model for the `v0.16.0-preview` release and
 
 ## Out of scope and known limitations
 
-- No independent security audit, audited TLS/crypto, HTTP interaction signature verification, live voice support, live Discord audio transmission/reception or real encrypted Discord media verification. The local HChaCha20/XChaCha20 composition over Blood `std.crypto` primitives is not independently audited; `std.crypto` and Blood's TLS packages remain unaudited. The unreleased 0.17.0 M1-M5 checkpoint covers optional connection lifecycle, transport/session management, verified official libdave provider (including offline two-session MLS/frame interoperability), offline-verified RTP/transport crypto, bounded streaming audio pipeline/player, bounded music queue/player/manager/policy/runtime, music-bot example and optional official libopus/FFmpeg bridges; live verification was not performed. Per-command guild application-command permission REST endpoints are implemented and offline-tested; the PUT requires a caller-supplied Bearer token with documented `applications.commands.permissions.update` scope. OAuth2 authorization flows, token acquisition/refresh and local scope verification are not implemented; the batch edit-permissions endpoint is disabled by Discord and not implemented.
+- No independent security audit, audited TLS/crypto or HTTP interaction signature verification is claimed, and audio receive/recording is not implemented. The local HChaCha20/XChaCha20 composition over Blood `std.crypto` primitives is not independently audited; `std.crypto` and Blood's TLS packages remain unaudited. The unreleased 0.17.0 M1-M7-C preparation line covers optional connection lifecycle, transport/session management, verified official libdave provider (including offline two-session MLS/frame interoperability), offline-verified RTP/transport crypto, bounded streaming audio pipeline/player, bounded music queue/player/manager/policy/runtime, music-bot example and optional official libopus/FFmpeg bridges. **M7-B minimal live verification passed at `ac2734b`** on existing dedicated test resources (official libdave DAVE ready/protocol 1, encrypted outbound generated-tone media owner-confirmed audible, clean bounded shutdown/cleanup, guarded cleanup restored 14 pre-existing commands); **M7-C broader single-owner controls are prepared but not executed/authorized**, and broader live controls/reconnect/second-participant/multi-guild/Linux/macOS/GitHub Actions remain unverified. Per-command guild application-command permission REST endpoints are implemented and offline-tested; the PUT requires a caller-supplied Bearer token with documented `applications.commands.permissions.update` scope. OAuth2 authorization flows, token acquisition/refresh and local scope verification are not implemented; the batch edit-permissions endpoint is disabled by Discord and not implemented.
 - No cross-process shard coordination, leader election, shared IDENTIFY budget or exactly-once scheduled jobs.
 - No live Linux/macOS verification; GitHub Actions remains blocked by the existing billing restriction.
 - No production credentials or production guilds should be used with this pre-release.

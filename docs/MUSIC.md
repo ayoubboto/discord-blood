@@ -13,9 +13,24 @@ that app/config with official `LibOpus.Live` and `LibDave.Live`, real voice/runt
 self-user resolution, periodic pumping, cooperative cancellation and graceful shutdown; the old
 demo `live` path now fails closed instead of using the demo encoder or `DaveProvider.Unavailable`.
 
-No live Discord voice connection, authenticated Discord operation, real Discord audio
-transmission, user audio reception/recording or publication is claimed or required for this
-checkpoint.
+**Live status:** M7-B minimal live verification passed at `ac2734b` on existing dedicated test
+resources: DAVE handshake/ready (`dave_required=true`, `dave_ready=true`, protocol 1),
+encrypted outbound generated-tone playback (`frames_played=250`, `frames_encrypted=250`,
+`frames_sent=250`, `bytes_sent=71613`), owner confirmed the tone was **audible**, bounded clean
+shutdown (`cleanup_complete=true`, `shutdown_bounded=true`, zero active resources) and guarded
+cleanup restoring 14 pre-existing commands after both CreateOnly cycles. **M7-C broader
+single-owner control testing is prepared but NOT executed or authorized**; see
+[M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md). Broader slash/panel control
+live behavior, reconnect/RESUME, second-participant/authorization cases, moderator/DJ roles,
+multi-guild live operation, audio receive/recording, Linux/macOS and GitHub Actions remain
+unverified. No live operation or publication is part of the M7-C offline-preparation pass;
+published `v0.16.0-preview` remains the current release and 0.17.0 is unpublished development.
+
+**Default synthetic catalog (M7-C preparation):** three quiet deterministic generated-tone
+fixtures, long enough to exercise controls in one bounded session: `demo`/Demo Tone 440 Hz
+**30 s**, `ambient`/Ambient Pad 330 Hz **40 s**, `pulse`/Pulse Loop 550 Hz **25 s** (amplitudes
+2500/1800/3500). No bundled audio files are used. Production playback uses
+`max_frames_per_pump=4` with anchored pump cadence (`MUSIC_BOT_PUMP_MS`, default 20 ms).
 
 ## M6.1 review reconciliation and timing/fairness corrections (0.17.0)
 
@@ -399,19 +414,25 @@ lock; all playback state lives in `MusicRuntime`.
 
 ## Platform limits and status
 
-- Windows x86-64 offline verification is complete for this checkpoint; Linux/macOS execution and
-  live Discord voice/media verification remain unavailable in this environment (GitHub Actions
-  remains billing-blocked). libdave pins platform hashes; libopus pins only the source archive and
-  Windows x64 DLL, requiring explicit verified hashes on other platforms. Native-provider tests are
-  tagged `native` and run in a strict lane that fails when providers are missing. CI installs/runs
-  native providers only on trusted push/workflow_dispatch runs, never on untrusted pull requests
-  (no `pull_request_target`).
+- Windows x86-64 offline verification is complete for this checkpoint; Linux/macOS and GitHub
+  Actions remain unverified/billing-blocked. Live Discord coverage is limited to the recorded
+  M7-B minimal DAVE/encrypted audible media/shutdown/cleanup pass at `ac2734b`; M7-C controls are
+  prepared but not executed/authorized. libdave pins platform hashes; libopus pins only the source
+  archive and Windows x64 DLL, requiring explicit verified hashes on other platforms. Native
+  provider tests are tagged `native` and run in a strict lane that fails when providers are
+  missing. CI installs/runs native providers only on trusted push/workflow_dispatch runs, never
+  on untrusted pull requests (no `pull_request_target`).
 - The real wall-clock offline soak (`apps/bdiscord-voice-soak`, `scripts/run-soak.ps1`) uses
-  synthetic audio, in-process codec/sink and local stream provider for >=10 minutes; simulated
-  benchmarks in `apps/bdiscord-voice-audio-bench` remain separate.
-- No live Discord voice connection, real Discord audio transmission, audio receive/recording,
-  authenticated Discord operation, publication, push, release tag or upstream Blood compiler
-  change is performed or claimed.
+  synthetic audio, in-process codec/sink and local stream provider; simulated benchmarks in
+  `apps/bdiscord-voice-audio-bench` remain separate.
+- **Implemented controls and known gaps:** 17 slash commands (`/join /leave /play /pause /resume
+  /skip /stop /queue /nowplaying /volume /shuffle /repeat /remove /move /clear /seek /panel`) and
+  7 panel buttons (`Pause`/`Resume`, `Skip`, `Stop`, `Shuffle`, `Repeat`, `Previous`, `Refresh`).
+  There is **no `/previous` or `/next` slash command** (`/skip` is next; `Previous` is
+  panel-only), queue order changes only via `/move`/`/remove`, default command cooldown is 0 with
+  no production environment override, and no explicit expired-interaction feature exists.
+  Audio receive/recording, external URL/catalog fetching, video/screen-share and publication,
+  push, release tag or upstream Blood compiler changes are not implemented or claimed.
 - The music layer is bounded and deterministic, but not an audio CDN/streaming service: the
   example catalog is local/synthetic and production source fetching (HTTP/YouTube/etc.) is
   intentionally left to application-provided `AudioStreamProvider` layers.

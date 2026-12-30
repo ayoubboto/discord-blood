@@ -1,13 +1,21 @@
-# Proposed M7 live Discord verification plan (M7-A prepared; M7-B not executed)
+# M7 live Discord verification plan (M7-A prepared; M7-B minimal live PASSED; M7-C prepared, not executed)
 
-> **Status:** M7-A offline live-verification preparation, including the final live-readiness
-> corrections, is complete. **M7-B has not been executed or authorized.** No live Discord
-> connection, authenticated REST request, command deployment, voice/audio transmission,
-> interaction delivery, account/billing/security-setting change, push, merge, tag or publication
-> is part of M7-A. M7-B requires separate explicit owner authorization, a dedicated test
-> application/server, explicitly configured test channels/tester allowlist, and separate
-> authorization for any second participant. Start with the minimal first live test described
-> below; see the owner setup guide [M7B-OWNER-SETUP-GUIDE.md](M7B-OWNER-SETUP-GUIDE.md).
+> **Status:** M7-A offline preparation and M7-B **minimal live verification are complete and
+> passed** at commit `ac2734b`: on the owner's existing dedicated test resources, official
+> libdave negotiated DAVE (`dave_required=true`, `dave_ready=true`, protocol 1), encrypted media
+> frames were transmitted, the generated synthetic tone was confirmed **audible** by the owner,
+> shutdown was bounded/clean with zero active resources, and two CreateOnly deployment manifests
+> were cleaned with guarded cleanup restoring the 14 pre-existing commands. Details are recorded
+> in [TESTING.md](TESTING.md) and [M7B-OWNER-SETUP-GUIDE.md](M7B-OWNER-SETUP-GUIDE.md).
+>
+> **M7-C is prepared but NOT executed or authorized.** M7-C is the broader **single-owner**
+> live control session using the three longer quiet generated fixtures (30 s/40 s/25 s) and
+> covering all 17 implemented slash commands and 7 panel buttons listed in
+> [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md). It requires separate explicit
+> owner authorization; deployment/cleanup apply requires separate approval of the exact preview.
+> Second-participant, moderator/DJ role, reconnect/RESUME, multi-guild live and audio receive
+> remain separate/unverified and are not part of the first M7-C session. No account/billing/
+> security-setting change, push, merge, tag or publication is part of this work.
 
 ## Purpose
 
@@ -368,17 +376,37 @@ Cleanup after a stop condition must remove only resources created by this run, l
 pre-existing baseline intact, stop only the recorded bot process identity and preserve sanitized
 diagnostics for review.
 
-## Current M7-A status
+## Current M7 status
 
-M7-A offline preparation and final live-readiness corrections are complete: remaining M6.1
-review items are reconciled; actual sanitized DAVE provider/transport-encryption/media diagnostics
-and strict redaction are exposed; private manifest destination validation, durable journaled
-deployment, interruption/ambiguity reconciliation, table/JSON preview and guarded cleanup apply
-are implemented; initial-snapshot presence, `native_logs_discarded` single counting and
-stale/reconnect fail-closed handling are corrected; safe guild command deployment, production live
-safety guards, non-authenticated offline preflight, owner setup guide and deterministic offline
-regressions are verified offline (908 tests: 886 pure + 22 strict native; production example
-26/26; preflight 11/11 positive and negative fail-closed). **No part of this M7 plan has been
-executed live.** No authenticated Discord operation, command deployment, live voice connection,
-real audio transmission/reception, user audio, publication, push, merge, tag or external
-contributor PR execution occurred. M7-B awaits separate explicit owner authorization.
+- **M7-A (historical offline preparation):** complete at `b46b3b1` with journaled guild command
+  deployment/guarded cleanup, production live safety guards, sanitized diagnostics, offline
+  preflight and deterministic regressions (908 tests at that checkpoint). No live operation was
+  performed in M7-A.
+- **M7-B (minimal live verification):** complete and **PASSED** at `ac2734b` on existing
+  dedicated test resources: DAVE handshake/ready, encrypted media transmission
+  (`frames_played=250`, `frames_encrypted=250`, `frames_sent=250`, `bytes_sent=71613`), owner
+  confirmed audible generated synthetic tone, bounded clean shutdown
+  (`cleanup_complete=true`, `shutdown_bounded=true`, `shutdown_duration_ms=67`, zero active
+  resources), safety counters clean (`authorized_present=1`, no blocked/denied events), two
+  CreateOnly deployment/cleanup cycles completed with all 17 run-created commands removed and all
+  14 pre-existing commands preserved. Live-discovered defects were fixed and re-verified offline;
+  no push/merge/tag/publication occurred.
+- **M6.1/M7-A/M7-B/M7-C offline reconciliation:** six M7-C review findings are fixed offline
+  (IPv6 endpoint validation + destination-family UDP socket, full `u64` DAVE version validation,
+  shared bounded 4-session/pump round-robin WebSocket polling with anchored production cadence and
+  `max_frames_per_pump=4`, remembered protocol participants seeded across DAVE
+  recreation/reconnect with authorization kept separate/fail-closed, portable manifest path test
+  with Windows-only backslash coverage, and three longer quiet distinct catalog fixtures plus the
+  single-owner M7-C checklist). Current offline verification: **918** tests (**896** pure + **22**
+  strict native), **87** benchmarks preserved, production **26/26**, voice **113/113**, music-bot
+  example **7/7**, workload/poll-budget `ok=true` (fairness spread 0 ms, max delivery gap 21 ms,
+  max drift 1 ms across 1/3/5/10/16/31 guilds), 0 lint findings.
+- **M7-C (broader single-owner controls):** prepared in
+  [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md) and **not executed or
+  authorized**. It covers all 17 implemented slash commands and 7 panel buttons, with separate
+  missing-functionality notes (no `/previous`/`/next` slash commands; `/skip` is next; Previous
+  panel-only; ordering via `/move`/`/remove`; default cooldown 0 with no production env override;
+  no explicit expired-interaction feature). Second-participant tests, moderator/DJ roles,
+  reconnect/RESUME, multi-guild live operation, audio receive, Linux/macOS and GitHub Actions
+  remain unverified/separate. No live operation, command deployment, publication, push, merge or
+  tag occurred in this pass.

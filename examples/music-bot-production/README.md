@@ -11,6 +11,27 @@ The example is optional: core `bdiscord`, pure `bdiscord_voice` and the offline 
 do not link native libraries. The official DLL/SO/dylib files remain ignored local dependencies,
 not committed binaries.
 
+**Live status:** M7-B minimal live verification passed at `ac2734b` on existing dedicated test
+resources: DAVE negotiated and ready (`dave_required=true`, `dave_ready=true`, protocol 1),
+encrypted outbound generated-tone media transmitted (`frames_played=250`,
+`frames_encrypted=250`, `frames_sent=250`, `bytes_sent=71613`), the owner confirmed the tone was
+audible, shutdown was bounded/clean with zero active resources, and guarded cleanup restored the
+14 pre-existing commands after both CreateOnly deployment cycles. **M7-C broader single-owner
+control testing is prepared but NOT executed or authorized**; use
+[`docs/M7C-OWNER-TESTING-CHECKLIST.md`](../../docs/M7C-OWNER-TESTING-CHECKLIST.md). Broader live
+slash/panel controls, reconnect/RESUME, second-participant/authorization cases, moderator/DJ
+roles, multi-guild live operation, audio receive, Linux/macOS and GitHub Actions remain
+unverified/separate.
+
+**Default generated fixtures (M7-C preparation):** `demo` Demo Tone 440 Hz **30 s**, `ambient`
+Ambient Pad 330 Hz **40 s**, `pulse` Pulse Loop 550 Hz **25 s** — quiet, audibly distinct, long
+enough to exercise pause/resume/seek/volume/queue controls in one bounded session. Production
+pump cadence is anchored to `MUSIC_BOT_PUMP_MS` (default 20 ms) and playback allows a bounded
+`max_frames_per_pump=4` catch-up burst so scheduler jitter does not stretch cadence. Recognized
+protocol participants are remembered and re-seeded across DAVE recreation/reconnect; production
+authorization policy remains fail-closed and separate, with `GUILD_CREATE` and safety state
+refreshing recognized users before `/join`.
+
 ## Build and test offline
 
 ```sh
@@ -179,15 +200,16 @@ Production/test-specific safety restrictions (kept outside the general SDK):
 - Generated synthetic catalog entries only; no personal/copyrighted/user audio and no recording,
   storage or processing of user audio.
 
-**Minimal first authorized M7-B live test:** use one dedicated application, one private server,
-one authorized human tester, one temporary voice channel, one distinct interaction channel and one
-short quiet generated synthetic tone. Confirm `/join` succeeds, diagnostics show
-`transport_encryption_ready=true`, official libdave provider available/integrity-verified/loaded,
-negotiated protocol and `dave_ready=true` when required, `media.frames_encrypted`/`frames_sent`
-advance, the tone is audible to the tester, then stop gracefully and verify final
-`cleanup_complete=true`, zero active resources and guarded cleanup against the baseline. Broader
-controls, reconnect, multi-user and moderator/DJ checks come only after this minimal check passes
-and remain `UNVERIFIED` until observed.
+**Minimal M7-B live test (completed at `ac2734b`; recorded historically):** one dedicated
+application, private server, authorized human tester, existing voice channel and distinct
+interaction channel were used with one generated synthetic tone. `/join` reached
+`transport_encryption_ready=true`, official libdave available/integrity-verified/loaded,
+negotiated protocol and `dave_ready=true`; `media.frames_encrypted`/`frames_sent` advanced; the
+owner confirmed the tone was audible; final diagnostics showed `cleanup_complete=true` and zero
+active resources; guarded cleanup restored the baseline. **M7-C** now covers all 17 implemented
+slash commands and 7 panel buttons in a single-owner session using the longer fixtures, with
+missing functionality noted explicitly and second-participant/reconnect/moderator/DJ checks kept
+separate and `UNVERIFIED` until observed under separate authorization.
 
 Before connecting, `live` validates the full live safety configuration, initializes both official
 providers and verifies their availability, then calls `GET /users/@me` to resolve the bot's own
@@ -198,7 +220,11 @@ bounded by `MUSIC_BOT_RUN_SECONDS` plus cooperative `RunControl` cancellation.
 
 Use only in a dedicated authorized test environment; no live Discord operation is part of the
 automated verification. See [docs/M7B-OWNER-SETUP-GUIDE.md](../../docs/M7B-OWNER-SETUP-GUIDE.md)
-for the beginner-friendly owner preparation checklist.
+for dedicated resource setup/guardrails and
+[docs/M7C-OWNER-TESTING-CHECKLIST.md](../../docs/M7C-OWNER-TESTING-CHECKLIST.md) for the prepared
+single-owner M7-C control checklist. Current offline verification: production **26/26** tests,
+full suite **918** tests (896 pure + 22 strict native), 0 lint findings; M7-C live is not executed
+or authorized.
 
 ## Opt-in sanitized diagnostics
 
@@ -267,6 +293,8 @@ first, and terminate only that verified process if it remains stuck. Never termi
 - The production example requires Node only for the offline native test fixture; live execution
   does not use Node.
 
-Verified offline on Windows x86-64 with Blood 0.0.26. Live Discord operation, Linux/macOS execution
-and GitHub Actions execution are not claimed by this checkpoint. See
-[`docs/MUSIC.md`](../../docs/MUSIC.md) and [`docs/VOICE.md`](../../docs/VOICE.md).
+Verified offline on Windows x86-64 with Blood 0.0.26. Live coverage is the recorded M7-B minimal
+verification at `ac2734b` only; M7-C controls are prepared but not executed/authorized, and
+Linux/macOS execution and GitHub Actions execution are not claimed. See
+[`docs/MUSIC.md`](../../docs/MUSIC.md), [`docs/VOICE.md`](../../docs/VOICE.md) and
+[`docs/TESTING.md`](../../docs/TESTING.md).

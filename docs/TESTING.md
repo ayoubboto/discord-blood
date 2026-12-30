@@ -33,14 +33,92 @@ Live checks are optional and must use a dedicated test application, a dedicated 
 
 Internal live tooling and runbooks are kept outside the public repository; public source and platform archives contain only the public tree (`.releaseignore` is enforced by `tools/package-public.ps1`, and `.gitattributes export-ignore` omits non-distribution metadata from `git archive` packages).
 
-## 0.17.0 M7-A offline live-verification preparation (Windows x86-64, Blood 0.0.26)
+## 0.17.0 M7-B minimal live verification and M7-C offline preparation (Windows x86-64, Blood 0.0.26)
+
+This is the **current unreleased checkpoint** on `develop/0.17.0`. It builds on the completed
+M7-A offline preparation (`b46b3b1`) and its M7-B minimal live verification (local commits through
+`ac2734b`). There is **no live operation in this M7-C offline-preparation pass**, and M7-C has
+not been executed or authorized. Published `v0.16.0-preview` remains the current public release;
+0.17.0 is unpublished development. No push, merge, tag, publication, external contributor PR
+execution, GitHub/billing/security-setting change or Orca automation/connector change occurred.
+
+### M7-B minimal live result (historical record; complete and passed)
+
+- Scope: existing dedicated private test server/application/bot/voice channel/interaction
+  channel only; no new Discord resources were created; one generated synthetic `demo` tone
+  (M7-B fixture was 5,000 ms) at conservative 30% volume; bounded 300 s run in the owner's
+  process-scoped PowerShell environment; agent did not read credentials or perform live actions.
+- At commit `ac2734b`, the owner explicitly confirmed the generated tone was **audible** in
+  Discord. Sanitized diagnostics showed `connection_phase=ready`,
+  `transport_ready=true`, `transport_encryption_ready=true`, `dave_required=true`,
+  `dave_ready=true`, `dave_protocol_version=1`,
+  `selected_mode=aead_aes256_gcm_rtpsize`, `dave_failure_category=none`, playback
+  `completed` with `frames_played=250`, `frames_encrypted=250`, `frames_sent=250`,
+  `bytes_sent=71613`, no encrypt/send failures or dropped frames, `event=final`,
+  `cleanup_complete=true`, `shutdown_bounded=true`, `shutdown_duration_ms=67`, zero active
+  sessions/WebSocket/UDP/players/contexts/DAVE sessions, `stop_reason=none`, safety
+  `authorized_present=1 unauthorized_present=0 blocked_playback=0 denied_interactions=0
+  denied_joins=0`.
+- Deployment/cleanup: two CreateOnly manifests (initial and post-fix retest), each previewed
+  read-only and cleaned with guarded `cleanup-apply`: `attempted=17 confirmed=17 failed=0
+  ambiguous=0 baseline_matches_after=true ok=true`; each follow-up `cleanup-plan` reported
+  `planned_deletions=0 preserved=14 baseline_matches_before=true baseline_matches_after=true`.
+  All 14 pre-existing commands remain `baseline_protected`/`preserved`; no non-command Discord
+  resources were created or deleted.
+- **Not verified by M7-B:** broader slash commands/panel controls, reconnect/RESUME, second
+  participant/safety transitions, moderator/DJ role checks, multi-guild operation, audio
+  receive, Linux/macOS, GitHub Actions. These remain `UNVERIFIED`/unsupported as applicable.
+- Live-discovered defects fixed offline before M7-B passed in local commits
+  `87b8065`, `0044e65`, `78c80d2`, `891e8ee`, `f314f10`, `7c60dba`, `b51f83d`, `f55fd6a`,
+  `ac2734b` (native Windows manifest path, zero-deadline voice polling, optional/null DAVE
+  version, informational voice opcodes/mode adoption, DAVE external sender/recognized users
+  across recreate/recovery, channel snowflake as MLS group ID, immediate transition ID 0,
+  preserving Ready UDP server destination after IP Discovery). See [CHANGELOG.md](../CHANGELOG.md)
+  and `docs/M7B-OWNER-SETUP-GUIDE.md`.
+
+### M7-C review reconciliation (six findings, all fixed offline)
+
+| Finding | Fix and regression evidence |
+| --- | --- |
+| 1. IPv6 voice endpoints/UDP family | `transport.blood` validates bracketed IPv6 literals with optional port (`is_valid_ipv6_literal`), rejecting malformed/scheme/path/port forms while preserving hostname/IPv4 behavior; `VoiceManager` Ready parsing strips brackets and `VoiceUdp.open_for(address)` opens the socket in the destination address family for live voice UDP. All repository `VoiceUdp` layers updated. Deterministic endpoint positive/negative tests and a manager IPv6 Ready/Select Protocol/media-destination test added. |
+| 2. DAVE version validation before narrowing | `on_session_description` reads the full `u64` before any narrowing: values >65535 fail as `transport_protocol`; valid values above supported/configured maximum fail as `dave_unavailable`. Tests cover `2`, `65536`, `65537`, `4294967297`, `18446744073709551615`, `-1`, `"1"`, `true`, `1.5`, omitted and `null`. |
+| 3. Multi-guild polling fairness/performance | `VoiceManager.pump_at_with_dave` shares a budget of `MAX_WS_POLL_SESSIONS_PER_PUMP = 4` WebSocket sessions per pump with round-robin `pump_cursor`; each session still has bounded event processing (64) and timers/outbound/UDP are processed for every session. Production pump cadence anchors to absolute `next_pump_ms` with a 1 ms minimum backoff; production `max_frames_per_pump` is `4` (SDK default 8) for bounded catch-up. Deterministic 16-guild fairness/latency test added; workload `poll_budget` models 1 ms idle live polls for 1/3/5/10/16/31 guilds. |
+| 4. Participant persistence vs authorization | `VoiceManager` remembers recognized protocol users per guild across active sessions/reconnects and DAVE create/recreate (re-applying external sender/users), clears them on explicit leave, channel move, terminal failure, shutdown or authoritative snapshot replacement; public `replace_recognized_users`/`clear_recognized_users`/`recognized_user_count` added. `MusicRuntime` exposes matching helpers; production `ProductionSafety.channel_participants` and `ProductionAppHandlers` refresh recognized users from authoritative `GUILD_CREATE` and safety state before `/join`. General participant tracking no longer depends on `config.self_user_id` when `gateway_user_id` identifies self. Production safety remains fail-closed and independent of protocol recognition. Tests cover lifecycle, DAVE recreation/full reconnect, leave/rejoin, move, multi-guild isolation and snapshot replacement. |
+| 5. Portable manifest test/doc status | `deploy_tests.blood` gates the Windows backslash-path regression behind `std.os.windows()` and adds portable dot-segment/redundant-separator coverage; `deploy.blood` normalizes backslashes before component lookup. Public docs updated to separate published `v0.16.0-preview`, unpublished `0.17.0`, M7-B live success and remaining unverified live scope. |
+| 6. Practical single-owner M7-C preparation | Default generated catalog expanded to three distinguishable quiet fixtures: `demo` Demo Tone 440 Hz **30 s**, `ambient` Ambient Pad 330 Hz **40 s**, `pulse` Pulse Loop 550 Hz **25 s** (amplitudes 2500/1800/3500). All 17 slash commands and 7 panel buttons are enumerated in the single-owner [M7-C owner testing checklist](M7C-OWNER-TESTING-CHECKLIST.md), including limitations (no `/previous`/`/next` slash commands; `/skip` is next; Previous panel-only; queue ordering via `/move`/`/remove`; default cooldown 0 with no production env override; no explicit expired-interaction feature; second-participant checks separate). Private config/launcher/checklist copies remain outside the public repository. |
+
+### M7-C offline verification (Windows x86-64, Blood 0.0.26)
+
+| Check | Result |
+| --- | --- |
+| Workspace check / lint | `ok: check` / `ok: 0 lint findings` across CI package list (including optional voice/music packages and `examples/music-bot-production`) |
+| Full native suite | `picked=918 executed=918 passed=918 failed=0 skipped=0 refused=0` (**896** pure/offline + **22** strict native) |
+| Pure/offline lane (`--skip-tag native`) | `picked=896 executed=896 passed=896 failed=0 skipped=0 refused=0` |
+| Strict native lane (`--tag native`) | `picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0` |
+| Package counts | `apps/bdiscord-voice` **113/113**, `examples/music-bot-production` **26/26**, `examples/music-bot` **7/7**; simulator prints all scenarios `true` including cleanup `active_udp=0 active_voice=0` |
+| Benchmark preservation | **87** pure benchmarks preserved (57 core + 30 voice/DAVE/audio/music); M7-C changed no benchmark path; M7-A raw baselines remain the benchmark record |
+| Workload / poll-budget measurement | `scripts/run-workload.ps1` overall `ok=true`; all existing workload/scale/stress/concurrency/native cases pass; poll cases 1/3/5/10/16/31 guilds all pass with `ready_guilds=guild_count`, `play_failures=0`, 0 missed deadlines, fairness spread 0 ms, max delivery gap 21 ms, max drift 1 ms; process CPU avg **22.973%** over **6.869 s** |
+| Poll measurements (1/3/5/10/16/31 guilds) | Idle poll calls **40/120/160/160/160/160**; polls per session min..max **40/40, 40/40, 32/32, 16/16, 10/10, 5..6**; pump busy **72/208/283/334/404/539 ms (8/25/32/34/38/41%)**; tick median **1840/5207/7010/8367/10114/13862 us**; tick max **2193/5710/7841/10460/12332/17429 us** |
+| Soak after scheduling/playback change | `scripts/run-soak.ps1 -Seconds 600` (raw kept outside repo): `ok=true`, elapsed **600,005 ms**, 3 guilds, **90,078** frames played = **90,198** sink pushes - **120** cancel ops (exact lifetime match), **0** underruns, **3** overruns, drift median/p95/p99/max **5/9/19/359 ms**, post-recovery max drift **151 ms**, late frames **81,606**, missed deadlines **840** (0.93% of 90,078 samples), max consecutive late **107**, cadence avg/max gap **19/359 ms**, catch-up bursts **603** / max catch-up frames **4**, max delivery gap **170 ms**, dropped/skipped/delayed **0/0/0**, frame-buffer high-water **25**, track-queue high-water **9**, **183** tracks started/180 ended/0 failed; 120 cancel probes avg **3,747 ns**/max **25,900 ns**; 120 provider cycles/0 errors; **726** contexts opened/closed/reset, max active **6**, final **0**; RSS start/peak/end **4,063,232/5,488,640/5,472,256** bytes; process CPU **7.672 s** over 600.384 s (**1.278%** avg); working set **5,378,048/5,488,640/5,472,256** bytes; private **3,022,848/3,026,944/2,928,640** bytes; handles **59/59/59**, threads **4/4/1** over **592** monitor samples; cumulative heap **4,566,700,056** bytes / **3,928,117** allocations (cumulative allocation, not live memory). The 359 ms original lateness/151 ms post-recovery drift outlier and 3 overruns are recorded host scheduling variance (0.93% missed deadlines, zero underruns/dropped/failed tracks, clean final cleanup); M6.1 30-minute soak remains preserved as historical evidence |
+| M7-C live Discord | **Not performed/authorized.** Checklist and private guidance prepared; live run requires explicit owner authorization and separate deployment/cleanup approval |
+
+**M7-C limitations/open items:** the workload poll model is synthetic controlled fake transport, not
+live Discord multi-guild measurement; broad live controls/panel behavior, reconnect/RESUME,
+second-participant/authorization transitions, moderator/DJ role flows, multi-guild live operation,
+audio receive/recording, Linux/macOS and GitHub Actions remain unverified. API/source changes are
+additive except the stale test/doc corrections and the production example's default catch-up
+budget and longer catalog fixtures. See [M7-LIVE-VERIFICATION-PLAN.md](M7-LIVE-VERIFICATION-PLAN.md)
+and [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md).
+
+## 0.17.0 M7-A offline live-verification preparation (historical checkpoint, Windows x86-64, Blood 0.0.26)
 
 M7-A starts from M6.1 checkpoint `7b5eda6` (implementation commit `5446392`) and completes the
 remaining M6.1 review reconciliation plus all offline M7-A preparation. It preserves all 887
 M6.1 tests, 87 benchmarks, public APIs, optional dependency boundaries, consumers, providers and
-the 76-test standalone bot. **No live Discord operation, authenticated REST/Gateway request,
-command deployment, live voice/audio, user audio, Linux/macOS execution, GitHub Actions
-execution, publication, push, merge or tag occurred; M7-B remains unauthorized.** Owner
+the 76-test standalone bot. At that historical checkpoint no live Discord operation,
+authenticated REST/Gateway request, command deployment, live voice/audio, user audio,
+Linux/macOS execution, GitHub Actions execution, publication, push, merge or tag occurred and
+M7-B awaited authorization; **M7-B was later executed and passed as recorded above.** Owner
 preparation is documented in [M7B-OWNER-SETUP-GUIDE.md](M7B-OWNER-SETUP-GUIDE.md).
 
 | Remaining review item / M7-A requirement | Implementation / evidence |
@@ -67,9 +145,9 @@ preparation is documented in [M7B-OWNER-SETUP-GUIDE.md](M7B-OWNER-SETUP-GUIDE.md
 | Production example / preflight / negative checks | Production tests **26/26** (25 pure + 1 native composition with real official libopus/libdave); `help` exit 0; `plan`/`live` missing env exit 2; `deploy` without `--preview`/`--apply` exit 2; `cleanup-apply` without `--apply` exit 2; `preflight` positive 11/11 `ok=true`; negative wrong commit + missing libopus exit 1 with actionable errors; demo music-bot `-- live` still fail-closed exit 2 |
 | Fresh isolated consumers / standalone bot | Against fresh local snapshot `m7a-local-snapshot` (commit `b46b3b1`): core 6 deps 1/1 run exit 2 without token, voice 7 deps 1/1 `voice-consumer-ok=true`, Opus 8 deps/FFI 1/1 `available=true integrity=true version=1.6.1 active=0`, DAVE 8 deps/FFI 1/1 `available=true integrity=true protocol=1 active=0 logs_discarded=7`, FFmpeg 8 deps 1/1 `available=true missing_fail_closed=true`; all `pkg lock`/check/lint/test/build passed; standalone bot 6 deps, check/lint/build passed, **76/76** tests |
 | CLI/showcase/demo | CLI build ok, `bdiscord 0.16.0`; `examples/music-bot -- live` fail-closed exit 2 |
-| Live Discord / M7-B | **Not performed/authorized.** No credentials accessed, no authenticated REST/Gateway/voice, no command deployment, no real Discord resource creation, no user audio, no publication/push/merge/tag |
+| Live Discord / M7-B (at M7-A checkpoint; historical) | **Not performed/authorized at M7-A.** No credentials accessed, no authenticated REST/Gateway/voice, no command deployment, no real Discord resource creation, no user audio, no publication/push/merge/tag. M7-B minimal live later passed at `ac2734b`; see current section above |
 
-**M7-A limitations:** soak 12 s run is targeted lifetime-counter verification only, not a new 30-minute stability claim; the M6.1 30-minute soak remains the long-run evidence, and the correction pass did not rerun a soak because no timing/playback behavior changed. Live Discord Gateway/UDP/DAVE/encrypted-media/audible playback remains `UNVERIFIED` until explicitly authorized M7-B. Preflight is offline static/synthetic/native-library checking, not a live environment verification. Linux/macOS and GitHub Actions remain unexecuted/unverified. Native provider binaries remain user-installed gitignored local dependencies. Guarded `cleanup-apply` and all live deployment/recovery/cleanup paths are verified only against fake REST/temp directories offline; no live Discord cleanup has been executed.
+**M7-A limitations (historical; superseded in part by M7-B):** soak 12 s run is targeted lifetime-counter verification only, not a new 30-minute stability claim; the M6.1 30-minute soak remains the long-run evidence, and the correction pass did not rerun a soak because no timing/playback behavior changed. At the M7-A checkpoint live Discord Gateway/UDP/DAVE/encrypted-media/audible playback remained `UNVERIFIED`; **M7-B later passed the minimal DAVE-encrypted audible generated-tone/cleanup check at `ac2734b`** (see current section above), while broader live controls remain unverified. At M7-A preflight was offline static/synthetic/native-library checking and guarded `cleanup-apply`/live deployment paths were verified only against fake REST/temp directories; **M7-B later executed guarded cleanup twice live restoring 14 pre-existing commands**. Linux/macOS and GitHub Actions remain unexecuted/unverified. Native provider binaries remain user-installed gitignored local dependencies.
 
 ## 0.17.0 M6.1 independent review reconciliation, reliability corrections and M7 readiness (Windows x86-64, Blood 0.0.26)
 

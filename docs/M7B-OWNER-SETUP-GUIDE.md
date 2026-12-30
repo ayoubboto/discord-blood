@@ -1,10 +1,22 @@
-# M7-B Owner Setup Guide (beginner-friendly, no live operation yet)
+# M7-B Owner Setup Guide (beginner-friendly; M7-B minimal live verification passed)
 
-This guide is for you personally to prepare a dedicated Discord test environment for a future,
-separately authorized M7-B live check. It does **not** authorize or perform any live Discord
-operation. Do not paste your Discord bot token into any AI conversation, issue, pull request,
-screenshot, log, fixture or repository file. Keep all private operational notes and IDs outside
-the public repository.
+> **Current status:** this setup guide was prepared for M7-B, and the **M7-B minimal live
+> verification is now complete and passed** at commit `ac2734b` using an existing dedicated test
+> server/application/bot/voice channel/interaction channel (DAVE negotiated and ready, encrypted
+> outbound generated-tone media frames transmitted, owner confirmed the tone audible, clean
+> bounded shutdown, both CreateOnly deployment manifests cleaned with guarded cleanup restoring
+> 14 pre-existing commands). The guide remains the reference for dedicated resource setup,
+> least-privilege permissions, preflight, guardrails and cleanup.
+>
+> **M7-C broader single-owner control testing is prepared but NOT executed or authorized.**
+> Use [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md) for the next authorized
+> session; it covers all 17 implemented slash commands and 7 panel buttons with the three longer
+> quiet generated fixtures and explicitly separates missing functionality and second-participant
+> tests. No live operation in M7-C is authorized by this guide.
+>
+> This guide does **not** authorize live Discord operations. Do not paste your Discord bot token
+> into any AI conversation, issue, pull request, screenshot, log, fixture or repository file.
+> Keep all private operational notes and IDs outside the public repository.
 
 ## Who does what
 
@@ -280,7 +292,7 @@ short quiet generated synthetic tone. Before starting, join the temporary voice 
 (the authorized tester), confirm the initial participant state is known and contains only
 authorized testers, and keep the test voice channel private. During the run use slash commands
 only in the configured interaction channel: `/join` targeting the configured voice channel, then
-`/play query=demo` for the short quiet generated tone. Confirm the tone is audible, then stop
+`/play query=demo` for the quiet generated tone. Confirm the tone is audible, then stop
 gracefully and verify cleanup. Broader controls (`/pause`, `/resume`, `/volume`, queue, panel),
 reconnect and multi-user checks are separate later checks and remain `UNVERIFIED` until observed.
 No personal audio, copyrighted media, recordings or user audio are used; the runtime does not

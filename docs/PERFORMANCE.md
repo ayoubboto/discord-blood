@@ -2,6 +2,45 @@
 
 This document records reproducible native Blood measurements for the SDK hot paths. It is a baseline, not a cross-machine comparison. Re-run on the same machine and compiler before comparing changes.
 
+## 0.17.0 M7-B/M7-C offline verification and 600-second soak
+
+M7-B minimal live verification passed at `ac2734b` (see [TESTING.md](TESTING.md)); M7-C offline
+preparation changed the multi-guild poll scheduling path, production music-bot pump cadence and
+default catch-up budget, and catalog fixtures. Benchmarks were preserved and re-run on Windows
+x86-64, Blood 0.0.26 (`--samples 5 --min-ms 50 --json`): **57/57** core benchmarks
+(`blood bench apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler`) and
+**30/30** voice/DAVE/audio/music benchmarks (`blood bench apps/bdiscord-voice-bench`) passed
+(`ok=true`, 87 total); no benchmark path was rewritten and no performance improvement is claimed
+from these single noisy runs. M7-A raw baseline files remain the detailed timing record.
+
+The synthetic multi-guild poll-budget workload (`scripts/run-workload.ps1`, overall `ok=true`,
+process CPU avg **22.973%** over **6.869 s**) measured a 1 ms idle live-poll model at
+1/3/5/10/16/31 guilds: idle poll calls **40/120/160/160/160/160**, polls per session
+**40/40, 40/40, 32/32, 16/16, 10/10, 5..6**, pump busy **72/208/283/334/404/539 ms**
+(**8/25/32/34/38/41%**), tick median **1840/5207/7010/8367/10114/13862 us**, tick max
+**2193/5710/7841/10460/12332/17429 us**; all cases `ready_guilds=guild_count`,
+`play_failures=0`, 0 missed deadlines, fairness spread 0 ms, max delivery gap 21 ms, max drift
+1 ms. This is a controlled fake-transport model, not a live Discord multi-guild measurement.
+
+A real 600-second wall-clock offline soak was repeated after the scheduling/playback changes
+(`scripts/run-soak.ps1 -Seconds 600`; raw kept outside the repository): `ok=true`, elapsed
+**600,005 ms**, 3 guilds, **90,078** frames played = **90,198** sink pushes - **120** cancel ops,
+**0** underruns, **3** overruns, drift median/p95/p99/max **5/9/19/359 ms**, post-recovery max
+drift **151 ms**, late frames **81,606**, missed deadlines **840** (0.93%), max consecutive late
+**107**, cadence avg/max gap **19/359 ms**, catch-up bursts **603** / max catch-up frames **4**,
+max delivery gap **170 ms**, dropped/skipped/delayed **0/0/0**, frame-buffer high-water **25**,
+track-queue high-water **9**, **183** tracks started/180 ended/0 failed; 120 cancel probes avg
+**3,747 ns**/max **25,900 ns**; 120 provider cycles/0 errors; **726** contexts
+opened/closed/reset, max active **6**, final **0**; RSS start/peak/end
+**4,063,232/5,488,640/5,472,256** bytes; process CPU **7.672 s** over 600.384 s (**1.278%** avg);
+working set **5,378,048/5,488,640/5,472,256** bytes; private
+**3,022,848/3,026,944/2,928,640** bytes; handles **59/59/59**, threads **4/4/1** over **592**
+samples; cumulative heap **4,566,700,056** bytes / **3,928,117** allocations (not live memory).
+The 359 ms original-deadline lateness/151 ms post-recovery drift outlier and 3 overruns are
+recorded host scheduling variance (0.93% missed deadlines, zero underruns/dropped/failed tracks,
+clean final cleanup). The M6.1 30-minute soak remains preserved as historical evidence; no live
+Discord playback, production CPU/RSS or cross-machine claim is made.
+
 ## 0.17.0 M7-A benchmark preservation and targeted lifetime-counter soak
 
 M7-A preserves all **87** existing benchmarks (57 core + 30 voice/DAVE/audio/music) with 0 lint

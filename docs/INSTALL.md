@@ -222,9 +222,12 @@ FFI entry. For real audio playback, add the optional official providers below.
   `blood check`, `lint`, `test --engine native`, `build --dev`, `run -- preflight` (non-authenticated
   offline checks), `run -- plan`/`deploy --preview`/`cleanup-plan` (read-only) and guarded
   `run -- live` are supported; missing/invalid provider or live-safety configuration fails closed
-  before Gateway connection. M7-B owner preparation is documented in
-  [M7B-OWNER-SETUP-GUIDE.md](M7B-OWNER-SETUP-GUIDE.md); live operations require separate explicit
-  authorization.
+  before Gateway connection. M7-B minimal live verification passed at `ac2734b`
+  (DAVE-encrypted audible generated tone, clean shutdown, guarded cleanup restored 14
+  pre-existing commands). Dedicated resource setup/guardrails are in
+  [M7B-OWNER-SETUP-GUIDE.md](M7B-OWNER-SETUP-GUIDE.md); the prepared broader single-owner M7-C
+  control checklist is in [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md) and is
+  not executed/authorized. Live operations require separate explicit authorization.
 - **Local source catalog:** add `MusicCatalogEntry` values to `MusicBotConfig.catalog` using
   `AudioSourceSpec.wav_file(path)`, `AudioSourceSpec.ogg_opus_file(path)` or
   `AudioSourceSpec.OpusFrames` / `AudioSourceSpec.synthetic(...)` for local/generated audio.
