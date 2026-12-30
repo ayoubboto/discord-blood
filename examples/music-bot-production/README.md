@@ -20,9 +20,10 @@ blood test --engine native examples/music-bot-production
 ```
 
 Pure tests cover configuration/env validation, `/users/@me` self-user resolution, diagnostic
-redaction/error categories, cooperative shutdown, production live safety validation and
-participant policy, safe deployment preview/apply with injected fake REST, manifest cleanup
-planning, and preflight checks. The `@tag("native")` offline composition test requires the
+redaction/error categories and encrypted-media/provider fields, cooperative shutdown, production
+live safety validation and participant policy (including stale/pre-snapshot voice state),
+journaled deployment/destination validation/recovery, preview table/JSON, guarded cleanup apply
+and preflight checks. The `@tag("native")` offline composition test requires the
 official vendor libraries and Node for the test-only MLS external-sender fixture. It drives real
 effectful slash dispatch through the real `Client` dispatch path with controlled fake
 Gateway/voice/UDP/HTTP transports, establishes a real libdave MLS group between the bot session
@@ -57,10 +58,11 @@ explicit conservative `--mode create-only` or `--mode update-only` plus a local 
 path. Replace/bulk-replace and pruning are never exposed.
 
 ```sh
-# Read-only preview (default create-only):
+# Read-only preview (default create-only; human table or structured JSON):
 DISCORD_BOT_TOKEN=... DISCORD_APPLICATION_ID=... DISCORD_GUILD_ID=... \
   blood run examples/music-bot-production -- plan --mode create-only
 # or: -- deploy --preview --mode create-only
+# add --json for structured private operational output (contains resource IDs)
 
 # Only after separate explicit authorization to mutate:
 DISCORD_BOT_TOKEN=... DISCORD_APPLICATION_ID=... DISCORD_GUILD_ID=... \
@@ -69,13 +71,59 @@ DISCORD_BOT_TOKEN=... DISCORD_APPLICATION_ID=... DISCORD_GUILD_ID=... \
 
 # Read-only manifest cleanup preview (GET only, never deletes):
 DISCORD_BOT_TOKEN=... DISCORD_APPLICATION_ID=... DISCORD_GUILD_ID=... \
-  blood run examples/music-bot-production -- cleanup-plan --manifest <untracked-local-manifest-path>
+  blood run examples/music-bot-production -- cleanup-plan --manifest <untracked-local-manifest-path> [--json]
+
+# Guarded cleanup apply only after a fresh cleanup-plan preview and explicit authorization:
+DISCORD_BOT_TOKEN=... DISCORD_APPLICATION_ID=... DISCORD_GUILD_ID=... \
+  blood run examples/music-bot-production -- cleanup-apply --apply \
+    --manifest <untracked-local-manifest-path> --confirm-deletions <preview-count> [--json]
 ```
 
-The manifest records confirmed run-created command ids, updated pre-existing ids and baseline
-identifiers. Cleanup planning deletes only run-created ids absent from the baseline whose
-name/kind still match; all other commands are preserved, and baseline comparison before/after the
-proposed cleanup is reported.
+**Preview output:** the human table reports `NAME`, `TYPE`, `ACTION`, `EXISTING_ID`,
+`COLLISION`, `PRESERVATION`, `CLEANUP`, `STATUS` and `RECOVERY`; `--json` reports the same rows
+plus counts/flags with `"private_operational":true` and `"contains_resource_ids":true`. Preview
+output is private operational output and must not be published unsanitized; the separate
+`MUSIC_BOT_DIAGNOSTICS` stream remains sanitized and contains no IDs.
+
+**Private manifest destination:** `deploy --apply` and cleanup commands validate the destination
+before any remote mutation: it must be an absolute path outside the repository, contain no `..`
+or `.git` segment, have an existing writable parent directory, and be a regular file if it already
+exists. A temporary probe write verifies parent writability.
+
+**Journaled apply and recovery:** the manifest is JSON `format_version: 2` (v1 manifests are still
+accepted) and records `status`, `operations`, `cleanup_status`, `cleanup_deleted`, `cleanup_error`,
+baseline entries with captured pre-existing schemas, confirmed run-created entries, confirmed
+updated entries and per-operation status/reason/error/cleanup eligibility. Before any mutation the
+engine captures the original remote baseline and persists an initial journal; it then writes
+`in_flight` before each remote call and durably/atomically updates the journal after every
+confirmed, failed or ambiguous result. If the process is interrupted or a manifest write fails,
+re-running the same apply reconciles against remote state instead of assuming success/failure:
+
+- an ambiguous/interrupted create present with matching desired schema but unverified ownership is
+  marked `ambiguous_present_unowned` (never automatically deleted);
+- a present create with a baseline ID or mismatched schema is marked as a collision/conflict;
+- an absent create is marked `failed_not_applied` and may be retried;
+- an ambiguous update matching desired schema is reconciled confirmed; otherwise it stays pending
+  retry or reports a missing/identity mismatch.
+
+Definite 4xx/validation/rate-limit failures are recorded failed; 5xx, transport errors and
+unparseable responses are recorded ambiguous and require reconciliation. Repeated completed
+invocations are idempotent and preserve ownership history. Ambiguous/unowned/pre-existing commands
+are never auto-deleted.
+
+**Cleanup safety:** `cleanup-plan` only GETs and plans deletion of run-created command IDs that
+are absent from the baseline and whose name/kind still match; all other commands are preserved and
+baseline comparison before/after is reported. `cleanup-apply` requires the explicit `--apply` flag,
+`--confirm-deletions` matching a fresh preview count, a valid manifest matching the configured
+application/guild, and confirmed run-created ownership absent from the baseline. It persists each
+confirmed deletion and records `cleanup_deleted`/`cleanup_status`; a failed or ambiguous delete is
+not assumed deleted and remains for reconciliation/manual review. Never delete pre-existing or
+ambiguous commands.
+
+**`UpdateOnly` does not revert:** `UpdateOnly` patches existing commands only and never creates or
+deletes. Cleanup deletes only run-created commands; it never reverts or deletes pre-existing
+commands updated by `UpdateOnly`. Pre-existing schemas are captured in the manifest baseline for
+separate, explicit restoration if needed.
 
 ## Run live (guarded, explicit, M7-B authorization required)
 
@@ -122,8 +170,24 @@ Production/test-specific safety restrictions (kept outside the general SDK):
 - If an unauthorized participant enters the configured test voice channel, or the bot is observed
   in another voice channel, or the authorized tester leaves, the runtime sets a sticky safety
   `stop_reason`, stops playback, leaves the voice channel safely and ends the live run.
+- The initial `GUILD_CREATE` snapshot initializes both safety state and the reusable
+  `MusicPresence` map from the same authoritative voice-state list; pre-snapshot voice-state
+  updates are ignored.
+- Voice reconnect/resume marks participant state stale (clears known presence and sets
+  `stop_reason=participant_state_stale`), so the pump stops playback, leaves safely and ends the
+  run rather than trusting stale participant state.
 - Generated synthetic catalog entries only; no personal/copyrighted/user audio and no recording,
   storage or processing of user audio.
+
+**Minimal first authorized M7-B live test:** use one dedicated application, one private server,
+one authorized human tester, one temporary voice channel, one distinct interaction channel and one
+short quiet generated synthetic tone. Confirm `/join` succeeds, diagnostics show
+`transport_encryption_ready=true`, official libdave provider available/integrity-verified/loaded,
+negotiated protocol and `dave_ready=true` when required, `media.frames_encrypted`/`frames_sent`
+advance, the tone is audible to the tester, then stop gracefully and verify final
+`cleanup_complete=true`, zero active resources and guarded cleanup against the baseline. Broader
+controls, reconnect, multi-user and moderator/DJ checks come only after this minimal check passes
+and remain `UNVERIFIED` until observed.
 
 Before connecting, `live` validates the full live safety configuration, initializes both official
 providers and verifies their availability, then calls `GET /users/@me` to resolve the bot's own
@@ -141,13 +205,19 @@ for the beginner-friendly owner preparation checklist.
 Diagnostics are disabled by default. Enable with `MUSIC_BOT_DIAGNOSTICS=json` (or `on`/`1`) and
 optionally set `MUSIC_BOT_DIAGNOSTICS_INTERVAL_MS` (1000..600000, default 10000). Each line is
 machine-readable JSON prefixed with `MUSIC_BOT_DIAGNOSTICS `. Periodic snapshots report connection
-phase, transport/DAVE/audio/playback/media readiness, negotiated DAVE protocol version, selected
-transport encryption mode, playback state/queue depth, audio timing metrics (original deadline
-lateness, post-recovery drift, jitter, late/missed frames, catch-up bursts, delivery gap),
-reconnection counters, whitelisted failure categories (including stable official DAVE provider/
-manager categories), active resource/context/session counts, final cleanup status and sanitized
-safety participant counters/`stop_reason`. The builder accepts only fixed status labels and
-numeric counters; tokens, session credentials, keys, raw payloads, private server/channel/user
+phase, transport/DAVE/audio/playback/media readiness, `transport_encryption_ready`, negotiated
+DAVE protocol version, DAVE provider metadata (`dave_provider_available`,
+`dave_provider_integrity_verified`, `dave_provider_library_loaded`,
+`dave_provider_max_protocol_version`, allowlisted `dave_provider_error`), selected transport
+encryption mode, actual media counters in `media` (`frames_encrypted`, `frames_decrypted`,
+`encrypt_failures`, `frames_sent`, `frames_blocked`, `send_failures`, `bytes_sent`), playback
+state/queue depth, audio timing metrics (original deadline lateness, post-recovery drift, jitter,
+late/missed frames, catch-up bursts, delivery gap), reconnection counters, whitelisted failure
+categories (including stable official DAVE provider/manager categories), active
+resource/context/session counts, `native_logs_discarded` from the libdave diagnostics counter
+(not double-counted), final cleanup status and sanitized safety participant counters/`stop_reason`
+(including `participant_state_stale`). The builder accepts only fixed status labels and numeric
+counters; tokens, session credentials, keys, raw payloads, private server/channel/user
 identifiers, personal paths and user audio are never emitted. Unknown status labels are replaced
 with `unknown`/`other`.
 
@@ -175,12 +245,12 @@ first, and terminate only that verified process if it remains stuck. Never termi
 | `live.blood` | Provider initialization, self-user resolution, guarded live runtime composition, periodic pump task, safety stop/leave, cooperative cancellation and graceful shutdown |
 | `safety.blood` | Production/test-specific live safety config validation, allowlist/channel/participant policy, violation tracking and conservative defaults |
 | `app_guards.blood` | Production-specific `AppHandlers` wrapper enforcing safety rules around reusable music-bot handlers |
-| `deploy.blood` | Safe guild-scoped preview/apply deployment, manifest generation/parsing, cleanup plan and baseline comparison |
+| `deploy.blood` | Safe guild-scoped preview/apply deployment, private destination validation, journaled manifest v2/recovery, preview table/JSON, cleanup plan and guarded cleanup apply |
 | `preflight.blood` | Non-authenticated offline preflight checks and report |
-| `main.blood` | Entry dispatch for `live`, `plan`, `deploy`, `cleanup-plan`, `preflight` and `help` |
-| `tests.blood` | Pure tests for config/env validation, self-user resolution, opt-in diagnostics redaction/bounds, cooperative signal watcher and shutdown cleanup predicates |
-| `safety_tests.blood` | Pure tests for live safety validation, environment loading and participant/allowlist policy |
-| `deploy_tests.blood` | Pure fake-REST deployment preview/apply, manifest and cleanup-plan tests |
+| `main.blood` | Entry dispatch for `live`, `plan`, `deploy`, `cleanup-plan`, `cleanup-apply`, `preflight` and `help` |
+| `tests.blood` | Pure tests for config/env validation, self-user resolution, opt-in diagnostics redaction/bounds/new provider/media fields, cooperative signal watcher and shutdown cleanup predicates |
+| `safety_tests.blood` | Pure tests for live safety validation, environment loading, participant/allowlist policy and stale/pre-snapshot voice-state handling |
+| `deploy_tests.blood` | Pure fake-REST deployment preview/apply, destination validation, journal/write-failure/interruption/ambiguity recovery, preview table/JSON and guarded cleanup apply tests |
 | `preflight_tests.blood` | Pure preflight check tests |
 | `diagnostics.blood` | Opt-in bounded sanitized JSON diagnostics builder (including sanitized safety status) and configuration validation |
 | `composition_tests.blood` | Native offline end-to-end composition test with real official providers and fake network transports, plus pure unexpected-participant stop/leave regression |

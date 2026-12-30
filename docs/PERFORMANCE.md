@@ -11,6 +11,12 @@ findings; raw M7-A runs are in
 (`--samples 5 --min-ms 50 --json`, Windows x86-64, Blood 0.0.26; host variance applies and no
 performance improvement is claimed). M6.1 benchmark artifacts remain preserved separately.
 
+Final live-readiness corrections (sanitized diagnostics, journaled deployment/recovery, preview
+and guarded cleanup, initial-snapshot presence, stale/reconnect handling) changed no benchmark,
+audio timing or playback path; the **87** benchmarks and M7-A raw baseline files remain the
+record and no new performance run or improvement claim is made. The correction pass did not rerun
+a soak.
+
 A targeted 12-second wall-clock offline soak was run only to verify the lifetime delivery
 counter fix across track resets (`scripts/run-soak.ps1 -Seconds 12 -OutFile
 docs/soak-0.17.0-m7a-short.json`): `ok=true`, elapsed **12,005 ms**, 3 guilds, **1,803** frames

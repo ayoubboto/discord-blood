@@ -27,9 +27,12 @@ the public repository.
 - Re-run offline checks/preflight and verify the candidate commit.
 - Review the read-only deployment preview with you and apply commands only after your explicit
   approval of the exact preview, using `CreateOnly`/explicitly authorized `UpdateOnly`.
-- Run the bounded live test and collect sanitized diagnostics only.
-- Stop immediately on any stop condition (including an unexpected participant), perform graceful
-  shutdown and verify cleanup against the baseline/manifest.
+- Run the minimal first bounded live test, then any separately approved broader checks, and
+  collect sanitized diagnostics only.
+- Stop immediately on any stop condition (including an unexpected participant or stale/reconnected
+  voice state), perform graceful shutdown and verify cleanup against the baseline/manifest.
+- Run read-only `cleanup-plan` first and `cleanup-apply` only after separate explicit approval of
+  the exact deletion count; never delete unowned/ambiguous/pre-existing resources.
 - Publish only sanitized results and mark anything not observed live as `UNVERIFIED`.
 
 **Never:** share your token in chat, commit credentials, use a production/shared server, grant
@@ -174,7 +177,9 @@ Notes:
 - `MUSIC_BOT_INITIAL_VOLUME_PERCENT` is conservative and bounded 1–50 (default 25).
 - `MUSIC_BOT_MAX_SESSION_SECONDS` is bounded 1–3600 (default 1800); `MUSIC_BOT_RUN_SECONDS` must
   not exceed it.
-- Keep the manifest path outside the repository and untracked.
+- Keep the manifest path absolute, outside the repository and untracked, with an existing writable
+  parent directory; the deployment engine rejects relative paths, `..`/`.git` segments, missing
+  parents and non-regular destinations before any remote mutation.
 - Never print the token or environment values in shared logs.
 
 ## 9. Verify native dependencies
@@ -218,11 +223,17 @@ never exposes global/replace/prune:
 & "<path-to-blood-0.0.26-executable>" run examples/music-bot-production -- deploy --preview --mode create-only
 # Optional preview for an explicitly authorized update:
 & "<path-to-blood-0.0.26-executable>" run examples/music-bot-production -- deploy --preview --mode update-only
+# Add --json for structured private operational output (contains resource IDs):
+& "<path-to-blood-0.0.26-executable>" run examples/music-bot-production -- plan --mode create-only --json
 ```
 
-Read the summary: `created`, `updated`, `unchanged`, `collisions`, `preserved`,
-`planned_operations`. Preview is read-only (GET only). Do not apply if unrelated commands would be
-affected or if any ID does not match your dedicated test application/guild.
+Read the table columns `NAME`, `TYPE`, `ACTION`, `EXISTING_ID`, `COLLISION`, `PRESERVATION`,
+`CLEANUP`, `STATUS`, `RECOVERY` (or the equivalent `--json` rows/counts) and compare them with
+your private baseline. Preview output is private operational output and contains resource IDs:
+do not publish it unsanitized. It is separate from the sanitized `MUSIC_BOT_DIAGNOSTICS` stream.
+Preview is read-only (GET only). Do not apply if unrelated commands would be affected, if any
+collision/recovery status needs manual review, or if any ID does not match your dedicated test
+application/guild.
 
 **Only after separate explicit authorization to deploy** (future M7-B), apply conservatively and
 write the untracked local manifest:
@@ -235,7 +246,17 @@ write the untracked local manifest:
 ```
 
 `deploy --apply` refuses to run without explicit `--mode create-only|update-only` and a manifest
-path (or `MUSIC_BOT_COMMAND_MANIFEST`). Never use `Replace`, bulk overwrite, or pruning.
+path (or `MUSIC_BOT_COMMAND_MANIFEST`). The manifest destination is validated before any mutation
+(absolute path outside the repository, no `..`/`.git`, existing writable parent, regular file if
+present). The engine captures the original remote baseline and persists an initial journal before
+mutating, writes durable/atomic updates after each result, and reconciles interrupted or ambiguous
+operations on a later invocation. A definite 4xx failure is recorded failed; a 5xx/transport/
+unparseable result is ambiguous and must be reconciled—never assume it succeeded. If an operation
+is `ambiguous_present_unowned`, `ambiguous_present_mismatch` or otherwise needs attention, stop
+and review with the owner; never delete or overwrite it by guess. `UpdateOnly` never creates or
+deletes, and cleanup never reverts pre-existing commands updated by `UpdateOnly` (baseline schemas
+are captured for separate explicit restoration if ever needed). Never use `Replace`, bulk
+overwrite, or pruning.
 
 ## 11. How the future authorized live test will run
 
@@ -253,18 +274,27 @@ $env:MUSIC_BOT_RUN_SECONDS = "600"
 & "<path-to-blood-0.0.26-executable>" run examples/music-bot-production -- live
 ```
 
-Before starting: join the temporary voice channel yourself (the authorized tester), confirm the
-initial participant state is known and contains only authorized testers, and keep the test voice
-channel private. During the run use slash commands only in the configured interaction channel
-(for example `/join` targeting the configured voice channel, then `/play query=demo`,
-`/pause`, `/resume`, `/volume`). Confirm the generated synthetic tone is audible. No personal
-audio, copyrighted media, recordings or user audio are used; the runtime does not record, store
-or process user audio.
+**Minimal first authorized live test:** use one dedicated application, one private server, one
+authorized human tester, one temporary voice channel, one distinct interaction channel and one
+short quiet generated synthetic tone. Before starting, join the temporary voice channel yourself
+(the authorized tester), confirm the initial participant state is known and contains only
+authorized testers, and keep the test voice channel private. During the run use slash commands
+only in the configured interaction channel: `/join` targeting the configured voice channel, then
+`/play query=demo` for the short quiet generated tone. Confirm the tone is audible, then stop
+gracefully and verify cleanup. Broader controls (`/pause`, `/resume`, `/volume`, queue, panel),
+reconnect and multi-user checks are separate later checks and remain `UNVERIFIED` until observed.
+No personal audio, copyrighted media, recordings or user audio are used; the runtime does not
+record, store or process user audio.
 
-Watch sanitized `MUSIC_BOT_DIAGNOSTICS {...}` JSON lines and the final safety summary. If any
-unexpected participant joins the test voice channel, the runtime stops playback, leaves safely
-and ends the run; do not resume until the owner confirms and a fresh run starts with known
-authorized participants only.
+Watch sanitized `MUSIC_BOT_DIAGNOSTICS {...}` JSON lines and the final safety summary. For the
+live encryption check, observe `transport_encryption_ready=true`, `dave_provider_available=true`,
+`dave_provider_integrity_verified=true`, `dave_provider_library_loaded=true`, negotiated
+`dave_protocol_version`/`dave_ready=true` when DAVE is required, and `media.frames_encrypted` /
+`media.frames_sent` advancing; `native_logs_discarded` comes from the single libdave counter.
+If any unexpected participant joins the test voice channel, or voice state becomes stale during
+reconnect/resume, the runtime stops playback, leaves safely and ends the run with a sticky
+sanitized `stop_reason` (`participant_state_stale` for reconnect/resume); do not resume until the
+owner confirms and a fresh run starts with known authorized participants only.
 
 ## 12. How to stop the test immediately
 
@@ -288,19 +318,39 @@ authorized participants only.
 
    ```powershell
    & "<path-to-blood-0.0.26-executable>" run examples/music-bot-production -- cleanup-plan --manifest "C:\Users\<you>\private-m7\command-manifest.json"
+   # Add --json for structured private operational output (contains resource IDs):
+   & "<path-to-blood-0.0.26-executable>" run examples/music-bot-production -- cleanup-plan --manifest "C:\Users\<you>\private-m7\command-manifest.json" --json
    ```
 
-   Confirm `planned_deletions` contains only command IDs created by this run (absent from the
-   baseline and name/kind matching), and `baseline_matches_after` is `true`.
-3. Remove only temporary resources created by this run and recorded in your private manifest
-   (guild commands created by this run, temporary channels/category, temporary role/assignment).
-   Never delete or edit pre-existing commands/channels/roles/members by name or guess.
-4. Compare post-cleanup commands/channels/roles/members/voice states with your private baseline
-   and confirm they match for everything not created by the run.
-5. Confirm final diagnostics report `cleanup_complete=true`, bounded shutdown, zero active
+   Confirm the table/JSON shows only run-created command IDs absent from the baseline whose
+   name/kind still match as planned deletions, all other commands are preserved, and
+   `baseline_matches_after` is `true`. Review any `COLLISION`, `CLEANUP` or `RECOVERY` values that
+   indicate ambiguity or ownership concerns before applying anything.
+3. Only after a separate explicit authorization and confirmation of that exact preview count, run
+   guarded cleanup apply:
+
+   ```powershell
+   & "<path-to-blood-0.0.26-executable>" run examples/music-bot-production -- cleanup-apply --apply --manifest "C:\Users\<you>\private-m7\command-manifest.json" --confirm-deletions <preview-count> [--json]
+   ```
+
+   It requires `--apply`, `--confirm-deletions` matching a fresh preview count, a valid manifest
+   matching the configured application/guild, and confirmed run-created ownership absent from the
+   baseline. It deletes only eligible owned-created commands, persists each confirmed deletion and
+   `cleanup_deleted`/`cleanup_status` in the manifest, and never deletes pre-existing, ambiguous or
+   unowned commands. A failed or ambiguous delete is not assumed deleted; re-run `cleanup-plan`
+   and reconcile/review manually. `UpdateOnly` updates are not reverted by cleanup; restore any
+   updated pre-existing command separately from the captured baseline schema only if explicitly
+   authorized.
+4. Remove only temporary non-command resources created by this run and recorded in your private
+   manifest (temporary channels/category, temporary role/assignment). Never delete or edit
+   pre-existing commands/channels/roles/members by name or guess.
+5. Re-run `cleanup-plan` after cleanup (read-only) and compare post-cleanup
+   commands/channels/roles/members/voice states with your private baseline; confirm they match
+   for everything not created by the run.
+6. Confirm final diagnostics report `cleanup_complete=true`, bounded shutdown, zero active
    sessions/UDP/WebSocket/player/contexts/DAVE sessions, and no token/private-ID hits in collected
    evidence. Delete or sanitize any accidental capture before sharing.
-6. Publish only sanitized results with explicit `UNVERIFIED` items for anything not actually
+7. Publish only sanitized results with explicit `UNVERIFIED` items for anything not actually
    observed live. Never classify offline tests as verified live Discord interoperability.
 
 ## 14. Private checklist
@@ -317,9 +367,16 @@ authorized participants only.
 - [ ] Official libopus 1.6.1 and libdave 1.3.0 installed locally and verified via preflight.
 - [ ] Conservative initial volume configured (default 25%, max 50%) and bounded session duration
       configured (`MUSIC_BOT_MAX_SESSION_SECONDS` default 1800; `MUSIC_BOT_RUN_SECONDS` bounded).
-- [ ] Read-only deployment preview compared with baseline and explicitly approved before any
-      apply.
-- [ ] Private untracked manifest path prepared for command deployment/cleanup.
+- [ ] Read-only deployment preview (table/JSON) compared with baseline and explicitly approved
+      before any apply; preview output kept private (contains resource IDs).
+- [ ] Private untracked absolute manifest path outside the repo prepared for deployment/cleanup;
+      parent directory exists and is writable.
+- [ ] Interrupted/ambiguous deployment recovery and `UpdateOnly` non-reversion understood; no
+      automatic deletion of ambiguous/unowned/pre-existing commands.
+- [ ] Minimal first live test scope agreed (one app/server/tester/voice/interaction channel/short
+      quiet synthetic tone, encryption evidence, graceful shutdown and cleanup).
 - [ ] Process identity (PID + executable path + start time) recorded before live run.
-- [ ] Immediate stop and emergency fallback understood.
+- [ ] Immediate stop, reconnect stale fail-closed behavior and emergency fallback understood.
+- [ ] Fresh read-only `cleanup-plan` preview explicitly approved before any `cleanup-apply`;
+      exact `--confirm-deletions` count confirmed.
 - [ ] Private operational notes kept outside the public repository.

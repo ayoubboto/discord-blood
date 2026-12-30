@@ -1,12 +1,13 @@
 # Proposed M7 live Discord verification plan (M7-A prepared; M7-B not executed)
 
-> **Status:** M7-A offline live-verification preparation is complete. **M7-B has not been
-> executed or authorized.** No live Discord connection, authenticated REST request, command
-> deployment, voice/audio transmission, interaction delivery, account/billing/security-setting
-> change, push, merge, tag or publication is part of M7-A. M7-B requires separate explicit owner
-> authorization, a dedicated test application/server, explicitly configured test channels/tester
-> allowlist, and separate authorization for any second participant. See the owner setup guide
-> [M7B-OWNER-SETUP-GUIDE.md](M7B-OWNER-SETUP-GUIDE.md).
+> **Status:** M7-A offline live-verification preparation, including the final live-readiness
+> corrections, is complete. **M7-B has not been executed or authorized.** No live Discord
+> connection, authenticated REST request, command deployment, voice/audio transmission,
+> interaction delivery, account/billing/security-setting change, push, merge, tag or publication
+> is part of M7-A. M7-B requires separate explicit owner authorization, a dedicated test
+> application/server, explicitly configured test channels/tester allowlist, and separate
+> authorization for any second participant. Start with the minimal first live test described
+> below; see the owner setup guide [M7B-OWNER-SETUP-GUIDE.md](M7B-OWNER-SETUP-GUIDE.md).
 
 ## Purpose
 
@@ -67,12 +68,16 @@ Out of scope:
    (no privileged intents). `MUSIC_BOT_INITIAL_VOLUME_PERCENT` is bounded to 1..50 (default 25);
    `MUSIC_BOT_MAX_SESSION_SECONDS` is bounded to 1..3600 (default 1800) and
    `MUSIC_BOT_RUN_SECONDS` may not exceed it. Do not use personal audio or user recordings.
-8. **Baseline snapshot:** before changing anything, record existing guild commands, channels,
-   roles, members and voice states to a local untracked baseline outside the repository. Record
-   any resources created during the test by explicit ID in a local manifest; delete only IDs
-   created by this run and absent from the baseline. The production deployment manifest records
-   confirmed run-created command ids, updated pre-existing command ids and baseline identifiers;
-   `cleanup-plan` is read-only and never deletes commands.
+8. **Baseline snapshot and private manifest:** before changing anything, record existing guild
+   commands, channels, roles, members and voice states to a local untracked baseline outside the
+   repository. Use an absolute private manifest path outside the repository with an existing
+   writable parent directory. The production deployment manifest (v2, v1 accepted) records
+   confirmed run-created/updated command ids, baseline identifiers and captured pre-existing
+   schemas, journal status/operations and cleanup state; `cleanup-plan` is read-only and never
+   deletes commands. Any cleanup apply is separate, guarded and requires explicit confirmation of
+   the exact preview deletion count; delete only IDs created by this run and absent from the
+   baseline. Ambiguous/unowned/pre-existing commands are never automatically deleted, and
+   `UpdateOnly` changes are not reverted by cleanup.
 
 ## Proposed execution sequence
 
@@ -119,11 +124,13 @@ Out of scope:
   # or: -- deploy --preview --mode create-only
   ```
 
-  Compare the preview (`created`, `updated`, `unchanged`, `collisions`, `preserved`,
-  `planned_operations`) with the baseline and confirm no unrelated command would be pruned or
-  replaced. The preview performs only the read-only guild command GET.
+  Compare the preview table (`NAME`, `TYPE`, `ACTION`, `EXISTING_ID`, `COLLISION`,
+  `PRESERVATION`, `CLEANUP`, `STATUS`, `RECOVERY`) or structured `--json` rows/counts with the
+  baseline and confirm no unrelated command would be pruned or replaced. Preview output is
+  private operational output and contains resource IDs; keep it private and separate from the
+  sanitized diagnostics stream. The preview performs only the read-only guild command GET.
 - Only after explicit approval of the exact preview, apply conservatively to the dedicated guild
-  with an untracked local manifest path outside the repository:
+  with an untracked absolute manifest path outside the repository (existing writable parent):
 
   ```sh
   DISCORD_BOT_TOKEN=... DISCORD_APPLICATION_ID=... DISCORD_GUILD_ID=... \
@@ -133,18 +140,38 @@ Out of scope:
 
   `deploy --apply` requires explicit `--mode create-only` or `--mode update-only` and a manifest
   path/`MUSIC_BOT_COMMAND_MANIFEST`; `CreateOnly` never edits schema-different existing commands,
-  and `UpdateOnly` never creates missing commands. Record created command IDs/names in the local
-  manifest. Never bulk-replace or prune existing unrelated commands.
+  and `UpdateOnly` never creates missing commands. The engine validates the private destination
+  before mutation, captures the baseline and persists an initial journal before any write, then
+  updates the journal durably/atomically per confirmed, failed or ambiguous result. Interrupted or
+  ambiguous operations are reconciled on a later invocation; `ambiguous_present_unowned`/
+  mismatch/collision states require manual review and are never auto-deleted. Definite 4xx
+  failures are recorded failed; 5xx/transport/unparseable responses are ambiguous. Record created
+  command IDs/names in the local manifest. `UpdateOnly` does not revert pre-existing commands on
+  cleanup; baseline schemas are captured for separate explicit restoration. Never bulk-replace or
+  prune existing unrelated commands.
 - Read-only cleanup preview (guild GET only; never deletes):
 
   ```sh
   DISCORD_BOT_TOKEN=... DISCORD_APPLICATION_ID=... DISCORD_GUILD_ID=... \
-    blood run examples/music-bot-production -- cleanup-plan --manifest <untracked-local-manifest-path>
+    blood run examples/music-bot-production -- cleanup-plan --manifest <untracked-local-manifest-path> [--json]
   ```
 
   The cleanup plan deletes only run-created command ids absent from the baseline and whose
   name/kind still match; all other commands are preserved. Baseline comparison is reported
-  before/after the proposed cleanup.
+  before/after the proposed cleanup. Review all collisions, cleanup eligibility and recovery
+  statuses before any apply.
+- Guarded cleanup apply only after separate explicit approval of that exact preview count:
+
+  ```sh
+  DISCORD_BOT_TOKEN=... DISCORD_APPLICATION_ID=... DISCORD_GUILD_ID=... \
+    blood run examples/music-bot-production -- cleanup-apply --apply \
+      --manifest <untracked-local-manifest-path> --confirm-deletions <preview-count> [--json]
+  ```
+
+  Requires `--apply`, matching confirmation count, valid manifest matching configured
+  application/guild, and confirmed run-created ownership absent from the baseline. Persists each
+  confirmed deletion and `cleanup_deleted`/`cleanup_status`; failed/ambiguous deletes are not
+  assumed deleted and remain for reconciliation. Re-run `cleanup-plan` after cleanup.
 - Start `examples/music-bot-production -- live` with `MUSIC_BOT_RUN_SECONDS` bounded for the
   session (for example 600–1800 seconds, never exceeding `MUSIC_BOT_MAX_SESSION_SECONDS`) and a
   small `MUSIC_BOT_PUMP_MS` (default 20 ms). Confirm startup logs contain no token/private
@@ -155,6 +182,12 @@ Out of scope:
 
 ### 3. Join and voice/DAVE negotiation
 
+- **Minimal first live test:** before broader controls, use one dedicated application, one
+  private server, one authorized tester, one temporary voice channel, one distinct interaction
+  channel and one short quiet generated synthetic tone. Confirm `/join`, the encryption/provider
+  readiness fields and media counters below, audible tone, graceful bounded shutdown and cleanup
+  evidence. Only after this minimal check passes should broader controls/reconnect/multi-user
+  checks be attempted; anything not observed remains `UNVERIFIED`.
 - From the temporary interaction channel, invoke `/join` targeting the temporary voice channel
   (or join the channel first and omit the channel option).
 - Confirm the bot joins the temporary voice channel, the voice WebSocket handshake reaches
@@ -166,16 +199,19 @@ Out of scope:
   alone is **not** proof of encrypted audio readiness:
   1. Voice Gateway connection reaches a ready phase for the configured test guild/channel.
   2. UDP IP discovery/Select Protocol succeeds against the voice server.
-  3. Transport encryption readiness is reported with a selected supported mode.
-  4. Official libdave provider initializes successfully (`available=true`,
-     `integrity_verified=true`, `library_loaded=true`) with no custom cryptography or plaintext
-     fallback.
+  3. Transport encryption readiness is reported with a selected supported mode
+     (`transport_encryption_ready=true` and supported `selected_mode`).
+  4. Official libdave provider initializes successfully (`dave_provider_available=true`,
+     `dave_provider_integrity_verified=true`, `dave_provider_library_loaded=true`, with
+     `dave_provider_max_protocol_version` recorded) and no custom cryptography or plaintext
+     fallback is used.
   5. DAVE protocol negotiation occurs (protocol version > 0 when negotiated by the server).
   6. Required DAVE readiness is reached (`dave_required=true`, `dave_ready=true` when DAVE is
      required) with negotiated `dave_protocol_version` and selected mode recorded.
-  7. Encrypted media transmission is evidenced by official libdave media encryption counters
-     advancing and media frames sent while all readiness prerequisites are true; no media may be
-     transmitted while unready.
+  7. Encrypted media transmission is evidenced by official libdave media counters
+     (`media.frames_encrypted`/`frames_decrypted`) and media send counters
+     (`media.frames_sent`/`bytes_sent`) advancing while all readiness prerequisites are true; no
+     media may be transmitted while unready (`media.frames_blocked`/failures remain explained).
   8. Generated synthetic tone playback is confirmed audible by the authorized tester in the
      temporary voice channel (no audio capture/recording).
   9. Graceful shutdown and resource cleanup complete with bounded shutdown duration and final
@@ -234,9 +270,13 @@ Out of scope:
 - Trigger a controlled voice disconnect/reconnect by a reversible, approved action (for example
   a brief local network interruption or an approved test-only voice-server action; never by
   modifying production settings or deleting unrelated channels).
-- Confirm bounded reconnect attempts, RESUME where supported, failed-RESUME fallback to full
-  reconnect when applicable, no duplicate loops, no obsolete/false `PlaybackResumed` events,
-  no unauthorized media while unready, and clean recovery or predictable terminal failure.
+- The production live pump treats `Reconnecting`/`Resuming`/`AwaitingResumed` as stale
+  participant state: it marks safety state stale (clearing known presence and setting
+  `stop_reason=participant_state_stale`), stops playback, leaves safely and ends the run. Confirm
+  this fail-closed behavior, no unauthorized media while unready, and no obsolete/false
+  `PlaybackResumed` events. Do not expect playback to continue across reconnect in this guarded
+  example; after a reconnect stop, start a fresh run only with a new known initial participant
+  snapshot and owner confirmation.
 - If reconnection does not recover within the configured bounded timeout, stop playback, leave
   the voice channel and treat the check as failed rather than retrying indefinitely.
 
@@ -253,11 +293,16 @@ Out of scope:
 - Stop the live run cooperatively (bounded runtime expiry or approved signal) and confirm the
   pump task and `MusicRuntime.shutdown` complete, players are destroyed, voice sessions close,
   UDP/WebSocket handles are released and the process exits without forced termination.
-- Use the manifest-based cleanup design: run `cleanup-plan` read-only first, confirm only
-  run-created command ids are planned for deletion and baseline comparison matches after the
-  proposed cleanup. Then remove only temporary interaction commands/channels/resources recorded
-  in the local manifest that were created by this run and are absent from the baseline. Preserve
-  all pre-existing commands, channels, roles, members and voice states.
+- Use the guarded manifest cleanup design: run `cleanup-plan` read-only first and confirm only
+  run-created command ids absent from the baseline and name/kind matching are planned for
+  deletion and baseline comparison matches after the proposed cleanup. Only after separate
+  explicit approval of that exact count, run `cleanup-apply --apply --manifest <path>
+  --confirm-deletions <n>`; never delete ambiguous/unowned/pre-existing commands and do not
+  assume failed/ambiguous deletes succeeded. Re-run `cleanup-plan` after apply. `UpdateOnly`
+  changes are not reverted by cleanup; restore pre-existing schemas separately only if
+  explicitly authorized. Then remove only temporary non-command resources recorded in the local
+  manifest that were created by this run and are absent from the baseline. Preserve all
+  pre-existing commands, channels, roles, members and voice states.
 - Confirm the bot left the temporary voice channel, no bot-owned process remains, and the
   baseline matches post-cleanup state for everything not created by the run.
 - If the process cannot stop gracefully, use the documented emergency fallback: verify PID +
@@ -272,11 +317,14 @@ Out of scope:
 
 - Candidate commit/version, Blood toolchain version, Windows x86-64 environment note and exact
   commands run (with environment values redacted).
-- Provider diagnostics: availability, integrity booleans, library/version, protocol version,
-  active session counts before/after cleanup.
-- Voice lifecycle phases and readiness booleans, reconnect/resume counters, bounded retry
-  counts, media frame counts, error/timeout counters and final active session/UDP/WebSocket
-  counts.
+- Provider diagnostics: availability, integrity booleans, library/version, max/negotiated
+  protocol version, allowlisted provider error category and active session counts
+  before/after cleanup.
+- Voice lifecycle phases and readiness booleans (`transport_encryption_ready`, `dave_required`,
+  `dave_ready`, `selected_mode`), reconnect/resume counters, bounded retry counts, media counters
+  (`media.frames_encrypted`, `frames_decrypted`, `encrypt_failures`, `frames_sent`,
+  `frames_blocked`, `send_failures`, `bytes_sent`), single-source `native_logs_discarded`,
+  error/timeout counters and final active session/UDP/WebSocket counts.
 - Playback state transitions, queue/page snapshots, control outcomes, panel generation/stale
   rejection and throttle results, and generated-tone playback confirmation from the authorized
   participant (no audio capture).
@@ -322,10 +370,15 @@ diagnostics for review.
 
 ## Current M7-A status
 
-M7-A offline preparation is complete: remaining M6.1 review items are reconciled, safe guild
-command deployment/preview/cleanup planning, production live safety guards, non-authenticated
-offline preflight, owner setup guide and deterministic offline regressions are implemented and
-verified offline. **No part of this M7 plan has been executed live.** No authenticated Discord
-operation, command deployment, live voice connection, real audio transmission/reception, user
-audio, publication, push, merge, tag or external contributor PR execution occurred. M7-B awaits
-separate explicit owner authorization.
+M7-A offline preparation and final live-readiness corrections are complete: remaining M6.1
+review items are reconciled; actual sanitized DAVE provider/transport-encryption/media diagnostics
+and strict redaction are exposed; private manifest destination validation, durable journaled
+deployment, interruption/ambiguity reconciliation, table/JSON preview and guarded cleanup apply
+are implemented; initial-snapshot presence, `native_logs_discarded` single counting and
+stale/reconnect fail-closed handling are corrected; safe guild command deployment, production live
+safety guards, non-authenticated offline preflight, owner setup guide and deterministic offline
+regressions are verified offline (908 tests: 886 pure + 22 strict native; production example
+26/26; preflight 11/11 positive and negative fail-closed). **No part of this M7 plan has been
+executed live.** No authenticated Discord operation, command deployment, live voice connection,
+real audio transmission/reception, user audio, publication, push, merge, tag or external
+contributor PR execution occurred. M7-B awaits separate explicit owner authorization.

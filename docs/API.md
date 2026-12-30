@@ -5,8 +5,9 @@
 ## 0.17.0 M7-A offline live-verification preparation (unreleased)
 
 M7-A is additive and source-compatible; it preserves all 887 M6.1 tests, 87 benchmarks, public
-APIs, optional dependency boundaries, consumers and the 76-test standalone bot. No live Discord
-operation, authenticated REST request, command deployment or user audio occurred.
+APIs, optional dependency boundaries, consumers and the 76-test standalone bot, and includes the
+final live-readiness corrections (total **908** tests at the correction commit `b46b3b1`). No live
+Discord operation, authenticated REST request, command deployment or user audio occurred.
 
 - **SDK event snapshot (additive):** `bdiscord.Guild.voice_states: Vec<VoiceState>` (default `[]`)
   is parsed from `GUILD_CREATE` `voice_states` payloads so production safety can know the initial
@@ -25,13 +26,35 @@ operation, authenticated REST request, command deployment or user audio occurred
   `deploy --apply --mode create-only|update-only --manifest <path>` over existing SDK
   `plan_guild_commands`/`deploy_guild_commands`; guild-scoped only, rejects global/empty guild,
   never exposes replace/bulk-replace/prune, requires explicit apply + mode + manifest path.
-  `cleanup-plan --manifest <path>` is read-only and reports run-owned deletions and baseline
-  comparison. Additive types/functions: `ProductionDeployRequest`,
-  `ProductionDeploymentManifest(Entry)`, `ProductionCleanupItem`, `ProductionCleanupPlan`,
-  `ProductionCleanupPreview`, `production_parse_deploy_request`,
-  `production_deployment_config`, `production_command_deploy`,
-  `production_deployment_manifest(_parse)`, `production_cleanup_plan`, `production_baseline_matches`,
-  `production_cleanup_preview`.
+  `production_validate_manifest_destination` requires an absolute private path outside the
+  repository (no `..`/`.git`), existing writable parent directory and regular file if present.
+  Manifest JSON v2 (`ProductionDeploymentManifest`, v1 accepted) records baseline entries with
+  captured schemas, created/updated entries, `status`, per-operation `operations`
+  (`ProductionDeploymentOperation`) and `cleanup_status`/`cleanup_deleted`/`cleanup_error`; apply
+  persists an initial journal before mutation, writes durable/atomic updates via the
+  `ProductionManifestWriter` service (`ProductionManifestWriter.File` production, faulty test
+  layer), and reconciles interrupted/ambiguous operations without assuming success or deleting
+  unowned resources. `cleanup-plan --manifest <path> [--json]` is read-only and reports
+  run-owned deletions and baseline comparison; `cleanup-apply --apply --manifest <path>
+  --confirm-deletions <n> [--json]` performs guarded deletion only for confirmed run-created
+  commands absent from the baseline, persisting each confirmed deletion and never deleting
+  ambiguous/unowned/pre-existing commands. Preview table/JSON rows use
+  `ProductionDeploymentPreviewRow` (`NAME/TYPE/ACTION/EXISTING_ID/COLLISION/PRESERVATION/CLEANUP/
+  STATUS/RECOVERY`) and private operational JSON flags separate from sanitized diagnostics.
+  `UpdateOnly` never creates/deletes and cleanup never reverts updated pre-existing commands
+  (baseline schemas are captured for separate explicit restoration). Additive types/functions:
+  `ProductionDeployRequest`, `ProductionDeploymentManifest(Entry)`,
+  `ProductionDeploymentOperation`, `ProductionOperationUpdate`,
+  `ProductionDeploymentPreviewRow`, `ProductionCleanupItem`, `ProductionCleanupPlan`,
+  `ProductionCleanupPreview`, `ProductionCleanupApplyReport`, `ProductionManifestWriter`,
+  `ProductionManifestWriter.File`, `production_parse_deploy_request`,
+  `production_deployment_config`, `production_validate_manifest_destination`,
+  `production_write_manifest_file`, `production_command_deploy`,
+  `production_deployment_manifest(_parse)`, `production_deployment_preview_rows`,
+  `production_preview_table`, `production_deployment_preview_json`, `production_cleanup_plan`,
+  `production_baseline_matches`, `production_cleanup_preview`,
+  `production_cleanup_preview_rows`, `production_cleanup_preview_json`,
+  `production_cleanup_apply`, `production_cleanup_apply_json`.
 - **Production live safety (`music_bot_production`, kept outside general SDK):**
   `ProductionSafetyConfig` (`MUSIC_BOT_VOICE_CHANNEL_ID`, `MUSIC_BOT_INTERACTION_CHANNEL_ID`,
   `MUSIC_BOT_AUTHORIZED_USER_IDS`, `MUSIC_BOT_INITIAL_VOLUME_PERCENT` 1..50 default 25,
@@ -40,9 +63,14 @@ operation, authenticated REST request, command deployment or user audio occurred
   `production_parse_authorized_ids`, `production_catalog_is_synthetic`, and
   `ProductionConfig.validate_live`. Live requires explicit distinct dedicated channels, an
   authorized human tester allowlist, synthetic-only catalog, exact least-privilege intents
-  `GUILDS|GUILD_VOICE_STATES` and bounded session duration; playback is blocked when initial
-  participant state is unknown/unauthorized; unauthorized entry/wrong channel/authorized tester
-  leaving trips a sticky stop reason, stops playback, leaves voice safely and ends the run.
+  `GUILDS|GUILD_VOICE_STATES` and bounded session duration; `GUILD_CREATE` initializes both
+  `ProductionSafety` and reusable `MusicPresence` from the initial voice-state snapshot;
+  pre-snapshot voice-state updates are ignored; playback is blocked when initial participant
+  state is unknown/unauthorized; unauthorized entry/wrong channel/authorized tester leaving trips
+  a sticky stop reason, stops playback, leaves voice safely and ends the run. The live pump also
+  calls `ProductionSafety.mark_participants_stale()` on voice `Reconnecting`/`Resuming`/
+  `AwaitingResumed`, clearing known presence and setting sticky
+  `stop_reason=participant_state_stale` so the run fails closed (stop/leave/end).
 - **Production preflight (`music_bot_production`):** `preflight` CLI and additive
   `ProductionPreflightCheck`/`Report`, `production_preflight_*` checks for Blood 0.0.26,
   SDK package versions/expected commit (`M7_EXPECTED_SDK_COMMIT`), production check, synthetic
@@ -51,13 +79,21 @@ operation, authenticated REST request, command deployment or user audio occurred
   or makes network requests.
 - **Diagnostics (additive):** stable DAVE provider/manager error categories are retained in
   `production_safe_failure` while unknown values still map to `other`; snapshot adds sanitized
-  `safety` fields/`stop_reason` allowlist (`production_safe_stop_reason`).
-- **Verification:** **897** tests (**875** pure/offline + **22** strict native; 887 prior preserved
-  + 10 new M7-A), **87** benchmarks preserved (57 core + 30 voice; raw
-  `performance-baseline-0.17.0-m7a-core.json` / `-voice.json`), 0 lint findings, targeted 12 s
+  `safety` fields/`stop_reason` allowlist (`production_safe_stop_reason`, including
+  `participant_state_stale`) and actual live-readiness fields: `transport_encryption_ready`,
+  `dave_provider_available`, `dave_provider_integrity_verified`, `dave_provider_library_loaded`,
+  `dave_provider_max_protocol_version`, allowlisted `dave_provider_error`, and `media`
+  (`frames_encrypted`, `frames_decrypted`, `encrypt_failures`, `frames_sent`, `frames_blocked`,
+  `send_failures`, `bytes_sent`). `native_logs_discarded` uses the libdave diagnostics counter
+  only (no double count); no counters are fabricated and unknown values redact.
+- **Verification:** **908** tests (**886** pure/offline + **22** strict native; 897 prior preserved
+  + 11 final corrections at commit `b46b3b1`), **87** benchmarks preserved (57 core + 30 voice;
+  raw `performance-baseline-0.17.0-m7a-core.json` / `-voice.json`; no timing/benchmark path
+  changed in the correction pass), 0 lint findings, production tests **26/26**, targeted 12 s
   wall-clock soak across track resets (`soak-0.17.0-m7a-short.json`, `ok=true`, frames_played 1803
-  = sink_pushes 1806 − cancel_ops 3, 6 tracks started/3 ended), fresh consumers/bot pass, preflight
-  passes and negative checks fail closed with actionable errors. See [TESTING.md](TESTING.md) and
+  = sink_pushes 1806 - cancel_ops 3, 6 tracks started/3 ended; not rerun because timing/playback
+  unchanged), fresh consumers/bot pass against snapshot `b46b3b1`, preflight 11/11 positive and
+  negative checks fail closed with actionable errors. See [TESTING.md](TESTING.md) and
   [M7-LIVE-VERIFICATION-PLAN.md](M7-LIVE-VERIFICATION-PLAN.md). No live Discord operation,
   authenticated REST/Gateway/voice, command deployment, publication, push, merge or tag.
 
