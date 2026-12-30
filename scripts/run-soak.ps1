@@ -1,6 +1,6 @@
 param(
     [int]$Seconds = 600,
-    [string]$OutFile = "docs/soak-0.17.0-m5.6.json",
+    [string]$OutFile = "docs/soak-0.17.0-m5.7.json",
     [string]$Blood = "blood"
 )
 

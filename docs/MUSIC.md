@@ -1,4 +1,4 @@
-# Offline music player, queue and controls (0.17.0 M5)
+# Offline music player, queue and controls (0.17.0 M5 + M5.7)
 
 `bdiscord_voice` now includes a bounded, deterministic music layer built on the M4.1 streaming
 engine: `MusicQueue`, `MusicTrack`, `MusicPlayer`, `MusicPlayerConfig`, `PlaybackSnapshot`,
@@ -6,7 +6,12 @@ engine: `MusicQueue`, `MusicTrack`, `MusicPlayer`, `MusicPlayerConfig`, `Playbac
 `MusicAction` and the `MusicRuntime` service. The independently compiling `examples/music-bot`
 shows the complete effectful bot pattern with 17 derived commands, a Components V2 control
 panel, configurable permissions/DJ/cooldown/limits/confirmation/stale-generation policy, an
-extensible track catalog and an offline simulator.
+extensible track catalog and an offline simulator; its reusable app/config lives in
+`examples/music-bot-core` (package `music_bot`). The optional
+[`examples/music-bot-production`](../examples/music-bot-production/README.md) package composes
+that app/config with official `LibOpus.Live` and `LibDave.Live`, real voice/runtime services,
+self-user resolution, periodic pumping, cooperative cancellation and graceful shutdown; the old
+demo `live` path now fails closed instead of using the demo encoder or `DaveProvider.Unavailable`.
 
 No live Discord voice connection, authenticated Discord operation, real Discord audio
 transmission, user audio reception/recording or publication is claimed or required for this
@@ -42,12 +47,16 @@ resource cleanup all pass. Passing simulator arguments (`-- try ...`, `-- inspec
 suite includes 5 simulator/unit tests plus 1 end-to-end offline integration test through the real
 effectful `Client` dispatch path with stubbed Gateway/REST/voice transports.
 
-Live execution is explicit and never automatic: `blood run examples/music-bot -- live` requires
-`DISCORD_BOT_TOKEN`, `DISCORD_APPLICATION_ID` and `DISCORD_GUILD_ID`, validates
-`MusicBotConfig` before connecting, runs the effectful bridge-aware Gateway client and pumps
-`MusicRuntime` on a periodic loop. `blood run examples/music-bot -- plan` performs read-only
-command planning with the same configuration variables and never connects to the Gateway. No
-live Discord operation is part of the automated verification.
+Live execution is explicit and never automatic: the offline demo's old `live` path is disabled
+and fails closed with exit 2 because it used the demo encoder and `DaveProvider.Unavailable`.
+`blood run examples/music-bot -- plan` remains read-only command planning with
+`DISCORD_BOT_TOKEN`, `DISCORD_APPLICATION_ID` and `DISCORD_GUILD_ID` and never connects to the
+Gateway. Production live execution uses the optional
+[`examples/music-bot-production`](../examples/music-bot-production/README.md) package
+(`blood run examples/music-bot-production -- live`), which validates config/env, initializes
+official `LibOpus.Live` and `LibDave.Live`, resolves the bot user via `/users/@me`, runs the real
+effectful Gateway client and pumps `MusicRuntime` periodically with cooperative cancellation and
+graceful shutdown. No live Discord operation is part of the automated verification.
 
 ### 3. Use the music service in a bot
 
@@ -186,27 +195,63 @@ The example declares all commands with `@derive(bdiscord.Command)` and dispatche
   Volume is applied per output frame (0.0..2.0); volume changes require an `AudioEncoder` and
   `AudioCodecContexts` provider capable of decode/re-encode, while unity-volume pre-encoded Opus
   frames do not call the codec. `resume` while already playing returns `NotPaused` without
-  emitting a spurious `PlaybackResumed` event. In-memory partial-trim Ogg tracks are accurately
-  decoded/trimmed and repacked into fresh Opus frames when volume changes; streaming partial-trim
-  Ogg packets fail closed with `UnsupportedFormat` on volume conversion instead of corrupting
-  packet timing (use `decode_ogg_opus_pcm` or repack via an in-memory track for exact PCM).
-- **Codec context ownership:** `AudioPlayer`, `StreamingAudioPlayer`, `AudioStreamProvider.Builtin`
-  slots and the music player manager own isolated `AudioCodecContexts` per player/stream, reset
-  them between unrelated tracks/seeks, and close them on replace/stop/cancel/failure/completion/
-  destroy/shutdown. The official libopus provider bounds explicit contexts (63 alongside the
-  legacy convenience context), rejects stale tokens after slot reuse, and releases all contexts
-  on layer shutdown. `AudioPlayer.pause_voice`/`stop_voice`/`cancel_voice`/`destroy_voice`
-  provide manager-backed lifecycle calls that clear Speaking on the owning voice session.
-- **Voice integration:** `MusicPlayer.tick_voice` pauses playback and emits
-  `PlayerDisconnected{reason:"voice_unavailable"}` when voice drops; a same-generation reconnect
-  resumes playback automatically. A session replacement (new generation) stops the engine and
-  emits `PlayerDisconnected{reason:"session_replaced"}`; an explicit `resume` restarts the current
-  track. Idle timeout auto-disconnects and emits `PlayerDisconnected{reason:"idle"}`. Speaking
-  opcode 5 is flushed before the first UDP audio frame; completion/failure/cancel and runtime
-  pause/stop/skip/previous/clear/leave/shutdown paths send `speaking:0` best-effort, as do manager
-  leave/move/replacement/reconnect paths. DAVE transitions are transient: players keep the frame
-  queued and retry instead of failing permanently. `PlaybackMetrics.frames_dropped` counts frames
-  rejected by a sink/send failure and `frames_skipped` counts queued frames discarded by
+  emitting a spurious `PlaybackResumed` event.
+- **Ogg partial-trimming contract (M5.7 clarification):** `parse_ogg_opus`/`AudioTrack.from_ogg_opus`
+  enforce pre-skip and final EOS granule trimming at frame metadata/sample-count level; a boundary
+  packet that is only partially playable is flagged (`OpusFrame.trimmed`, `AudioTrack.metadata_only_trim`,
+  with per-frame trim offsets and leading packets retained). Behavior by path:
+  - `AudioTrack` / in-memory `AudioPlayer` volume conversion: leading packets prime the decoder,
+    full kept packets are decoded, the exact playable PCM range is trimmed, scaled and repacked
+    into fresh Opus frames (no incorrect packet timing). Unity volume plays the metadata-trimmed
+    frames directly. `decode_ogg_opus_pcm`/`decode_ogg_opus_file_pcm` provide exact decoded PCM.
+  - `StreamingAudioPlayer` (including Ogg files and in-memory `OggOpusBytes`) with volume != 1:
+    a metadata-trimmed boundary packet cannot be re-encoded one packet at a time without changing
+    its duration, so volume conversion fails closed with `UnsupportedFormat`, marks the player
+    `Failed`, drops/closes the stream and codec context and never transmits the boundary packet.
+    Unity volume needs no re-encode and plays the trimmed frames normally.
+  - `MusicPlayer` uses `StreamingAudioPlayer`; a streaming partial-trim volume failure surfaces as
+    `TrackFailed` (`error="audio_failure"`) after any already-valid frames, with no incorrect
+    output. Use unity volume, `decode_ogg_opus_pcm`/repacked in-memory `AudioTrack`, or a future
+    streaming repacker for exact streaming volume changes. A full streaming lookahead/repacker is
+    intentionally deferred.
+- **Codec context ownership and capacity:** `AudioPlayer`, `StreamingAudioPlayer`,
+  `AudioStreamProvider.Builtin` slots and the music player manager own isolated
+  `AudioCodecContexts` per player/stream, reset them between unrelated tracks/seeks, and close
+  them on replace/stop/cancel/failure/completion/destroy/shutdown. The official libopus provider
+  bounds explicit contexts (63 alongside the legacy convenience context), rejects stale tokens
+  after slot reuse, and releases all contexts on layer shutdown. `AudioStreamProvider.Builtin`
+  bounds open stream slots to `MAX_STREAM_PROVIDER_SLOTS` (63) and returns `BufferFull` at the
+  boundary. `MusicRuntimeConfig.max_players` accepts 1..64, but the provider-aware effective limit
+  accounts for the worst case of two explicit contexts per active player (one player volume
+  context + one stream-slot context): with libopus's 63 explicit contexts the effective maximum is
+  31 players; rejected joins return `Capacity` before creating a voice session. Context-open
+  exhaustion returns `BufferFull` and maps to `PlayerError.Capacity` where surfaced by the music
+  API. `AudioPlayer.pause_voice`/`stop_voice`/`cancel_voice`/`destroy_voice` and the matching
+  `StreamingAudioPlayer` helpers provide manager-backed lifecycle calls that clear Speaking on the
+  owning voice session.
+- **Voice integration and recovery:** `MusicPlayer.tick_voice` handles session generation changes
+  before any reconnect-resume decision, pauses playback and emits
+  `PlayerDisconnected{reason:"voice_unavailable"}` when voice drops, and resumes automatically
+  only after the same generation is `Ready` and all media prerequisites are present (so a
+  temporary DAVE transition cannot emit a false `PlaybackResumed`). `MusicRuntime.pump` restores
+  audio-source/playback readiness automatically for active players on a `Ready` session, and
+  `MusicRuntime.resume` requires voice `Ready` and restores readiness before resuming; explicit
+  resume works after a full reconnect or session replacement without manual `set_audio_ready`.
+  A session replacement (new generation) stops the engine and emits
+  `PlayerDisconnected{reason:"session_replaced"}` without an obsolete-session resume; an explicit
+  `resume` restarts the current track. Terminal voice failure and recovery-deadline expiry fail
+  playback predictably (`TrackFailed` + `PlaybackError`). `AudioPlayer.pump_voice` and
+  `StreamingAudioPlayer.pump_voice` distinguish transient conditions (transport reconnect,
+  `MediaNotReady`/`NotReady`, DAVE transition, `QueueFull`/backpressure, temporary `NotInVoice`)
+  from permanent failures: transient conditions preserve the pending frame without uncontrolled
+  retries until `AudioPlayerConfig.recovery_timeout_ms` (default 30 s, max 600 s), respect
+  cancellation, and never transmit without prerequisites; permanent failures terminate as
+  `Failed` immediately. Idle timeout auto-disconnects and emits
+  `PlayerDisconnected{reason:"idle"}`. Speaking opcode 5 is flushed before the first UDP audio
+  frame; completion/failure/cancel and runtime pause/stop/skip/previous/clear/leave/shutdown paths
+  send `speaking:0` best-effort, as do manager leave/move/replacement/reconnect paths and the
+  manager-backed player helpers. `PlaybackMetrics.frames_dropped` counts frames rejected by a
+  sink/send failure and `frames_skipped` counts queued frames discarded by
   stop/cancel/reload/volume refresh.
 - **Events:** bounded per-player/manager event history with `TrackQueued`, `TrackStarted`,
   `TrackEnded`, `TrackSkipped`, `TrackFailed`, `PlaybackPaused`, `PlaybackResumed`,
@@ -262,12 +307,17 @@ lock; all playback state lives in `MusicRuntime`.
 
 ## Native dependencies and missing codecs
 
-- The bundled example uses `MusicBotAudioEncoder`, a deterministic demo PCM codec, so it needs
-  no native library. It is not a production Opus encoder.
-- Production deployments should provide `bdiscord_voice_opus.LibOpus.Live` (verified official
+- The bundled offline example uses `MusicBotAudioEncoder`, a deterministic demo PCM codec, so it
+  needs no native library. It is not a production Opus encoder, and its demo `live` path fails
+  closed. Production deployments should use `examples/music-bot-production`, which composes the
+  same app/config with `bdiscord_voice_opus.LibOpus.Live` (verified official
   libopus 1.6.1) for real PCM/WAV/volume encode/decode and `bdiscord_voice_dave.LibDave.Live`
-  (verified official libdave v1.3.0) for DAVE-required sessions. Both are optional packages; core
-  and pure `bdiscord_voice` consumers need neither native library nor FFI. libopus has a pinned
+  (verified official libdave v1.3.0) for DAVE-required sessions, resolves the bot user id through
+  `/users/@me`, pumps periodically and shuts down gracefully. Both providers are optional
+  packages; core and pure `bdiscord_voice` consumers need neither native library nor FFI.
+  Provider layers serialize native calls through their `Shared` mutex; the extern shim bindings
+  are marked shareable so a cooperative pump task can share the provider safely while native
+  access remains serialized. libopus has a pinned
   Windows x64 DLL hash and source archive hash; other platforms require an explicit verified
   `expected_sha256` (no fabricated non-Windows hashes). Install scripts copy build output into the
   destination before cleanup and write `libopus-provenance.txt`. `install-libopus.ps1 -Build`

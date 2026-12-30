@@ -6,7 +6,7 @@
 # scripts/run-soak.ps1 on Windows; this shell runner reports the soak's own RSS/heap/timing metrics.
 set -eu
 SECONDS_TO_RUN=${1:-600}
-OUTFILE=${2:-docs/soak-0.17.0-m5.6.json}
+OUTFILE=${2:-docs/soak-0.17.0-m5.7.json}
 case "$SECONDS_TO_RUN" in
     ''|*[!0-9]*) echo "run-soak: seconds must be a positive integer" >&2; exit 1 ;;
 esac
