@@ -11,7 +11,7 @@
 
 The SDK is Blood-native and has no external language runtime. Package installation, file modes, signals, sockets and paths must still be verified on each claimed platform.
 
-**Unreleased 0.17.0 M1–M2 voice checkpoint:** Windows x86-64 offline verification passed for the optional `bdiscord_voice` package, its examples and its 11 benchmarks (767 native tests total including 736 preserved baseline tests). The voice transport/UDP live layers were compiled but only exercised through deterministic fake layers; no live Discord voice, DAVE or Linux/macOS execution was performed. Linux/macOS voice support is assessment-only until executed on those hosts.
+**Unreleased 0.17.0 M1–M3 voice/DAVE checkpoint:** Windows x86-64 offline verification passed for the optional `bdiscord_voice` and `bdiscord_voice_dave` packages, three voice examples, 16 pure voice/DAVE benchmarks and the native libdave measurement runner (783 native tests total including 736 preserved baseline tests). Live local UDP and loopback WebSocket adapter tests passed; the real official libdave v1.3.0 Windows DLL passed session/key-package/fail-closed/cleanup tests. No live Discord voice, encrypted interoperability, audio playback or Linux/macOS execution was performed. Linux/macOS voice/DAVE support is assessment-only until executed on those hosts; the install scripts pin official archive and library SHA-256 values for those platforms.
 
 ## Exact Linux blocker at v0.16.0-preview
 
@@ -35,12 +35,13 @@ Run on a real Linux x86-64 host or an authorized Linux VM/container. Do not run 
 
    ```sh
    blood pkg lock
-   blood check apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-bench apps/bdiscord-cli apps/hello apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler examples/commands-tour examples/m52-ping examples/m52-user-info examples/m52-options examples/m52-moderation examples/m52-panel examples/m52-workflow examples/m52-groups examples/m52-help examples/voice-commands examples/voice-recovery
-   blood lint apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-bench apps/bdiscord-cli apps/hello apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler examples/commands-tour examples/m52-ping examples/m52-user-info examples/m52-options examples/m52-moderation examples/m52-panel examples/m52-workflow examples/m52-groups examples/m52-help examples/voice-commands examples/voice-recovery
-   blood test --engine native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice examples/voice-commands examples/voice-recovery
+   sh scripts/install-libdave.sh
+   blood check apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-bench apps/bdiscord-voice-dave-bench apps/bdiscord-cli apps/hello apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler examples/commands-tour examples/m52-ping examples/m52-user-info examples/m52-options examples/m52-moderation examples/m52-panel examples/m52-workflow examples/m52-groups examples/m52-help examples/voice-commands examples/voice-recovery examples/voice-runtime
+   blood lint apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-bench apps/bdiscord-voice-dave-bench apps/bdiscord-cli apps/hello apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler examples/commands-tour examples/m52-ping examples/m52-user-info examples/m52-options examples/m52-moderation examples/m52-panel examples/m52-workflow examples/m52-groups examples/m52-help examples/voice-commands examples/voice-recovery examples/voice-runtime
+   blood test --engine native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice apps/bdiscord-voice-dave examples/voice-commands examples/voice-recovery examples/voice-runtime
    ```
 
-   Expected at the 0.17.0 M1–M2 checkpoint: `ok: check`, `0 lint findings`, and `picked=767 executed=767 passed=767 failed=0 skipped=0 refused=0` (736 baseline preserved).
+   Expected at the 0.17.0 M1–M3 checkpoint: `ok: check`, `0 lint findings`, and `picked=783 executed=783 passed=783 failed=0 skipped=0 refused=0` (736 baseline preserved; the real libdave tests require the installed official library).
 
 4. Run the benchmark suite and preserve the raw JSON:
 

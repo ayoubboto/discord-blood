@@ -33,6 +33,41 @@ Live checks are optional and must use a dedicated test application, a dedicated 
 
 Internal live tooling and runbooks are kept outside the public repository; public source and platform archives contain only the public tree (`.releaseignore` is enforced by `tools/package-public.ps1`, and `.gitattributes export-ignore` omits non-distribution metadata from `git archive` packages).
 
+## 0.17.0 M1–M3 voice lifecycle/transport/DAVE checkpoint (Windows x86-64, Blood 0.0.26)
+
+Branch `develop/0.17.0` from verified baseline `f5b42071`; M1/M2 plus M2 follow-up and M3 official libdave integration. See [VOICE.md](VOICE.md) for architecture, API, opcode matrix, installation/licensing and limitations. No authenticated Discord operation, live voice connection, real audio transmission/reception/recording, encrypted interoperability or M4 playback was performed. The M1–M2 historical record remains below.
+
+| Check | Result |
+| --- | --- |
+| `blood check` core/voice/voice-dave/both voice benchmark packages/CLI/hello/three voice examples | `ok: check` |
+| `blood lint` same set | `0 lint findings` |
+| `blood test --engine native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice apps/bdiscord-voice-dave examples/voice-commands examples/voice-recovery examples/voice-runtime` | `picked=783 executed=783 passed=783 failed=0 skipped=0 refused=0` (all 767 M2 tests preserved + 5 M2 follow-up voice tests + 4 M3 mock/runtime voice tests + 5 real libdave provider tests + 2 effectful voice-runtime example tests) |
+| Existing benchmarks | **57/57** preserved, exit 0 |
+| Voice/DAVE pure benchmarks | **16/16** (11 M2 preserved + 5 M3 framing/readiness/diagnostics/provider-info/unavailable-path), exit 0; medians in [VOICE.md](VOICE.md) and [PERFORMANCE.md](PERFORMANCE.md) |
+| Native libdave integration | Official v1.3.0 Windows DLL SHA-256 verified; 5 real-provider tests passed (init/shutdown, key package, cancellation, fail-closed missing/wrong-hash/incompatible library, guild isolation, repeated cycles, media fail-closed probe, VoiceManager integration/recovery/cleanup) |
+| Native measurement runner | `apps/bdiscord-voice-dave-bench` `ok=true`: 181 sessions created/destroyed, 0 active, 1,165 native logs discarded, no raw native logs, single-threaded; timings in [VOICE.md](VOICE.md) and [PERFORMANCE.md](PERFORMANCE.md) |
+| M2 follow-up socket tests | Real local UDP socket IP Discovery and real local loopback WebSocket text/binary/close tests passed (separate from fake-seam tests); resume preserves UDP socket and Select Protocol |
+| Effectful runtime integration | `examples/voice-runtime` 2/2 tests and executable summary `accepted=2 processed=2 active=0`, `after_cancel=disconnected`, `media_ready=false dave_ready=false`; bounded per-guild/global queue, cancellation and deadline tests pass |
+| Standalone bot | Actual private 76-test bot (`feature/m7a-0.16.0`, HEAD `7a1940c`, pinned `v0.16.0-preview`) verified in isolated copy against a local snapshot: `pkg lock` 6 verified deps, check ok, lint 0 findings, **76/76** native tests, build ok; original repository with untracked artifacts untouched |
+| Independent core-only consumer | Fresh consumer depending only on `bdiscord`: no voice/DAVE/native dependency; lock/check/lint/test/build pass (details below) |
+| Independent optional voice consumer | Fresh consumer depending on `bdiscord_voice`: lock/check/lint/test/build/run pass; no libdave/FFI dependency (details below) |
+| Independent optional DAVE consumer | Fresh consumer depending on `bdiscord_voice_dave`: verified native library install, `allow_ffi` grant, lock/check/lint/test/build/run pass; missing/wrong library fails closed (details below) |
+| Official interoperability | **Not performed/claimed:** no official external-sender fixture group, encrypted media roundtrip or live DAVE key exchange. Real native tests exercise official session/key-package/error/fail-closed paths only; passthrough was not used as proof of encrypted interoperability |
+| Live voice/DAVE | Not performed; `audio_ready`/`media_ready` remain false and `send_audio` always refuses |
+| Linux/macOS | Not performed in this environment; GitHub Actions remains billing-blocked. Install scripts and pinned hashes are provided for those platforms |
+
+**M2 follow-up fixes delivered:** fixed resume to keep the UDP socket and Select Protocol; added bounded typed `VoiceCommandRuntime` (per-guild cap 8, global cap 64, batch 8, pre-enqueue cancellation checks, deadline expiry, typed Cancel dropping pending guild work) and `examples/voice-runtime` proving effectful `AppHandlers` → real `VoiceManager`; added real local UDP/WebSocket adapter tests.
+
+**M3 scope delivered:** optional `bdiscord_voice_dave` package with C ABI shim dynamically loading verified official libdave v1.3.0; `DaveProvider` seam and `DaveProvider.Unavailable` fail-closed default; `VoiceManager` `_with_dave` methods and DAVE opcodes 21–31 handling including client 23/31 and server 21/22/24/25/27/29/30; per-guild provider session ownership, cancellation-aware init, deterministic cleanup, redacted errors/diagnostics, discard-only native log sink; installation scripts with archive+library SHA-256 verification and license extraction; native measurement runner and docs.
+
+**M3 limitations:** no transport media encryption/RTP send path, no Opus/FFmpeg/audio playback, no audio transmission/reception, no official encrypted interoperability fixture test, no live Discord voice/DAVE, no Linux/macOS execution in this environment; `dave_ready` is provider readiness only and media stays blocked.
+
+**Independent consumer verification (fresh packages pinned to local snapshot tag `v0.17.0-m3-ci`, Windows x86-64):**
+
+- **Core-only consumer:** depends only on `bdiscord` (plus Blood `http`); `pkg lock` reports 6 verified dependencies (`bdiscord`, `html`, `http`, `schedule`, `tls`, `tls.io`) with no `bdiscord_voice`, `bdiscord_voice_dave`, FFI or native entries; `check` ok, `lint` 0 findings, 1/1 native test, build ok; running the built executable without a token prints `Set DISCORD_BOT_TOKEN` and exits 2.
+- **Optional voice consumer:** depends on `bdiscord_voice`; `pkg lock` reports 7 verified dependencies (core plus `bdiscord_voice`), zero `bdiscord_voice_dave`/FFI entries; `check` ok, `lint` 0 findings, 1/1 native test, build ok; run prints `voice-consumer-ok=true ...` and exits 0. The manifest documents the transitive `bdiscord` grant pattern.
+- **Optional DAVE consumer:** depends on `bdiscord_voice_dave` (and `bdiscord_voice` for the provider interface) with `allow_ffi: true`, root `ffi: Ffi { symbols: ["bdave_*"] }`, and the official v1.3.0 Windows DLL copied to its own `vendor/` directory (SHA-256 `1764d01a...602e`); `pkg lock` reports 8 verified dependencies with `bdiscord_voice_dave: ffi (1 c_source, 0 libs)` and `allow_ffi: true`; `check` ok, `lint` 0 findings, 2/2 native tests (verified library/session/key-package/media-fail-closed/cleanup plus missing-library and wrong-hash fail-closed paths), build ok; run prints `dave-consumer-ok=true available=true integrity=true protocol=1 active=0 native_logs_discarded=7` and exits 0.
+
 ## 0.17.0 M1–M2 voice lifecycle/transport checkpoint (Windows x86-64, Blood 0.0.26)
 
 Branch `develop/0.17.0` from verified baseline `f5b42071`; M1 (optional voice connection lifecycle) and M2 (voice transport/session management) offline implementation. See [VOICE.md](VOICE.md) for architecture, API, M3/M4 boundaries and limitations. No DAVE implementation, audio playback, authenticated Discord operation or live voice connection was performed.

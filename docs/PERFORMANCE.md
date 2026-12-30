@@ -2,6 +2,31 @@
 
 This document records reproducible native Blood measurements for the SDK hot paths. It is a baseline, not a cross-machine comparison. Re-run on the same machine and compiler before comparing changes.
 
+## 0.17.0 M1–M3 voice/DAVE checkpoint (57 existing benchmarks preserved + 16 voice/DAVE benchmarks + native provider measurements)
+
+Pure-Blood benchmarks: `blood bench apps/bdiscord-voice-bench --samples 10 --min-ms 200 --json` exited 0 with **16/16** entries (11 M2 preserved + 5 M3). Existing suite `blood bench apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler --samples 5 --min-ms 50 --json` exited 0 with all **57** preserved entries. Single-run Windows x86-64 medians (host variance applies; no improvement claim):
+
+| Benchmark | Median ns/iter | Allocs/iter |
+| --- | ---: | ---: |
+| `bench_voice_close_classify` | 0.52 | 0 |
+| `bench_voice_dave_diagnostics_json` | 325.22 | 13 |
+| `bench_voice_dave_frame_parse` | 10.97 | 1 |
+| `bench_voice_dave_provider_info_json` | 218.23 | 6 |
+| `bench_voice_dave_readiness_transition` | 0.40 | 0 |
+| `bench_voice_dave_unavailable_provider` | 0.39 | 0 |
+| `bench_voice_diagnostics_json` | 686.21 | 24 |
+| `bench_voice_discovery_packet` | 83.24 | 4 |
+| `bench_voice_endpoint_validate` | 22.58 | 0 |
+| `bench_voice_heartbeat_payload` | 34.25 | 1 |
+| `bench_voice_identify_payload` | 131.76 | 5 |
+| `bench_voice_lifecycle_transition` | 0.29 | 0 |
+| `bench_voice_log_redacted_json` | 271.26 | 7 |
+| `bench_voice_outbound_queue` | 21.48 | 1 |
+| `bench_voice_resume_payload` | 122.64 | 3 |
+| `bench_voice_select_protocol_payload` | 308.67 | 4 |
+
+Native libdave v1.3.0 measurements (`apps/bdiscord-voice-dave-bench`, Windows x86-64, single run): layer acquire/release (SHA-256 verification + dynamic load + symbol validation + release) avg **2,343,960 ns** over 5 cycles; native session create+init+destroy avg **87,401 ns** over 100 cycles; key-package generation avg **118,812 ns** over 50 calls; four independent guild sessions (create + key package each + destroy) avg **973,555 ns** over 20 cycles; official media missing-key-ratchet fail-closed probe avg **446 ns** over 50 calls. 181 sessions created and destroyed, 0 active sessions, 1,165 native log messages discarded with no raw native output, heap ended ~13.76 MB, RSS ~4.06 MB → ~6.03 MB, single-threaded. These are bounded offline measurements, not live voice/audio performance claims.
+
 ## 0.17.0 M1–M2 voice checkpoint (57 existing benchmarks preserved + 11 voice benchmarks)
 
 Raw voice run: `blood bench apps/bdiscord-voice-bench --samples 10 --min-ms 200 --json` on Windows x86-64, Blood 0.0.26. Existing suite: `blood bench apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler --samples 5 --min-ms 50 --json` exited 0 with all **57** preserved entries. No existing benchmark path was rewritten. Single-run voice medians (host variance applies; no improvement claim):

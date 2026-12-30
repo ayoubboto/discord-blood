@@ -1,21 +1,27 @@
-# Optional voice lifecycle and transport (0.17.0 M1–M2 checkpoint)
+# Optional voice lifecycle, transport and DAVE provider (0.17.0 M1–M3 checkpoint)
 
-> **Status:** unreleased development checkpoint on `develop/0.17.0` (M1 + M2 offline implementation). It provides optional connection lifecycle and voice transport/session management. It does **not** implement DAVE/MLS encryption or audio playback, does not send audio, and has not been verified against live Discord voice. `v0.16.0-preview` remains the current published pre-release.
+> **Status:** unreleased development checkpoint on `develop/0.17.0` (M1 + M2 + M3 offline implementation). It provides optional connection lifecycle, voice transport/session management, and an optional official `discord/libdave` provider behind a fail-closed boundary. It does **not** implement transport media encryption, Opus/FFmpeg audio or audio playback, does not send or receive audio, and has not been verified against live Discord voice. `v0.16.0-preview` remains the current published pre-release.
 
 The optional package `apps/bdiscord-voice/` (`bdiscord_voice`) is separate from core `apps/bdiscord/` (`bdiscord`). Ordinary bots that do not depend on it require no voice code, native library, FFI grant or additional capability. Core changes are additive: a generic Gateway bridge and optional bridge-aware run entry points; existing public signatures and non-voice consumers are unchanged.
 
-## What M1 and M2 provide
+The optional native provider `apps/bdiscord-voice-dave/` (`bdiscord_voice_dave`) is a separate package. It compiles a small C ABI shim that dynamically loads the official shared library at runtime; it does not link libdave into core `bdiscord` or pure-Blood `bdiscord_voice`. Consumers that do not depend on it need no libdave, Opus, FFmpeg or FFI.
+
+## What M1, M2 and M3 provide
 
 | Area | Delivered |
 | --- | --- |
 | Connection management | `VoiceManager`, per-guild sessions, explicit `ConnectionPhase` states, join/move/leave/disconnect/cancel/shutdown, duplicate-join prevention, channel/guild/intent/CONNECT-permission validation, self-mute/self-deafen, multi-guild isolation, timeouts, cooperative cancellation and deterministic cleanup |
 | Gateway integration | `bdiscord.GatewayBridge` / `GatewayBridgeService` deliver raw `VOICE_STATE_UPDATE` and `VOICE_SERVER_UPDATE` signals (including the voice token) only inside the in-process bridge, and drain bounded outbound Gateway Opcode 4 frames through the existing `GatewayTransport`. Existing `Client.run_*` entry points provide `GatewayBridgeService.None`; bridge-aware entry points consume a caller-supplied handle |
-| Voice transport | Injectable `VoiceTransport` service with a live `http.WsConn` layer (`VoiceTransport.Live`), versioned `wss://<endpoint>/?v=8` URL validation, text/binary/close/timeout events, bounded per-session outbound queue, heartbeat/ACK, `seq_ack`, buffered-resume sequence tracking, resume, bounded reconnect attempts with exponential backoff, close-code classification and endpoint changes |
+| Voice transport | Injectable `VoiceTransport` service with a live `http.WsConn` layer (`VoiceTransport.Live`), versioned `wss://<endpoint>/?v=8` URL validation, text/binary/close/timeout events, bounded per-session outbound queue, heartbeat/ACK, `seq_ack`, buffered-resume sequence tracking, resume preserving the UDP socket and Select Protocol, bounded reconnect attempts with exponential backoff, close-code classification and endpoint changes |
 | UDP / discovery | Injectable `VoiceUdp` service with a live `std.sys.Net` layer (`VoiceUdp.Live`), 74-byte IP Discovery request/response codec, SSRC validation, discovery deadlines, socket cleanup |
-| Session negotiation | Identify with `max_dave_protocol_version = 1`, Ready parsing, AES256-GCM preference with XChaCha20-Poly1305 fallback, once-only Select Protocol, Session Description validation, Speaking state, binary DAVE frame framing boundary |
-| Fail-closed media boundary | `MediaReadiness` separates `transport_ready`, `dave_required`, `dave_ready`, `audio_ready` and `media_ready`. M2 never marks DAVE or audio ready; `send_audio` always refuses and increments a counter. `4017` fails with `DAVEUnavailable`; deprecated-only modes and invalid endpoints fail closed |
-| Developer experience | Derived-command example (`examples/voice-commands`) for join, leave, move, status and cancel with permissions, cooldown, middleware and per-guild state; offline recovery/stress example (`examples/voice-recovery`) with fake transport/UDP, multi-guild sessions, move, resume, cancellation, fatal DAVE close, 100 cleanup cycles and redacted logs |
-| Diagnostics | Identifier-free `VoiceDiagnostics` counters, credential-safe `VoiceError`, redacted `VoiceLogRecord`, redacted `Show` for outbound frames and Gateway voice events |
+| Session negotiation | Identify with `max_dave_protocol_version = 1`, Ready parsing, AES256-GCM preference with XChaCha20-Poly1305 fallback, once-only Select Protocol, Session Description validation, Speaking state |
+| M2 follow-up runtime integration | `VoiceCommandRuntime` bounded typed queue (`VoiceCommand.Join/Move/Leave/Status/Cancel`) with per-guild queue cap 8, global cap 64, bounded 8-command pump, pre-enqueue cancellation-token checks, deadline expiry, typed `Cancel` that drops pending work for the guild, redacted metrics, and `Live`/`LiveWithDave` layers. `examples/voice-runtime` proves an effectful `bdiscord.AppHandlers` layer submitting to the real `VoiceManager` without a second command framework |
+| M2 follow-up socket verification | Real local UDP socket test for `VoiceUdp.Live` IP Discovery and a real local loopback WebSocket test through the same live `http.WsConn` adapter code (`VoiceTransport.LiveLoopback` is a test-only loopback-only layer; production `VoiceTransport.Live` remains wss-only). Clearly separated from fake-seam tests |
+| M3 DAVE provider | Optional `bdiscord_voice_dave` package: `DaveProvider` seam in `bdiscord_voice`, `LibDave.Live` implementation, dynamic loading of official `discord/libdave` v1.3.0, SHA-256 library integrity verification, protocol version check, discard-only native log sink, explicit session-token ownership, cancellation-aware init, per-guild session isolation, redacted diagnostics/errors, fail-closed unavailable/incompatible paths |
+| DAVE gateway coverage | Opcodes 21–31 reviewed by direction: server 21/22/24 JSON and 25/27/29/30 binary; client 23/31 JSON and 26/28 binary. Client-only opcodes received from the server fail closed. Handles transitions, epochs, key packages, proposals, commits, welcomes, invalid commit/welcome recovery (31 + reset/re-init + fresh key package), and protocol-0 downgrade |
+| Fail-closed media boundary | `MediaReadiness` separates `transport_ready`, `dave_required`, `dave_ready`, `audio_ready` and `media_ready`. M3 may advance `dave_ready` only after a real provider session is initialized, established and has a self key ratchet; `audio_ready` and `media_ready` remain false. `send_audio` always refuses and increments a counter. `4017` fails with `DAVEUnavailable`; unavailable/incompatible/failed providers never mark media ready |
+| Developer experience | `examples/voice-commands` derived-command schema/policy demo; `examples/voice-runtime` effectful `AppHandlers` → `VoiceCommandRuntime` → real `VoiceManager` demo; `examples/voice-recovery` offline transport/recovery/stress demo; `apps/bdiscord-voice-dave-bench` native provider measurement runner |
+| Diagnostics | Identifier-free `VoiceDiagnostics` and `DaveDiagnostics` counters, credential-safe `VoiceError`/`DaveError`, redacted `VoiceLogRecord`, redacted `Show` for outbound frames and Gateway voice events |
 
 ## Public API overview
 
@@ -46,21 +52,27 @@ Optional voice package (`bdiscord_voice`):
 pub fn VoiceManager.new(config: VoiceConfig) -> VoiceManager
 pub fn VoiceManager.with_bridge(config: VoiceConfig, move bridge: bdiscord.GatewayBridge) -> VoiceManager
 pub fn VoiceManager.join(m, guild_id, channel_id, opts) -> Result<VoiceStatus, VoiceError>
+pub fn VoiceManager.join_with_dave(m, guild_id, channel_id, opts) -> Result<VoiceStatus, VoiceError>
 pub fn VoiceManager.move_channel(m, guild_id, channel_id, opts) -> Result<VoiceStatus, VoiceError>
+pub fn VoiceManager.move_channel_with_dave(m, guild_id, channel_id, opts) -> Result<VoiceStatus, VoiceError>
 pub fn VoiceManager.leave(m, guild_id) -> Result<(), VoiceError>
+pub fn VoiceManager.leave_with_dave(m, guild_id) -> Result<(), VoiceError>
 pub fn VoiceManager.disconnect(m, guild_id) -> Result<(), VoiceError>
 pub fn VoiceManager.cancel(m, guild_id) -> Result<(), VoiceError>
 pub fn VoiceManager.pump(m, now_ms) -> () needs { VoiceTransport, VoiceUdp }
+pub fn VoiceManager.pump_with_dave(m, now_ms) -> () needs { VoiceTransport, VoiceUdp, DaveProvider }
 pub fn VoiceManager.on_gateway_event(m, event, now_ms) -> ()
+pub fn VoiceManager.on_gateway_event_with_dave(m, event, now_ms) -> () needs { VoiceTransport, VoiceUdp, DaveProvider }
 pub fn VoiceManager.status(m, guild_id) -> Option<VoiceStatus>
 pub fn VoiceManager.media_readiness(m, guild_id) -> Result<MediaReadiness, VoiceError>
 pub fn VoiceManager.request_speaking(m, guild_id, speaking) -> Result<(), VoiceError>
 pub fn VoiceManager.send_audio(m, guild_id, frame) -> Result<(), VoiceError>
 pub fn VoiceManager.diagnostics(m) -> VoiceDiagnostics
 pub fn VoiceManager.shutdown(move m, now_ms) -> VoiceDiagnostics
+pub fn VoiceManager.shutdown_with_dave(move m, now_ms) -> VoiceDiagnostics needs { VoiceTransport, VoiceUdp, DaveProvider }
 ```
 
-Deterministic `_at` variants (`join_at`, `move_channel_at`, `leave_at`, `disconnect_at`, `pump_at`, `request_speaking_at`) take explicit monotonic milliseconds for offline tests and simulations. `VoiceManager` holds a linear Gateway bridge handle when attached, so callers consume it with `shutdown`/`close`; `shutdown` sends leave requests, closes every WebSocket/UDP resource and releases the bridge handle.
+The original M1/M2 methods remain source-compatible and provide `DaveProvider.Unavailable` internally (fail-closed, no DAVE). Callers that want real DAVE use the `_with_dave` variants (or `_with_dave` `_at` variants) with a provided `DaveProvider`; `VoiceCommandRuntime.LiveWithDave` wraps this for effectful handlers. Deterministic `_at` variants take explicit monotonic milliseconds. `VoiceManager` holds a linear Gateway bridge handle when attached, so callers consume it with `shutdown`/`close`; `shutdown` sends leave requests, closes every WebSocket/UDP resource, destroys provider sessions and releases the bridge handle.
 
 Transport/UDP seams are public services so tests and applications can inject deterministic layers:
 
@@ -82,73 +94,199 @@ pub service VoiceUdp {
 }
 ```
 
-`VoiceTransport.Live` and `VoiceUdp.Live` are production I/O adapters using maintained `http.WsConn` and `std.sys.Net`; they have not been exercised against a live Discord voice server in this checkpoint.
+`VoiceTransport.Live` and `VoiceUdp.Live` are production I/O adapters using maintained `http.WsConn` and `std.sys.Net`. `VoiceTransport.LiveLoopback` is a test-only loopback-only adapter sharing the same live code path; it never accepts non-loopback hosts and production `VoiceTransport.Live` remains wss-only.
+
+### Effectful command runtime
+
+```blood
+pub enum VoiceCommand {
+    Join { guild_id: str, channel_id: str, options: JoinOptions },
+    Move { guild_id: str, channel_id: str, options: JoinOptions },
+    Leave { guild_id: str },
+    Status { guild_id: str },
+    Cancel { guild_id: str },
+}
+
+pub service VoiceCommandRuntime {
+    fn submit(command: VoiceCommand, deadline_ms: u64, cancel: Option<std.tasks.CancelToken>) -> Result<u64, VoiceError>;
+    fn pump(now_ms: u64) -> VoicePumpReport;
+    fn status(guild_id: str) -> Option<VoiceStatus>;
+    fn diagnostics() -> VoiceCommandDiagnostics;
+    fn outcomes() -> Vec<VoiceCommandOutcome>;
+    fn shutdown(now_ms: u64) -> VoiceDiagnostics;
+}
+
+pub layer VoiceCommandRuntime.Live(move manager: VoiceManager): VoiceCommandRuntime
+    needs { VoiceTransport, VoiceUdp, std.tasks.Tasks }
+pub layer VoiceCommandRuntime.LiveWithDave(move manager: VoiceManager): VoiceCommandRuntime
+    needs { VoiceTransport, VoiceUdp, std.tasks.Tasks, DaveProvider }
+```
+
+An effectful `AppHandlers` layer submits typed commands and returns immediately; it never touches sockets or `VoiceManager` directly. `submit` validates IDs, rejects already-cancelled tokens, enforces per-guild (8) and global (64) bounds, and returns `queue_full`/`cancelled` safely. `pump` drains at most 8 commands, checks deadlines, honors a later `Cancel` for the same guild, then pumps the manager once. This preserves Gateway responsiveness because handlers only enqueue or read a snapshot; socket I/O stays in the manager pump.
+
+### DAVE provider seam
+
+```blood
+pub service DaveProvider {
+    fn available() -> bool;
+    fn info() -> DaveProviderInfo;
+    fn diagnostics() -> DaveDiagnostics;
+    fn create_session(group_id: u64, protocol_version: u16, self_user_id: str, cancel: Option<std.tasks.CancelToken>) -> Result<u64, DaveError>;
+    fn init_session(session_id: u64, group_id: u64, protocol_version: u16, self_user_id: str, cancel: Option<std.tasks.CancelToken>) -> Result<(), DaveError>;
+    fn destroy_session(session_id: u64) -> Result<(), DaveError>;
+    fn reset_session(session_id: u64) -> Result<(), DaveError>;
+    fn set_protocol_version(session_id: u64, version: u16) -> Result<(), DaveError>;
+    fn session_protocol_version(session_id: u64) -> Result<u16, DaveError>;
+    fn set_external_sender(session_id: u64, bytes: [u8]) -> Result<(), DaveError>;
+    fn add_recognized_user(session_id: u64, user_id: str) -> Result<(), DaveError>;
+    fn remove_recognized_user(session_id: u64, user_id: str) -> Result<(), DaveError>;
+    fn key_package(session_id: u64) -> Result<Vec<u8>, DaveError>;
+    fn process_proposals(session_id: u64, bytes: [u8]) -> Result<Option<Vec<u8>>, DaveError>;
+    fn process_commit(session_id: u64, bytes: [u8]) -> Result<DaveCommitOutcome, DaveError>;
+    fn process_welcome(session_id: u64, bytes: [u8]) -> Result<DaveWelcomeOutcome, DaveError>;
+    fn has_key_ratchet(session_id: u64, user_id: str) -> Result<bool, DaveError>;
+    fn is_established(session_id: u64) -> Result<bool, DaveError>;
+    fn probe_media_fail_closed() -> Result<bool, DaveError>;
+}
+```
+
+`DaveProvider.Unavailable` is the fail-closed default. `bdiscord_voice_dave.LibDave.Live(config)` is the official libdave implementation; consumers provide `bdiscord_voice_dave.LibDaveShim` (the FFI service) and the layer:
+
+```blood
+let cfg = bdiscord_voice_dave.LibDaveConfig.official(
+    "apps/bdiscord-voice-dave/vendor/libdave.dll") // or .so/.dylib
+
+provide {
+    std.sys.SystemFs,
+    std.tasks.Tasks = std.tasks.PoolTasks,
+    bdiscord_voice_dave.LibDaveShim,
+    bdiscord_voice_dave.LibDave.Live(cfg),
+} {
+    let info = bdiscord_voice.DaveProvider.info()
+    assert info.available && info.integrity_verified
+    let .Ok(session) = bdiscord_voice.DaveProvider.create_session(
+        42u64, 1u16, "123456789012345678", .None) else { return }
+    let .Ok(kp) = bdiscord_voice.DaveProvider.key_package(session) else { return }
+    let _ = bdiscord_voice.DaveProvider.destroy_session(session)
+    let _ = kp
+}
+```
+
+A consumer package that depends on `bdiscord_voice_dave` needs `allow_ffi: true` on that dependency (or a root `Grant { via, allow_ffi: true }`) and declares its FFI symbol list (`ffi: Ffi { symbols: ["bdave_*"] }`) when providing the service outside `main`/tests.
+
+## DAVE gateway opcode matrix (M3)
+
+| Opcode | Direction | Transport | M3 handling |
+| ---: | --- | --- | --- |
+| 21 Prepare Transition | server → client | JSON text | Validates `protocol_version`/`transition_id`; transition 0 executes immediately; otherwise stores pending transition and sends 23. Protocol 0 downgrade is executed on 22 with provider reset and `dave_required=false` |
+| 22 Execute Transition | server → client | JSON text | Looks up pending transition; applies protocol version/readiness or completes protocol-0 downgrade; stale IDs ignored and counted |
+| 23 Transition Ready | client → server | JSON text | Sent after prepared transitions, accepted commits and welcomed joins (when transition ID is non-zero); server-sent 23 is a protocol error and fails closed |
+| 24 Prepare Epoch | server → client | JSON text | `epoch=1` resets/re-inits the provider group and sends a fresh key package (26); `epoch>1` updates provider protocol version and readiness while retaining the group |
+| 25 MLS External Sender | server → client | Binary | Stored pending if the session is not yet created; applied through the official provider otherwise; invalid packages fail closed |
+| 26 MLS Key Package | client → server | Binary | Built from the official provider's marshalled key package after session init, epoch reset and invalid-commit/welcome recovery |
+| 27 MLS Proposals | server → client | Binary | Passed to official provider `ProcessProposals`; any commit/welcome result is sent as client binary opcode 28 |
+| 28 MLS Commit Welcome | client → server | Binary | Carries official provider commit/welcome bytes; server-sent 28 is a protocol error |
+| 29 MLS Announce Commit Transition | server → client | Binary | Parses transition ID + commit; `Applied` sends 23; `Ignored` does nothing; `Failed` sends 31 and performs reset/re-init + fresh key package |
+| 30 MLS Welcome | server → client | Binary | Parses transition ID + welcome; `Joined` sends 23; `Failed` sends 31 and performs reset/re-init + fresh key package |
+| 31 MLS Invalid Commit Welcome | client → server | JSON text | Sent with the failed transition ID; local provider state is reset, re-initialized and a new key package (26) is sent; server-sent 31 is a protocol error |
 
 ## Lifecycle and state rules
 
 - `AwaitingGateway` accepts `VOICE_STATE_UPDATE` and `VOICE_SERVER_UPDATE` in either order; a voice WebSocket opens only after both are present and valid.
 - State updates are filtered by configured/join self user id when present and must match the requested channel; unknown guilds, duplicate state updates, stale server updates, wrong-channel/wrong-user events and invalid endpoints are ignored or failed closed with explicit diagnostics.
-- Moving channels closes the old WebSocket/UDP socket, resets protocol/sequence/DAVE state, increments the session generation and sends a fresh Opcode 4 update. Endpoint/token changes similarly start a fresh handshake; a null endpoint disconnects and waits for a new server allocation.
+- Moving channels closes the old WebSocket/UDP socket and provider session, resets protocol/sequence/DAVE state, increments the session generation and sends a fresh Opcode 4 update. Endpoint/token changes similarly start a fresh handshake; a null endpoint disconnects and waits for a new server allocation.
 - `Hello` sends Identify (or Resume when reconnecting a selected session). `Ready` opens UDP, sends IP Discovery and waits for a matching SSRC response before sending Select Protocol once. Session Description validates the selected mode and 32-byte key length, records only the key length and DAVE version, and enters `Ready` (transport-ready only).
+- On Session Description with DAVE version > 0, `VoiceManager` asks `DaveProvider` to create/init a per-guild session and sends the key package; provider unavailability/incompatibility leaves `dave_ready=false` and `media_ready=false`. Provider errors are recorded as short redacted codes in `VoiceStatus.dave_error`.
+- `dave_ready` advances only after a provider session is established and the official library reports a key ratchet for the self user (and after the transition is executed for group changes). `audio_ready` and `media_ready` are never set by M3; `send_audio` always refuses (`DAVEUnavailable` when DAVE is required but not ready, otherwise `MediaNotReady`).
 - Heartbeats include `t` and `seq_ack`; matching ACK clears the deadline, a wrong nonce or missed deadline triggers reconnect/resume, and sequence numbers from JSON `seq` or binary DAVE server frames update `seq_ack`.
-- Resume opens a new WebSocket, sends Opcode 7 after Hello with `seq_ack`, preserves Select Protocol and the UDP socket, and only returns to `Ready` on Opcode 9. Close codes `4006`/`4009` restart the Gateway flow; `4015`/abnormal closes resume; fatal codes including `4017` fail closed.
+- Resume opens a new WebSocket, sends Opcode 7 after Hello with `seq_ack`, preserves Select Protocol, the UDP socket and DAVE session state, and only returns to `Ready` on Opcode 9. Close codes `4006`/`4009` restart the Gateway flow; `4015`/abnormal closes resume; fatal codes including `4017` fail closed.
 - Reconnect attempts are bounded (`max_reconnect_attempts`) with exponential backoff (`reconnect_base_ms`..`reconnect_max_ms`); exhaustion enters `Failed` with `reconnect_exhausted`.
 - Outbound control frames use a bounded per-session queue (`outbound_queue_capacity`, default 64). Saturation refuses new frames and increments `backpressure_events`/diagnostics rather than overwriting; the Gateway bridge has a separate 64-frame outbound bound.
 
-## M3 DAVE and M4 audio boundaries
+## libdave installation, verification and licensing
 
-M2 stops at transport readiness. The following are intentionally **not** implemented and cannot be bypassed:
+The provider is optional. Core `bdiscord` and pure-Blood `bdiscord_voice` have no libdave, Opus, FFmpeg or FFI dependency.
 
-- No MLS external-sender/key-package/proposal/commit/welcome/epoch processing, no sender key ratchet, no DAVE media encryption or decryption. libdave is not linked into this package yet.
-- Identify advertises `max_dave_protocol_version = 1`; a non-zero Session Description sets `dave_required = true` while `dave_ready` remains false. DAVE JSON transition opcodes 21/22/24 and binary server frames 25–30 are recognized and framed/sequenced, but do not advance MLS state.
-- No transport media encryption/RTP send path and no Opus/FFmpeg playback. `send_audio` always refuses (`DAVEUnavailable` when DAVE is required, otherwise `MediaNotReady`) and counts blocked attempts. No plaintext or deprecated-mode fallback exists.
+1. Install the official `discord/libdave` v1.3.0 release shared library into the ignored vendor directory:
 
-M3 must bind the official `discord/libdave` C ABI behind a provider, process MLS transitions/key ratchets, install a redacting log sink, verify fail-closed behavior and only then let readiness advance. M4 must add the audio/transport-encryption provider and playback queue after M3.
+```powershell
+# Windows PowerShell
+powershell -ExecutionPolicy Bypass -File scripts/install-libdave.ps1
+```
+
+```sh
+# Linux / macOS
+sh scripts/install-libdave.sh
+```
+
+The installers download only `https://github.com/discord/libdave/releases/download/v1.3.0/cpp/...`, verify the pinned archive SHA-256, extract `libdave.dll`/`libdave.so`/`libdave.dylib` plus the third-party license files, and verify the extracted library SHA-256 before moving it into `apps/bdiscord-voice-dave/vendor/`. The pinned values are:
+
+| Platform | Archive SHA-256 | Library SHA-256 |
+| --- | --- | --- |
+| Windows X64 | `82993c4a9e5836f1dca01b4f7afeba72454321034dc41fda74bc239f620be6a2` | `1764d01a717acc27e6f89d168b26674289999b36ff4690fd963e8c4acf84602e` |
+| Linux X64 | `096e2b4cb64f4c9a5551b954ff717a89db7c5fe94e901860c339dd98d6f2c15d` | `3e44c3e5126a667b3c16cd4ca382054ea277b30eff9e54cf1158dca9b7fc10e2` |
+| Linux ARM64 | `024bb556da335c884471256bcb30e4871e19b0a63aaaf9eec9898f83d8e5f81c` | `9051370e90c0f6ba9cbdb4d55c43ff2a37fe7138e552043bebde0238490e48bc` |
+| macOS ARM64 | `111e46c61f2fa7ef23c7a2f7840330e59bcdb75e77728d2244536a031e601e02` | `9e7f9e28462cc907d464a116e3bccae09d6847ba85bfd7647246a2ea78e31ac0` |
+| macOS X64 | `041140b9fe4059e777d512219f796d00c8a3e38e98eb14cd49c9c5804b64367a` | `9fb1e2936550def4992a8221835d98e41a4d3fa0bcb6b9e186726b7462ac403c` |
+
+2. Point `LibDaveConfig.library_path` at the installed file (or use `LibDaveConfig.official(path)`). `LibDave.Live` verifies the file SHA-256 again at layer initialization, dynamically loads it, validates all required exported C ABI symbols and requires `daveMaxSupportedProtocolVersion() == 1`. Missing files, hash mismatches, missing symbols, wrong protocol versions and unsupported platforms all fail closed with `available() == false` and redacted error codes; no session is created and media remains blocked.
+3. The vendor binary and extracted licenses are gitignored and are not committed. Keep the `licenses/` files next to the installed library when distributing an application.
+
+### Native dependency and license summary
+
+- **libdave**: MIT License, Copyright (c) 2024 Discord. The C API used is the official v1.3.0 `dave.h` ABI; no custom cryptography is implemented in this repository. The shim only dynamically loads the library, installs a discard-only log sink, validates symbols, owns session handles and copies caller-sized output buffers.
+- **BoringSSL** (bundled in the official libdave release): OpenSSL/SSLeay plus ISC-style licenses; see the extracted `licenses/boringssl`.
+- **mlspp** (Cisco): BSD 2-Clause License; see `licenses/mlspp`.
+- **nlohmann-json**: MIT License; see `licenses/nlohmann-json`.
+- **Discord Blood**: MIT License (repository `licenses/LICENSE`). The optional provider package does not redistribute libdave itself; installations must retain the upstream license files.
+
+### Native safety controls
+
+- `LibDave.Live` owns a bounded session table (maximum configured `max_sessions`, default 64; shim hard limit 256) and destroys any remaining native sessions plus releases the library on layer scope exit. `VoiceManager` destroys its per-guild provider session on leave/move/full reconnect/fatal close/shutdown; resume keeps the session.
+- `create_session`/`init_session` check the supplied cancellation token before create, between create and init, after init and before returning. A cancelled init destroys the newly created native handle.
+- The shim installs its discard-only log sink before any session creation. Native log messages, file paths and raw protocol/key bytes are never copied into Blood diagnostics or output; only severity counters are retained (`native_logs_discarded`). Error/status JSON is fixed-code/counter only.
+- The shim validates session tokens with slot generations, so stale/destroyed tokens return `not_initialized`; it rejects overlong IDs/paths and invalid output buffer sizes.
+- `probe_media_fail_closed` uses the official encryptor without a key ratchet and requires the official library's `MISSING_KEY_RATCHET` result; it never enables audio transmission.
 
 ## Developer examples
 
-- [`examples/voice-commands/`](../examples/voice-commands/main.blood): derived `/voice-join`, `/voice-leave`, `/voice-move`, `/voice-status`, `/voice-cancel` commands with `CONNECT` permission checks, guild-only checks, cooldowns, audit middleware, per-guild StateStore isolation, invalid-channel and not-connected errors. Run offline with `blood run examples/voice-commands -- try voice-status --json` or the script tests.
-- [`examples/voice-recovery/`](../examples/voice-recovery/main.blood): deterministic offline `VoiceManager` run using fake `VoiceTransport`/`VoiceUdp` layers: reversed event ordering, two guild sessions, move, interruption/resume with preserved Select Protocol/UDP, cancellation, `4017` DAVE-required failure, media refusal, 100 join/leave stress cycles, redacted logs and resource metrics. Run `blood build --dev examples/voice-recovery -o voice_recovery` and execute it to print a JSON summary.
-
-Example command handlers use `bdiscord.StateStore` as the offline control-plane state because current `bdiscord` command handlers are non-capturing function pointers. The real `VoiceManager` is demonstrated separately in `voice-recovery`; a production command bridge needs an explicit runtime/service seam in M4.
+- [`examples/voice-runtime/`](../examples/voice-runtime/main.blood): effectful `bdiscord.AppHandlers` layer (`VoiceRuntimeApp`) with `/voice-join`, `/voice-move`, `/voice-leave`, `/voice-status`, `/voice-cancel`, submitting typed commands to `VoiceCommandRuntime` and driving a real `VoiceManager` through `GatewayBridge`. Run offline with `blood test examples/voice-runtime` or `blood build --dev examples/voice-runtime -o voice-runtime`.
+- [`examples/voice-commands/`](../examples/voice-commands/main.blood): derived-command schema/policy demo with permissions, cooldowns, middleware and per-guild `StateStore` state. It remains useful for command declaration/validation; `voice-runtime` is the effectful command-to-manager path.
+- [`examples/voice-recovery/`](../examples/voice-recovery/main.blood): deterministic offline `VoiceManager` run using fake transport/UDP layers: reversed event ordering, two guild sessions, move, interruption/resume with preserved Select Protocol/UDP, cancellation, `4017` DAVE-required failure, media refusal, 100 join/leave stress cycles, redacted logs and resource metrics.
+- [`apps/bdiscord-voice-dave-bench/`](../apps/bdiscord-voice-dave-bench/main.blood): native measurement runner for the verified official provider; run `blood build --dev apps/bdiscord-voice-dave-bench -o voice-dave-bench` then execute it.
 
 ## Verification results at this checkpoint (Windows x86-64, Blood 0.0.26)
 
-- `blood check` and `blood lint`: `ok: check`, `0 lint findings` across core, voice package, voice benchmark package and both voice examples.
-- Tests: **767/767** native tests passed (`picked=767 executed=767 passed=767 failed=0 skipped=0 refused=0`): 736 preserved baseline tests, 4 Gateway bridge tests, 24 voice lifecycle/transport/stress tests, 2 voice-command tests and 1 voice-recovery test.
-- Existing benchmarks: **57/57** preserved, exit 0 (`--samples 5 --min-ms 50`).
-- New voice benchmarks: **11/11**, exit 0 (`--samples 10 --min-ms 200 --json`), single Windows run:
+### Mocked / deterministic tests (no native library)
 
-| Benchmark | Median ns/iter | Allocs/iter |
-| --- | ---: | ---: |
-| `bench_voice_close_classify` | 0.54 | 0 |
-| `bench_voice_diagnostics_json` | 259.37 | 14 |
-| `bench_voice_discovery_packet` | 65.48 | 4 |
-| `bench_voice_endpoint_validate` | 19.49 | 0 |
-| `bench_voice_heartbeat_payload` | 33.50 | 1 |
-| `bench_voice_identify_payload` | 101.00 | 5 |
-| `bench_voice_lifecycle_transition` | 0.28 | 0 |
-| `bench_voice_log_redacted_json` | 179.93 | 7 |
-| `bench_voice_outbound_queue` | 15.11 | 1 |
-| `bench_voice_resume_payload` | 66.48 | 3 |
-| `bench_voice_select_protocol_payload` | 79.48 | 4 |
+- `blood check` and `blood lint`: `ok: check`, `0 lint findings` across core, `bdiscord_voice`, `bdiscord_voice_dave`, both benchmark packages and all voice examples.
+- Native tests: **783/783** passed (`picked=783 executed=783 passed=783 failed=0 skipped=0 refused=0`), preserving all 767 M2 tests and adding 16 tests: 5 M2 follow-up voice tests (3 runtime queue tests + 2 real local socket adapter tests), 4 M3 voice state-machine tests (3 mock-provider + 1 `LiveWithDave` runtime), 5 real libdave provider tests (including `VoiceManager` integration) and 2 effectful `voice-runtime` example tests. No existing test was removed or weakened.
+- Existing benchmarks: **57/57** preserved, exit 0. Voice benchmark package now has **16/16** benchmarks (11 existing M2 + 5 M3 DAVE framing/readiness/diagnostics/provider-info/unavailable-path), exit 0. Native provider measurements are separate from `blood bench` because they require the installed official library.
+- Independent consumers against local snapshot `v0.17.0-m3-ci`: core-only (6 verified deps, no voice/DAVE/FFI), optional voice (7 verified deps, no DAVE/FFI) and optional DAVE (8 verified deps, `allow_ffi: true`, official DLL, missing-library/wrong-hash fail-closed tests) all passed lock/check/lint/test/build; core run without token exits 2, voice and DAVE executables exit 0 with redacted summaries. Details in [TESTING.md](TESTING.md).
 
-Host variance applies; these are measurements, not improvement claims.
+### Real native libdave v1.3.0 integration (Windows x86-64)
 
-### Stress and cleanup
+- Official library SHA-256 verified at layer init (`1764d01a...602e`), `daveMaxSupportedProtocolVersion() == 1`, all required symbols resolved, discard-only log sink installed before any session.
+- Tests passed for: session create/init/destroy, protocol version read, marshalled key package generation (fresh per call), invalid external sender fail-closed, invalid proposals fail-closed, commit `Ignored` path, welcome `Failed` path, media missing-key-ratchet fail-closed probe, cancellation before init with zero active sessions, missing library/wrong SHA-256/incompatible protocol fail-closed paths, two-guild session isolation, and 64 repeated create/destroy cycles with zero active sessions.
+- `VoiceManager` + real provider test passed: handshake to Session Description created one native session and sent key package (opcode 26); invalid external sender/proposals recorded `mls_failure` without `dave_ready`; invalid welcome sent opcode 31, reset/re-initialized and sent a fresh key package; protocol-0 downgrade completed; `send_audio` remained refused; shutdown destroyed the native session and left zero active transport/UDP/provider sessions.
+- Native measurement runner (`apps/bdiscord-voice-dave-bench`, single Windows run): `ok=true`, 5 layer acquire/release cycles avg **2,343,960 ns** (~2.34 ms; includes file SHA-256 verification, dynamic load, symbol validation and release), 100 session create+init+destroy avg **87,401 ns**, 50 key-package generations avg **118,812 ns**, 20 four-guild session cycles avg **973,555 ns**, 50 media fail-closed probes avg **446 ns**, 181 sessions created/destroyed with **0 active sessions**, 1,165 native log messages discarded with no raw native log output, heap ended at ~13.76 MB, RSS moved ~4.06 MB → ~6.03 MB, single-threaded. Host variance applies; these are measurements, not performance claims.
 
-`examples/voice-recovery` (100 cycles) reported `ok=true`, transport connects 104 / active 0, UDP opened 103 / active 0, active sessions 0, open WebSocket 0, open UDP 0, unfinished queued frames 0, threads 1 (no voice threads spawned). The package stress test runs 200 additional join/handshake/speaking/leave cycles and asserts zero active transport/UDP sockets, zero queued outbound frames and bounded heap growth. In the example run, RSS moved from about 4.07 MB to 4.76 MB and heap bytes ended at about 1.16 MB after the cycles (allocator/host variance; no unbounded growth is claimed to be mathematically proven).
+### Official interoperability and live Discord status
 
-### Compatibility
+- **Not performed / not claimed:** establishing a real MLS group with an official external-sender fixture, official encrypted media roundtrip/interoperability, or live Discord voice/DAVE. The official libdave public C API does not expose external-sender creation; the upstream test wrapper is not part of the prebuilt release. The M3 native tests exercise the official library's session/key-package/error/fail-closed paths and the provider's state machine with synthetic opcodes, not encrypted interoperability. A passthrough roundtrip was not used as proof of encrypted DAVE interoperability.
+- **Unverified live behavior:** no authenticated Discord operation, live voice WebSocket/UDP connection, voice credential use, real audio transmission/reception/recording, or real DAVE key exchange was performed. `send_audio` remains permanently refused in M3.
 
-- A fresh basic consumer depending only on `bdiscord` (no voice package/native library) passed lock/check/lint/test/build and exited 2 without a token as expected.
-- A fresh optional voice consumer depending on `bdiscord_voice` passed lock/check/lint/test/build/run (`voice-consumer-ok=true`). Transitive `bdiscord` from `bdiscord_voice` requires a root `Grant { via: ["bdiscord_voice", "bdiscord"], caps: [...] }` when not listed directly.
-- Available standalone bot copy (67 bot-owned tests, its own older branch) passed check/lint/67 tests/build against a snapshot of this tree; the separate 76-test standalone bot branch referenced by the 0.16 record is not present in this workspace and was not re-executed here.
-- CLI/showcase builds and `bdiscord --version` (`0.16.0`) / `showcase --demo` passed unchanged.
+### M2 follow-up verification
+
+- Standalone bot: the actual private 76-test bot repository on branch `feature/m7a-0.16.0` (HEAD `7a1940c`, pinned to `v0.16.0-preview`) was located, copied to an isolated temp directory, repointed to a local snapshot of this tree, and verified: `pkg lock` 6 verified dependencies, `check` ok, `lint` 0 findings, **76/76** native tests passed, build ok. The original repository with untracked build artifacts was not modified.
+- Effectful runtime integration: `examples/voice-runtime` 2/2 tests passed and executable output showed `voice join queued request=1`, status `phase=awaiting_hello media_ready=false dave_ready=false`, cancel queued and `after_cancel=disconnected`, `accepted=2 processed=2 active=0`. Queue bounds, per-guild cap, pre-cancel token rejection, deadline expiry and typed cancel dropping queued work are covered by tests.
+- Transport review/fixes: resume now preserves the UDP socket (M2 regression fixed; test asserts UDP opened unchanged, closed 0, active 1 across resume). Actual socket tests passed: `VoiceUdp.Live` completed IP Discovery against a local loopback UDP socket; the live WebSocket adapter path exchanged text/binary/close against a local loopback server through the test-only loopback adapter.
+- Existing 767 tests, 57 existing benchmarks, CLI/showcase builds and both core-only/optional-voice consumers remain compatible; details are recorded in `docs/TESTING.md` and `docs/COMPATIBILITY.md`.
 
 ## Security notes and limitations
 
-- Voice tokens, session ids and key material never enter `Event`, `VoiceStatus`, `VoiceDiagnostics`, `Show` output or logs. The Gateway bridge keeps raw credentials in process memory only and redacts them in `Show`; the voice package stores the transport key length, not the key bytes.
-- `GatewayBridgeService.Shared` consumes its handle at scope exit. `VoiceManager` must be shut down/closed to release its handle and close sockets. Do not share a bridge with another process.
-- No authenticated Discord operations, live voice connection, Linux/macOS execution, transport encryption implementation, DAVE/MLS implementation, Opus/FFmpeg integration or audio playback was performed in M1–M2.
-- Live voice verification requires separate authorization and a dedicated test environment. GitHub Actions remains blocked by the existing billing restriction; Linux/macOS remain unverified.
+- Voice tokens, session ids, MLS frames, key packages, key material and private session data never enter `VoiceStatus`, `VoiceDiagnostics`, `DaveDiagnostics`, `Show` output or logs. The Gateway bridge keeps raw credentials in process memory only and redacts them in `Show`; the voice package stores the transport key length, not the key bytes; the provider stores no self user id, guild id, raw frames or native log text in Blood diagnostics.
+- `GatewayBridgeService.Shared` consumes its handle at scope exit. `VoiceManager` must be shut down/closed with the matching `shutdown`/`shutdown_with_dave` method to release its handle, close sockets and destroy native provider sessions; provider layer scope exit also destroys any remaining sessions as a safety net.
+- No transport media encryption/RTP send path, Opus/FFmpeg integration or audio playback is implemented. `dave_ready` is a provider readiness signal only; `audio_ready` and `media_ready` stay false and `send_audio` always refuses.
+- No live Discord voice/DAVE verification, no authenticated Discord operations, no Linux/macOS execution in this environment, and no encrypted interoperability proof. GitHub Actions remains blocked by the existing billing restriction.
+- Live voice verification requires separate authorization and a dedicated test environment.

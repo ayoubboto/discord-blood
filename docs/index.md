@@ -18,7 +18,7 @@
 | Try a complete bot without credentials | [Community notice board](WORKSHOP.md) |
 | Read the implementation | [Workshop source](../apps/hello/workshop.blood) |
 | Add commands and handlers | [Client package](../apps/bdiscord/README.md) |
-| Optional voice lifecycle/transport (unreleased 0.17.0 M1–M2) | [Voice guide](VOICE.md) |
+| Optional voice lifecycle/transport/DAVE provider (unreleased 0.17.0 M1–M3) | [Voice guide](VOICE.md) |
 | Understand the module layout | [Architecture](ARCHITECTURE.md) |
 | Upgrade an existing application | [Migration](MIGRATION.md) |
 | Review the 0.13.0 release | [0.13.0-preview notes](release-notes-0.13.0-preview.md) |

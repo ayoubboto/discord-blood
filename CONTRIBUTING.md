@@ -12,7 +12,7 @@ Thanks for helping improve Discord Blood. The SDK, examples and tests are Blood-
 
 ## Ground rules
 
-- Everything in the SDK and tests is Blood: no Python, JavaScript, Rust, Go or extra C.
+- Core SDK, examples and tests are Blood: no Python, JavaScript, Rust, Go or extra C. The optional native `bdiscord_voice_dave` provider has one small C ABI shim (`shim.c`) solely to dynamically load the official libdave shared library and marshal buffers; it contains no protocol or cryptographic implementation and is not linked into core `bdiscord` or pure-Blood `bdiscord_voice`.
 - Keep `blood lint` at 0 findings: every public function must be reached by production code (the example app counts) and covered by a test.
 - Never add a test that needs a real token or hits Discord. Use deterministic Blood-native tests and HTTP/Gateway stubs.
 - Document every limit you enforce in a builder with a constant and a test.
@@ -34,14 +34,16 @@ Run commands from the workspace root (the directory containing `workspace.blood`
 ## Build and verify
 
 ```sh
-blood check apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-bench apps/bdiscord-cli apps/hello apps/bdiscord-bench examples/voice-commands examples/voice-recovery
-blood lint apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-bench apps/bdiscord-cli apps/hello apps/bdiscord-bench examples/voice-commands examples/voice-recovery
-blood test --engine native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice examples/voice-commands examples/voice-recovery
+blood check apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-bench apps/bdiscord-voice-dave-bench apps/bdiscord-cli apps/hello apps/bdiscord-bench examples/voice-commands examples/voice-recovery examples/voice-runtime
+blood lint apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-bench apps/bdiscord-voice-dave-bench apps/bdiscord-cli apps/hello apps/bdiscord-bench examples/voice-commands examples/voice-recovery examples/voice-runtime
+blood test --engine native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice apps/bdiscord-voice-dave examples/voice-commands examples/voice-recovery examples/voice-runtime
 blood build --dev apps/bdiscord-cli -o bdiscord
 blood build --dev apps/hello -o showcase
 ./bdiscord --version
 ./showcase --demo
 ```
+
+The optional `apps/bdiscord-voice-dave` tests and `apps/bdiscord-voice-dave-bench` runner require the verified official libdave v1.3.0 library in `apps/bdiscord-voice-dave/vendor/` (`scripts/install-libdave.ps1` on Windows or `sh scripts/install-libdave.sh` on Linux/macOS). Pure-Blood tests and core/voice consumers do not require it.
 
 On Windows use `.\bdiscord.exe` and `.\showcase.exe`. Benchmarks can be run with:
 

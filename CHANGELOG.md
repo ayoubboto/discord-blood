@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.17.0 M1–M3 (unreleased offline checkpoint)
+
+- **Optional voice lifecycle/transport:** added `bdiscord_voice` package with `VoiceManager`, per-guild sessions, Gateway bridge, voice WebSocket/UDP handshake, IP Discovery, Select Protocol, heartbeats/ACK/sequence/resume, bounded reconnect/queues, close-code handling and fail-closed media boundary.
+- **M2 follow-up:** fixed resume to preserve the UDP socket and Select Protocol; added bounded typed `VoiceCommandRuntime` (`Join/Move/Leave/Status/Cancel`, per-guild cap 8, global cap 64, batch 8, cancellation/deadline checks, typed cancel dropping pending guild work) and `examples/voice-runtime` proving effectful `AppHandlers` → real `VoiceManager`; added real local UDP and loopback WebSocket adapter tests.
+- **M3 official libdave provider:** added optional `bdiscord_voice_dave` package with C ABI shim dynamically loading verified official `discord/libdave` v1.3.0; `DaveProvider` seam/`Unavailable` fail-closed default; `VoiceManager` `_with_dave` methods and opcodes 21–31 handling (including client 23/31 and server 21/22/24/25/27/29/30); cancellation-aware init, explicit native session ownership/cleanup, SHA-256/protocol verification, discard-only native log sink, redacted diagnostics, fail-closed media probe; installation scripts with pinned archive/library SHA-256 and license extraction; native measurement runner.
+- **Verification:** `blood check` ok; `blood lint` 0 findings; **783/783** native tests (all 767 M2 tests preserved + 16 follow-up/M3 tests); **57/57** existing benchmarks and **16/16** voice/DAVE pure benchmarks; real official libdave Windows DLL tests passed; standalone 76-test bot passed in isolated copy; core-only, optional-voice and optional-DAVE consumer verification recorded in docs. No live Discord voice/DAVE, encrypted interoperability, audio playback, publication, push, merge or release tag.
+
 ## 0.16.0-preview (published pre-release)
 
 - **M7-B focused live verification and fixes:** executed a 30-minute stability session with durable test configuration (30 scheduled announcements succeeded, no rate limits or unfinished work), controlled RESUME, REST pooling/latency comparison, isolated synthetic warning/audit persistence and restart recovery. Live testing found missing derived-command dispatch and public deferred-ephemeral replies; fixed with runtime dispatch and additive `CommandPolicy.defer_ephemeral`/`ComponentRoute.defer_ephemeral` fields (no `AckStrategy` enum change). Added 7 SDK regressions and 3 standalone bot tests.
