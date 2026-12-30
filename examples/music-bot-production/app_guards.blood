@@ -106,7 +106,22 @@ pub layer ProductionAppHandlers(config: music_bot.MusicBotConfig, self_user_id: 
         if ctx.event.guild == guild {
             if ctx.event.kind == "GUILD_CREATE" {
                 match ctx.event.guild_snapshot() {
-                    .Some(g) => ProductionSafety.initialize_guild(guild, g.voice_states, self_user_id),
+                    .Some(g) => {
+                        ProductionSafety.initialize_guild(guild, g.voice_states, self_user_id)
+                        // Initialize the reusable presence map from the same authoritative
+                        // initial snapshot so join/policy checks see the same participant state.
+                        music_bot.MusicPresence.clear()
+                        for i in 0..g.voice_states.len() {
+                            let vs = g.voice_states[i]
+                            if bdiscord.valid_id(vs.user_id) {
+                                if bdiscord.valid_id(vs.channel) {
+                                    music_bot.MusicPresence.set_voice_channel(guild, vs.user_id, vs.channel)
+                                } else {
+                                    music_bot.MusicPresence.clear_voice_channel(guild, vs.user_id)
+                                }
+                            }
+                        }
+                    },
                     .None => (),
                 }
             } else if ctx.event.kind == "VOICE_STATE_UPDATE" {

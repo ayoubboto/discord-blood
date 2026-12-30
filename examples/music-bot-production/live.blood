@@ -63,6 +63,18 @@ pub fn run_production_live_until(token: str, config: ProductionConfig, self_user
                 let next_diag_ms = run_start_ms + diag_interval_ms
                 while !pump_stop.is_stopping() && !control.is_stopping() {
                     let now = std.sys.Clock.now() / 1_000_000u64
+                    // Voice reconnect/resume can miss participant updates; mark state stale and
+                    // fail closed (stop/leave/end run) rather than trusting stale presence.
+                    match bdiscord_voice.MusicRuntime.voice_status(diag_guild) {
+                        .Some(st) => {
+                            if st.phase is bdiscord_voice.ConnectionPhase.Reconnecting
+                                || st.phase is bdiscord_voice.ConnectionPhase.Resuming
+                                || st.phase is bdiscord_voice.ConnectionPhase.AwaitingResumed {
+                                ProductionSafety.mark_participants_stale()
+                            }
+                        },
+                        .None => (),
+                    }
                     if ProductionSafety.violation() != "none" {
                         prod_safety_stop_and_leave(diag_guild, now)
                         pump_stop.stop()

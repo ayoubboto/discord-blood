@@ -47,7 +47,7 @@ pub fn production_diagnostics_config_from_env() -> Result<ProductionDiagnosticsC
 
 pub fn production_safe_stop_reason(raw: str) -> str {
     if raw == "none" || raw == "unauthorized_participant" || raw == "no_authorized_participant"
-        || raw == "unexpected_voice_channel" {
+        || raw == "unexpected_voice_channel" || raw == "participant_state_stale" {
         return raw.clone()
     }
     "other"
@@ -107,9 +107,22 @@ pub struct ProductionDiagnosticsSnapshot {
     pub elapsed_ms: u64 = 0u64,
     pub connection_phase: str = "idle",
     pub transport_ready: bool = false,
+    pub transport_encryption_ready: bool = false,
     pub dave_required: bool = false,
     pub dave_ready: bool = false,
     pub dave_protocol_version: u16 = 0u16,
+    pub dave_provider_available: bool = false,
+    pub dave_provider_integrity_verified: bool = false,
+    pub dave_provider_library_loaded: bool = false,
+    pub dave_provider_max_protocol_version: u16 = 0u16,
+    pub dave_provider_error: str = "none",
+    pub media_frames_encrypted: u64 = 0u64,
+    pub media_frames_decrypted: u64 = 0u64,
+    pub media_encrypt_failures: u64 = 0u64,
+    pub media_frames_sent: u64 = 0u64,
+    pub media_frames_blocked: u64 = 0u64,
+    pub media_send_failures: u64 = 0u64,
+    pub media_bytes_sent: u64 = 0u64,
     pub selected_mode: str = "none",
     pub audio_ready: bool = false,
     pub playback_ready: bool = false,
@@ -175,9 +188,16 @@ pub fn ProductionDiagnosticsSnapshot.json(s: ProductionDiagnosticsSnapshot) -> s
     out.push(",\"elapsed_ms\":${s.elapsed_ms}")
     out.push(",\"connection_phase\":\"${production_safe_label(s.connection_phase)}\"")
     out.push(",\"transport_ready\":${if s.transport_ready { "true" } else { "false" }}")
+    out.push(",\"transport_encryption_ready\":${if s.transport_encryption_ready { "true" } else { "false" }}")
     out.push(",\"dave_required\":${if s.dave_required { "true" } else { "false" }}")
     out.push(",\"dave_ready\":${if s.dave_ready { "true" } else { "false" }}")
     out.push(",\"dave_protocol_version\":${s.dave_protocol_version}")
+    out.push(",\"dave_provider_available\":${if s.dave_provider_available { "true" } else { "false" }}")
+    out.push(",\"dave_provider_integrity_verified\":${if s.dave_provider_integrity_verified { "true" } else { "false" }}")
+    out.push(",\"dave_provider_library_loaded\":${if s.dave_provider_library_loaded { "true" } else { "false" }}")
+    out.push(",\"dave_provider_max_protocol_version\":${s.dave_provider_max_protocol_version}")
+    out.push(",\"dave_provider_error\":\"${production_safe_failure(s.dave_provider_error)}\"")
+    out.push(",\"media\":{\"frames_encrypted\":${s.media_frames_encrypted},\"frames_decrypted\":${s.media_frames_decrypted},\"encrypt_failures\":${s.media_encrypt_failures},\"frames_sent\":${s.media_frames_sent},\"frames_blocked\":${s.media_frames_blocked},\"send_failures\":${s.media_send_failures},\"bytes_sent\":${s.media_bytes_sent}}")
     out.push(",\"selected_mode\":\"${production_safe_mode(s.selected_mode)}\"")
     out.push(",\"audio_ready\":${if s.audio_ready { "true" } else { "false" }}")
     out.push(",\"playback_ready\":${if s.playback_ready { "true" } else { "false" }}")
@@ -233,6 +253,7 @@ pub fn production_diagnostics_snapshot(
         .None => bdiscord_voice.MediaReadiness {},
     }
     let selected_mode = match voice { .Some(st) => st.selected_mode.clone(), .None => "" }
+    let transport_encryption_ready = readiness.transport_ready && (selected_mode == "aead_aes256_gcm_rtpsize" || selected_mode == "aead_xchacha20_poly1305_rtpsize")
     let dave_version = match voice { .Some(st) => st.dave_protocol_version, .None => 0u16 }
     let reconnect_attempts = match voice { .Some(st) => st.reconnect_attempts, .None => 0u64 }
     let last_error = match voice { .Some(st) => st.last_error.clone(), .None => "" }
@@ -250,14 +271,28 @@ pub fn production_diagnostics_snapshot(
     let open_udp = d.voice.open_udp
     let active_players = d.players.players
     let cleanup = active_sessions == 0u64 && open_ws == 0u64 && open_udp == 0u64 && active_players == 0u64 && opus.active_contexts == 0u64 && dave.active_sessions == 0u64
+    let provider_error = if dave_info.error.len() == 0u64 { "none" } else { dave_info.error.clone() }
     ProductionDiagnosticsSnapshot {
         event: event.clone(),
         elapsed_ms,
         connection_phase: phase,
         transport_ready: readiness.transport_ready,
+        transport_encryption_ready,
         dave_required: readiness.dave_required,
         dave_ready: readiness.dave_ready,
         dave_protocol_version: dave_version,
+        dave_provider_available: dave_info.available,
+        dave_provider_integrity_verified: dave_info.integrity_verified,
+        dave_provider_library_loaded: dave_info.library_loaded,
+        dave_provider_max_protocol_version: dave_info.max_protocol_version,
+        dave_provider_error: provider_error,
+        media_frames_encrypted: dave.media_frames_encrypted,
+        media_frames_decrypted: dave.media_frames_decrypted,
+        media_encrypt_failures: dave.media_encrypt_failures,
+        media_frames_sent: d.voice.media_frames_sent,
+        media_frames_blocked: d.voice.media_sends_blocked,
+        media_send_failures: d.voice.media_send_failures,
+        media_bytes_sent: d.voice.media_bytes_sent,
         selected_mode,
         audio_ready: readiness.audio_ready,
         playback_ready: readiness.playback_ready,
@@ -304,7 +339,7 @@ pub fn production_diagnostics_snapshot(
         dave_sessions_created: dave.sessions_created,
         dave_sessions_destroyed: dave.sessions_destroyed,
         dave_active_sessions: dave.active_sessions,
-        native_logs_discarded: dave.native_logs_discarded + dave_info.native_logs_discarded,
+        native_logs_discarded: dave.native_logs_discarded,
         cleanup_complete: cleanup,
         safety_known: safety.known,
         safety_authorized_present: safety.authorized_present,

@@ -268,6 +268,7 @@ priv struct ProdGatewayState {
     saw_resumed: bool = false,
     saw_completed: bool = false,
     saw_left: bool = false,
+    active_snapshot: ProductionDiagnosticsSnapshot = ProductionDiagnosticsSnapshot {},
     sent: Vec<str> = [],
 }
 
@@ -279,10 +280,11 @@ priv service ProdGatewayCtl {
     fn phase() -> u64;
     fn peer_session() -> u64;
     fn flags() -> (bool, bool, bool, bool, bool, bool);
+    fn active_snapshot() -> ProductionDiagnosticsSnapshot;
     fn sent() -> Vec<str>;
 }
 
-priv layer ProdGateway: bdiscord.GatewayTransport, ProdGatewayCtl needs { std.sys.Clock, bdiscord_voice.MusicRuntime, ProdVoiceCtl, bdiscord_voice.DaveProvider, std.sys.Process, ProductionSafety } {
+priv layer ProdGateway: bdiscord.GatewayTransport, ProdGatewayCtl needs { std.sys.Clock, bdiscord_voice.MusicRuntime, ProdVoiceCtl, bdiscord_voice.DaveProvider, std.sys.Process, ProductionSafety, bdiscord_voice_opus.LibOpusDiagnostics } {
     let state: std.sync.Mutex<ProdGatewayState> = std.sync.Mutex.new(ProdGatewayState {})
     defer prod_gateway_shutdown(move state)
 
@@ -419,8 +421,14 @@ priv layer ProdGateway: bdiscord.GatewayTransport, ProdGatewayCtl needs { std.sy
                 return .Err(bdiscord.GatewayTransportError { detail: "waiting for voice and DAVE", kind: .Timeout })
             }
             if s.phase == 4u64 {
-                if current_title == "Production Tone" && is_playing {
+                if current_title == "Production Tone" && is_playing && bdiscord_voice.MusicRuntime.diagnostics().voice.media_frames_sent > 0u64 {
                     s.saw_playing = true
+                    s.active_snapshot = production_diagnostics_snapshot(
+                        "10", "periodic", 1u64,
+                        bdiscord_voice_opus.LibOpusDiagnostics.info(),
+                        bdiscord_voice.DaveProvider.info(),
+                        bdiscord_voice.DaveProvider.diagnostics(),
+                    )
                     s.phase = 5u64
                     return .Ok(.Some(bdiscord.GatewayEvent.Text { text: "{\"op\":0,\"s\":7,\"t\":\"INTERACTION_CREATE\",\"d\":${prod_interaction("3", "pause", "2000", perms, "[]")}}" }))
                 }
@@ -479,6 +487,9 @@ priv layer ProdGateway: bdiscord.GatewayTransport, ProdGatewayCtl needs { std.sy
         std.sync.Mutex.with<ProdGatewayState, (bool, bool, bool, bool, bool, bool)>(state, |mut s: ProdGatewayState| -> (bool, bool, bool, bool, bool, bool) {
             (s.peer_prepared, s.saw_playing, s.saw_paused, s.saw_resumed, s.saw_completed, s.saw_left)
         })
+    }
+    fn active_snapshot() -> ProductionDiagnosticsSnapshot {
+        std.sync.Mutex.with<ProdGatewayState, ProductionDiagnosticsSnapshot>(state, |mut s: ProdGatewayState| -> ProductionDiagnosticsSnapshot { s.active_snapshot.clone() })
     }
     fn sent() -> Vec<str> {
         std.sync.Mutex.with<ProdGatewayState, Vec<str>>(state, |mut s: ProdGatewayState| -> Vec<str> { s.sent.clone() })
@@ -635,11 +646,34 @@ test "production composition offline: effectful dispatch, official libopus+libda
             assert decoded.len() == 1920u64 && prod_pcm_energy(decoded.view_of()) > 100_000u64
             let voice_diag = bdiscord_voice.MusicRuntime.diagnostics()
             assert voice_diag.voice.media_frames_sent > 0u64 && voice_diag.players.tracks_started >= 1u64
+            // Successful live-readiness state was captured while the voice session was active
+            // (transport was already closed by the final leave command at this point).
+            let active_snap = ProdGatewayCtl.active_snapshot()
+            assert active_snap.transport_encryption_ready
+            assert active_snap.dave_provider_available && active_snap.dave_provider_integrity_verified && active_snap.dave_provider_library_loaded
+            assert active_snap.dave_provider_max_protocol_version >= 1u16
+            assert active_snap.dave_provider_error == "none"
+            assert active_snap.dave_ready && active_snap.dave_required && active_snap.dave_protocol_version == 1u16
+            assert active_snap.selected_mode == "aead_aes256_gcm_rtpsize"
+            assert active_snap.media_frames_encrypted > 0u64
+            assert active_snap.media_frames_sent > 0u64 && active_snap.media_bytes_sent > 0u64
+            assert active_snap.media_encrypt_failures == 0u64 && active_snap.media_send_failures == 0u64
+            let active_json = active_snap.json()
+            assert active_json.contains("\"transport_encryption_ready\":true")
+            assert active_json.contains("\"dave_provider_available\":true")
+            assert active_json.contains("\"dave_provider_integrity_verified\":true")
+            assert active_json.contains("\"dave_provider_library_loaded\":true")
+            assert active_json.contains("\"dave_ready\":true") && active_json.contains("\"dave_required\":true")
+            assert active_json.contains("\"media\":{\"frames_encrypted\":")
+            assert active_json.contains("\"frames_decrypted\":")
+            assert active_json.contains("\"frames_sent\":")
+            assert !active_json.contains("fixture") && !active_json.contains("tok1")
             let _ = bdiscord_voice.MusicRuntime.shutdown(std.sys.Clock.now() / 1_000_000u64)
             assert bdiscord_voice.MusicRuntime.diagnostics().closed
             assert bdiscord_voice.DaveProvider.destroy_session(peer) is .Ok(_)
             let dave_diag = bdiscord_voice.DaveProvider.diagnostics()
             assert dave_diag.active_sessions == 0u64 && dave_diag.media_frames_encrypted > 0u64 && dave_diag.media_frames_decrypted > 0u64
+            assert dave_diag.native_logs_discarded > 0u64
             let opus_info = bdiscord_voice_opus.LibOpusDiagnostics.info()
             assert opus_info.frames_encoded > 0u64 && opus_info.frames_decoded > 0u64 && opus_info.active_contexts == 0u64
             assert ProdVoiceCtl.active() == 0u64 && ProdUdpCtl.active() == 0u64
@@ -651,12 +685,28 @@ test "production composition offline: effectful dispatch, official libopus+libda
             )
             final_snap.shutdown_duration_ms = 1u64
             final_snap.shutdown_bounded = true
+            // After shutdown the transport is closed (so transport readiness is false), while
+            // provider metadata and accumulated media counters still reflect actual state.
+            assert !final_snap.transport_encryption_ready
+            assert final_snap.dave_provider_available && final_snap.dave_provider_integrity_verified && final_snap.dave_provider_library_loaded
+            assert final_snap.dave_provider_error == "none"
+            assert final_snap.media_frames_encrypted > 0u64 && final_snap.media_frames_decrypted > 0u64
+            assert final_snap.media_frames_sent > 0u64 && final_snap.media_bytes_sent > 0u64
+            assert final_snap.media_encrypt_failures == 0u64 && final_snap.media_send_failures == 0u64
+            assert final_snap.native_logs_discarded == dave_diag.native_logs_discarded
             let final_json = final_snap.json()
             assert final_json.contains("\"event\":\"final\"")
             assert final_json.contains("\"cleanup_complete\":true")
             assert final_json.contains("\"shutdown_bounded\":true")
             assert final_json.contains("\"participants_known\":true")
             assert final_json.contains("\"stop_reason\":\"none\"")
+            assert final_json.contains("\"transport_encryption_ready\":false")
+            assert final_json.contains("\"dave_provider_available\":true")
+            assert final_json.contains("\"dave_provider_integrity_verified\":true")
+            assert final_json.contains("\"dave_provider_library_loaded\":true")
+            assert final_json.contains("\"media\":{\"frames_encrypted\":")
+            assert final_json.contains("\"frames_decrypted\":")
+            assert final_json.contains("\"frames_sent\":")
             assert final_json.contains("\"media_frames_sent\"") == false
             assert !final_json.contains("fixture") && !final_json.contains("tok1")
             let safety_status = ProductionSafety.status()
@@ -723,11 +773,14 @@ test "M7-A production composition blocks playback when participant state is unkn
         assert ProductionSafety.status().denied_interactions == 1u64
 
         // Known initial state with the authorized tester in the configured voice channel allows join.
-        let initial: Vec<bdiscord.VoiceState> = [
-            bdiscord.VoiceState { guild: "10", channel: "20", user_id: "2000", session_id: "vs-2000" },
-        ]
-        ProductionSafety.initialize_guild("10", initial, "1000")
+        // The GUILD_CREATE handler must initialize both safety state and MusicPresence from the
+        // same authoritative initial snapshot.
+        let .Ok(initial_guild) = bdiscord.decode_json("{\"id\":\"10\",\"name\":\"Guild\",\"owner_id\":\"2000\",\"voice_states\":[{\"user_id\":\"2000\",\"channel_id\":\"20\",\"session_id\":\"vs-2000\"}]}") else { assert false; return }
+        let .Some(initial_event) = bdiscord.event_from("GUILD_CREATE", initial_guild, "!") else { assert false; return }
+        let _ = bdiscord.AppHandlers.event(bdiscord.EventContext { event: initial_event, now_ms: 19u64 })
         assert ProductionSafety.status().known
+        assert music_bot.MusicPresence.voice_channel("10", "2000") == "20"
+        assert music_bot.MusicPresence.voice_channel("10", "3000") == ""
         assert bdiscord_voice.MusicRuntime.join("10", "20", bdiscord_voice.JoinOptions {}, 20u64, .None) is .Ok(_)
         let joined = bdiscord_voice.MusicRuntime.voice_status("10")
         assert joined is .Some(st) && st.channel_id == "20"
@@ -740,6 +793,23 @@ test "M7-A production composition blocks playback when participant state is unkn
         assert ProductionSafety.violation() == "unauthorized_participant"
         assert ProductionSafety.status().unauthorized_present == 1u64
         assert bdiscord_voice.MusicRuntime.voice_status("10") is .None
+        // Failed/unavailable provider state is reported honestly: no fabricated success counters.
+        let failed_snap = production_diagnostics_snapshot(
+            "10", "periodic", 35u64,
+            bdiscord_voice_opus.LibOpusInfo {},
+            bdiscord_voice.DaveProvider.info(),
+            bdiscord_voice.DaveProvider.diagnostics(),
+        )
+        assert !failed_snap.transport_encryption_ready && !failed_snap.dave_ready
+        assert !failed_snap.dave_provider_available && !failed_snap.dave_provider_integrity_verified && !failed_snap.dave_provider_library_loaded
+        assert failed_snap.dave_provider_error == "provider_unavailable"
+        assert failed_snap.media_frames_encrypted == 0u64 && failed_snap.media_frames_decrypted == 0u64
+        assert failed_snap.media_frames_sent == 0u64 && failed_snap.media_frames_blocked == 0u64
+        assert failed_snap.media_encrypt_failures == 0u64 && failed_snap.media_send_failures == 0u64
+        let failed_json = failed_snap.json()
+        assert failed_json.contains("\"dave_provider_available\":false")
+        assert failed_json.contains("\"dave_provider_error\":\"provider_unavailable\"")
+        assert failed_json.contains("\"frames_encrypted\":0,\"frames_decrypted\":0,\"encrypt_failures\":0,\"frames_sent\":0")
         let _ = bdiscord_voice.MusicRuntime.shutdown(40u64)
         bdiscord.GatewayBridge.close(move bridge)
     }

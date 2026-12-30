@@ -12,7 +12,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         out.push("  live       connect with official libopus/libdave and run the guarded production music bot\n")
         out.push("  plan       read-only guild command plan (default create-only; optional --mode create-only|update-only)\n")
         out.push("  deploy     --preview read-only or --apply (requires explicit --mode create-only|update-only and --manifest/MUSIC_BOT_COMMAND_MANIFEST)\n")
-        out.push("  cleanup-plan --manifest <path>  read-only manifest-based cleanup preview and baseline comparison\n")
+        out.push("  cleanup-plan --manifest <path> [--json]  read-only manifest cleanup preview and baseline comparison\n")
+        out.push("  cleanup-apply --apply --manifest <path> --confirm-deletions <n> [--json]  guarded cleanup apply\n")
         out.push("  preflight  non-authenticated offline checks (no credentials read, no Discord connection)\n")
         out.push("Live environment: DISCORD_BOT_TOKEN, DISCORD_APPLICATION_ID, DISCORD_GUILD_ID, MUSIC_BOT_VOICE_CHANNEL_ID, MUSIC_BOT_INTERACTION_CHANNEL_ID, MUSIC_BOT_AUTHORIZED_USER_IDS\n")
         out.push("Optional: MUSIC_BOT_INITIAL_VOLUME_PERCENT (1-50, default 25), MUSIC_BOT_MAX_SESSION_SECONDS (1-3600, default 1800), MUSIC_BOT_RUN_SECONDS, MUSIC_BOT_PUMP_MS\n")
@@ -29,10 +30,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()),
         std.tasks.Tasks = std.tasks.PoolTasks,
         bdiscord_voice_opus.LibOpusShim, bdiscord_voice_dave.LibDaveShim,
+        ProductionManifestWriter.File,
     } {
         if words[0u64] == "live" { return run_production_live_main() }
         if words[0u64] == "plan" || words[0u64] == "deploy" { return run_production_deploy_main(words) }
         if words[0u64] == "cleanup-plan" { return run_production_cleanup_plan_main(words) }
+        if words[0u64] == "cleanup-apply" { return run_production_cleanup_apply_main(words) }
         if words[0u64] == "preflight" { return run_production_preflight_main() }
         std.sys.Stdio.eprintln("music-bot-production: unknown subcommand; use -- help")
         2u8

@@ -142,7 +142,11 @@ test "M7-A production safety service blocks unknown and unauthorized participant
         assert !ProductionSafety.interaction_allowed("30", "1000", "1000")
         assert ProductionSafety.status().denied_interactions == 3u64
 
-        // Unknown initial participant state blocks join and playback.
+        // Unknown initial participant state blocks join and playback. Pre-snapshot/stale
+        // voice-state events are ignored rather than creating partial participant state.
+        ProductionSafety.record_voice_state("10", "20", "3000", "1000")
+        assert ProductionSafety.violation() == "none"
+        assert !ProductionSafety.status().known && ProductionSafety.status().unauthorized_present == 0u64
         assert !ProductionSafety.join_target_allowed("10", "20", "2000", "1000")
         assert !ProductionSafety.playback_allowed("10", "1000", "20")
         assert ProductionSafety.status().blocked_playback == 1u64
@@ -189,5 +193,16 @@ test "M7-A production safety service blocks unknown and unauthorized participant
         ProductionSafety.initialize_guild("10", [safety_voice_state("2000", "20")], "1000")
         ProductionSafety.record_voice_state("10", "21", "1000", "1000")
         assert ProductionSafety.violation() == "unexpected_voice_channel"
+
+        // Reconnect/stale handling fails closed: participant state becomes unknown and playback
+        // is blocked with a sanitized sticky stop reason.
+        ProductionSafety.reset()
+        ProductionSafety.initialize_guild("10", [safety_voice_state("2000", "20")], "1000")
+        assert ProductionSafety.playback_allowed("10", "1000", "20")
+        ProductionSafety.mark_participants_stale()
+        assert ProductionSafety.violation() == "participant_state_stale"
+        assert !ProductionSafety.status().known && ProductionSafety.status().authorized_present == 0u64
+        assert !ProductionSafety.playback_allowed("10", "1000", "20")
+        assert ProductionSafety.status().stop_reason == "participant_state_stale"
     }
 }

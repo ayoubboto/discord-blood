@@ -150,6 +150,7 @@ pub service ProductionSafety {
     fn interaction_allowed(channel_id: str, user_id: str, self_user_id: str) -> bool;
     fn join_target_allowed(guild_id: str, desired_channel_id: str, user_id: str, self_user_id: str) -> bool;
     fn playback_allowed(guild_id: str, self_user_id: str, bot_channel_id: str) -> bool;
+    fn mark_participants_stale();
     fn note_playback_blocked();
     fn violation() -> str;
     fn status() -> ProductionSafetyStatus;
@@ -248,6 +249,9 @@ pub layer ProductionSafety.Live(config: ProductionSafetyConfig): ProductionSafet
         let _ = guild_id
         if !bdiscord.valid_id(user_id) { return }
         std.sync.Mutex.with<ProductionSafetyState, ()>(state, |mut s: ProductionSafetyState| {
+            // Ignore voice-state updates until an authoritative initial GUILD_CREATE snapshot has
+            // been observed; this avoids stale/pre-snapshot events creating partial state.
+            if !s.known { return }
             s.self_user_id = self_user_id.clone()
             let target = s.config.voice_channel_id
             let valid_channel = bdiscord.valid_id(channel_id)
@@ -305,6 +309,16 @@ pub layer ProductionSafety.Live(config: ProductionSafetyConfig): ProductionSafet
                 && auth >= 1u64 && unauth == 0u64
             if !ok { s.blocked_playback += 1u64 }
             ok
+        })
+    }
+
+    fn mark_participants_stale() {
+        std.sync.Mutex.with<ProductionSafetyState, ()>(state, |mut s: ProductionSafetyState| {
+            if s.stop_reason == "none" {
+                s.known = false
+                s.voice_channels.clear()
+                s.stop_reason = "participant_state_stale"
+            }
         })
     }
 

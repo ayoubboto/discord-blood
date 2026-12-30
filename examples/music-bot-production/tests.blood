@@ -147,9 +147,22 @@ test "production diagnostics are opt-in bounded sanitized and redact unknown lab
     s.event = "periodic"
     s.connection_phase = "ready"
     s.transport_ready = true
+    s.transport_encryption_ready = true
     s.dave_required = true
     s.dave_ready = true
     s.dave_protocol_version = 1u16
+    s.dave_provider_available = true
+    s.dave_provider_integrity_verified = true
+    s.dave_provider_library_loaded = true
+    s.dave_provider_max_protocol_version = 1u16
+    s.dave_provider_error = "secret-provider-error"
+    s.media_frames_encrypted = 11u64
+    s.media_frames_decrypted = 12u64
+    s.media_encrypt_failures = 1u64
+    s.media_frames_sent = 13u64
+    s.media_frames_blocked = 2u64
+    s.media_send_failures = 3u64
+    s.media_bytes_sent = 4096u64
     s.selected_mode = "secret-mode-token"
     s.audio_ready = true
     s.playback_ready = true
@@ -166,7 +179,14 @@ test "production diagnostics are opt-in bounded sanitized and redact unknown lab
     assert json.contains("\"event\":\"periodic\"")
     assert json.contains("\"connection_phase\":\"ready\"")
     assert json.contains("\"transport_ready\":true") && json.contains("\"dave_ready\":true")
+    assert json.contains("\"transport_encryption_ready\":true")
     assert json.contains("\"dave_protocol_version\":1")
+    assert json.contains("\"dave_provider_available\":true")
+    assert json.contains("\"dave_provider_integrity_verified\":true")
+    assert json.contains("\"dave_provider_library_loaded\":true")
+    assert json.contains("\"dave_provider_max_protocol_version\":1")
+    assert json.contains("\"dave_provider_error\":\"other\"")
+    assert json.contains("\"media\":{\"frames_encrypted\":11,\"frames_decrypted\":12,\"encrypt_failures\":1,\"frames_sent\":13,\"frames_blocked\":2,\"send_failures\":3,\"bytes_sent\":4096}")
     assert json.contains("\"selected_mode\":\"unknown\"")
     assert json.contains("\"media_ready\":true") && json.contains("\"playback_state\":\"playing\"")
     assert json.contains("\"failure_category\":\"other\"") && json.contains("\"dave_failure_category\":\"other\"")
@@ -175,10 +195,15 @@ test "production diagnostics are opt-in bounded sanitized and redact unknown lab
     assert !json.contains("secret")
     let safe = ProductionDiagnosticsSnapshot {}
     safe.selected_mode = "aead_aes256_gcm_rtpsize"
+    safe.transport_ready = true
+    safe.transport_encryption_ready = true
+    safe.dave_provider_error = "library_unreadable"
     safe.failure_category = "reconnect_exhausted"
     safe.dave_failure_category = "none"
     let safe_json = safe.json()
     assert safe_json.contains("\"selected_mode\":\"aead_aes256_gcm_rtpsize\"")
+    assert safe_json.contains("\"transport_encryption_ready\":true")
+    assert safe_json.contains("\"dave_provider_error\":\"library_unreadable\"")
     assert safe_json.contains("\"failure_category\":\"reconnect_exhausted\"")
     // Stable DAVE provider/manager error categories are retained while arbitrary strings are
     // still redacted to "other".
