@@ -86,8 +86,8 @@ Discord operation, authenticated REST request, command deployment or user audio 
   (`frames_encrypted`, `frames_decrypted`, `encrypt_failures`, `frames_sent`, `frames_blocked`,
   `send_failures`, `bytes_sent`). `native_logs_discarded` uses the libdave diagnostics counter
   only (no double count); no counters are fabricated and unknown values redact.
-- **Verification:** **908** tests (**886** pure/offline + **22** strict native; 897 prior preserved
-  + 11 final corrections at commit `b46b3b1`), **87** benchmarks preserved (57 core + 30 voice;
+- **Verification:** **908** tests (**886** pure/offline + **22** strict native; 10 new production
+  deployment/cleanup tests and extended existing assertions at commit `b46b3b1`), **87** benchmarks preserved (57 core + 30 voice;
   raw `performance-baseline-0.17.0-m7a-core.json` / `-voice.json`; no timing/benchmark path
   changed in the correction pass), 0 lint findings, production tests **26/26**, targeted 12 s
   wall-clock soak across track resets (`soak-0.17.0-m7a-short.json`, `ok=true`, frames_played 1803

@@ -59,7 +59,7 @@ preparation is documented in [M7B-OWNER-SETUP-GUIDE.md](M7B-OWNER-SETUP-GUIDE.md
 | Check | Result |
 | --- | --- |
 | `blood check` / `blood lint` | Workspace `ok: check` / `ok: 0 lint findings` (including `examples/music-bot-production`) |
-| Full native suite | `picked=908 executed=908 passed=908 failed=0 skipped=0 refused=0` (897 prior preserved + 11 corrections) |
+| Full native suite | `picked=908 executed=908 passed=908 failed=0 skipped=0 refused=0` (886 pure + 22 strict native; production example grew from 16 to 26 tests with 10 new deployment/cleanup tests and extended existing diagnostics/safety/composition assertions) |
 | Pure/offline lane (`--skip-tag native`) | `picked=886 executed=886 passed=886 failed=0` |
 | Strict native lane (`--tag native`) | `picked=22 executed=22 passed=22 failed=0` |
 | Benchmarks | 57 core + 30 voice = **87** preserved; M7-A raw [core](performance-baseline-0.17.0-m7a-core.json) / [voice](performance-baseline-0.17.0-m7a-voice.json) remain the benchmark record; correction pass changed no benchmark/timing/playback path and did not claim a new performance run |
