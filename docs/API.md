@@ -2,6 +2,44 @@
 
 > **Packaging note:** the SDK is the `bdiscord` library package in `apps/bdiscord`; the `bdiscord` executable is built from the separate `apps/bdiscord-cli` package. Independent projects install the published library with `blood pkg add github:ayoubboto/discord-blood@v0.16.0-preview --path apps/bdiscord`; see [Installation](INSTALL.md). The public `bdiscord` namespace and API are additive from 0.12.1. Blood 0.0.26 is required for the current `v0.16.0-preview` release; the previous `v0.15.0-preview` release used Blood 0.0.25. See [QUICKSTART.md](QUICKSTART.md) for runnable examples. **Status:** `v0.16.0-preview` is the current published pre-release, integrated on Blood 0.0.26. Windows x86-64 offline verification completed with Blood 0.0.26 (**736** tests, **57** benchmarks); M7-B focused live verification executed on 2026-12-29 with live defects fixed and re-verified offline, followed by a focused guided retest against corrected implementation `e5cabf5` (supervised counters/latency captured for runtime-status, public/private echo and cooldown; remaining interactive steps confirmed in the earlier guided attempt), while focused live verification for v0.15.0-preview remains recorded on Blood 0.0.25. Linux and macOS remain unverified and GitHub Actions remains blocked by the existing billing restriction.
 
+## 0.17.0 M6 reliability/performance/resource-management additions (unreleased)
+
+M6 is additive and preserves all existing public APIs, literals, consumers and 873 prior tests.
+No core `bdiscord` public API changed. Optional-package additions:
+
+- **`bdiscord_voice_workload` (new optional app package):** offline real-provider workload and
+  measurement runner (`apps/bdiscord-voice-workload`) with public report types/functions
+  `WorkloadNativeReport.json`, `ScaleCaseReport.json`, `CapacityReport.json`,
+  `ResourceStressReport.json`, `run_native_workload`, `run_scale_case`,
+  `run_capacity_case`, `run_resource_stress_case`; uses official libopus/libdave, synthetic
+  audio and controlled fake transports only (no Discord connection).
+- **Native shims (internal synchronization):** `apps/bdiscord-voice-opus/shim.c` and
+  `apps/bdiscord-voice-dave/shim.c` serialize process-global native tables with a process-wide
+  lock while exported Blood provider layers keep their `Shared` mutex; no Blood API signature
+  changed.
+- **Soak instrumentation:** `apps/bdiscord-voice-soak` output adds drift histogram fields
+  (`drift_samples`, `drift_median_ms`, `drift_p95_ms`, `drift_p99_ms`, `drift_max_ms`),
+  `late_frames`, `missed_deadlines`, `max_consecutive_late_frames`, `cadence_samples`,
+  `cadence_avg_ms`, `cadence_max_gap_ms`; `scripts/run-soak.ps1` also samples private memory,
+  handles and threads. `scripts/run-workload.ps1` builds/runs the workload and records process
+  working set/private memory/handles/threads/CPU alongside workload JSON.
+- **Tests/benchmarks:** added 3 deterministic M6.4 voice resilience regressions, 1 M6.6 music-bot
+  permission/concurrency/graceful-shutdown regression, 4 native workload/scale/capacity/stress
+  tests (**881** total: **860** pure/offline + **21** strict native) and 4 additive reliability
+  benchmarks in `apps/bdiscord-voice-bench` (**87** total: 57 core + 30 voice/DAVE/audio/music;
+  all 83 existing preserved). Raw evidence:
+  [workload-0.17.0-m6.json](workload-0.17.0-m6.json),
+  [drift-0.17.0-m6.json](drift-0.17.0-m6.json),
+  [soak-0.17.0-m6.json](soak-0.17.0-m6.json),
+  [performance-baseline-0.17.0-m6-core.json](performance-baseline-0.17.0-m6-core.json),
+  [performance-baseline-0.17.0-m6-voice.json](performance-baseline-0.17.0-m6-voice.json).
+- **Streaming Ogg partial-boundary conversion:** preserved fail-closed `UnsupportedFormat`/
+  `TrackFailed`; exact limitation documented in MUSIC/VOICE/COMPATIBILITY/TESTING.
+- **Setup documentation:** simplest supported normal-bot, voice-bot and local-source music-bot
+  setups are documented in [INSTALL.md](INSTALL.md#supported-0170-setups-normal-bot-voice-bot-music-bot-with-local-sources).
+- **M7 plan:** proposed live Discord verification plan is documented in
+  [M7-LIVE-VERIFICATION-PLAN.md](M7-LIVE-VERIFICATION-PLAN.md) and was not executed.
+
 ## 0.17.0 M4.1 + M5 optional music/audio additions (unreleased)
 
 These APIs are additive to the published `bdiscord` API and live in optional packages:

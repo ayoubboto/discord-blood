@@ -136,6 +136,97 @@ blood check
 
 `package.lock` pins the exact commit and content hash of `bdiscord` and the official Blood packages it uses. Review the printed `Grant` lines after an upgrade; new transitive packages may need new grants.
 
+## Supported 0.17.0 setups (normal bot, voice bot, music bot with local sources)
+
+The core SDK remains dependency-light. Choose the smallest setup that matches the bot; ordinary
+bots must not depend on voice, DAVE, Opus or FFmpeg packages. The manifest snippets below use the
+current published tag `v0.16.0-preview`; for the unreleased `0.17.0` candidate replace the source
+with `.Path { path: "<local-checkout>/apps/<package>" }` or a local snapshot Git tag.
+
+### 1. Normal bot (core only, no voice dependencies)
+
+Use only `bdiscord` (plus Blood's direct `http` dependency if your code references `http`
+directly). The manifest has no `bdiscord_voice*` dependency and no `ffi` block:
+
+```blood
+Package {
+    name: "mybot"
+    version: "0.1.0"
+    entry: "mybot.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep {
+            name: "bdiscord"
+            source: .Git { url: "https://github.com/ayoubboto/discord-blood.git", tag: "v0.16.0-preview", path: "apps/bdiscord" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+    ]
+    grants: [
+        Grant { via: ["bdiscord", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["bdiscord", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["bdiscord", "http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
+
+Use the minimal `main.blood` above and provide `http.ClientFetch` (or `http.Client.Live`/
+`http.Client.Reactor`), `std.sys` services and `std.tasks.Tasks = std.tasks.PoolTasks`. `blood
+pkg lock` reports 6 verified dependencies at the current checkpoint; `blood check`, `lint`,
+`test` and `build` pass without any native library or FFI. Running without `DISCORD_BOT_TOKEN`
+prints `Set DISCORD_BOT_TOKEN` and exits 2.
+
+### 2. Voice bot (optional `bdiscord_voice`, no native codecs required)
+
+Add `bdiscord_voice` with the same `bdiscord`/`http` dependency pattern. Voice lifecycle,
+transport, handshake, reconnect/resume, command runtime and deterministic tests need no libopus,
+libdave or FFmpeg and no `allow_ffi`:
+
+```blood
+Dep {
+    name: "bdiscord_voice"
+    source: .Git { url: "https://github.com/ayoubboto/discord-blood.git", tag: "v0.16.0-preview", path: "apps/bdiscord-voice" }
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+}
+```
+
+Provide `bdiscord_voice.VoiceTransport.Live`, `bdiscord_voice.VoiceUdp.Live`,
+`bdiscord_voice.AudioEncoder.Unavailable` and `bdiscord_voice.DaveProvider.Unavailable` when
+only connection lifecycle/commands are needed. Media transmission remains disabled unless
+`VoiceConfig.media_transport_enabled = true` is explicitly set; unavailable providers fail
+closed. `blood pkg lock` reports 7 verified dependencies at the current checkpoint, with no
+FFI entry. For real audio playback, add the optional official providers below.
+
+### 3. Music bot with local sources (official providers or offline demo)
+
+- **Offline demo/simulator (no native libraries):** build `examples/music-bot` directly; it
+  uses a deterministic demo PCM encoder and synthetic catalog, runs all 17 commands/panel
+  controls offline, and fails closed for `-- live`. This is the simplest way to try the music
+  bot without installing codecs.
+- **Production music bot with generated/local audio:** depend on the reusable `music_bot`
+  package from `examples/music-bot-core`, plus `bdiscord`, `bdiscord_voice`,
+  `bdiscord_voice_opus` (official libopus) and `bdiscord_voice_dave` (official libdave). Both
+  provider dependencies need `allow_ffi: true` and the root manifest needs
+  `ffi: Ffi { symbols: ["bdave_*", "bopus_*"] }`; install the official DLL/SO/dylib files
+  locally (they are ignored, not committed) or pass `BDISCORD_LIBOPUS_PATH`/`BDISCORD_LIBDAVE_PATH`.
+  The ready-to-run composition is `examples/music-bot-production` (see its README and manifest):
+  `blood check`, `lint`, `test --engine native`, `build --dev` and `run -- plan`/`-- live` are
+  supported; missing/invalid provider configuration fails closed before Gateway connection.
+- **Local source catalog:** add `MusicCatalogEntry` values to `MusicBotConfig.catalog` using
+  `AudioSourceSpec.wav_file(path)`, `AudioSourceSpec.ogg_opus_file(path)` or
+  `AudioSourceSpec.OpusFrames` / `AudioSourceSpec.synthetic(...)` for local/generated audio.
+  Never use personal, copyrighted or user-supplied audio in tests. Pre-encoded Opus frames at
+  unity volume do not call the encoder; volume changes or PCM/WAV playback require a working
+  encoder. Streaming Ogg partial-boundary volume conversion remains fail-closed
+  (`UnsupportedFormat`/`TrackFailed`); in-memory Ogg exact decode/repack is supported.
+- **FFmpeg (optional):** add `bdiscord_voice_ffmpeg` only when local files need conversion; it
+  invokes the user-installed `ffmpeg` CLI with a local-path-only protocol whitelist and bounded
+  output/timeout. It is not linked or required for core, voice or music playback of already
+  supported local sources.
+
+`blood pkg lock` at this checkpoint reports 8 verified dependencies for the official Opus and
+DAVE consumer setups (with the provider FFI C shim entry) and 8 for the optional FFmpeg consumer;
+missing provider libraries fail closed with clear diagnostics instead of silently falling back.
+
 ## Troubleshooting
 
 | Symptom | Check |

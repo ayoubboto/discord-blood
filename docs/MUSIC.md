@@ -17,6 +17,42 @@ No live Discord voice connection, authenticated Discord operation, real Discord 
 transmission, user audio reception/recording or publication is claimed or required for this
 checkpoint.
 
+## M6 reliability and resource-management additions (0.17.0)
+
+- **Advanced behavior coverage:** existing tests cover shuffle, repeat, pagination, previous/next,
+  queue modification, seek, volume, failure progression, idle disconnect, stale panel generations,
+  requester/DJ/moderator authorization, cooldown and cleanup. Added a music-bot regression for
+  live permission/role changes, concurrent serialized volume commands and graceful shutdown
+  while active. MusicRuntime remains serialized by its mutex; no per-guild sharding rewrite was
+  attempted.
+- **Multi-guild scaling:** `apps/bdiscord-voice-workload` measures 1/3/5/10/16 guilds with real
+  libopus encode and controlled fake transports. Work scales with active guilds, pause isolation
+  holds, fairness spread stayed ≤60 ms in the measured runs, contexts opened==closed and final
+  sessions/players/transport/UDP were 0. Provider-aware capacity is 31 players with official
+  libopus (63 explicit contexts at worst-case 2 contexts/player); the 32nd join is rejected
+  `Capacity` and leave recovers capacity without restart. Raw measurements:
+  [workload-0.17.0-m6.json](workload-0.17.0-m6.json).
+- **Bounded resource stress:** 32 cycles × 2 guilds exercise join/leave, player create/destroy,
+  stream open/close, queue replace/clear, track switching, cancellation during buffering, source
+  failures, provider context acquire/release, multi-guild playback and cleanup. Measured live
+  RSS stayed flat after warm-up, cumulative heap allocation is reported separately (not live
+  memory), active contexts/sessions/players/transport/UDP returned to 0, and process private
+  memory/handles/threads were sampled by `scripts/run-workload.ps1`.
+- **Streaming Ogg partial-boundary limitation (unchanged by design):** in-memory `AudioTrack`/
+  `AudioPlayer` exact pre-skip/final-granule decode, trim and volume repack remain supported;
+  streaming Ogg files and in-memory `OggOpusBytes` whose volume conversion requires a partial
+  packet boundary remain fail-closed with `UnsupportedFormat` (`MusicPlayer` surfaces
+  `TrackFailed`/`audio_failure` without incorrect output). A streaming repacker would require
+  lookahead/decoded-buffer retention or whole-track buffering that compromises the bounded
+  streaming/memory-isolation contract, so it was not added. Unity volume continues to work.
+- **Native concurrency:** process-wide libopus/libdave shim tables are now protected by a
+  process-wide lock in addition to each provider layer's `Shared` mutex, keeping multiple layers
+  or workers sharing the same native library safe. No public music API changed.
+- **Real wall-clock soak:** the 30-minute M6 soak is recorded in
+  [soak-0.17.0-m6.json](soak-0.17.0-m6.json) with drift percentiles, late-frame/deadline and
+  cadence counters, cancellation/provider probes, context/handle cleanup and process memory/CPU
+  samples; see [PERFORMANCE.md](PERFORMANCE.md) and [TESTING.md](TESTING.md).
+
 ## Quick start (beginner)
 
 ### 1. Requirements

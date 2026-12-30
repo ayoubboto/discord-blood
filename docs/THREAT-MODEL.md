@@ -1,6 +1,6 @@
-# Threat model (0.16.0-preview)
+# Threat model (v0.16.0-preview published; 0.17.0 M6 unreleased checkpoint)
 
-This is a concise engineering threat model for the `v0.16.0-preview` release. It is not an independent security audit. Blood's `pkg/tls` and crypto packages remain unaudited.
+This is a concise engineering threat model for the `v0.16.0-preview` release and the unreleased 0.17.0 M6 offline checkpoint. It is not an independent security audit. Blood's `pkg/tls` and crypto packages remain unaudited.
 
 ## Assets and trust boundaries
 
@@ -60,6 +60,35 @@ This is a concise engineering threat model for the `v0.16.0-preview` release. It
 - Structured logs redact credential-like keys. Diagnostics (`RunReport.diagnostics_json`, `RateLimits` diagnostics, `doctor_json`, ack/pool metrics) are identifier-free and contain counters/classifications only.
 - Async file logging uses a bounded queue; saturation increments explicit drop counters; `flush`/`shutdown` are explicit barriers and must not be called from Gateway/acknowledgement paths.
 - Terminal output strips control/bidi/zero-width characters and normalizes invalid UTF-8.
+
+## M6 reliability, performance and resource-management review (unreleased 0.17.0)
+
+- **Native provider concurrency:** process-wide libopus and libdave shim tables are now serialized
+  by a process-wide lock in `apps/bdiscord-voice-opus/shim.c` and
+  `apps/bdiscord-voice-dave/shim.c`, in addition to each provider layer's `Shared` mutex. This
+  protects multiple layers or worker threads sharing one loaded native library from table races.
+  Native library integrity/hash verification, fail-closed unavailable paths, discard-only native
+  logs and explicit session/context ownership are unchanged.
+- **Offline workload/soak scope:** the new `apps/bdiscord-voice-workload` runner and enhanced
+  `apps/bdiscord-voice-soak` use synthetic generated audio, official providers and controlled
+  fake transports only. They make no Discord connection, open no live network service, require
+  no credentials and process no user audio. The workload app's process/fs/stdio capabilities are
+  confined to the optional test runner; core/voice libraries gain no new capabilities.
+- **Fail-closed media/music behavior:** deterministic M6 tests verify delayed heartbeat ACKs,
+  reconnect/resume/failed-resume/full-reconnect, cancellation during reconnect, shutdown during
+  recovery, bounded retry exhaustion, no duplicate loops/obsolete events/false readiness, and
+  media fail-closed while unready. Media transport tests verify loss/reorder/delayed/duplicate
+  packet handling and rejection of tampered or wrong-key packets. Streaming Ogg partial-boundary
+  volume conversion remains fail-closed (`UnsupportedFormat`/`TrackFailed`) rather than buffering
+  unbounded/lookahead state; in-memory exact repack remains supported.
+- **Resource cleanup:** bounded stress and real wall-clock soak verify contexts, sessions,
+  players, transport/UDP handles and process memory/threads/handles return to baseline or stay
+  bounded; cumulative heap counters are explicitly distinguished from live RSS/private memory.
+- **Live verification boundary:** the proposed M7 live verification plan
+  ([M7-LIVE-VERIFICATION-PLAN.md](M7-LIVE-VERIFICATION-PLAN.md)) was **not executed**. It requires
+  dedicated least-privilege test resources, environment-only credentials, generated-only audio,
+  explicit stop conditions, cleanup by recorded IDs and sanitized evidence. No live Discord
+  connection, authenticated operation, real audio transmission/reception or user audio occurred.
 
 ## Out of scope and known limitations
 
