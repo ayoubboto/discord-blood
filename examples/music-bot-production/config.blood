@@ -1,0 +1,124 @@
+/// Production configuration validation, native provider configuration and environment loading for
+/// the optional production music-bot example.
+namespace music_bot_production;
+
+@derive(Eq, Show)
+pub struct ProductionConfig {
+    pub bot: music_bot.MusicBotConfig = music_bot.MusicBotConfig.default(),
+    pub opus: bdiscord_voice_opus.LibOpusConfig = bdiscord_voice_opus.LibOpusConfig.default(),
+    pub dave: bdiscord_voice_dave.LibDaveConfig = bdiscord_voice_dave.LibDaveConfig.default(),
+    pub max_runtime_seconds: u64 = 86_400u64,
+    pub pump_interval_ms: u64 = 20u64,
+}
+
+pub fn production_opus_config() -> bdiscord_voice_opus.LibOpusConfig {
+    bdiscord_voice_opus.LibOpusConfig.official("apps/bdiscord-voice-opus/vendor/${bdiscord_voice_opus.libopus_platform_filename()}")
+}
+
+pub fn production_dave_config() -> bdiscord_voice_dave.LibDaveConfig {
+    bdiscord_voice_dave.LibDaveConfig.official("apps/bdiscord-voice-dave/vendor/${bdiscord_voice_dave.libdave_platform_filename()}")
+}
+
+pub fn ProductionConfig.default() -> ProductionConfig {
+    ProductionConfig {
+        bot: music_bot.MusicBotConfig.default(),
+        opus: production_opus_config(),
+        dave: production_dave_config(),
+        max_runtime_seconds: 86_400u64,
+        pump_interval_ms: 20u64,
+    }
+}
+
+priv fn prod_hex_digit(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+}
+
+priv fn prod_valid_sha256(text: str) -> bool {
+    if text.len() != 64u64 { return false }
+    for i in 0..text.len() {
+        if !prod_hex_digit(text.byte(i)) { return false }
+    }
+    true
+}
+
+/// Validate the complete production configuration before loading native providers or connecting.
+pub fn ProductionConfig.validate(c: ProductionConfig) -> Result<(), str> {
+    match music_bot.MusicBotConfig.validate(c.bot) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    if c.opus.library_path.len() == 0u64 || c.opus.library_path.len() > 1023u64 { return .Err("libopus library_path is required and must fit the provider path bound") }
+    if !prod_valid_sha256(c.opus.expected_sha256) { return .Err("libopus expected_sha256 must be a 64-character hex digest") }
+    if c.dave.library_path.len() == 0u64 || c.dave.library_path.len() > 1023u64 { return .Err("libdave library_path is required and must fit the provider path bound") }
+    if !prod_valid_sha256(c.dave.expected_sha256) { return .Err("libdave expected_sha256 must be a 64-character hex digest") }
+    if c.dave.protocol_version == 0u16 || c.dave.protocol_version > bdiscord_voice.MAX_DAVE_PROTOCOL_VERSION { return .Err("libdave protocol_version is unsupported") }
+    if c.dave.max_sessions == 0u64 || c.dave.max_sessions > 1024u64 { return .Err("libdave max_sessions out of range") }
+    if c.max_runtime_seconds == 0u64 || c.max_runtime_seconds > 315_360_000u64 { return .Err("max_runtime_seconds out of range") }
+    if c.pump_interval_ms == 0u64 || c.pump_interval_ms > 1_000u64 { return .Err("pump_interval_ms out of range") }
+    .Ok(())
+}
+
+pub fn prod_read_required(name: str) -> Option<str> needs { std.sys.Env, std.sys.Stdio } {
+    match std.sys.Env.var_non_empty(name) {
+        .Some(v) => .Some(v),
+        .None => {
+            std.sys.Stdio.eprintln("music-bot-production: missing required environment variable ${name}")
+            .None
+        },
+    }
+}
+
+/// Load and validate token, application/guild ids and native provider configuration from the
+/// environment. The token is returned separately so it is not embedded in Show output.
+pub fn production_config_from_env() -> Option<(str, ProductionConfig)> needs { std.sys.Env, std.sys.Stdio } {
+    let .Some(token) = prod_read_required("DISCORD_BOT_TOKEN") else { return .None }
+    let .Some(app_id) = prod_read_required("DISCORD_APPLICATION_ID") else { return .None }
+    let .Some(guild_id) = prod_read_required("DISCORD_GUILD_ID") else { return .None }
+    if !bdiscord.valid_id(app_id) || !bdiscord.valid_id(guild_id) {
+        std.sys.Stdio.eprintln("music-bot-production: DISCORD_APPLICATION_ID and DISCORD_GUILD_ID must be valid snowflake ids")
+        return .None
+    }
+    let config = ProductionConfig.default()
+    config.bot.handler.application_id = app_id
+    config.bot.handler.guild_id = guild_id
+    if std.sys.Env.var_non_empty("BDISCORD_LIBOPUS_PATH") is .Some(path) { config.opus.library_path = path }
+    if std.sys.Env.var_non_empty("BDISCORD_LIBOPUS_SHA256") is .Some(hash) { config.opus.expected_sha256 = hash }
+    if std.sys.Env.var_non_empty("BDISCORD_LIBDAVE_PATH") is .Some(path) { config.dave.library_path = path }
+    if std.sys.Env.var_non_empty("BDISCORD_LIBDAVE_SHA256") is .Some(hash) { config.dave.expected_sha256 = hash }
+    if std.sys.Env.var_non_empty("MUSIC_BOT_RUN_SECONDS") is .Some(text) {
+        let seconds = std.num.parse_u64(text) ?? 0u64
+        if seconds == 0u64 {
+            std.sys.Stdio.eprintln("music-bot-production: MUSIC_BOT_RUN_SECONDS must be a positive unsigned integer")
+            return .None
+        }
+        config.max_runtime_seconds = seconds
+    }
+    if std.sys.Env.var_non_empty("MUSIC_BOT_PUMP_MS") is .Some(text) {
+        let ms = std.num.parse_u64(text) ?? 0u64
+        if ms == 0u64 {
+            std.sys.Stdio.eprintln("music-bot-production: MUSIC_BOT_PUMP_MS must be a positive unsigned integer")
+            return .None
+        }
+        config.pump_interval_ms = ms
+    }
+    match ProductionConfig.validate(config) {
+        .Ok(_) => .Some((token, config)),
+        .Err(e) => {
+            std.sys.Stdio.eprintln("music-bot-production: invalid configuration: ${e}")
+            .None
+        },
+    }
+}
+
+/// Resolve the bot's own user id through the read-only authenticated `/users/@me` endpoint so
+/// voice state filtering and DAVE session initialization use the correct self user.
+pub fn resolve_self_user_id(token: str) -> Result<str, str> needs { http.Client, std.sys.Clock } {
+    let api = bdiscord.Rest.new(token)
+    match bdiscord.Rest.current_user(mut api) {
+        .Ok(user) => {
+            if !bdiscord.valid_id(user.id) { return .Err("current user response has an invalid id") }
+            .Ok(user.id)
+        },
+        .Err(e) => .Err("failed to identify bot user: ${e.kind}"),
+    }
+}

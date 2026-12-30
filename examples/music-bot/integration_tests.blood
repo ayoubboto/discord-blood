@@ -1,6 +1,6 @@
 /// Deterministic offline integration test through the real effectful Client dispatch path.
 /// Uses stubbed Gateway, REST and voice transports; no sockets or Discord services are contacted.
-namespace music_bot;
+namespace music_bot_example;
 
 priv fn ig_interaction(id: str, name: str, user_id: str, permissions: u64, options: str) -> str {
     "{\"id\":\"${id}\",\"type\":2,\"data\":{\"name\":\"${name}\",\"options\":${options}},\"token\":\"tok${id}\",\"guild_id\":\"10\",\"channel_id\":\"30\",\"member\":{\"user\":{\"id\":\"${user_id}\"},\"permissions\":\"${permissions}\",\"roles\":[]}}"
@@ -250,7 +250,7 @@ test "music bot complete offline integration through effectful client dispatch" 
         background_workers: 1u64,
     }
     let state_cfg = bdiscord.StateBackendConfig { max_entries: 64u64, max_key_bytes: 128u64, max_value_bytes: 1024u64, max_total_bytes: 65_536u64 }
-    let config = MusicBotConfig.default()
+    let config = music_bot.MusicBotConfig.default()
     let bridge = bdiscord.GatewayBridge.new()
     let shared = bdiscord.GatewayBridge.share(bridge)
     let manager = bdiscord_voice.VoiceManager.with_bridge(
@@ -279,8 +279,8 @@ test "music bot complete offline integration through effectful client dispatch" 
         bdiscord_voice.DaveProvider.Unavailable,
         bdiscord_voice.AudioStreamProvider.Builtin,
         MusicBotAudioEncoder,
-        MusicPresence.Memory,
-        MusicBotApp(config),
+        music_bot.MusicPresence.Memory,
+        music_bot.MusicBotApp(config),
         bdiscord_voice.MusicRuntime.Live(move manager, config.runtime.clone()),
     } {
         let _ = bdiscord.StateBackend.hydrate(0u64)
@@ -288,15 +288,15 @@ test "music bot complete offline integration through effectful client dispatch" 
         MusicUdpCtl.clear()
         MusicTransportCtl.push_text(sim_hello(60_000u64))
         MusicTransportCtl.push_text(sim_ready(10u32, "[\"aead_aes256_gcm_rtpsize\"]"))
-        MusicPresence.set_voice_channel("10", "1000", "20")
-        MusicPresence.set_voice_channel("10", "2000", "20")
+        music_bot.MusicPresence.set_voice_channel("10", "1000", "20")
+        music_bot.MusicPresence.set_voice_channel("10", "2000", "20")
         // Register callback/edit routes for every interaction id used by the scripted gateway.
         let ids: Vec<str> = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "20"]
         for id in ids {
             http.ClientStubCtrl.on_post("/api/v10/interactions/${id}/tok${id}/callback", 204, "")
             http.ClientStubCtrl.on_patch("/api/v10/webhooks/9/tok${id}/messages/@original", 200, "{}")
         }
-        let bot = app()
+        let bot = music_bot.app()
         let gate = std.sync.Channel.new<bdiscord.StartGate>(1u64)
         let _ = gate.send(bdiscord.StartGate.new(bdiscord.SessionStartLimit { remaining: 1u64, max_concurrency: 1u64 }))
         let report = bot.run_report_controlled_effectful_with_transport_and_bridge("fixture", 2u64, gate, control, move bridge)

@@ -1,11 +1,14 @@
 Workspace {
-    members: ["apps/*", "examples/commands-tour", "examples/m52-ping", "examples/m52-user-info", "examples/m52-options", "examples/m52-moderation", "examples/m52-panel", "examples/m52-workflow", "examples/m52-groups", "examples/m52-help", "examples/voice-commands", "examples/voice-recovery", "examples/voice-runtime", "examples/voice-audio", "examples/music-bot"]
+    members: ["apps/*", "examples/commands-tour", "examples/m52-ping", "examples/m52-user-info", "examples/m52-options", "examples/m52-moderation", "examples/m52-panel", "examples/m52-workflow", "examples/m52-groups", "examples/m52-help", "examples/voice-commands", "examples/voice-recovery", "examples/voice-runtime", "examples/voice-audio", "examples/music-bot-core", "examples/music-bot", "examples/music-bot-production"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
+
+
+
 
 
 

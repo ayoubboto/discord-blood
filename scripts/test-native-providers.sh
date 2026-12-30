@@ -16,4 +16,4 @@ case "$(uname -s 2>/dev/null || echo unknown)" in
         fi
         ;;
 esac
-blood test --engine native --tag native apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg apps/bdiscord-voice-interop
+blood test --engine native --tag native apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg apps/bdiscord-voice-interop examples/music-bot-production

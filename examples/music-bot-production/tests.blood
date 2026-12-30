@@ -1,0 +1,112 @@
+﻿/// Offline configuration and environment validation tests for the production music-bot example.
+namespace music_bot_production;
+
+test "production config validates native provider paths hashes protocol runtime and pump bounds" {
+    let ok = ProductionConfig.default()
+    assert ProductionConfig.validate(ok) is .Ok(_)
+    assert ok.opus.library_path.len() > 0u64 && ok.dave.library_path.len() > 0u64
+    assert ok.opus.expected_sha256.len() == 64u64 && ok.dave.expected_sha256.len() == 64u64
+    let bad_opus_path = ProductionConfig.default()
+    bad_opus_path.opus.library_path = ""
+    assert ProductionConfig.validate(bad_opus_path) is .Err(_)
+    let bad_opus_hash = ProductionConfig.default()
+    bad_opus_hash.opus.expected_sha256 = "not-a-sha256"
+    assert ProductionConfig.validate(bad_opus_hash) is .Err(_)
+    let bad_dave_path = ProductionConfig.default()
+    bad_dave_path.dave.library_path = ""
+    assert ProductionConfig.validate(bad_dave_path) is .Err(_)
+    let bad_dave_hash = ProductionConfig.default()
+    bad_dave_hash.dave.expected_sha256 = "000000000000000000000000000000000000000000000000000000000000000z"
+    assert ProductionConfig.validate(bad_dave_hash) is .Err(_)
+    let bad_protocol = ProductionConfig.default()
+    bad_protocol.dave.protocol_version = 0u16
+    assert ProductionConfig.validate(bad_protocol) is .Err(_)
+    let bad_sessions = ProductionConfig.default()
+    bad_sessions.dave.max_sessions = 0u64
+    assert ProductionConfig.validate(bad_sessions) is .Err(_)
+    let bad_runtime = ProductionConfig.default()
+    bad_runtime.max_runtime_seconds = 0u64
+    assert ProductionConfig.validate(bad_runtime) is .Err(_)
+    let bad_pump = ProductionConfig.default()
+    bad_pump.pump_interval_ms = 0u64
+    assert ProductionConfig.validate(bad_pump) is .Err(_)
+    let bad_pump_hi = ProductionConfig.default()
+    bad_pump_hi.pump_interval_ms = 1_001u64
+    assert ProductionConfig.validate(bad_pump_hi) is .Err(_)
+    let bad_bot = ProductionConfig.default()
+    bad_bot.bot.runtime.max_players = 0u64
+    assert ProductionConfig.validate(bad_bot) is .Err(_)
+}
+
+test "production environment loading validates required ids optional overrides and bounds" {
+    let env = std.sys.EnvMap.from_in(.Exact, [
+        ("DISCORD_BOT_TOKEN", "fixture-token-secret"),
+        ("DISCORD_APPLICATION_ID", "9"),
+        ("DISCORD_GUILD_ID", "10"),
+        ("BDISCORD_LIBOPUS_PATH", "custom/libopus.dll"),
+        ("BDISCORD_LIBOPUS_SHA256", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        ("BDISCORD_LIBDAVE_PATH", "custom/libdave.dll"),
+        ("BDISCORD_LIBDAVE_SHA256", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        ("MUSIC_BOT_RUN_SECONDS", "120"),
+        ("MUSIC_BOT_PUMP_MS", "5"),
+    ])?
+    provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(move env) } {
+        let .Some((token, config)) = production_config_from_env() else { assert false; return }
+        assert token == "fixture-token-secret"
+        assert config.bot.handler.application_id == "9" && config.bot.handler.guild_id == "10"
+        assert config.opus.library_path == "custom/libopus.dll" && config.dave.library_path == "custom/libdave.dll"
+        assert config.max_runtime_seconds == 120u64 && config.pump_interval_ms == 5u64
+        let json = "${config.bot.handler.application_id} ${config.opus.expected_sha256.len()}"
+        assert json == "9 64"
+    }
+    let missing = std.sys.EnvMap.from_in(.Exact, [("DISCORD_APPLICATION_ID", "9"), ("DISCORD_GUILD_ID", "10")])?
+    provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(move missing) } {
+        assert production_config_from_env() is .None
+    }
+    let bad_ids = std.sys.EnvMap.from_in(.Exact, [
+        ("DISCORD_BOT_TOKEN", "fixture"), ("DISCORD_APPLICATION_ID", "bad"), ("DISCORD_GUILD_ID", "10"),
+    ])?
+    provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(move bad_ids) } {
+        assert production_config_from_env() is .None
+    }
+    let bad_seconds = std.sys.EnvMap.from_in(.Exact, [
+        ("DISCORD_BOT_TOKEN", "fixture"), ("DISCORD_APPLICATION_ID", "9"), ("DISCORD_GUILD_ID", "10"),
+        ("MUSIC_BOT_RUN_SECONDS", "0"),
+    ])?
+    provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(move bad_seconds) } {
+        assert production_config_from_env() is .None
+    }
+    let bad_hash = std.sys.EnvMap.from_in(.Exact, [
+        ("DISCORD_BOT_TOKEN", "fixture"), ("DISCORD_APPLICATION_ID", "9"), ("DISCORD_GUILD_ID", "10"),
+        ("BDISCORD_LIBOPUS_SHA256", "short"),
+    ])?
+    provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(move bad_hash) } {
+        assert production_config_from_env() is .None
+    }
+}
+
+test "production self-user resolution uses the authenticated current-user endpoint" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, http.LiteralLookup } {
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on_get("/api/v10/users/@me", 200, "{\"id\":\"1000\",\"username\":\"music-bot\",\"bot\":true}")
+        let resolved = resolve_self_user_id("fixture-token")
+        assert resolved is .Ok(id) && id == "1000"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64 && reqs[0u64].method is http.Method.Get
+        assert reqs[0u64].url.contains("/users/@me")
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/api/v10/users/@me", 401, "{\"message\":\"401: Unauthorized\"}")
+        let denied = resolve_self_user_id("fixture-token")
+        assert denied is .Err(_)
+        match denied {
+            .Ok(_) => assert false,
+            .Err(message) => assert !message.contains("fixture-token"),
+        }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/api/v10/users/@me", 200, "{\"id\":\"not-a-snowflake\",\"username\":\"bad\"}")
+        assert resolve_self_user_id("fixture-token") is .Err(_)
+        http.ClientStubCtrl.clear_routes()
+    }
+}

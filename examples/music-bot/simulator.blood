@@ -1,5 +1,5 @@
 /// Independent offline music-bot simulator, deterministic audio encoder and fake voice seams.
-namespace music_bot;
+namespace music_bot_example;
 
 // ---------------------------------------------------------------------------------------------
 // Deterministic fake VoiceTransport and VoiceUdp
@@ -224,6 +224,7 @@ priv fn sim_decode_pcm(frame: [u8], frame_samples: u32) -> Result<Vec<i16>, bdis
 priv layer MusicBotAudioEncoder: bdiscord_voice.AudioEncoder, bdiscord_voice.AudioCodecContexts {
     fn available() -> bool { true }
     fn contexts_available() -> bool { true }
+    fn contexts_capacity() -> u64 { 63u64 }
     fn contexts_open() -> Result<u64, bdiscord_voice.PlaybackError> { .Ok(1u64) }
     fn contexts_close(handle: u64) { let _ = handle }
     fn contexts_reset(handle: u64) -> Result<(), bdiscord_voice.PlaybackError> { let _ = handle; .Ok(()) }
@@ -336,7 +337,7 @@ pub fn music_component_ctx(
     action: str,
     now_ms: u64,
 ) -> bdiscord.ComponentContext {
-    let custom_id = music_panel_custom_id(guild, generation, action)
+    let custom_id = music_bot.music_panel_custom_id(guild, generation, action)
     let e = bdiscord.Event {
         kind: "button",
         name: custom_id.clone(),
@@ -408,7 +409,7 @@ priv fn demo_has(r: Result<bdiscord.Reply, bdiscord.CommandError>, needle: str) 
     }
 }
 
-priv fn run_music_demo(config: MusicBotConfig) -> MusicDemoResult needs {
+priv fn run_music_demo(config: music_bot.MusicBotConfig) -> MusicDemoResult needs {
     std.tasks.Tasks,
     MusicTransportCtl,
     MusicUdpCtl,
@@ -428,11 +429,11 @@ priv fn run_music_demo(config: MusicBotConfig) -> MusicDemoResult needs {
     )
     provide {
         bdiscord_voice.MusicRuntime.Live(move manager, config.runtime.clone()),
-        MusicPresence.Memory,
-        MusicBotApp(config),
+        music_bot.MusicPresence.Memory,
+        music_bot.MusicBotApp(config),
     } {
         let perms = bdiscord_voice.PERMISSION_CONNECT | bdiscord_voice.PERMISSION_SPEAK | bdiscord.PERM_MANAGE_MESSAGES
-        MusicPresence.set_voice_channel("10", "1000", "20")
+        music_bot.MusicPresence.set_voice_channel("10", "1000", "20")
         let now = 100u64
         let actor = music_sim_actor("10", "30", "1000", perms)
 
@@ -516,7 +517,7 @@ priv fn run_music_demo(config: MusicBotConfig) -> MusicDemoResult needs {
     result
 }
 
-pub fn run_music_demo_with_config(config: MusicBotConfig) -> MusicDemoResult needs {
+pub fn run_music_demo_with_config(config: music_bot.MusicBotConfig) -> MusicDemoResult needs {
     std.tasks.Tasks,
     MusicTransportCtl,
     MusicUdpCtl,
@@ -529,103 +530,3 @@ pub fn run_music_demo_with_config(config: MusicBotConfig) -> MusicDemoResult nee
 } {
     run_music_demo(config)
 }
-
-pub fn main() -> u8 {
-    provide {
-        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio,
-        std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live,
-        std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
-        http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()),
-        std.tasks.Tasks = std.tasks.PoolTasks,
-    } {
-        let args: Vec<std.bytes.Bytes> = std.os.args_bytes()
-        if args.len() > 0u64 {
-            let words: Vec<str> = Vec.with_capacity(args.len())
-            for a in args.view_of() {
-                words.push(std.text.from_utf8_lossy(a.view_of()))
-            }
-            if words[0u64] == "live" {
-                let .Some(token) = live_read_required("DISCORD_BOT_TOKEN") else { return 2 }
-                let .Some(config) = live_config_from_env() else { return 2 }
-                let handler_config = config.handler.clone()
-                let app_config = config.clone()
-                let runtime_config = config.runtime.clone()
-                let bridge = bdiscord.GatewayBridge.new()
-                let shared = bdiscord.GatewayBridge.share(bridge)
-                let manager = bdiscord_voice.VoiceManager.with_bridge(
-                    bdiscord_voice.VoiceConfig { media_transport_enabled: true, self_user_id: "" },
-                    move shared,
-                )
-                return provide {
-                    bdiscord_voice.MusicRuntime.Live(move manager, runtime_config),
-                    MusicPresence.Memory,
-                    MusicBotApp(app_config),
-                    bdiscord.HandlerRuntime.Live(token.clone(), handler_config),
-                    bdiscord.StateBackend.Memory(live_state_cfg()),
-                    bdiscord.RateLimits.Local,
-                    std.Log.Null,
-                    bdiscord_voice.VoiceTransport.Live,
-                    bdiscord_voice.VoiceUdp.Live,
-                    bdiscord_voice.DaveProvider.Unavailable,
-                    bdiscord_voice.AudioStreamProvider.Builtin,
-                    MusicBotAudioEncoder,
-                } {
-                    let .Ok(_) = bdiscord.StateBackend.hydrate(0u64) else {
-                        std.sys.Stdio.eprintln("music-bot: failed to initialize state backend")
-                        bdiscord.GatewayBridge.close(move bridge)
-                        return 1u8
-                    }
-                    let bot = app()
-                    let control = bdiscord.RunControl.new()
-                    let pump_stop = bdiscord.RunControl.new()
-                    let gate = std.sync.Channel.new<bdiscord.StartGate>(1u64)
-                    let _ = gate.send(bdiscord.StartGate.new(bdiscord.SessionStartLimit { remaining: 1u64, max_concurrency: 1u64 }))
-                    let report = scope {
-                        let pumper = fork {
-                            while !pump_stop.is_stopping() {
-                                let now = std.sys.Clock.now() / 1_000_000u64
-                                let _ = bdiscord_voice.MusicRuntime.pump(now)
-                                std.sys.Clock.sleep(std.time.millis(20i64))
-                            }
-                        }
-                        let r = bot.run_report_controlled_effectful_with_bridge(token, 86_400u64, gate, control, move bridge)
-                        pump_stop.stop()
-                        let _ = std.tasks.Task.join(move pumper)
-                        r
-                    }
-                    let _ = std.sync.Channel.into_vec(move gate)
-                    let _ = bdiscord_voice.MusicRuntime.shutdown(std.sys.Clock.now() / 1_000_000u64)
-                    let summary = std.text.with_capacity(256u64)
-                    summary.push("music-bot: live run completion=${report.completion} effect_jobs=${report.effect.jobs_completed}/${report.effect.jobs_enqueued} ack_deferred=${report.effect.ack_deferred} ack_failed=${report.effect.ack_failed}\n")
-                    std.sys.Stdio.write_out(summary) ?? return 1u8
-                    if report.ok { 0u8 } else { 1u8 }
-                }
-            }
-            if words[0u64] == "plan" { return run_plan_main() }
-            return bdiscord.simulator_exec_words(words, app)
-        }
-        let result = provide {
-            MusicTransport,
-            MusicUdp,
-            bdiscord_voice.DaveProvider.Unavailable,
-            bdiscord_voice.AudioStreamProvider.Builtin,
-            MusicBotAudioEncoder,
-        } {
-            run_music_demo(MusicBotConfig.default())
-        }
-        std.sys.Stdio.write_out("${MusicDemoResult.json(result)}\n") ?? return 1u8
-        if result.joined && result.voice_ready && result.played && result.queued && result.queue_page
-            && result.paused && result.resumed && result.volume && result.repeat && result.shuffled
-            && result.seeked && result.moved && result.removed && result.skipped && result.nowplaying
-            && result.panel && result.panel_throttled && result.stale_rejected && result.cleared
-            && result.left && result.media_frames > 0u64 && result.udp_packets > 0u64
-            && result.active_udp == 0u64 && result.active_voice == 0u64 {
-            0u8
-        } else {
-            1u8
-        }
-    }
-}
-
-
-

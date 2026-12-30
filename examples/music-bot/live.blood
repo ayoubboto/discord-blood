@@ -4,7 +4,7 @@
 /// the offline simulator. Live mode requires the explicit `live` subcommand plus
 /// `DISCORD_BOT_TOKEN`, `DISCORD_APPLICATION_ID` and `DISCORD_GUILD_ID`. `plan` performs a
 /// read-only command registration plan and never connects to the Gateway.
-namespace music_bot;
+namespace music_bot_example;
 
 priv fn live_state_cfg() -> bdiscord.StateBackendConfig {
     bdiscord.StateBackendConfig {
@@ -25,17 +25,17 @@ priv fn live_read_required(name: str) -> Option<str> needs { std.sys.Env, std.sy
     }
 }
 
-priv fn live_config_from_env() -> Option<MusicBotConfig> needs { std.sys.Env, std.sys.Stdio } {
+priv fn live_config_from_env() -> Option<music_bot.MusicBotConfig> needs { std.sys.Env, std.sys.Stdio } {
     let .Some(app_id) = live_read_required("DISCORD_APPLICATION_ID") else { return .None }
     let .Some(guild_id) = live_read_required("DISCORD_GUILD_ID") else { return .None }
     if !bdiscord.valid_id(app_id) || !bdiscord.valid_id(guild_id) {
         std.sys.Stdio.eprintln("music-bot: DISCORD_APPLICATION_ID and DISCORD_GUILD_ID must be valid snowflake ids")
         return .None
     }
-    let config = MusicBotConfig.default()
+    let config = music_bot.MusicBotConfig.default()
     config.handler.application_id = app_id
     config.handler.guild_id = guild_id
-    match MusicBotConfig.validate(config) {
+    match music_bot.MusicBotConfig.validate(config) {
         .Ok(_) => .Some(config),
         .Err(e) => {
             std.sys.Stdio.eprintln("music-bot: invalid configuration: ${e}")
@@ -49,7 +49,7 @@ priv fn live_config_from_env() -> Option<MusicBotConfig> needs { std.sys.Env, st
 pub fn run_plan_main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, http.Client } {
     let .Some(token) = live_read_required("DISCORD_BOT_TOKEN") else { return 2 }
     let .Some(config) = live_config_from_env() else { return 2 }
-    let bot = app()
+    let bot = music_bot.app()
     let api = bdiscord.Rest.new(token)
     match bot.plan_guild_commands(mut api, config.handler.application_id, config.handler.guild_id, bdiscord.CommandDeploymentConfig.new()) {
         .Ok(report) => {

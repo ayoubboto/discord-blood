@@ -24,49 +24,47 @@ blood run examples/music-bot -- doctor --json
 blood run examples/music-bot -- try play --option query=demo --json
 ```
 
-## Explicit live mode and read-only plan
+## Read-only plan and disabled demo live mode
 
-Live execution is never automatic. `blood run examples/music-bot` and `blood test` only run the
-offline demo/simulator; connecting requires the explicit `live` subcommand plus environment
-configuration:
+`blood run examples/music-bot` and `blood test` run only the offline demo/simulator; they never
+connect to Discord. The old demo `live` path is intentionally disabled because it used the demo
+PCM encoder and `DaveProvider.Unavailable`, which must not silently satisfy production playback.
+Running it fails closed with exit code 2 and points to `examples/music-bot-production`.
 
-```sh
-DISCORD_BOT_TOKEN=... DISCORD_APPLICATION_ID=... DISCORD_GUILD_ID=... \
-  blood run examples/music-bot -- live
-```
-
-`live` validates `DISCORD_BOT_TOKEN`, `DISCORD_APPLICATION_ID` and `DISCORD_GUILD_ID`, starts the
-effectful Gateway/REST runtime with `VoiceTransport.Live`/`VoiceUdp.Live`, and pumps the music
-runtime on a background loop. It never logs the token. The demo uses the deterministic
-`MusicBotAudioEncoder` and synthetic catalog; for production media swap in the optional official
-`bdiscord_voice_opus.LibOpus.Live` and `bdiscord_voice_dave.LibDave.Live` providers. DAVE-required
-sessions fail closed with the unavailable default provider.
-
-`plan` is read-only command planning: it requires the same three environment variables (the token
-is used only for the read-only REST plan request) and never opens a Gateway connection or starts
-voice playback:
+`plan` remains a read-only command registration plan: it requires `DISCORD_BOT_TOKEN`,
+`DISCORD_APPLICATION_ID` and `DISCORD_GUILD_ID` (the token is used only for the read-only REST plan
+request) and never opens a Gateway connection or starts voice playback:
 
 ```sh
 DISCORD_BOT_TOKEN=... DISCORD_APPLICATION_ID=... DISCORD_GUILD_ID=... \
   blood run examples/music-bot -- plan
 ```
 
-Only use live mode in a dedicated authorized test application/guild; no live Discord operation is
-part of the automated verification.
+For real production media and voice, use the optional
+[`examples/music-bot-production`](../music-bot-production/README.md) package, which composes the
+same app/config with official `LibOpus.Live` and `LibDave.Live` providers.
 
 ## Files
 
+The reusable app/config lives in the dependency package
+[`examples/music-bot-core`](../music-bot-core) (package name `music_bot`):
+
 | File | Purpose |
 | --- | --- |
-| `config.blood` | `MusicBotConfig`, `MusicCatalogEntry`, default synthetic catalog, `MusicBotConfig.validate` and bounded `MusicPresence` service |
-| `commands.blood` | 17 `@derive(bdiscord.Command)` slash commands |
-| `panel.blood` | Components V2 control panel and generation-bearing custom IDs |
-| `app.blood` | Effectful `MusicBotApp` (`bdiscord.AppHandlers`) with policy, cooldown, confirmation, stale-generation and refresh-throttle checks, plus `app()` registration |
-| `live.blood` | Live environment/config validation and read-only command planning helpers |
-| `simulator.blood` | Deterministic fake voice transport/UDP, demo PCM encoder, offline simulator and explicit `live`/`plan` entry dispatch |
-| `tests.blood` | 5 offline tests covering registration, typed decode, simulator flow, policy/panel/presence and local WAV catalog/seek |
-| `integration_tests.blood` | 1 offline end-to-end test through the real effectful `Client` dispatch path with stubbed Gateway/REST/voice transports (join, ready, play, unauthorized control, queue, pause/resume/seek/skip/stop/leave, acks and cleanup) |
+| `../music-bot-core/config.blood` | `MusicBotConfig`, `MusicCatalogEntry`, default synthetic catalog, `MusicBotConfig.validate` and bounded `MusicPresence` service |
+| `../music-bot-core/commands.blood` | 17 `@derive(bdiscord.Command)` slash commands |
+| `../music-bot-core/panel.blood` | Components V2 control panel and generation-bearing custom IDs |
+| `../music-bot-core/app.blood` | Effectful `MusicBotApp` (`bdiscord.AppHandlers`) with policy, cooldown, confirmation, stale-generation and refresh-throttle checks, plus `app()` registration |
 
+The offline example package contains:
+
+| File | Purpose |
+| --- | --- |
+| `main.blood` | Entry dispatch: offline simulator, read-only `plan`, disabled demo `live` |
+| `live.blood` | Read-only command planning helper |
+| `simulator.blood` | Deterministic fake voice transport/UDP, demo PCM encoder and offline simulator |
+| `tests.blood` | 5 offline tests covering registration, typed decode, simulator flow, policy/panel/presence and local WAV catalog/seek |
+| `integration_tests.blood` | 1 offline end-to-end test through the real effectful `Client` dispatch path with stubbed Gateway/REST/voice transports |
 ## Commands
 
 `/join` (optional `channel`), `/leave`, `/play` (`query`), `/pause`, `/resume`, `/skip`, `/stop`,
@@ -92,12 +90,11 @@ provider sources.
 
 ## Native dependencies and missing codecs
 
-This example uses a deterministic demo PCM encoder (`MusicBotAudioEncoder`) and synthetic sources,
-so it needs no libdave, libopus or FFmpeg. In production, provide the optional official providers:
-
-- `bdiscord_voice_opus.LibOpus.Live(...)` for real Opus encode/decode and volume re-encoding.
-- `bdiscord_voice_dave.LibDave.Live(...)` for DAVE-required voice sessions.
-- `bdiscord_voice_ffmpeg.Ffmpeg` only for local authorized files; it is never used for URLs.
+This offline example uses a deterministic demo PCM encoder (`MusicBotAudioEncoder`) and synthetic
+sources, so it needs no libdave, libopus or FFmpeg. Production deployments must use
+[`examples/music-bot-production`](../music-bot-production/README.md), which wires the official
+`bdiscord_voice_opus.LibOpus.Live` and `bdiscord_voice_dave.LibDave.Live` providers; the demo
+`live` path fails closed instead of using those offline substitutes.
 
 Missing encoder/decoder dependencies fail closed with `MissingDependency`. Pre-encoded Opus
 frames at unity volume do not call the encoder; volume changes or PCM/WAV playback require a

@@ -1,0 +1,50 @@
+/// Entry point for the offline music-bot simulator, read-only plan and disabled demo live mode.
+namespace music_bot_example;
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args: Vec<std.bytes.Bytes> = std.os.args_bytes()
+    if args.len() > 0u64 {
+        let words: Vec<str> = Vec.with_capacity(args.len())
+        for a in args.view_of() {
+            words.push(std.text.from_utf8_lossy(a.view_of()))
+        }
+        if words[0u64] == "live" {
+            std.sys.Stdio.eprintln("music-bot: the demo live path is disabled because it uses the offline demo encoder and DaveProvider.Unavailable; run examples/music-bot-production with official LibOpus and LibDave providers instead")
+            return 2
+        }
+        if words[0u64] == "plan" {
+            return provide {
+                std.sys.SystemEnv, std.sys.SystemStdio,
+                std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live,
+                std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+                http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()),
+                std.tasks.Tasks = std.tasks.PoolTasks,
+            } { run_plan_main() }
+        }
+        return provide {
+            std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live,
+            std.tasks.Tasks = std.tasks.PoolTasks,
+        } { bdiscord.simulator_exec_words(words, music_bot.app) }
+    }
+    let result = provide {
+        std.sys.SystemFs,
+        MusicTransport,
+        MusicUdp,
+        bdiscord_voice.DaveProvider.Unavailable,
+        bdiscord_voice.AudioStreamProvider.Builtin,
+        MusicBotAudioEncoder,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        run_music_demo(music_bot.MusicBotConfig.default())
+    }
+    std.sys.Stdio.write_out("${MusicDemoResult.json(result)}\n") ?? return 1u8
+    if result.joined && result.voice_ready && result.played && result.queued && result.queue_page
+        && result.paused && result.resumed && result.volume && result.repeat && result.shuffled
+        && result.seeked && result.moved && result.removed && result.skipped && result.nowplaying
+        && result.panel && result.panel_throttled && result.stale_rejected && result.cleared
+        && result.left && result.media_frames > 0u64 && result.udp_packets > 0u64
+        && result.active_udp == 0u64 && result.active_voice == 0u64 {
+        0u8
+    } else {
+        1u8
+    }
+}

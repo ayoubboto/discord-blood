@@ -1,5 +1,5 @@
 /// Offline tests for the music-bot example: declarations, simulator, policy, panel and catalog.
-namespace music_bot;
+namespace music_bot_example;
 
 priv fn test_perms() -> u64 {
     bdiscord_voice.PERMISSION_CONNECT | bdiscord_voice.PERMISSION_SPEAK
@@ -29,7 +29,7 @@ priv fn test_error_kind(r: Result<bdiscord.Reply, bdiscord.CommandError>) -> bdi
 }
 
 test "music bot app registers all 17 derived commands and the control panel route" {
-    let bot = app()
+    let bot = music_bot.app()
     assert bot.effectful_events
     assert (bot.intents & bdiscord.INTENT_GUILD_VOICE_STATES) != 0u64
     assert bot.routes.len() == 17u64
@@ -55,19 +55,19 @@ test "music bot app registers all 17 derived commands and the control panel rout
 test "music bot derived commands decode typed options and enforce choices and bounds" {
     let actor = music_sim_actor("10", "20", "1000", test_perms())
     let repeat = music_slash_ctx("repeat", actor, [("mode", "all")], 0u64)
-    let .Ok(parsed) = Repeat.from_context(repeat) else { assert false; return }
+    let .Ok(parsed) = music_bot.Repeat.from_context(repeat) else { assert false; return }
     assert parsed.mode is .Some(m) && m == "all"
     let bad_repeat = music_slash_ctx("repeat", actor, [("mode", "forever")], 0u64)
-    assert Repeat.from_context(bad_repeat) is .Err(_)
+    assert music_bot.Repeat.from_context(bad_repeat) is .Err(_)
     let volume = music_slash_ctx("volume", actor, [("level", "75")], 0u64)
-    let .Ok(vol) = Volume.from_context(volume) else { assert false; return }
+    let .Ok(vol) = music_bot.Volume.from_context(volume) else { assert false; return }
     assert vol.level == 75.0f64
     let bad_volume = music_slash_ctx("volume", actor, [("level", "250")], 0u64)
-    assert Volume.from_context(bad_volume) is .Err(_)
+    assert music_bot.Volume.from_context(bad_volume) is .Err(_)
     let bad_play = music_slash_ctx("play", actor, [("query", "")], 0u64)
-    assert Play.from_context(bad_play) is .Err(_)
+    assert music_bot.Play.from_context(bad_play) is .Err(_)
     let move_ctx = music_slash_ctx("move", actor, [("from", "1"), ("to", "2")], 0u64)
-    let .Ok(mv) = Move.from_context(move_ctx) else { assert false; return }
+    let .Ok(mv) = music_bot.Move.from_context(move_ctx) else { assert false; return }
     assert mv.from == 1u64 && mv.to == 2u64
 }
 
@@ -81,7 +81,7 @@ test "music bot independent offline simulator runs all commands controls panel a
         MusicBotAudioEncoder,
         std.tasks.Tasks = std.tasks.PoolTasks,
     } {
-        run_music_demo(MusicBotConfig.default())
+        run_music_demo(music_bot.MusicBotConfig.default())
     }
     assert result.joined && result.voice_ready && result.played && result.queued
     assert result.queue_page && result.paused && result.resumed && result.volume
@@ -106,7 +106,7 @@ test "music bot policy enforces permissions ownership DJ cooldown limits confirm
     } {
         MusicTransportCtl.clear()
         MusicUdpCtl.clear()
-        let config = MusicBotConfig {
+        let config = music_bot.MusicBotConfig {
             policy: bdiscord_voice.MusicPolicy {
                 command_cooldown_ms: 100u64,
                 max_tracks_per_user: 1u64,
@@ -116,7 +116,7 @@ test "music bot policy enforces permissions ownership DJ cooldown limits confirm
             },
             panel_refresh_min_ms: 500u64,
             queue_page_size: 5u64,
-            catalog: default_music_catalog(),
+            catalog: music_bot.default_music_catalog(),
         }
         let bridge = bdiscord.GatewayBridge.new()
         let shared = bdiscord.GatewayBridge.share(bridge)
@@ -126,13 +126,13 @@ test "music bot policy enforces permissions ownership DJ cooldown limits confirm
         )
         provide {
             bdiscord_voice.MusicRuntime.Live(move manager, config.runtime.clone()),
-            MusicPresence.Memory,
-            MusicBotApp(config),
+            music_bot.MusicPresence.Memory,
+            music_bot.MusicBotApp(config),
         } {
-            MusicPresence.set_voice_channel("10", "1000", "20")
-            MusicPresence.set_voice_channel("10", "2000", "20")
-            MusicPresence.set_voice_channel("10", "3000", "20")
-            MusicPresence.set_voice_channel("10", "4000", "20")
+            music_bot.MusicPresence.set_voice_channel("10", "1000", "20")
+            music_bot.MusicPresence.set_voice_channel("10", "2000", "20")
+            music_bot.MusicPresence.set_voice_channel("10", "3000", "20")
+            music_bot.MusicPresence.set_voice_channel("10", "4000", "20")
             let mod = music_sim_actor("10", "20", "1000", test_mod_perms())
             let user = music_sim_actor("10", "20", "2000", test_perms())
             let other = music_sim_actor("10", "20", "3000", test_perms())
@@ -188,11 +188,11 @@ test "music bot policy enforces permissions ownership DJ cooldown limits confirm
             let voice_event = bdiscord.Event { kind: "VOICE_STATE_UPDATE", guild: "10", channel: "21", user_id: "2000" }
             let event_ctx = bdiscord.EventContext { event: voice_event, now_ms: 1500u64, cancel: .None, deadline_ms: 5_000u64 }
             assert bdiscord.AppHandlers.event(event_ctx) is .Ok(_)
-            assert MusicPresence.voice_channel("10", "2000") == "21"
+            assert music_bot.MusicPresence.voice_channel("10", "2000") == "21"
             let leave_event = bdiscord.Event { kind: "VOICE_STATE_UPDATE", guild: "10", channel: "", user_id: "2000" }
             let leave_ctx = bdiscord.EventContext { event: leave_event, now_ms: 1510u64, cancel: .None, deadline_ms: 5_000u64 }
             assert bdiscord.AppHandlers.event(leave_ctx) is .Ok(_)
-            assert MusicPresence.voice_channel("10", "2000").len() == 0u64
+            assert music_bot.MusicPresence.voice_channel("10", "2000").len() == 0u64
             let cleared = bdiscord.AppHandlers.slash(music_slash_ctx("clear", mod, [("confirm", "true")], 1600u64))
             assert cleared is .Ok(_)
             let _ = bdiscord_voice.MusicRuntime.shutdown(1700u64)
@@ -236,8 +236,8 @@ test "music bot catalog is extensible with a local WAV source and seek works" {
             push_u32_le(mut wav, data.len().to_u32())
             wav.push_bytes(data.view_of())
             std.sys.Fs.write(path, wav) catch { std.sys.IoError { .. } => { assert false; return } }
-            let config = MusicBotConfig.default()
-            config.catalog.push(MusicCatalogEntry {
+            let config = music_bot.MusicBotConfig.default()
+            config.catalog.push(music_bot.MusicCatalogEntry {
                 key: "local",
                 title: "Local WAV",
                 artist: "Fixture",
@@ -253,10 +253,10 @@ test "music bot catalog is extensible with a local WAV source and seek works" {
             )
             provide {
                 bdiscord_voice.MusicRuntime.Live(move manager, config.runtime.clone()),
-                MusicPresence.Memory,
-                MusicBotApp(config),
+                music_bot.MusicPresence.Memory,
+                music_bot.MusicBotApp(config),
             } {
-                MusicPresence.set_voice_channel("10", "1000", "20")
+                music_bot.MusicPresence.set_voice_channel("10", "1000", "20")
                 let actor = music_sim_actor("10", "20", "1000", test_mod_perms())
                 let _ = bdiscord.AppHandlers.slash(music_slash_ctx("join", actor, [], 0u64))
                 sim_voice_ready(bridge, "10", "20", 11u32, 10u64)

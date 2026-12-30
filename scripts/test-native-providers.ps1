@@ -7,5 +7,5 @@ $ErrorActionPreference = "Stop"
 if (-not (Get-Command blood -ErrorAction SilentlyContinue)) {
     throw "blood toolchain not found on PATH"
 }
-blood test --engine native --tag native apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg apps/bdiscord-voice-interop
+blood test --engine native --tag native apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg apps/bdiscord-voice-interop examples/music-bot-production
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
