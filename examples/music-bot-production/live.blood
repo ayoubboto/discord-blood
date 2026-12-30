@@ -61,6 +61,7 @@ pub fn run_production_live_until(token: str, config: ProductionConfig, self_user
         let report = scope {
             let pumper = fork {
                 let next_diag_ms = run_start_ms + diag_interval_ms
+                let next_pump_ms = run_start_ms
                 while !pump_stop.is_stopping() && !control.is_stopping() {
                     let now = std.sys.Clock.now() / 1_000_000u64
                     // Voice reconnect/resume can miss participant updates; mark state stale and
@@ -90,7 +91,13 @@ pub fn run_production_live_until(token: str, config: ProductionConfig, self_user
                         production_emit_diagnostics(true, snap.json())
                         next_diag_ms = now + diag_interval_ms
                     }
-                    std.sys.Clock.sleep(std.time.millis(config.pump_interval_ms.to_i64()))
+                    // Keep playback cadence anchored to the configured interval: sleep only the
+                    // remaining time after pump/diagnostics work, with a 1 ms minimum to avoid
+                    // busy-spinning if a pump ever exceeds its budget.
+                    let after_ms = std.sys.Clock.now() / 1_000_000u64
+                    next_pump_ms += config.pump_interval_ms
+                    if next_pump_ms <= after_ms { next_pump_ms = after_ms + 1u64 }
+                    std.sys.Clock.sleep(std.time.millis((next_pump_ms - after_ms).to_i64()))
                 }
             }
             let r = bot.run_report_controlled_effectful_with_bridge(token, config.max_runtime_seconds, gate, control, move bridge)

@@ -1,0 +1,506 @@
+/// Multi-guild live-poll scheduling measurement. The fake transport models the native
+/// WebSocket adapter's bounded 1 ms idle poll (no frame queued) with a real clock sleep and exposes
+/// per-connection poll counts, so the shared manager poll budget and round-robin fairness can be
+/// measured at 1/3/5/10/16/31 guilds without any Discord or network connection.
+namespace bdiscord_voice_workload;
+
+priv struct PollRoute {
+    id: u64 = 0u64,
+    steps: Vec<str> = [],
+}
+
+priv struct PollTransportState {
+    next_id: u64 = 1u64,
+    active: u64 = 0u64,
+    pending: Vec<str> = [],
+    routes: Vec<PollRoute> = [],
+    last_id: u64 = 0u64,
+    sent_text: u64 = 0u64,
+    idle_poll_ms: u64 = 0u64,
+    idle_poll_calls: u64 = 0u64,
+    total_poll_calls: u64 = 0u64,
+    poll_routes: Vec<(u64, u64)> = [],
+}
+
+priv fn poll_transport_shutdown(move state: std.sync.Mutex<PollTransportState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv fn poll_note_poll(mut s: PollTransportState, id: u64) {
+    s.total_poll_calls += 1u64
+    for i in 0..s.poll_routes.len() {
+        if s.poll_routes[i].0 == id {
+            s.poll_routes[i].1 += 1u64
+            return
+        }
+    }
+    s.poll_routes.push((id, 1u64))
+}
+
+priv service PollBudgetCtl {
+    fn push_text(text: str);
+    fn push_text_for(id: u64, text: str);
+    fn push_text_latest(text: str);
+    fn clear();
+    fn set_idle_poll_ms(ms: u64);
+    fn active() -> u64;
+    fn sent_text() -> u64;
+    fn reset_poll_counts();
+    fn idle_poll_calls() -> u64;
+    fn total_poll_calls() -> u64;
+    fn poll_min() -> u64;
+    fn poll_max() -> u64;
+}
+
+priv layer PollTransport: bdiscord_voice.VoiceTransport, PollBudgetCtl needs { std.sys.Clock } {
+    let state: std.sync.Mutex<PollTransportState> = std.sync.Mutex.new(PollTransportState {})
+    defer poll_transport_shutdown(move state)
+
+    fn connect(url: str, now_ms: u64) -> Result<u64, bdiscord_voice.VoiceTransportError> {
+        let _ = url
+        let _ = now_ms
+        std.sync.Mutex.with<PollTransportState, Result<u64, bdiscord_voice.VoiceTransportError>>(state, |mut s: PollTransportState| -> Result<u64, bdiscord_voice.VoiceTransportError> {
+            let id = s.next_id
+            s.next_id += 1u64
+            s.active += 1u64
+            s.last_id = id
+            let staged = std.mem.take(mut s.pending)
+            s.pending.clear()
+            s.routes.push(PollRoute { id, steps: staged })
+            s.poll_routes.push((id, 0u64))
+            .Ok(id)
+        })
+    }
+    fn send_text(id: u64, text: str, deadline_ms: u64) -> Result<(), bdiscord_voice.VoiceTransportError> {
+        let _ = id
+        let _ = text
+        let _ = deadline_ms
+        std.sync.Mutex.with<PollTransportState, Result<(), bdiscord_voice.VoiceTransportError>>(state, |mut s: PollTransportState| -> Result<(), bdiscord_voice.VoiceTransportError> {
+            if s.active == 0u64 { return .Err(bdiscord_voice.VoiceTransportError { kind: .Closed, detail: "closed" }) }
+            s.sent_text += 1u64
+            .Ok(())
+        })
+    }
+    fn send_binary(id: u64, bytes: [u8], deadline_ms: u64) -> Result<(), bdiscord_voice.VoiceTransportError> {
+        let _ = id
+        let _ = bytes
+        let _ = deadline_ms
+        .Ok(())
+    }
+    fn next_event(id: u64, deadline_ms: u64) -> Result<Option<bdiscord_voice.VoiceEvent>, bdiscord_voice.VoiceTransportError> {
+        let _ = deadline_ms
+        std.sync.Mutex.with<PollTransportState, Result<Option<bdiscord_voice.VoiceEvent>, bdiscord_voice.VoiceTransportError>>(state, |mut s: PollTransportState| -> Result<Option<bdiscord_voice.VoiceEvent>, bdiscord_voice.VoiceTransportError> {
+            if s.active == 0u64 { return .Err(bdiscord_voice.VoiceTransportError { kind: .Closed, detail: "closed" }) }
+            poll_note_poll(mut s, id)
+            for i in 0..s.routes.len() {
+                if s.routes[i].id == id {
+                    let .Some(text) = s.routes[i].steps.try_remove(0u64) else { break }
+                    return .Ok(Option.Some(bdiscord_voice.VoiceEvent.Text { text }))
+                }
+            }
+            let wait_ms = s.idle_poll_ms
+            if wait_ms > 0u64 {
+                s.idle_poll_calls += 1u64
+                std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+            }
+            .Err(bdiscord_voice.VoiceTransportError { kind: .Timeout, detail: "fake live poll timeout" })
+        })
+    }
+    fn close(id: u64, code: u16, timeout_ms: u64) {
+        let _ = code
+        let _ = timeout_ms
+        std.sync.Mutex.with<PollTransportState, ()>(state, |mut s: PollTransportState| {
+            for i in 0..s.routes.len() {
+                if s.routes[i].id == id {
+                    let _ = s.routes.try_remove(i)
+                    if s.active > 0u64 { s.active -= 1u64 }
+                    return
+                }
+            }
+        })
+    }
+    fn abort(id: u64) {
+        std.sync.Mutex.with<PollTransportState, ()>(state, |mut s: PollTransportState| {
+            for i in 0..s.routes.len() {
+                if s.routes[i].id == id {
+                    let _ = s.routes.try_remove(i)
+                    if s.active > 0u64 { s.active -= 1u64 }
+                    return
+                }
+            }
+        })
+    }
+    fn push_text(text: str) {
+        std.sync.Mutex.with<PollTransportState, ()>(state, |mut s: PollTransportState| { s.pending.push(text.clone()) })
+    }
+    fn push_text_for(id: u64, text: str) {
+        std.sync.Mutex.with<PollTransportState, ()>(state, |mut s: PollTransportState| {
+            for i in 0..s.routes.len() {
+                if s.routes[i].id == id {
+                    s.routes[i].steps.push(text.clone())
+                    return
+                }
+            }
+        })
+    }
+    fn push_text_latest(text: str) {
+        std.sync.Mutex.with<PollTransportState, ()>(state, |mut s: PollTransportState| {
+            for i in 0..s.routes.len() {
+                if s.routes[i].id == s.last_id {
+                    s.routes[i].steps.push(text.clone())
+                    return
+                }
+            }
+        })
+    }
+    fn clear() {
+        std.sync.Mutex.with<PollTransportState, ()>(state, |mut s: PollTransportState| {
+            s.pending.clear()
+            s.routes.clear()
+            s.last_id = 0u64
+            s.sent_text = 0u64
+            s.idle_poll_calls = 0u64
+            s.total_poll_calls = 0u64
+            s.poll_routes.clear()
+        })
+    }
+    fn set_idle_poll_ms(ms: u64) {
+        std.sync.Mutex.with<PollTransportState, ()>(state, |mut s: PollTransportState| { s.idle_poll_ms = ms })
+    }
+    fn active() -> u64 { std.sync.Mutex.with<PollTransportState, u64>(state, |mut s: PollTransportState| -> u64 { s.active }) }
+    fn sent_text() -> u64 { std.sync.Mutex.with<PollTransportState, u64>(state, |mut s: PollTransportState| -> u64 { s.sent_text }) }
+    fn reset_poll_counts() {
+        std.sync.Mutex.with<PollTransportState, ()>(state, |mut s: PollTransportState| {
+            s.idle_poll_calls = 0u64
+            s.total_poll_calls = 0u64
+            for i in 0..s.poll_routes.len() { s.poll_routes[i].1 = 0u64 }
+        })
+    }
+    fn idle_poll_calls() -> u64 { std.sync.Mutex.with<PollTransportState, u64>(state, |mut s: PollTransportState| -> u64 { s.idle_poll_calls }) }
+    fn total_poll_calls() -> u64 { std.sync.Mutex.with<PollTransportState, u64>(state, |mut s: PollTransportState| -> u64 { s.total_poll_calls }) }
+    fn poll_min() -> u64 {
+        std.sync.Mutex.with<PollTransportState, u64>(state, |mut s: PollTransportState| -> u64 {
+            if s.poll_routes.len() == 0u64 { return 0u64 }
+            let min = s.poll_routes[0u64].1
+            for i in 1..s.poll_routes.len() {
+                if s.poll_routes[i].1 < min { min = s.poll_routes[i].1 }
+            }
+            min
+        })
+    }
+    fn poll_max() -> u64 {
+        std.sync.Mutex.with<PollTransportState, u64>(state, |mut s: PollTransportState| -> u64 {
+            if s.poll_routes.len() == 0u64 { return 0u64 }
+            let max = s.poll_routes[0u64].1
+            for i in 1..s.poll_routes.len() {
+                if s.poll_routes[i].1 > max { max = s.poll_routes[i].1 }
+            }
+            max
+        })
+    }
+}
+
+@derive(Eq, Show)
+pub struct PollBudgetReport {
+    pub guilds: u64 = 0u64,
+    pub ok: bool = false,
+    pub model: str = "synthetic_1ms_live_ws_poll",
+    pub ticks: u64 = 0u64,
+    pub elapsed_ms: u64 = 0u64,
+    pub tick_median_us: u64 = 0u64,
+    pub tick_p95_us: u64 = 0u64,
+    pub tick_p99_us: u64 = 0u64,
+    pub tick_max_us: u64 = 0u64,
+    pub pump_busy_ms: u64 = 0u64,
+    pub pump_busy_percent: u64 = 0u64,
+    pub idle_poll_ms_model: u64 = 1u64,
+    pub shared_polls_per_pump: u64 = 0u64,
+    pub pre_fix_sequential_model_ms_per_pump: u64 = 0u64,
+    pub idle_poll_calls: u64 = 0u64,
+    pub total_poll_calls: u64 = 0u64,
+    pub poll_count_min: u64 = 0u64,
+    pub poll_count_max: u64 = 0u64,
+    pub fairness_spread_ms: u64 = 0u64,
+    pub fairness_window_ms: u64 = 0u64,
+    pub ready_guilds: u64 = 0u64,
+    pub play_failures: u64 = 0u64,
+    pub frames_sent: u64 = 0u64,
+    pub frames_played_total: u64 = 0u64,
+    pub missed_deadlines_total: u64 = 0u64,
+    pub max_delivery_gap_ms: u64 = 0u64,
+    pub max_drift_ms: u64 = 0u64,
+    pub contexts_opened: u64 = 0u64,
+    pub contexts_closed: u64 = 0u64,
+    pub contexts_active_final: u64 = 0u64,
+    pub sessions_final: u64 = 0u64,
+    pub transport_active_final: u64 = 0u64,
+    pub udp_active_final: u64 = 0u64,
+    pub rss_start_bytes: u64 = 0u64,
+    pub rss_peak_bytes: u64 = 0u64,
+    pub rss_end_bytes: u64 = 0u64,
+}
+
+pub fn PollBudgetReport.json(r: PollBudgetReport) -> str {
+    "{\"guilds\":${r.guilds},\"ok\":${if r.ok { "true" } else { "false" }},\"model\":\"${r.model}\",\"ticks\":${r.ticks},\"elapsed_ms\":${r.elapsed_ms},\"tick_median_us\":${r.tick_median_us},\"tick_p95_us\":${r.tick_p95_us},\"tick_p99_us\":${r.tick_p99_us},\"tick_max_us\":${r.tick_max_us},\"pump_busy_ms\":${r.pump_busy_ms},\"pump_busy_percent\":${r.pump_busy_percent},\"idle_poll_ms_model\":${r.idle_poll_ms_model},\"shared_polls_per_pump\":${r.shared_polls_per_pump},\"pre_fix_sequential_model_ms_per_pump\":${r.pre_fix_sequential_model_ms_per_pump},\"idle_poll_calls\":${r.idle_poll_calls},\"total_poll_calls\":${r.total_poll_calls},\"poll_count_min\":${r.poll_count_min},\"poll_count_max\":${r.poll_count_max},\"ready_guilds\":${r.ready_guilds},\"play_failures\":${r.play_failures},\"fairness_spread_ms\":${r.fairness_spread_ms},\"fairness_window_ms\":${r.fairness_window_ms},\"frames_sent\":${r.frames_sent},\"frames_played_total\":${r.frames_played_total},\"missed_deadlines_total\":${r.missed_deadlines_total},\"max_delivery_gap_ms\":${r.max_delivery_gap_ms},\"max_drift_ms\":${r.max_drift_ms},\"contexts_opened\":${r.contexts_opened},\"contexts_closed\":${r.contexts_closed},\"contexts_active_final\":${r.contexts_active_final},\"sessions_final\":${r.sessions_final},\"transport_active_final\":${r.transport_active_final},\"udp_active_final\":${r.udp_active_final},\"rss_start_bytes\":${r.rss_start_bytes},\"rss_peak_bytes\":${r.rss_peak_bytes},\"rss_end_bytes\":${r.rss_end_bytes}}"
+}
+
+priv fn poll_percentile_us(sorted: Vec<u64>, pct: u64) -> u64 {
+    if sorted.len() == 0u64 { return 0u64 }
+    let idx = ((sorted.len() - 1u64) * pct) / 100u64
+    sorted[idx] / 1000u64
+}
+
+priv fn poll_all_ready(guild_count: u64) -> bool needs { bdiscord_voice.MusicRuntime } {
+    for i in 0..guild_count {
+        let guild = "${7000u64 + i}"
+        match bdiscord_voice.MusicRuntime.voice_status(guild) {
+            .Some(st) => if !(st.phase is bdiscord_voice.ConnectionPhase.Ready) { return false },
+            .None => return false,
+        }
+    }
+    true
+}
+
+priv fn poll_all_awaiting_session(guild_count: u64) -> bool needs { bdiscord_voice.MusicRuntime } {
+    for i in 0..guild_count {
+        let guild = "${7000u64 + i}"
+        match bdiscord_voice.MusicRuntime.voice_status(guild) {
+            .Some(st) => if !(st.phase is bdiscord_voice.ConnectionPhase.AwaitingSession) { return false },
+            .None => return false,
+        }
+    }
+    true
+}
+
+pub fn run_poll_budget_case(guild_count: u64) -> PollBudgetReport needs {
+    bdiscord_voice.AudioCodecContexts, bdiscord_voice.AudioEncoder, bdiscord_voice_opus.LibOpusDiagnostics,
+    std.sys.Fs, std.tasks.Tasks, std.sys.Clock,
+} {
+    let report = PollBudgetReport { guilds: guild_count, shared_polls_per_pump: if guild_count < 4u64 { guild_count } else { 4u64 }, pre_fix_sequential_model_ms_per_pump: guild_count }
+    let started_ns = std.perf.now_ns()
+    let rss_start = std.perf.rss_bytes() ?? 0u64
+    let rss_peak = rss_start
+    let bridge = bdiscord.GatewayBridge.new()
+    let shared = bdiscord.GatewayBridge.share(bridge)
+    let manager = bdiscord_voice.VoiceManager.with_bridge(
+        bdiscord_voice.VoiceConfig { media_transport_enabled: true, self_user_id: "1000", max_sessions: 64u64 },
+        move shared,
+    )
+    let runtime_cfg = bdiscord_voice.MusicRuntimeConfig {
+        player: bdiscord_voice.MusicPlayerConfig {
+            volume: 0.3f32,
+            audio: bdiscord_voice.AudioPlayerConfig {
+                buffer_capacity_frames: 25u64,
+                initial_buffer_frames: 2u64,
+                max_frames_per_pump: 4u64,
+                max_catchup_ms: 200u64,
+            },
+            queue_limit: 4u64,
+            auto_disconnect_idle: false,
+        },
+        max_players: 64u64,
+    }
+    provide {
+        PollTransport,
+        ScaleUdp,
+        bdiscord_voice.DaveProvider.Unavailable,
+        bdiscord_voice.AudioStreamProvider.Builtin,
+        bdiscord_voice.MusicRuntime.Live(move manager, runtime_cfg),
+    } {
+        PollBudgetCtl.clear()
+        ScaleUdpCtl.clear()
+        PollBudgetCtl.set_idle_poll_ms(1u64)
+        let ok = true
+        let setup_now = 0u64
+        for i in 0..guild_count {
+            let guild = "${7000u64 + i}"
+            let channel = "${8000u64 + i}"
+            if bdiscord_voice.MusicRuntime.join(guild, channel, bdiscord_voice.JoinOptions {}, setup_now, .None) is .Err(_) {
+                ok = false
+                continue
+            }
+            bdiscord.GatewayBridge.push_voice_event(bridge, bdiscord.GatewayVoiceEvent.VoiceState {
+                guild: guild.clone(), channel: channel.clone(), user_id: "1000", session_id: "sess-${guild}", self_mute: false, self_deaf: false,
+            })
+            bdiscord.GatewayBridge.push_voice_event(bridge, bdiscord.GatewayVoiceEvent.VoiceServer {
+                guild: guild.clone(), token: "tok-${guild}", endpoint: "voice-${guild}.example.test:443",
+            })
+            PollBudgetCtl.push_text(scale_hello(60_000u64))
+            PollBudgetCtl.push_text(scale_ready((7000u32 + i.to_u32()), "[\"aead_aes256_gcm_rtpsize\"]"))
+            let _ = bdiscord_voice.MusicRuntime.pump(setup_now)
+            let _ = bdiscord_voice.MusicRuntime.pump(setup_now + 1u64)
+        }
+        // Shared polling drains Hello/Ready and UDP discovery in bounded batches. Only then
+        // send Session Description for each connection, mirroring the live gateway ordering.
+        let settle_limit = guild_count + 8u64
+        let settle = 0u64
+        while settle < settle_limit && !poll_all_awaiting_session(guild_count) {
+            let _ = bdiscord_voice.MusicRuntime.pump(setup_now + 2u64 + settle)
+            settle += 1u64
+        }
+        if poll_all_awaiting_session(guild_count) {
+            for i in 0..guild_count {
+                PollBudgetCtl.push_text_for(i + 1u64, scale_session("aead_aes256_gcm_rtpsize", 0u16))
+            }
+            let settle2 = 0u64
+            while settle2 < settle_limit && !poll_all_ready(guild_count) {
+                let _ = bdiscord_voice.MusicRuntime.pump(setup_now + 200u64 + settle2)
+                settle2 += 1u64
+            }
+        }
+        let ready_guilds = 0u64
+        for i in 0..guild_count {
+            let guild = "${7000u64 + i}"
+            match bdiscord_voice.MusicRuntime.voice_status(guild) {
+                .Some(st) => if st.phase is bdiscord_voice.ConnectionPhase.Ready { ready_guilds += 1u64 },
+                .None => (),
+            }
+        }
+        report.ready_guilds = ready_guilds
+        if ready_guilds != guild_count { ok = false }
+
+        let play_now = std.sys.Clock.now() / 1_000_000u64
+        let track_frames = 48000u64
+        let play_failures = 0u64
+        for i in 0..guild_count {
+            let guild = "${7000u64 + i}"
+            let t = bdiscord_voice.MusicTrack.synthetic("poll-${guild}", track_frames, 330u32 + i.to_u32() * 5u32, 5000i16)
+            if bdiscord_voice.MusicRuntime.play(guild, move t, play_now, .None) is .Err(_) {
+                play_failures += 1u64
+                ok = false
+            }
+        }
+        report.play_failures = play_failures
+        // Pause/resume all players at one common start instant so per-guild setup time is not
+        // counted as steady-state audio lateness.
+        let start_now = std.sys.Clock.now() / 1_000_000u64
+        for i in 0..guild_count {
+            let guild = "${7000u64 + i}"
+            let _ = bdiscord_voice.MusicRuntime.pause(guild, start_now)
+        }
+        let resume_now = std.sys.Clock.now() / 1_000_000u64
+        for i in 0..guild_count {
+            let guild = "${7000u64 + i}"
+            let _ = bdiscord_voice.MusicRuntime.resume(guild, resume_now)
+        }
+        PollBudgetCtl.reset_poll_counts()
+
+        let ticks = 40u64
+        let tick_samples: Vec<u64> = []
+        let fairness_start: Vec<u64> = Vec.filled(guild_count, 0u64)
+        let fairness_spread = 0u64
+        let fairness_window_ms = 200u64
+        let pump_busy_ns = 0u64
+        let next_pump_ms = resume_now
+        let tick = 0u64
+        while tick < ticks {
+            let now = std.sys.Clock.now() / 1_000_000u64
+            let t0 = std.perf.now_ns()
+            let _ = bdiscord_voice.MusicRuntime.pump(now)
+            let t1 = std.perf.now_ns()
+            if t1 > t0 {
+                tick_samples.push(t1 - t0)
+                pump_busy_ns += t1 - t0
+            }
+            if tick == 6u64 {
+                for i in 0..guild_count {
+                    let guild = "${7000u64 + i}"
+                    fairness_start[i] = match bdiscord_voice.MusicRuntime.snapshot(guild) { .Some(s) => s.position_ms, .None => 0u64 }
+                }
+            }
+            if tick == 16u64 && guild_count > 0u64 {
+                let min_delta = 0u64
+                let max_delta = 0u64
+                let first = true
+                for i in 0..guild_count {
+                    let guild = "${7000u64 + i}"
+                    let pos = match bdiscord_voice.MusicRuntime.snapshot(guild) { .Some(s) => s.position_ms, .None => 0u64 }
+                    let delta = if pos >= fairness_start[i] { pos - fairness_start[i] } else { 0u64 }
+                    if first {
+                        min_delta = delta
+                        max_delta = delta
+                        first = false
+                    } else {
+                        if delta < min_delta { min_delta = delta }
+                        if delta > max_delta { max_delta = delta }
+                    }
+                }
+                fairness_spread = max_delta - min_delta
+            }
+            let rss = std.perf.rss_bytes() ?? 0u64
+            if rss > rss_peak { rss_peak = rss }
+            tick += 1u64
+            let after_ms = std.sys.Clock.now() / 1_000_000u64
+            next_pump_ms += 20u64
+            if next_pump_ms <= after_ms { next_pump_ms = after_ms + 1u64 }
+            std.sys.Clock.sleep(std.time.millis((next_pump_ms - after_ms).to_i64()))
+        }
+        let _ = fairness_window_ms
+        report.fairness_window_ms = fairness_window_ms
+        report.fairness_spread_ms = fairness_spread
+        report.ticks = ticks
+        let diag = bdiscord_voice.MusicRuntime.diagnostics()
+        report.frames_sent = diag.voice.media_frames_sent
+        let frames_played = 0u64
+        let missed = 0u64
+        let max_gap = 0u64
+        let max_drift = 0u64
+        for i in 0..guild_count {
+            let guild = "${7000u64 + i}"
+            match bdiscord_voice.MusicRuntime.snapshot(guild) {
+                .Some(s) => {
+                    frames_played += s.metrics.frames_played
+                    missed += s.metrics.missed_deadlines
+                    if s.metrics.max_delivery_gap_ms > max_gap { max_gap = s.metrics.max_delivery_gap_ms }
+                    if s.metrics.max_drift_ms > max_drift { max_drift = s.metrics.max_drift_ms }
+                },
+                .None => (),
+            }
+        }
+        report.frames_played_total = frames_played
+        report.missed_deadlines_total = missed
+        report.max_delivery_gap_ms = max_gap
+        report.max_drift_ms = max_drift
+        let sorted = tick_samples.clone()
+        let si = 1u64
+        while si < sorted.len() {
+            let key = sorted[si]
+            let sj = si
+            while sj > 0u64 && sorted[sj - 1u64] > key {
+                sorted[sj] = sorted[sj - 1u64]
+                sj -= 1u64
+            }
+            sorted[sj] = key
+            si += 1u64
+        }
+        report.tick_median_us = poll_percentile_us(sorted, 50u64)
+        report.tick_p95_us = poll_percentile_us(sorted, 95u64)
+        report.tick_p99_us = poll_percentile_us(sorted, 99u64)
+        report.tick_max_us = if sorted.len() > 0u64 { sorted[sorted.len() - 1u64] / 1000u64 } else { 0u64 }
+        report.pump_busy_ms = pump_busy_ns / 1_000_000u64
+        let elapsed_ms = (std.perf.now_ns() - started_ns) / 1_000_000u64
+        report.elapsed_ms = elapsed_ms
+        report.pump_busy_percent = if elapsed_ms > 0u64 { (report.pump_busy_ms * 100u64) / elapsed_ms } else { 0u64 }
+        report.idle_poll_calls = PollBudgetCtl.idle_poll_calls()
+        report.total_poll_calls = PollBudgetCtl.total_poll_calls()
+        report.poll_count_min = PollBudgetCtl.poll_min()
+        report.poll_count_max = PollBudgetCtl.poll_max()
+        report.shared_polls_per_pump = if guild_count < 4u64 { guild_count } else { 4u64 }
+        report.pre_fix_sequential_model_ms_per_pump = guild_count
+        let shutdown_now = std.sys.Clock.now() / 1_000_000u64
+        let d = bdiscord_voice.MusicRuntime.shutdown(shutdown_now + 20u64)
+        report.sessions_final = d.voice.active_sessions
+        report.transport_active_final = PollBudgetCtl.active()
+        report.udp_active_final = ScaleUdpCtl.active()
+        let opus = bdiscord_voice_opus.LibOpusDiagnostics.info()
+        report.contexts_opened = opus.contexts_opened
+        report.contexts_closed = opus.contexts_closed
+        report.contexts_active_final = opus.active_contexts
+        report.rss_start_bytes = rss_start
+        report.rss_peak_bytes = rss_peak
+        report.rss_end_bytes = std.perf.rss_bytes() ?? 0u64
+        report.ok = ok && report.frames_sent > 0u64 && report.frames_played_total > 0u64 && report.contexts_active_final == 0u64 && report.contexts_opened == report.contexts_closed && report.sessions_final == 0u64 && report.transport_active_final == 0u64 && report.udp_active_final == 0u64
+    }
+    bdiscord.GatewayBridge.close(move bridge)
+    report
+}

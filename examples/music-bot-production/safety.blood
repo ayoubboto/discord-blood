@@ -148,6 +148,7 @@ pub service ProductionSafety {
     fn initialize_guild(guild_id: str, states: Vec<bdiscord.VoiceState>, self_user_id: str);
     fn record_voice_state(guild_id: str, channel_id: str, user_id: str, self_user_id: str);
     fn interaction_allowed(channel_id: str, user_id: str, self_user_id: str) -> bool;
+    fn channel_participants(channel_id: str, self_user_id: str) -> Vec<str>;
     fn join_target_allowed(guild_id: str, desired_channel_id: str, user_id: str, self_user_id: str) -> bool;
     fn playback_allowed(guild_id: str, self_user_id: str, bot_channel_id: str) -> bool;
     fn mark_participants_stale();
@@ -281,6 +282,21 @@ pub layer ProductionSafety.Live(config: ProductionSafetyConfig): ProductionSafet
                 && safety_authorized(s.config, user_id)
             if !ok { s.denied_interactions += 1u64 }
             ok
+        })
+    }
+
+    fn channel_participants(channel_id: str, self_user_id: str) -> Vec<str> {
+        std.sync.Mutex.with<ProductionSafetyState, Vec<str>>(state, |mut s: ProductionSafetyState| -> Vec<str> {
+            let out: Vec<str> = []
+            for i in 0..s.voice_channels.len() {
+                let user = s.voice_channels[i].0.clone()
+                let channel = s.voice_channels[i].1.clone()
+                if channel == channel_id && user != self_user_id && bdiscord.valid_id(user) {
+                    let dup = for j in 0..out.len() { if out[j] == user { break true } } else { false }
+                    if !dup && out.len() < 32u64 { out.push(user.clone()) }
+                }
+            }
+            out
         })
     }
 

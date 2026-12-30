@@ -23,11 +23,14 @@ pub fn MusicCatalogEntry.synthetic(key: str, title: str, artist: str, frames: u6
     }
 }
 
+/// Three quiet deterministic generated-tone fixtures, long enough (25-40 s) to exercise
+/// pause/resume, seek, volume and queue controls in a single live test session. Tones differ
+/// in pitch (440/330/550 Hz) so each track is audibly distinguishable. No bundled audio files.
 pub fn default_music_catalog() -> Vec<MusicCatalogEntry> {
     let out: Vec<MusicCatalogEntry> = []
-    out.push(MusicCatalogEntry.synthetic("demo", "Demo Tone", "Offline Synth", 240000u64, 440u32, 6000i16))
-    out.push(MusicCatalogEntry.synthetic("ambient", "Ambient Pad", "Offline Synth", 360000u64, 330u32, 4000i16))
-    out.push(MusicCatalogEntry.synthetic("pulse", "Pulse Loop", "Offline Synth", 180000u64, 550u32, 8000i16))
+    out.push(MusicCatalogEntry.synthetic("demo", "Demo Tone", "Offline Synth", 1_440_000u64, 440u32, 2500i16))
+    out.push(MusicCatalogEntry.synthetic("ambient", "Ambient Pad", "Offline Synth", 1_920_000u64, 330u32, 1800i16))
+    out.push(MusicCatalogEntry.synthetic("pulse", "Pulse Loop", "Offline Synth", 1_200_000u64, 550u32, 3500i16))
     out
 }
 
@@ -48,7 +51,9 @@ pub struct MusicBotConfig {
         require_clear_confirmation: true,
     },
     pub player: bdiscord_voice.MusicPlayerConfig = bdiscord_voice.MusicPlayerConfig {
-        audio: bdiscord_voice.AudioPlayerConfig { max_frames_per_pump: 1u64, max_catchup_ms: 200u64 },
+        // Allow a bounded catch-up burst (the SDK default is 8) so scheduler jitter or
+        // multi-guild pump overhead does not permanently stretch playback cadence.
+        audio: bdiscord_voice.AudioPlayerConfig { max_frames_per_pump: 4u64, max_catchup_ms: 200u64 },
     },
     pub runtime: bdiscord_voice.MusicRuntimeConfig = bdiscord_voice.MusicRuntimeConfig {},
     pub handler: bdiscord.RuntimeConfig = default_handler_config(),

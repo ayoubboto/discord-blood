@@ -22,6 +22,7 @@ priv fn scale_transport_shutdown(move state: std.sync.Mutex<ScaleTransportState>
 
 priv service ScaleTransportCtl {
     fn push_text(text: str);
+    fn push_text_for(id: u64, text: str);
     fn push_text_latest(text: str);
     fn clear();
     fn active() -> u64;
@@ -104,6 +105,16 @@ priv layer ScaleTransport: bdiscord_voice.VoiceTransport, ScaleTransportCtl {
     fn push_text(text: str) {
         std.sync.Mutex.with<ScaleTransportState, ()>(state, |mut s: ScaleTransportState| { s.pending.push(text.clone()) })
     }
+    fn push_text_for(id: u64, text: str) {
+        std.sync.Mutex.with<ScaleTransportState, ()>(state, |mut s: ScaleTransportState| {
+            for i in 0..s.routes.len() {
+                if s.routes[i].id == id {
+                    s.routes[i].steps.push(text.clone())
+                    return
+                }
+            }
+        })
+    }
     fn push_text_latest(text: str) {
         std.sync.Mutex.with<ScaleTransportState, ()>(state, |mut s: ScaleTransportState| {
             for i in 0..s.routes.len() {
@@ -148,6 +159,15 @@ priv layer ScaleUdp: bdiscord_voice.VoiceUdp, ScaleUdpCtl {
     defer scale_udp_shutdown(move state)
 
     fn open() -> Result<u64, bdiscord_voice.VoiceUdpError> {
+        std.sync.Mutex.with<ScaleUdpState, Result<u64, bdiscord_voice.VoiceUdpError>>(state, |mut s: ScaleUdpState| -> Result<u64, bdiscord_voice.VoiceUdpError> {
+            let id = s.next_id
+            s.next_id += 1u64
+            s.active += 1u64
+            .Ok(id)
+        })
+    }
+    fn open_for(address: str) -> Result<u64, bdiscord_voice.VoiceUdpError> {
+        let _ = address
         std.sync.Mutex.with<ScaleUdpState, Result<u64, bdiscord_voice.VoiceUdpError>>(state, |mut s: ScaleUdpState| -> Result<u64, bdiscord_voice.VoiceUdpError> {
             let id = s.next_id
             s.next_id += 1u64
@@ -244,6 +264,28 @@ pub fn ScaleCaseReport.json(r: ScaleCaseReport) -> str {
     "{\"guilds\":${r.guilds},\"ok\":${if r.ok { "true" } else { "false" }},\"ticks\":${r.ticks},\"frames_sent\":${r.frames_sent},\"tracks_ended\":${r.tracks_ended},\"tick_median_us\":${r.tick_median_us},\"tick_p95_us\":${r.tick_p95_us},\"tick_p99_us\":${r.tick_p99_us},\"tick_max_us\":${r.tick_max_us},\"fairness_spread_ms\":${r.fairness_spread_ms},\"fairness_window_ms\":${r.fairness_window_ms},\"pause_isolated\":${if r.pause_isolated { "true" } else { "false" }},\"contexts_opened\":${r.contexts_opened},\"contexts_closed\":${r.contexts_closed},\"contexts_active_final\":${r.contexts_active_final},\"sessions_final\":${r.sessions_final},\"transport_active_final\":${r.transport_active_final},\"udp_active_final\":${r.udp_active_final},\"rss_start_bytes\":${r.rss_start_bytes},\"rss_peak_bytes\":${r.rss_peak_bytes},\"rss_end_bytes\":${r.rss_end_bytes},\"rss_delta_bytes\":${r.rss_delta_bytes}}"
 }
 
+priv fn scale_all_awaiting_session(guild_count: u64) -> bool needs { bdiscord_voice.MusicRuntime } {
+    for i in 0..guild_count {
+        let guild = "${2000u64 + i}"
+        match bdiscord_voice.MusicRuntime.voice_status(guild) {
+            .Some(st) => if !(st.phase is bdiscord_voice.ConnectionPhase.AwaitingSession) { return false },
+            .None => return false,
+        }
+    }
+    true
+}
+
+priv fn scale_all_ready(guild_count: u64) -> bool needs { bdiscord_voice.MusicRuntime } {
+    for i in 0..guild_count {
+        let guild = "${2000u64 + i}"
+        match bdiscord_voice.MusicRuntime.voice_status(guild) {
+            .Some(st) => if !(st.phase is bdiscord_voice.ConnectionPhase.Ready) { return false },
+            .None => return false,
+        }
+    }
+    true
+}
+
 pub fn run_scale_case(guild_count: u64) -> ScaleCaseReport needs {
     bdiscord_voice.AudioCodecContexts,
     bdiscord_voice.AudioEncoder, bdiscord_voice_opus.LibOpusDiagnostics,
@@ -300,15 +342,28 @@ pub fn run_scale_case(guild_count: u64) -> ScaleCaseReport needs {
             ScaleTransportCtl.push_text(scale_ready((2000u32 + i.to_u32()), "[\"aead_aes256_gcm_rtpsize\"]"))
             let _ = bdiscord_voice.MusicRuntime.pump(now)
             now += 5u64
-            ScaleTransportCtl.push_text_latest(scale_session("aead_aes256_gcm_rtpsize", 0u16))
+        }
+        // With a shared poll budget, drain Hello/Ready and discovery across pumps before
+        // injecting Session Description for each connection.
+        let settle_limit = guild_count * 2u64 + 8u64
+        let settle = 0u64
+        while settle < settle_limit && !scale_all_awaiting_session(guild_count) {
             let _ = bdiscord_voice.MusicRuntime.pump(now)
             now += 5u64
-            let ready = match bdiscord_voice.MusicRuntime.voice_status(guild) {
-                .Some(st) => st.phase is bdiscord_voice.ConnectionPhase.Ready,
-                .None => false,
-            }
-            if !ready { ok = false }
+            settle += 1u64
         }
+        if scale_all_awaiting_session(guild_count) {
+            for i in 0..guild_count {
+                ScaleTransportCtl.push_text_for(i + 1u64, scale_session("aead_aes256_gcm_rtpsize", 0u16))
+            }
+            let settle2 = 0u64
+            while settle2 < settle_limit && !scale_all_ready(guild_count) {
+                let _ = bdiscord_voice.MusicRuntime.pump(now)
+                now += 5u64
+                settle2 += 1u64
+            }
+        }
+        if !scale_all_ready(guild_count) { ok = false }
         let tracks = 2u64
         let track_frames = 19200u64
         for i in 0..guild_count {

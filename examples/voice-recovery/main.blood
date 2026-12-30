@@ -193,6 +193,16 @@ priv layer DemoUdp: bdiscord_voice.VoiceUdp, DemoUdpCtl {
             .Ok(id)
         })
     }
+    fn open_for(address: str) -> Result<u64, bdiscord_voice.VoiceUdpError> {
+        let _ = address
+        std.sync.Mutex.with<DemoUdpState, Result<u64, bdiscord_voice.VoiceUdpError>>(state, |mut s: DemoUdpState| -> Result<u64, bdiscord_voice.VoiceUdpError> {
+            let id = s.next_id
+            s.next_id += 1u64
+            s.opened += 1u64
+            s.active += 1u64
+            .Ok(id)
+        })
+    }
 
     fn send_to(id: u64, address: str, port: u16, bytes: [u8]) -> Result<(), bdiscord_voice.VoiceUdpError> {
         let _ = id

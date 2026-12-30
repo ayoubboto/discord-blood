@@ -63,6 +63,10 @@ pub layer ProductionAppHandlers(config: music_bot.MusicBotConfig, self_user_id: 
             if !ProductionSafety.join_target_allowed(guild, desired, ctx.event.user_id, self_user_id) {
                 return .Err(bdiscord.CommandError.guard("Join is restricted to the configured test voice channel with an authorized tester present and known participant state."))
             }
+            // Seed this join from the current authoritative safety snapshot; VoiceManager does
+            // not carry stale membership from an earlier leave/rejoin cycle.
+            let participants = ProductionSafety.channel_participants(safety_cfg.voice_channel_id, self_user_id)
+            bdiscord_voice.MusicRuntime.replace_recognized_users(guild, participants)
         }
         if name == "play" || name == "resume" || name == "skip" {
             let bot_channel = prod_bot_voice_channel(guild)
@@ -112,19 +116,21 @@ pub layer ProductionAppHandlers(config: music_bot.MusicBotConfig, self_user_id: 
                         // Initialize the reusable presence map from the same authoritative
                         // initial snapshot so join/policy checks see the same participant state.
                         music_bot.MusicPresence.clear()
+                        let snapshot_participants: Vec<str> = []
                         for i in 0..g.voice_states.len() {
                             let vs = g.voice_states[i]
                             if bdiscord.valid_id(vs.user_id) {
                                 if bdiscord.valid_id(vs.channel) {
                                     music_bot.MusicPresence.set_voice_channel(guild, vs.user_id, vs.channel)
-                                    if vs.channel == safety_cfg.voice_channel_id && vs.user_id != self_user_id {
-                                        bdiscord_voice.MusicRuntime.add_recognized_user(guild, vs.user_id)
+                                    if vs.channel == safety_cfg.voice_channel_id && vs.user_id != self_user_id && snapshot_participants.len() < 32u64 {
+                                        snapshot_participants.push(vs.user_id.clone())
                                     }
                                 } else {
                                     music_bot.MusicPresence.clear_voice_channel(guild, vs.user_id)
                                 }
                             }
                         }
+                        bdiscord_voice.MusicRuntime.replace_recognized_users(guild, snapshot_participants)
                     },
                     .None => (),
                 }

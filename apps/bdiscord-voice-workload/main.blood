@@ -31,6 +31,8 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
     let concurrency = ConcurrencyReport {}
     let scale_json = std.text.with_capacity(2048u64)
     scale_json.push("[")
+    let poll_json = std.text.with_capacity(2048u64)
+    poll_json.push("[")
     let ok = true
     provide {
         std.sys.SystemFs,
@@ -72,6 +74,13 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
                     if i > 0u64 { scale_json.push(",") }
                     scale_json.push(ScaleCaseReport.json(r))
                 }
+                let poll_counts: Vec<u64> = [1u64, 3u64, 5u64, 10u64, 16u64, 31u64]
+                for i in 0..poll_counts.len() {
+                    let r = run_poll_budget_case(poll_counts[i])
+                    if !r.ok { ok = false }
+                    if i > 0u64 { poll_json.push(",") }
+                    poll_json.push(PollBudgetReport.json(r))
+                }
                 stress = run_resource_stress_case()
                 if !stress.ok { ok = false }
             }
@@ -82,8 +91,9 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         }
     }
     scale_json.push("]")
+    poll_json.push("]")
     let out = std.text.with_capacity(4096u64)
-    out.push("{\"ok\":${if ok { "true" } else { "false" }},\"native\":${WorkloadNativeReport.json(native)},\"scale\":${scale_json},\"capacity\":${CapacityReport.json(capacity)},\"stress\":${ResourceStressReport.json(stress)},\"concurrency\":${ConcurrencyReport.json(concurrency)}}\n")
+    out.push("{\"ok\":${if ok { "true" } else { "false" }},\"native\":${WorkloadNativeReport.json(native)},\"scale\":${scale_json},\"poll_budget\":${poll_json},\"capacity\":${CapacityReport.json(capacity)},\"stress\":${ResourceStressReport.json(stress)},\"concurrency\":${ConcurrencyReport.json(concurrency)}}\n")
     std.sys.Stdio.write_out(out) ?? return 1u8
     if ok { 0u8 } else { 1u8 }
 }

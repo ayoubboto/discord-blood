@@ -36,36 +36,78 @@ pub service VoiceTransport {
     fn abort(id: u64);
 }
 
-/// Validate a `VOICE_SERVER_UPDATE.endpoint` value (host or host:port, no scheme/path/query).
+priv fn valid_endpoint_port_text(endpoint: str, start: u64) -> bool {
+    if start >= endpoint.len() { return false }
+    let port = 0u64
+    for i in start..endpoint.len() {
+        let b = endpoint.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+        port = port * 10u64 + (b - 48u8).to_u64()
+        if port > 65535u64 { return false }
+    }
+    port > 0u64
+}
+
+pub fn is_valid_ipv6_literal(address: str) -> bool {
+    if address.len() == 0u64 || address.len() > 45u64 { return false }
+    try {
+        let parsed = std.sys.IpAddr.parse(address)?
+        match parsed {
+            .V6(_) => true,
+            .V4(_) => false,
+        }
+    } catch { std.Malformed { .. } => false }
+}
+
+/// Validate a `VOICE_SERVER_UPDATE.endpoint` value (hostname/IPv4 host[:port] or bracketed
+/// IPv6 [address][:port], no scheme/path/query). Brackets are required for IPv6 literals so
+/// the optional port separator remains unambiguous.
 pub fn is_valid_voice_endpoint(endpoint: str) -> bool {
     if endpoint.len() == 0u64 || endpoint.len() > 255u64 { return false }
+    for i in 0..endpoint.len() {
+        let b = endpoint.byte(i)
+        if b <= 32u8 || b >= 127u8 { return false }
+        if b == 47u8 || b == 92u8 || b == 63u8 || b == 35u8 || b == 64u8 { return false }
+    }
+    if endpoint.byte(0u64) == 91u8 {
+        // Bracketed IPv6 literal, optionally followed by :port.
+        let close: i64 = -1i64
+        for i in 1..endpoint.len() {
+            let b = endpoint.byte(i)
+            if b == 91u8 { return false }
+            if b == 93u8 {
+                if close >= 0i64 { return false }
+                close = i.to_i64()
+                break
+            }
+        }
+        if close <= 1i64 { return false }
+        let close_at = close.to_u64()
+        let address = endpoint[1u64..close_at]
+        if !is_valid_ipv6_literal(address) { return false }
+        if close_at + 1u64 == endpoint.len() { return true }
+        if endpoint.byte(close_at + 1u64) != 58u8 { return false }
+        return valid_endpoint_port_text(endpoint, close_at + 2u64)
+    }
     let colon_count = 0u64
     let host_len = endpoint.len()
     for i in 0..endpoint.len() {
         let b = endpoint.byte(i)
-        if b <= 32u8 || b >= 127u8 { return false }
-        if b == 47u8 || b == 92u8 || b == 63u8 || b == 35u8 || b == 64u8 || b == 91u8 || b == 93u8 { return false }
+        if b == 91u8 || b == 93u8 { return false }
         if b == 58u8 {
             colon_count += 1u64
             if colon_count > 1u64 { return false }
             if i == 0u64 { return false }
             host_len = i
         } else if b == 46u8 || b == 45u8 || (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) {
-            // allowed host character
+            // allowed hostname/IPv4 character
         } else {
             return false
         }
     }
     if host_len == 0u64 { return false }
     if colon_count == 1u64 {
-        if host_len + 1u64 >= endpoint.len() { return false }
-        let port = 0u64
-        for i in host_len + 1u64..endpoint.len() {
-            let b = endpoint.byte(i)
-            if b < 48u8 || b > 57u8 { return false }
-            port = port * 10u64 + (b - 48u8).to_u64()
-        }
-        if port == 0u64 || port > 65535u64 { return false }
+        if !valid_endpoint_port_text(endpoint, host_len + 1u64) { return false }
     }
     true
 }
