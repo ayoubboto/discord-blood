@@ -219,8 +219,12 @@ FFI entry. For real audio playback, add the optional official providers below.
   `ffi: Ffi { symbols: ["bdave_*", "bopus_*"] }`; install the official DLL/SO/dylib files
   locally (they are ignored, not committed) or pass `BDISCORD_LIBOPUS_PATH`/`BDISCORD_LIBDAVE_PATH`.
   The ready-to-run composition is `examples/music-bot-production` (see its README and manifest):
-  `blood check`, `lint`, `test --engine native`, `build --dev` and `run -- plan`/`-- live` are
-  supported; missing/invalid provider configuration fails closed before Gateway connection.
+  `blood check`, `lint`, `test --engine native`, `build --dev`, `run -- preflight` (non-authenticated
+  offline checks), `run -- plan`/`deploy --preview`/`cleanup-plan` (read-only) and guarded
+  `run -- live` are supported; missing/invalid provider or live-safety configuration fails closed
+  before Gateway connection. M7-B owner preparation is documented in
+  [M7B-OWNER-SETUP-GUIDE.md](M7B-OWNER-SETUP-GUIDE.md); live operations require separate explicit
+  authorization.
 - **Local source catalog:** add `MusicCatalogEntry` values to `MusicBotConfig.catalog` using
   `AudioSourceSpec.wav_file(path)`, `AudioSourceSpec.ogg_opus_file(path)` or
   `AudioSourceSpec.OpusFrames` / `AudioSourceSpec.synthetic(...)` for local/generated audio.

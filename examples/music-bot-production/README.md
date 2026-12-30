@@ -19,53 +19,122 @@ blood lint examples/music-bot-production
 blood test --engine native examples/music-bot-production
 ```
 
-Pure tests cover configuration/env validation and `/users/@me` self-user resolution. The
-`@tag("native")` offline composition test requires the official vendor libraries and Node for the
-test-only MLS external-sender fixture. It drives real effectful slash dispatch through the real
-`Client` dispatch path with controlled fake Gateway/voice/UDP/HTTP transports, establishes a real
-libdave MLS group between the bot session and a peer session, plays locally generated synthetic
-audio through official libopus, verifies pause/resume/completion/cleanup, and decrypts the outgoing
-UDP packet with the peer libdave session and decodes it with libopus. No Discord connection or
-real network traffic is made.
+Pure tests cover configuration/env validation, `/users/@me` self-user resolution, diagnostic
+redaction/error categories, cooperative shutdown, production live safety validation and
+participant policy, safe deployment preview/apply with injected fake REST, manifest cleanup
+planning, and preflight checks. The `@tag("native")` offline composition test requires the
+official vendor libraries and Node for the test-only MLS external-sender fixture. It drives real
+effectful slash dispatch through the real `Client` dispatch path with controlled fake
+Gateway/voice/UDP/HTTP transports, establishes a real libdave MLS group between the bot session
+and a peer session, plays locally generated synthetic audio through official libopus, verifies
+pause/resume/completion/cleanup, and decrypts the outgoing UDP packet with the peer libdave
+session and decodes it with libopus. A second pure composition regression verifies unknown/
+unauthorized participant playback blocking and immediate stop/leave on an unexpected participant.
+No Discord connection or real network traffic is made.
 
-## Run live
+## Non-authenticated offline preflight
 
-Live execution is explicit and opt-in. It requires a dedicated authorized bot application/guild,
-the official libraries installed locally, and environment configuration:
+`preflight` never reads `DISCORD_BOT_TOKEN` or other credentials and makes no Discord network
+request. It checks Blood 0.0.26 compatibility, SDK package versions (`bdiscord` 0.16.0,
+voice/production 0.17.0), an explicitly supplied expected commit (`M7_EXPECTED_SDK_COMMIT`),
+`blood check examples/music-bot-production`, required config schema using synthetic fixtures,
+generated synthetic audio, diagnostic redaction, emergency shutdown support, manifest format, and
+official libopus 1.6.1/libdave 1.3.0 availability and integrity:
+
+```sh
+M7_BLOOD_EXE=<path-to-blood-0.0.26> M7_EXPECTED_SDK_COMMIT=<candidate-commit> \
+  blood run examples/music-bot-production -- preflight
+```
+
+It prints one `PREFLIGHT <name> ok|FAILED: <actionable detail>` line per check and a
+`PREFLIGHT_RESULT {...}` JSON summary; exit 0 only when all checks pass.
+
+## Safe guild command deployment
+
+Deployment uses existing SDK guild deployment infrastructure and is always guild-scoped (an empty
+or global guild is rejected). Preview is read-only; mutation requires explicit `--apply` and an
+explicit conservative `--mode create-only` or `--mode update-only` plus a local untracked manifest
+path. Replace/bulk-replace and pruning are never exposed.
+
+```sh
+# Read-only preview (default create-only):
+DISCORD_BOT_TOKEN=... DISCORD_APPLICATION_ID=... DISCORD_GUILD_ID=... \
+  blood run examples/music-bot-production -- plan --mode create-only
+# or: -- deploy --preview --mode create-only
+
+# Only after separate explicit authorization to mutate:
+DISCORD_BOT_TOKEN=... DISCORD_APPLICATION_ID=... DISCORD_GUILD_ID=... \
+  blood run examples/music-bot-production -- deploy --apply --mode create-only \
+    --manifest <untracked-local-manifest-path>
+
+# Read-only manifest cleanup preview (GET only, never deletes):
+DISCORD_BOT_TOKEN=... DISCORD_APPLICATION_ID=... DISCORD_GUILD_ID=... \
+  blood run examples/music-bot-production -- cleanup-plan --manifest <untracked-local-manifest-path>
+```
+
+The manifest records confirmed run-created command ids, updated pre-existing ids and baseline
+identifiers. Cleanup planning deletes only run-created ids absent from the baseline whose
+name/kind still match; all other commands are preserved, and baseline comparison before/after the
+proposed cleanup is reported.
+
+## Run live (guarded, explicit, M7-B authorization required)
+
+Live execution is explicit and opt-in. It requires a dedicated authorized test application/guild,
+explicit dedicated voice and interaction channels, an authorized tester allowlist, the official
+libraries installed locally, and environment configuration. The live validator rejects missing
+safety configuration, non-synthetic catalog entries, privileged intents, out-of-range volume or
+unbounded session duration before provider/Gateway initialization:
 
 ```sh
 DISCORD_BOT_TOKEN=... DISCORD_APPLICATION_ID=... DISCORD_GUILD_ID=... \
+MUSIC_BOT_VOICE_CHANNEL_ID=... MUSIC_BOT_INTERACTION_CHANNEL_ID=... \
+MUSIC_BOT_AUTHORIZED_USER_IDS=... \
   blood run examples/music-bot-production -- live
 ```
 
-Optional environment variables:
+Environment variables:
 
 | Variable | Meaning |
 | --- | --- |
+| `DISCORD_BOT_TOKEN` | Dedicated test bot token (never logged; do not commit) |
+| `DISCORD_APPLICATION_ID` / `DISCORD_GUILD_ID` | Explicit dedicated test application and guild ids |
+| `MUSIC_BOT_VOICE_CHANNEL_ID` | Explicit dedicated test voice channel id (must differ from interaction channel) |
+| `MUSIC_BOT_INTERACTION_CHANNEL_ID` | Explicit dedicated interaction channel id |
+| `MUSIC_BOT_AUTHORIZED_USER_IDS` | Comma-separated authorized human tester ids (never the bot id) |
+| `MUSIC_BOT_INITIAL_VOLUME_PERCENT` | Conservative initial volume 1..50 (default `25`) |
+| `MUSIC_BOT_MAX_SESSION_SECONDS` | Bounded session limit 1..3600 (default `1800`) |
+| `MUSIC_BOT_RUN_SECONDS` | Bounded live run duration in seconds (default `1800`, must not exceed max session) |
+| `MUSIC_BOT_PUMP_MS` | Periodic runtime pump interval in milliseconds (default `20`) |
+| `MUSIC_BOT_COMMAND_MANIFEST` | Optional default untracked local manifest path for deploy/cleanup |
 | `BDISCORD_LIBOPUS_PATH` | Override the official libopus shared-library path |
 | `BDISCORD_LIBOPUS_SHA256` | Expected SHA-256 for a locally built/non-Windows libopus |
 | `BDISCORD_LIBDAVE_PATH` | Override the official libdave shared-library path |
 | `BDISCORD_LIBDAVE_SHA256` | Expected SHA-256 for libdave (defaults to the pinned official hash) |
-| `MUSIC_BOT_RUN_SECONDS` | Bounded live run duration in seconds (default `86400`) |
-| `MUSIC_BOT_PUMP_MS` | Periodic runtime pump interval in milliseconds (default `20`) |
 
-Before connecting, `live` validates the environment/configuration, initializes both official
+Production/test-specific safety restrictions (kept outside the general SDK):
+
+- Only interactions in the configured dedicated guild/interaction channel from allowlisted human
+  testers are accepted; the SDK interaction scope is also set to the configured guild/channel.
+- `/join` is restricted to the configured voice channel with an authorized tester present and a
+  known initial participant snapshot.
+- Playback cannot start while initial participant state is unknown, when any unauthorized
+  participant is present, or when the bot is not in the configured voice channel.
+- If an unauthorized participant enters the configured test voice channel, or the bot is observed
+  in another voice channel, or the authorized tester leaves, the runtime sets a sticky safety
+  `stop_reason`, stops playback, leaves the voice channel safely and ends the live run.
+- Generated synthetic catalog entries only; no personal/copyrighted/user audio and no recording,
+  storage or processing of user audio.
+
+Before connecting, `live` validates the full live safety configuration, initializes both official
 providers and verifies their availability, then calls `GET /users/@me` to resolve the bot's own
 user id. That id is passed as `VoiceConfig.self_user_id`, so voice-state filtering and DAVE session
 initialization use the correct self user. The token is never logged. The pump task and
 `MusicRuntime.shutdown` are always joined/executed before the process returns, and the runtime is
 bounded by `MUSIC_BOT_RUN_SECONDS` plus cooperative `RunControl` cancellation.
 
-`plan` is a read-only command registration plan using the same configuration validation path. It
-does not open a Gateway connection or start voice playback:
-
-```sh
-DISCORD_BOT_TOKEN=... DISCORD_APPLICATION_ID=... DISCORD_GUILD_ID=... \
-  blood run examples/music-bot-production -- plan
-```
-
 Use only in a dedicated authorized test environment; no live Discord operation is part of the
-automated verification.
+automated verification. See [docs/M7B-OWNER-SETUP-GUIDE.md](../../docs/M7B-OWNER-SETUP-GUIDE.md)
+for the beginner-friendly owner preparation checklist.
 
 ## Opt-in sanitized diagnostics
 
@@ -75,10 +144,12 @@ machine-readable JSON prefixed with `MUSIC_BOT_DIAGNOSTICS `. Periodic snapshots
 phase, transport/DAVE/audio/playback/media readiness, negotiated DAVE protocol version, selected
 transport encryption mode, playback state/queue depth, audio timing metrics (original deadline
 lateness, post-recovery drift, jitter, late/missed frames, catch-up bursts, delivery gap),
-reconnection counters, whitelisted failure categories, active resource/context/session counts and
-final cleanup status. The builder accepts only fixed status labels and numeric counters; tokens,
-session credentials, keys, raw payloads, private server/channel/user identifiers, personal paths
-and user audio are never emitted. Unknown status labels are replaced with `unknown`/`other`.
+reconnection counters, whitelisted failure categories (including stable official DAVE provider/
+manager categories), active resource/context/session counts, final cleanup status and sanitized
+safety participant counters/`stop_reason`. The builder accepts only fixed status labels and
+numeric counters; tokens, session credentials, keys, raw payloads, private server/channel/user
+identifiers, personal paths and user audio are never emitted. Unknown status labels are replaced
+with `unknown`/`other`.
 
 ## Graceful and emergency shutdown
 
@@ -101,11 +172,18 @@ first, and terminate only that verified process if it remains stuck. Never termi
 | --- | --- |
 | `package.blood` | Optional package depending on `music_bot` (core app/config), `bdiscord`, `bdiscord_voice`, `bdiscord_voice_opus` and `bdiscord_voice_dave` with FFI only on the optional provider deps |
 | `config.blood` | `ProductionConfig` validation, env loading, official provider configs and `resolve_self_user_id` |
-| `live.blood` | Provider initialization, self-user resolution, live runtime composition, periodic pump task, cooperative cancellation and graceful shutdown, read-only plan |
-| `main.blood` | Entry dispatch for `live`, `plan` and `help` |
+| `live.blood` | Provider initialization, self-user resolution, guarded live runtime composition, periodic pump task, safety stop/leave, cooperative cancellation and graceful shutdown |
+| `safety.blood` | Production/test-specific live safety config validation, allowlist/channel/participant policy, violation tracking and conservative defaults |
+| `app_guards.blood` | Production-specific `AppHandlers` wrapper enforcing safety rules around reusable music-bot handlers |
+| `deploy.blood` | Safe guild-scoped preview/apply deployment, manifest generation/parsing, cleanup plan and baseline comparison |
+| `preflight.blood` | Non-authenticated offline preflight checks and report |
+| `main.blood` | Entry dispatch for `live`, `plan`, `deploy`, `cleanup-plan`, `preflight` and `help` |
 | `tests.blood` | Pure tests for config/env validation, self-user resolution, opt-in diagnostics redaction/bounds, cooperative signal watcher and shutdown cleanup predicates |
-| `diagnostics.blood` | Opt-in bounded sanitized JSON diagnostics builder and configuration validation |
-| `composition_tests.blood` | Native offline end-to-end composition test with real official providers and fake network transports |
+| `safety_tests.blood` | Pure tests for live safety validation, environment loading and participant/allowlist policy |
+| `deploy_tests.blood` | Pure fake-REST deployment preview/apply, manifest and cleanup-plan tests |
+| `preflight_tests.blood` | Pure preflight check tests |
+| `diagnostics.blood` | Opt-in bounded sanitized JSON diagnostics builder (including sanitized safety status) and configuration validation |
+| `composition_tests.blood` | Native offline end-to-end composition test with real official providers and fake network transports, plus pure unexpected-participant stop/leave regression |
 
 ## Native dependencies and failure behavior
 

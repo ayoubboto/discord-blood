@@ -1,10 +1,12 @@
-# Proposed M7 live Discord verification plan (not executed)
+# Proposed M7 live Discord verification plan (M7-A prepared; M7-B not executed)
 
-> **Status:** Proposal only. M6 performs offline verification only and stops before any live
-> Discord connection, authenticated REST request, voice/audio transmission, interaction delivery,
-> account/billing/security-setting change, push, merge, tag or publication. This plan is not
-> authorization to run live operations; it requires explicit owner approval, a dedicated test
-> application/server and separate authorization for any second participant.
+> **Status:** M7-A offline live-verification preparation is complete. **M7-B has not been
+> executed or authorized.** No live Discord connection, authenticated REST request, command
+> deployment, voice/audio transmission, interaction delivery, account/billing/security-setting
+> change, push, merge, tag or publication is part of M7-A. M7-B requires separate explicit owner
+> authorization, a dedicated test application/server, explicitly configured test channels/tester
+> allowlist, and separate authorization for any second participant. See the owner setup guide
+> [M7B-OWNER-SETUP-GUIDE.md](M7B-OWNER-SETUP-GUIDE.md).
 
 ## Purpose
 
@@ -55,23 +57,50 @@ Out of scope:
    `BDISCORD_LIBOPUS_PATH`/`BDISCORD_LIBDAVE_PATH`; never commit binaries or private paths.
 6. **Generated audio only:** use only the synthetic generated tone/catalog entries provided by
    `examples/music-bot-production` (or generated sine/triangle test audio). Do not use personal
-   files, copyrighted music, voice recordings, user uploads or real member audio.
-7. **Baseline snapshot:** before changing anything, record existing guild commands, channels,
+   files, copyrighted music, voice recordings, user uploads or real member audio. The production
+   live validator rejects any non-synthetic catalog entry.
+7. **Explicit live safety configuration:** set `MUSIC_BOT_VOICE_CHANNEL_ID`,
+   `MUSIC_BOT_INTERACTION_CHANNEL_ID` and `MUSIC_BOT_AUTHORIZED_USER_IDS` (comma-separated
+   authorized tester snowflake ids, excluding the bot itself) to the dedicated test resources.
+   The production live validator requires both channels to be valid and distinct and at least one
+   authorized tester id; it requires handler intents to be exactly `GUILDS | GUILD_VOICE_STATES`
+   (no privileged intents). `MUSIC_BOT_INITIAL_VOLUME_PERCENT` is bounded to 1..50 (default 25);
+   `MUSIC_BOT_MAX_SESSION_SECONDS` is bounded to 1..3600 (default 1800) and
+   `MUSIC_BOT_RUN_SECONDS` may not exceed it. Do not use personal audio or user recordings.
+8. **Baseline snapshot:** before changing anything, record existing guild commands, channels,
    roles, members and voice states to a local untracked baseline outside the repository. Record
    any resources created during the test by explicit ID in a local manifest; delete only IDs
-   created by this run and absent from the baseline.
+   created by this run and absent from the baseline. The production deployment manifest records
+   confirmed run-created command ids, updated pre-existing command ids and baseline identifiers;
+   `cleanup-plan` is read-only and never deletes commands.
 
 ## Proposed execution sequence
 
-### 1. Preflight (read-only)
+### 1. Preflight (read-only, non-authenticated)
 
 - Run `blood check`, `blood lint` and the offline verification suite for the candidate commit.
+- Run the non-authenticated offline preflight:
+
+  ```sh
+  M7_BLOOD_EXE=<path-to-blood-0.0.26> \
+  M7_EXPECTED_SDK_COMMIT=<candidate-commit> \
+  blood run examples/music-bot-production -- preflight
+  ```
+
+  It verifies Blood 0.0.26 compatibility, SDK package versions (`bdiscord` 0.16.0,
+  voice/production 0.17.0), the expected commit, `blood check examples/music-bot-production`,
+  required configuration schema using synthetic fixtures only, generated synthetic audio,
+  diagnostic redaction, emergency shutdown support, manifest format, and official libopus 1.6.1 /
+  libdave 1.3.0 availability and integrity. It never reads `DISCORD_BOT_TOKEN` or other
+  credentials and makes no network request. Fix any actionable failure before M7-B.
 - Run the production example help/negative configuration checks (`examples/music-bot-production
   -- help`, missing-env and invalid-env startup failures) to confirm fail-closed startup before
   live execution.
-- Confirm `DISCORD_BOT_TOKEN`, `DISCORD_APPLICATION_ID`, `DISCORD_GUILD_ID`, `BDISCORD_LIBOPUS_PATH`
-  and `BDISCORD_LIBDAVE_PATH` are present without printing values. Confirm the target IDs match
-  the approved dedicated test resources and are not production IDs.
+- Confirm `DISCORD_BOT_TOKEN`, `DISCORD_APPLICATION_ID`, `DISCORD_GUILD_ID`,
+  `MUSIC_BOT_VOICE_CHANNEL_ID`, `MUSIC_BOT_INTERACTION_CHANNEL_ID`,
+  `MUSIC_BOT_AUTHORIZED_USER_IDS`, `BDISCORD_LIBOPUS_PATH` and `BDISCORD_LIBDAVE_PATH` are present
+  without printing values. Confirm the target IDs match the approved dedicated test resources
+  and are not production IDs.
 - Confirm the official provider hashes and protocol version through the existing diagnostics;
   stop if unavailable or mismatched.
 - Verify no other bot process is using the test token; record the planned process identity
@@ -79,16 +108,50 @@ Out of scope:
 
 ### 2. Initialize and register temporary interactions
 
-- Start `examples/music-bot-production -- plan` in read-only mode against the dedicated guild to
-  inspect planned command operations; compare with the baseline and do not prune unrelated
-  commands.
-- Only if the baseline has no conflicting commands (or after explicit approval), deploy the
-  production example's commands to the dedicated guild. Record created command IDs/names in the
-  local manifest. Never bulk-replace or prune existing unrelated commands.
+- Use the production deployment mechanism built on existing SDK guild deployment infrastructure.
+  It is always guild-scoped, rejects an empty/global guild, never exposes replace/bulk-replace or
+  pruning, preserves unrelated commands, and requires explicit apply for any mutation.
+- Preview (read-only; default create-only; optional `--mode update-only`):
+
+  ```sh
+  DISCORD_BOT_TOKEN=... DISCORD_APPLICATION_ID=... DISCORD_GUILD_ID=... \
+    blood run examples/music-bot-production -- plan --mode create-only
+  # or: -- deploy --preview --mode create-only
+  ```
+
+  Compare the preview (`created`, `updated`, `unchanged`, `collisions`, `preserved`,
+  `planned_operations`) with the baseline and confirm no unrelated command would be pruned or
+  replaced. The preview performs only the read-only guild command GET.
+- Only after explicit approval of the exact preview, apply conservatively to the dedicated guild
+  with an untracked local manifest path outside the repository:
+
+  ```sh
+  DISCORD_BOT_TOKEN=... DISCORD_APPLICATION_ID=... DISCORD_GUILD_ID=... \
+    blood run examples/music-bot-production -- deploy --apply --mode create-only \
+      --manifest <untracked-local-manifest-path>
+  ```
+
+  `deploy --apply` requires explicit `--mode create-only` or `--mode update-only` and a manifest
+  path/`MUSIC_BOT_COMMAND_MANIFEST`; `CreateOnly` never edits schema-different existing commands,
+  and `UpdateOnly` never creates missing commands. Record created command IDs/names in the local
+  manifest. Never bulk-replace or prune existing unrelated commands.
+- Read-only cleanup preview (guild GET only; never deletes):
+
+  ```sh
+  DISCORD_BOT_TOKEN=... DISCORD_APPLICATION_ID=... DISCORD_GUILD_ID=... \
+    blood run examples/music-bot-production -- cleanup-plan --manifest <untracked-local-manifest-path>
+  ```
+
+  The cleanup plan deletes only run-created command ids absent from the baseline and whose
+  name/kind still match; all other commands are preserved. Baseline comparison is reported
+  before/after the proposed cleanup.
 - Start `examples/music-bot-production -- live` with `MUSIC_BOT_RUN_SECONDS` bounded for the
-  session (for example 600–1800 seconds) and a small `MUSIC_BOT_PUMP_MS` (default 20 ms).
-  Confirm startup logs contain no token/private identifiers and the runtime reports provider
-  availability and self-user resolution success.
+  session (for example 600–1800 seconds, never exceeding `MUSIC_BOT_MAX_SESSION_SECONDS`) and a
+  small `MUSIC_BOT_PUMP_MS` (default 20 ms). Confirm startup logs contain no token/private
+  identifiers and the runtime reports provider availability and self-user resolution success.
+  The production live validator rejects missing safety configuration, non-synthetic catalog
+  entries, privileged intents and out-of-bounds volume/session values before provider/Gateway
+  initialization.
 
 ### 3. Join and voice/DAVE negotiation
 
@@ -98,29 +161,58 @@ Out of scope:
   transport readiness, UDP discovery/Select Protocol succeeds, and official libdave negotiation
   reaches DAVE readiness when required by the server. Record sanitized diagnostics only
   (phase names, readiness booleans, selected mode, protocol version, active counts).
-- **Explicit DAVE/encrypted-media acceptance gate:** transport readiness alone is **not** proof
-  of encrypted audio readiness. For any scenario where Discord negotiates DAVE (protocol
-  version > 0), the scenario passes only when sanitized diagnostics show `dave_required=true`,
-  `dave_ready=true`, the negotiated `dave_protocol_version` and selected transport encryption
-  mode, official libdave media encryption counters advance, and an authorized participant in the
-  temporary channel confirms the generated tone is audible. Preserve official libdave
-  integration and fail-closed behavior; do not use custom cryptography, plaintext fallbacks or
-  encryption bypasses. If live evidence for DAVE negotiation or encrypted media cannot be
-  captured, classify that live check explicitly as **UNVERIFIED** rather than passing it from
-  transport readiness alone.
+- **Explicit M7-B encryption/media acceptance gates:** all of the following must be observed
+  and recorded as sanitized evidence for a passing encrypted-playback check; transport readiness
+  alone is **not** proof of encrypted audio readiness:
+  1. Voice Gateway connection reaches a ready phase for the configured test guild/channel.
+  2. UDP IP discovery/Select Protocol succeeds against the voice server.
+  3. Transport encryption readiness is reported with a selected supported mode.
+  4. Official libdave provider initializes successfully (`available=true`,
+     `integrity_verified=true`, `library_loaded=true`) with no custom cryptography or plaintext
+     fallback.
+  5. DAVE protocol negotiation occurs (protocol version > 0 when negotiated by the server).
+  6. Required DAVE readiness is reached (`dave_required=true`, `dave_ready=true` when DAVE is
+     required) with negotiated `dave_protocol_version` and selected mode recorded.
+  7. Encrypted media transmission is evidenced by official libdave media encryption counters
+     advancing and media frames sent while all readiness prerequisites are true; no media may be
+     transmitted while unready.
+  8. Generated synthetic tone playback is confirmed audible by the authorized tester in the
+     temporary voice channel (no audio capture/recording).
+  9. Graceful shutdown and resource cleanup complete with bounded shutdown duration and final
+     active sessions/UDP/WebSocket/player/context/DAVE sessions all zero (`cleanup_complete=true`).
+  Preserve fail-closed behavior; do not introduce custom cryptography, plaintext fallbacks or
+  encryption bypasses. If live evidence for any gate cannot be captured, classify that live check
+  explicitly as **UNVERIFIED** rather than passing it from offline evidence or transport
+  readiness alone. Offline provider/composition tests must never be classified as verified live
+  Discord interoperability.
 - Stop if the bot joins a non-approved channel, fails closed with unexpected provider errors,
   reports false readiness, transmits media while DAVE-required/not ready, or logs
   credentials/private identifiers.
 
 ### 4. Generated-tone playback and controls
 
+- Before playback confirm the runtime starts at the conservative configured initial volume
+  (`MUSIC_BOT_INITIAL_VOLUME_PERCENT`, default 25%, bounded 1–50%) and only generated synthetic
+  catalog entries are available. The authorized tester allowlist must include the human tester
+  id (never the bot id); the initial participant snapshot must be known and must contain only
+  authorized testers in the configured voice channel. Playback is blocked when initial
+  participant state is unknown or unauthorized.
 - Invoke `/play query=demo` (or the configured generated-tone catalog entry) and confirm
   official libopus encoding, DAVE media encryption and media transport transmit frames while
   a separately authorized test participant in the same temporary voice channel confirms
   generated tone playback is audible.
-- Invoke `/pause`, `/resume` and `/volume level=50` (then restore an appropriate level) and
-  confirm state transitions, no false/duplicate `PlaybackResumed` events, and expected volume
-  change. Confirm the player does not transmit while paused.
+- Invoke `/pause`, `/resume` and `/volume level=50` (then restore an appropriate level; do not
+  exceed the configured conservative starting point without owner approval) and confirm state
+  transitions, no false/duplicate `PlaybackResumed` events, and expected volume change. Confirm
+  the player does not transmit while paused.
+- **Unexpected participant protection:** if any participant not on
+  `MUSIC_BOT_AUTHORIZED_USER_IDS` enters the configured test voice channel (or if the bot is
+  observed in a non-configured voice channel, or the authorized tester leaves), the production
+  runtime must immediately stop playback, leave the voice channel safely, and stop the live run
+  (sticky `stop_reason` in safety diagnostics). Do not capture, record, store or process any
+  user audio. Do not resume the run until the unexpected participant has left, the owner
+  confirms, and the test is restarted from a fresh known initial participant state. Treat any
+  unexpected-participant event as a stop condition for the run and record it sanitized.
 - Queue additional generated tracks (`/play query=ambient`, `/play query=pulse`), inspect `/queue`
   pagination and `/nowplaying`, and exercise `/skip`, `/previous`, `/shuffle`, `/repeat` and
   `/seek` within bounds. Verify each response and state snapshot.
@@ -161,11 +253,17 @@ Out of scope:
 - Stop the live run cooperatively (bounded runtime expiry or approved signal) and confirm the
   pump task and `MusicRuntime.shutdown` complete, players are destroyed, voice sessions close,
   UDP/WebSocket handles are released and the process exits without forced termination.
-- Remove only temporary interaction commands/channels/resources recorded in the local manifest
-  that were created by this run and are absent from the baseline. Preserve all pre-existing
-  commands, channels, roles, members and voice states.
+- Use the manifest-based cleanup design: run `cleanup-plan` read-only first, confirm only
+  run-created command ids are planned for deletion and baseline comparison matches after the
+  proposed cleanup. Then remove only temporary interaction commands/channels/resources recorded
+  in the local manifest that were created by this run and are absent from the baseline. Preserve
+  all pre-existing commands, channels, roles, members and voice states.
 - Confirm the bot left the temporary voice channel, no bot-owned process remains, and the
   baseline matches post-cleanup state for everything not created by the run.
+- If the process cannot stop gracefully, use the documented emergency fallback: verify PID +
+  executable path + recorded start time/process identity (never PID alone), attempt one final
+  cooperative signal first, and terminate only that verified process. See
+  `examples/music-bot-production/README.md` (`Graceful and emergency shutdown`).
 - Scan collected evidence and logs for token/credential/private-identifier hits; delete or
   sanitize any accidental capture before sharing. Publish only sanitized results with explicit
   limitations and no private IDs.
@@ -182,8 +280,11 @@ Out of scope:
 - Playback state transitions, queue/page snapshots, control outcomes, panel generation/stale
   rejection and throttle results, and generated-tone playback confirmation from the authorized
   participant (no audio capture).
-- Cleanup baseline comparison, process exit code/graceful-shutdown confirmation and credential
-  hit count (must be zero).
+- Safety diagnostics: `safety.participants_known`, authorized/unauthorized participant counts,
+  blocked playback/denied interaction/join counters and sanitized `stop_reason` (static labels
+  only; no ids or audio).
+- Cleanup baseline comparison (`cleanup-plan` before/after and post-cleanup baseline match),
+  process exit code/graceful-shutdown confirmation and credential hit count (must be zero).
 - Explicit list of skipped checks (for example multi-user transitions if no authorized second
   participant) and any failed checks with sanitized error kinds only.
 
@@ -195,6 +296,14 @@ Stop immediately and perform graceful cleanup if any of the following occurs:
   evidence, or configuration does not match the approved dedicated application/guild.
 - The bot targets a production/shared guild, a non-approved channel, a real member or an
   unauthorized participant, or attempts privileged intents/permissions outside the approval.
+- Initial participant state is unknown, any unauthorized participant is present in the test
+  voice channel, the bot is in a non-configured voice channel, the authorized tester leaves, or
+  the runtime reports a safety `stop_reason` other than `none`. The runtime must stop playback
+  and leave safely; do not resume until the owner confirms cleanup and a fresh known initial
+  state.
+- A non-synthetic audio catalog entry, out-of-bounds initial volume/session duration, missing
+  dedicated channel/allowlist configuration or missing explicit deployment preview/apply
+  authorization is detected.
 - Provider hash verification fails, official libopus/libdave is unavailable or an unexpected
   native failure/crash occurs.
 - Voice/DAVE negotiation fails closed unexpectedly, readiness is reported falsely, media is
@@ -211,10 +320,12 @@ Cleanup after a stop condition must remove only resources created by this run, l
 pre-existing baseline intact, stop only the recorded bot process identity and preserve sanitized
 diagnostics for review.
 
-## Current M6 status
+## Current M7-A status
 
-No part of this M7 plan has been executed. M6 performed only offline tests, fake/controlled
-transports, localhost sockets for offline interoperability tests, generated synthetic audio and
-real wall-clock offline soak/workload runs. No authenticated Discord operation, live voice
-connection, real audio transmission/reception, user audio, publication, push, tag or external
-contributor PR execution occurred.
+M7-A offline preparation is complete: remaining M6.1 review items are reconciled, safe guild
+command deployment/preview/cleanup planning, production live safety guards, non-authenticated
+offline preflight, owner setup guide and deterministic offline regressions are implemented and
+verified offline. **No part of this M7 plan has been executed live.** No authenticated Discord
+operation, command deployment, live voice connection, real audio transmission/reception, user
+audio, publication, push, merge, tag or external contributor PR execution occurred. M7-B awaits
+separate explicit owner authorization.

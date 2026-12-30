@@ -2,6 +2,65 @@
 
 > **Packaging note:** the SDK is the `bdiscord` library package in `apps/bdiscord`; the `bdiscord` executable is built from the separate `apps/bdiscord-cli` package. Independent projects install the published library with `blood pkg add github:ayoubboto/discord-blood@v0.16.0-preview --path apps/bdiscord`; see [Installation](INSTALL.md). The public `bdiscord` namespace and API are additive from 0.12.1. Blood 0.0.26 is required for the current `v0.16.0-preview` release; the previous `v0.15.0-preview` release used Blood 0.0.25. See [QUICKSTART.md](QUICKSTART.md) for runnable examples. **Status:** `v0.16.0-preview` is the current published pre-release, integrated on Blood 0.0.26. Windows x86-64 offline verification completed with Blood 0.0.26 (**736** tests, **57** benchmarks); M7-B focused live verification executed on 2026-12-29 with live defects fixed and re-verified offline, followed by a focused guided retest against corrected implementation `e5cabf5` (supervised counters/latency captured for runtime-status, public/private echo and cooldown; remaining interactive steps confirmed in the earlier guided attempt), while focused live verification for v0.15.0-preview remains recorded on Blood 0.0.25. Linux and macOS remain unverified and GitHub Actions remains blocked by the existing billing restriction.
 
+## 0.17.0 M7-A offline live-verification preparation (unreleased)
+
+M7-A is additive and source-compatible; it preserves all 887 M6.1 tests, 87 benchmarks, public
+APIs, optional dependency boundaries, consumers and the 76-test standalone bot. No live Discord
+operation, authenticated REST request, command deployment or user audio occurred.
+
+- **SDK event snapshot (additive):** `bdiscord.Guild.voice_states: Vec<VoiceState>` (default `[]`)
+  is parsed from `GUILD_CREATE` `voice_states` payloads so production safety can know the initial
+  participant state from the initial guild snapshot.
+- **Lifetime playback metrics (additive):** `bdiscord_voice.PlaybackLifetimeMetrics` plus
+  `PlaybackLifetimeMetrics.from_metrics`/`.merge`/`.json`, `StreamingAudioPlayer.lifetime_metrics`
+  and `PlaybackSnapshot.lifetime` (default empty). Lifetime delivery counters accumulate at the
+  exact per-track metric reset point; per-track `PlaybackMetrics` reset semantics are unchanged.
+  Soak `frames_played` now uses lifetime counters and asserts guild lifetime frames + cancellation
+  probe pushes equal total sink pushes.
+- **Reusable music-bot composition (additive):** `music_bot.MusicBotState`,
+  `music_bot_state_new`/`music_bot_state_shutdown`, `music_bot_dispatch_slash`/
+  `music_bot_dispatch_component`/`music_bot_dispatch_event` allow production-specific wrappers to
+  guard the reusable handlers without changing `MusicBotApp`.
+- **Production deployment (`music_bot_production`):** `plan`/`deploy --preview` (read-only) and
+  `deploy --apply --mode create-only|update-only --manifest <path>` over existing SDK
+  `plan_guild_commands`/`deploy_guild_commands`; guild-scoped only, rejects global/empty guild,
+  never exposes replace/bulk-replace/prune, requires explicit apply + mode + manifest path.
+  `cleanup-plan --manifest <path>` is read-only and reports run-owned deletions and baseline
+  comparison. Additive types/functions: `ProductionDeployRequest`,
+  `ProductionDeploymentManifest(Entry)`, `ProductionCleanupItem`, `ProductionCleanupPlan`,
+  `ProductionCleanupPreview`, `production_parse_deploy_request`,
+  `production_deployment_config`, `production_command_deploy`,
+  `production_deployment_manifest(_parse)`, `production_cleanup_plan`, `production_baseline_matches`,
+  `production_cleanup_preview`.
+- **Production live safety (`music_bot_production`, kept outside general SDK):**
+  `ProductionSafetyConfig` (`MUSIC_BOT_VOICE_CHANNEL_ID`, `MUSIC_BOT_INTERACTION_CHANNEL_ID`,
+  `MUSIC_BOT_AUTHORIZED_USER_IDS`, `MUSIC_BOT_INITIAL_VOLUME_PERCENT` 1..50 default 25,
+  `MUSIC_BOT_MAX_SESSION_SECONDS` 1..3600 default 1800, synthetic-only), `ProductionSafety`
+  service/layer, `ProductionSafetyStatus`, `ProductionAppHandlers`, `production_is_authorized`,
+  `production_parse_authorized_ids`, `production_catalog_is_synthetic`, and
+  `ProductionConfig.validate_live`. Live requires explicit distinct dedicated channels, an
+  authorized human tester allowlist, synthetic-only catalog, exact least-privilege intents
+  `GUILDS|GUILD_VOICE_STATES` and bounded session duration; playback is blocked when initial
+  participant state is unknown/unauthorized; unauthorized entry/wrong channel/authorized tester
+  leaving trips a sticky stop reason, stops playback, leaves voice safely and ends the run.
+- **Production preflight (`music_bot_production`):** `preflight` CLI and additive
+  `ProductionPreflightCheck`/`Report`, `production_preflight_*` checks for Blood 0.0.26,
+  SDK package versions/expected commit (`M7_EXPECTED_SDK_COMMIT`), production check, synthetic
+  config schema, generated audio, diagnostic redaction, emergency shutdown support, manifest
+  format, and official libopus/libdave availability + integrity. Never reads Discord credentials
+  or makes network requests.
+- **Diagnostics (additive):** stable DAVE provider/manager error categories are retained in
+  `production_safe_failure` while unknown values still map to `other`; snapshot adds sanitized
+  `safety` fields/`stop_reason` allowlist (`production_safe_stop_reason`).
+- **Verification:** **897** tests (**875** pure/offline + **22** strict native; 887 prior preserved
+  + 10 new M7-A), **87** benchmarks preserved (57 core + 30 voice; raw
+  `performance-baseline-0.17.0-m7a-core.json` / `-voice.json`), 0 lint findings, targeted 12 s
+  wall-clock soak across track resets (`soak-0.17.0-m7a-short.json`, `ok=true`, frames_played 1803
+  = sink_pushes 1806 − cancel_ops 3, 6 tracks started/3 ended), fresh consumers/bot pass, preflight
+  passes and negative checks fail closed with actionable errors. See [TESTING.md](TESTING.md) and
+  [M7-LIVE-VERIFICATION-PLAN.md](M7-LIVE-VERIFICATION-PLAN.md). No live Discord operation,
+  authenticated REST/Gateway/voice, command deployment, publication, push, merge or tag.
+
 ## 0.17.0 M6.1 review reconciliation and reliability corrections (unreleased)
 
 M6.1 is additive and preserves all M6 public APIs and literals. Changes:

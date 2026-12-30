@@ -2,6 +2,24 @@
 
 This document records reproducible native Blood measurements for the SDK hot paths. It is a baseline, not a cross-machine comparison. Re-run on the same machine and compiler before comparing changes.
 
+## 0.17.0 M7-A benchmark preservation and targeted lifetime-counter soak
+
+M7-A preserves all **87** existing benchmarks (57 core + 30 voice/DAVE/audio/music) with 0 lint
+findings; raw M7-A runs are in
+[`performance-baseline-0.17.0-m7a-core.json`](performance-baseline-0.17.0-m7a-core.json) and
+[`performance-baseline-0.17.0-m7a-voice.json`](performance-baseline-0.17.0-m7a-voice.json)
+(`--samples 5 --min-ms 50 --json`, Windows x86-64, Blood 0.0.26; host variance applies and no
+performance improvement is claimed). M6.1 benchmark artifacts remain preserved separately.
+
+A targeted 12-second wall-clock offline soak was run only to verify the lifetime delivery
+counter fix across track resets (`scripts/run-soak.ps1 -Seconds 12 -OutFile
+docs/soak-0.17.0-m7a-short.json`): `ok=true`, elapsed **12,005 ms**, 3 guilds, **1,803** frames
+played = **1,806** sink pushes − **3** cancellation probe pushes (exact match), 6 tracks started /
+3 ended / 0 failed, 0 underruns/overruns, 0 dropped/skipped/delayed frames, 21 contexts
+opened/closed/final 0, process CPU 0.188 s / 1.521% avg. The full 30-minute soak was intentionally
+not repeated because no scheduling/timing behavior changed; the M6.1 30-minute artifact remains
+preserved as historical evidence.
+
 ## 0.17.0 M6.1 timing correction, native contention and corrected wall-clock soak
 
 M6.1 preserves all **87** existing benchmarks (57 core + 30 voice/DAVE/audio/music); raw M6.1
