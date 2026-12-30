@@ -38,7 +38,16 @@ The executable prints one JSON summary line with all demo scenarios `true` and e
 join, voice readiness, play, queue pagination, pause/resume, volume, repeat, shuffle, seek, move,
 remove, skip, now-playing, panel, refresh throttle, stale-generation rejection, clear, leave and
 resource cleanup all pass. Passing simulator arguments (`-- try ...`, `-- inspect --json`,
-`-- doctor --json`) uses the standard `bdiscord.simulator_exec_words` route instead.
+`-- doctor --json`) uses the standard `bdiscord.simulator_exec_words` route instead. The test
+suite includes 5 simulator/unit tests plus 1 end-to-end offline integration test through the real
+effectful `Client` dispatch path with stubbed Gateway/REST/voice transports.
+
+Live execution is explicit and never automatic: `blood run examples/music-bot -- live` requires
+`DISCORD_BOT_TOKEN`, `DISCORD_APPLICATION_ID` and `DISCORD_GUILD_ID`, validates
+`MusicBotConfig` before connecting, runs the effectful bridge-aware Gateway client and pumps
+`MusicRuntime` on a periodic loop. `blood run examples/music-bot -- plan` performs read-only
+command planning with the same configuration variables and never connects to the Gateway. No
+live Discord operation is part of the automated verification.
 
 ### 3. Use the music service in a bot
 
@@ -155,23 +164,39 @@ The example declares all commands with `@derive(bdiscord.Command)` and dispatche
 
 - **Queue model:** one `current` track, bounded `upcoming` list and bounded `history` list. The
   queue limit is configurable (default 100, max 1000); history is bounded separately (default 25).
-  `enqueue_many` is atomic with respect to the queue limit. A queue-level aggregate retained-source
-  byte budget (`source_limit` / `MusicPlayerConfig.max_queue_source_bytes`, default 32 MiB, max
-  128 MiB) counts whole in-memory PCM/WAV/Ogg/Opus-frame sources across current, upcoming and
-  history; individual sources also enforce retained byte/frame/sample budgets. IDs are stable
-  `t-<n>` and are never reused after removal. Removing the current track promotes the next
-  upcoming track.
+  `enqueue_many` is atomic with respect to the queue limit, aggregate source bytes and duplicate
+  IDs (prevalidated/preassigned before mutation; failed batches consume no generated IDs). A
+  queue-level aggregate retained-source byte budget (`source_limit` /
+  `MusicPlayerConfig.max_queue_source_bytes`, default 32 MiB, max 128 MiB) counts whole in-memory
+  PCM/WAV/Ogg/Opus-frame sources across current, upcoming and history; individual sources also
+  enforce retained byte/frame/sample budgets. IDs are stable `t-<n>` and are never reused after
+  removal. Removing the current track promotes the next upcoming track.
 - **Ordering:** `insert(position)`, `play_next`, `remove(id)`, `move_track(from, to)` (upcoming
-  indices), `clear_upcoming`, `clear_queue`, and pagination (`offset`, capped page size 25) are
-  deterministic. `previous` restores the latest history entry to `current` and keeps the old
-  current at the front of upcoming without exceeding the queue limit.
+  indices), `move_track_checked(from, to, expected_id)` (fails `StaleControl` if the source
+  position no longer holds the authorized track), `upcoming_at(position)`, `clear_upcoming`,
+  `clear_queue`, and pagination (`offset`, capped page size 25) are deterministic. `previous`
+  restores the latest history entry to `current` and keeps the old current at the front of
+  upcoming without exceeding the queue limit. `MusicPlayer.previous` checks history before
+  stopping/destroying the engine, so an empty history returns `NoPrevious` without side effects.
 - **Shuffle/repeat:** `shuffle` only permutes upcoming tracks using a seeded deterministic
   Fisher-Yates; `repeat` supports `off`, `one` (replay current) and `all` (rotate current to the
   end of upcoming). Repeat-one/all automatic progression emits typed events and respects the
   bounded failure circuit (`max_consecutive_failures`, default 3).
 - **Player states:** `Idle`, `Buffering`, `Playing`, `Paused`, `Stopped`, `Completed`, `Failed`.
-  Volume is applied per output frame (0.0..2.0); volume changes require an `AudioEncoder` capable
-  of decode/re-encode, while unity-volume pre-encoded Opus frames do not call the codec.
+  Volume is applied per output frame (0.0..2.0); volume changes require an `AudioEncoder` and
+  `AudioCodecContexts` provider capable of decode/re-encode, while unity-volume pre-encoded Opus
+  frames do not call the codec. `resume` while already playing returns `NotPaused` without
+  emitting a spurious `PlaybackResumed` event. In-memory partial-trim Ogg tracks are accurately
+  decoded/trimmed and repacked into fresh Opus frames when volume changes; streaming partial-trim
+  Ogg packets fail closed with `UnsupportedFormat` on volume conversion instead of corrupting
+  packet timing (use `decode_ogg_opus_pcm` or repack via an in-memory track for exact PCM).
+- **Codec context ownership:** `AudioPlayer`, `StreamingAudioPlayer`, `AudioStreamProvider.Builtin`
+  slots and the music player manager own isolated `AudioCodecContexts` per player/stream, reset
+  them between unrelated tracks/seeks, and close them on replace/stop/cancel/failure/completion/
+  destroy/shutdown. The official libopus provider bounds explicit contexts (63 alongside the
+  legacy convenience context), rejects stale tokens after slot reuse, and releases all contexts
+  on layer shutdown. `AudioPlayer.pause_voice`/`stop_voice`/`cancel_voice`/`destroy_voice`
+  provide manager-backed lifecycle calls that clear Speaking on the owning voice session.
 - **Voice integration:** `MusicPlayer.tick_voice` pauses playback and emits
   `PlayerDisconnected{reason:"voice_unavailable"}` when voice drops; a same-generation reconnect
   resumes playback automatically. A session replacement (new generation) stops the engine and
@@ -187,8 +212,18 @@ The example declares all commands with `@derive(bdiscord.Command)` and dispatche
   `TrackEnded`, `TrackSkipped`, `TrackFailed`, `PlaybackPaused`, `PlaybackResumed`,
   `QueueFinished`, `PlayerDisconnected`, `PlayerDestroyed` and `PlaybackError`; `json()` is
   credential-free.
-- **Cleanup:** stop/clear/destroy/shutdown close stream providers, clear queues/events and close
-  voice/UDP resources; `PlayerManager.shutdown_voice` destroys players and leaves voice sessions.
+- **Cleanup:** stop/clear/destroy/shutdown close stream providers and codec contexts, clear
+  queues/events and close voice/UDP resources; `PlayerManager.shutdown_voice` destroys players and
+  leaves voice sessions. `MusicRuntime.shutdown` destroys players (closing their contexts) before
+  shutting down the voice manager; `MusicRuntime.join` checks player capacity before creating a
+  voice session and rolls back a newly created session if player creation fails; leaving while a
+  session is still awaiting the gateway handshake removes the buffered session cleanly.
+- **Streaming provider resources:** `AudioStreamProvider.Builtin` moves slots rather than cloning
+  them on `next_frames`/`seek`, removes closed slots immediately (`try_remove`) and never reuses
+  handle IDs, so stale handles fail with `InvalidState`; per-slot codecs and file descriptors are
+  closed on close/shutdown. Stress tests cover 1000 synthetic + 1000 WAV open/read/close cycles, a
+  10-minute synthetic stream pulled incrementally with bounded chunks, multi-handle out-of-order
+  close and cancellation cleanup.
 
 ## Components V2 control panel
 
@@ -200,7 +235,10 @@ The example declares all commands with `@derive(bdiscord.Command)` and dispatche
 2. `MusicPolicy.check_panel_generation(expected, current)` rejects controls from an older playback
    session (`StaleControl`);
 3. live actor permissions, voice membership/same channel, ownership/DJ/moderator rules and
-   cooldown are re-evaluated server-side (component IDs are routing data only);
+   cooldown are re-evaluated server-side (component IDs are routing data only); `/remove`
+   authorizes the actual track requester, `/move` authorizes the actual target upcoming track and
+   mutates with a stable-ID checked move, and the panel `previous` action authorizes the previous
+   history track's requester;
 4. panel refresh is throttled by `panel_refresh_min_ms` (default 2000 ms).
 
 The example stores only bounded per-user cooldown and per-guild refresh timestamps in its state
@@ -208,8 +246,10 @@ lock; all playback state lives in `MusicRuntime`.
 
 ## Configuration, safety and extensibility
 
-- `MusicBotConfig` configures `MusicPolicy`, `MusicPlayerConfig`, `MusicRuntimeConfig`, the track
-  catalog, panel refresh interval and queue page size.
+- `MusicBotConfig` configures `MusicPolicy`, `MusicPlayerConfig`, `MusicRuntimeConfig`, the
+  handler `RuntimeConfig`, the track catalog, panel refresh interval and queue page size;
+  `MusicBotConfig.validate` fails closed on out-of-range policy/player/handler/catalog settings
+  before any live connection.
 - `MusicPolicy` is configurable for CONNECT/SPEAK permissions, voice membership, same channel,
   requester ownership, DJ role, moderator permission, cooldown, per-user and global queue limits,
   destructive-clear moderator requirement and confirmation requirement.
@@ -230,7 +270,12 @@ lock; all playback state lives in `MusicRuntime`.
   and pure `bdiscord_voice` consumers need neither native library nor FFI. libopus has a pinned
   Windows x64 DLL hash and source archive hash; other platforms require an explicit verified
   `expected_sha256` (no fabricated non-Windows hashes). Install scripts copy build output into the
-  destination before cleanup and write `libopus-provenance.txt`.
+  destination before cleanup and write `libopus-provenance.txt`. `install-libopus.ps1 -Build`
+  verifies the pinned source archive, reports the locally built DLL's actual SHA-256 as
+  `built_reported_sha256` (or verifies an explicit `-ExpectedSha256`), and never pretends a local
+  build matches the pinned release DLL hash. libdave's upstream non-ownership rule for key
+  ratchets is documented and followed by the shim (ratchets stay alive until encryptor/decryptor
+  destruction).
 - Missing encoder dependency is reported as `PlayerError.MissingDependency` / `PlaybackError.
   MissingDependency` and fails closed without sending frames. Pre-encoded Opus frames at unity
   volume play without invoking the encoder; changing volume or playing PCM/WAV requires a working
@@ -245,7 +290,12 @@ lock; all playback state lives in `MusicRuntime`.
   live Discord voice/media verification remain unavailable in this environment (GitHub Actions
   remains billing-blocked). libdave pins platform hashes; libopus pins only the source archive and
   Windows x64 DLL, requiring explicit verified hashes on other platforms. Native-provider tests are
-  tagged `native` and run in a strict lane that fails when providers are missing.
+  tagged `native` and run in a strict lane that fails when providers are missing. CI installs/runs
+  native providers only on trusted push/workflow_dispatch runs, never on untrusted pull requests
+  (no `pull_request_target`).
+- The real wall-clock offline soak (`apps/bdiscord-voice-soak`, `scripts/run-soak.ps1`) uses
+  synthetic audio, in-process codec/sink and local stream provider for >=10 minutes; simulated
+  benchmarks in `apps/bdiscord-voice-audio-bench` remain separate.
 - No live Discord voice connection, real Discord audio transmission, audio receive/recording,
   authenticated Discord operation, publication, push, release tag or upstream Blood compiler
   change is performed or claimed.

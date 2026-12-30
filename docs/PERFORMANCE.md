@@ -2,6 +2,16 @@
 
 This document records reproducible native Blood measurements for the SDK hot paths. It is a baseline, not a cross-machine comparison. Re-run on the same machine and compiler before comparing changes.
 
+## 0.17.0 M5.6 correctness/integration/reliability checkpoint (57 core + 26 voice pure benchmarks preserved; real wall-clock soak)
+
+All **83/83** pure benchmarks are preserved with unchanged allocations on all 83 (`blood bench` samples 5, min-ms 50, Windows x86-64, Blood 0.0.26). Against M5.5 commit `f4ddc06` on the same host the 83-benchmark median delta was **-0.10%** (43 faster / 40 slower; host variance visible; no improvement claimed). In the recorded run `bench_music_queue_enqueue_pagination` was 1,257.86 ns/iter (+7.71% vs M5.5; 5 allocs) and `bench_music_queue_shuffle_move` was 3,311.28 ns/iter (-0.34%; 5 allocs); the queue generated-ID fast path avoids scanning for explicit IDs unless a custom ID is present.
+
+Native audio/music measurement runner (`apps/bdiscord-voice-audio-bench`, single run): `ok=true`; libopus encode avg **110,937 ns/frame**, decode avg **27,652 ns/frame**, 1000-frame deterministic playback pump avg **324 ns**, cancellation avg **277 ns** (max 500 ns), 100-frame wall-clock runs **1,983 ms** normal / **1,982 ms** loaded with 0 underruns/overruns, max drift 5 ms, jitter 4 ms; 1000 music queue stress operations **547,200 ns**; 100-frame music player pump **1,223,700 ns**; 4 interleaved guild players 100 frames; 50 create/play/stop/destroy cycles cleaned up; RSS ~4.31 MB → ~6.52 MB (includes runner layers). Native libdave runner `ok=true`: 181 sessions created/destroyed, 0 active, 1,165 native logs discarded.
+
+Real wall-clock offline soak (`apps/bdiscord-voice-soak`, `scripts/run-soak.ps1 -Seconds 600`, Windows x86-64, Blood 0.0.26): `ok=true`, elapsed **600,001 ms**, 3 guilds with repeat-all synthetic 10-second tracks, **90,261** sink pushes (**89,802** sampled guild frames), **0** underruns, **0** overruns, max drift **12 ms**, max jitter **12 ms**, frame-buffer high-water **25**, track-queue high-water **9**, 183 tracks started / 180 ended / 0 failed; 120 cancellation probes avg **3,268 ns** (max **5,400 ns**), 120 provider handle cycles with 0 errors, 726 contexts opened/closed/reset, max active 6, final active 0; RSS **4,063,232** start / **5,419,008** peak / **5,402,624** end bytes; process CPU **5.812 s** over 600.47 s (**0.968%** average), peak working set **5,419,008** bytes. Heap counters are cumulative allocation (4.57 GB over the run) and are not live RSS. Raw result: [`docs/soak-0.17.0-m5.6.json`](soak-0.17.0-m5.6.json). Simulated benchmarks remain separate in `apps/bdiscord-voice-audio-bench`.
+
+These are bounded offline measurements, not live Discord playback or production CPU/RSS claims.
+
 ## 0.17.0 M4.1 + M5 offline music/audio checkpoint (57 core benchmarks preserved + 26 voice/DAVE/audio/music pure benchmarks + native audio measurements)
 
 Pure-Blood benchmarks: `blood bench apps/bdiscord-voice-bench --samples 5 --min-ms 100 --json` exited 0 with **26/26** entries (22 M4 preserved + 4 M5 music). Core suite `blood bench apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler --samples 3 --min-ms 50 --json` exited 0 with **57/57** preserved. Single-run Windows x86-64 medians (host variance applies; no improvement claim):
