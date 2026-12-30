@@ -1,0 +1,127 @@
+/// M3 native measurement runner for the optional official libdave provider.
+///
+/// The regular `blood bench` packages remain pure-Blood and run without native libraries. This
+/// small root program measures the real provider's layer acquire/release, native session
+/// create/destroy, key-package generation, independent guild sessions and fail-closed media
+/// probe against the verified official v1.3.0 library. It performs no Discord connection and no
+/// audio transmission.
+namespace bdiscord_voice_dave_bench;
+
+priv fn official_config() -> bdiscord_voice_dave.LibDaveConfig {
+    bdiscord_voice_dave.LibDaveConfig.official("apps/bdiscord-voice-dave/vendor/${bdiscord_voice_dave.libdave_platform_filename()}")
+}
+
+priv fn avg_ns(total: u64, count: u64) -> u64 {
+    if count == 0u64 { return 0u64 }
+    total / count
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks, bdiscord_voice_dave.LibDaveShim } {
+        let heap_before = std.perf.heap_bytes()
+        let rss_before = std.perf.rss_bytes() ?? 0u64
+        let ok = true
+
+        // Provider layer acquire (file SHA-256 verification + dynamic library load + symbol
+        // validation + log sink install) and deterministic release.
+        let layer_iters = 5u64
+        let layer_total_ns = 0u64
+        for i in 0..layer_iters {
+            let _ = i
+            let t0 = std.perf.now_ns()
+            provide { bdiscord_voice_dave.LibDave.Live(official_config()) } {
+                let info = bdiscord_voice.DaveProvider.info()
+                if !info.available || !info.integrity_verified || !info.library_loaded { ok = false }
+            }
+            let t1 = std.perf.now_ns()
+            layer_total_ns += t1 - t0
+        }
+
+        // Native session create/init/destroy.
+        let session_iters = 100u64
+        let session_total_ns = 0u64
+        let sessions_ok = 0u64
+        provide { bdiscord_voice_dave.LibDave.Live(official_config()) } {
+            for i in 0..session_iters {
+                let t0 = std.perf.now_ns()
+                match bdiscord_voice.DaveProvider.create_session(1000u64 + i, 1u16, "123456789012345678", .None) {
+                    .Ok(id) => {
+                        if bdiscord_voice.DaveProvider.destroy_session(id) is .Ok(_) { sessions_ok += 1u64 }
+                    },
+                    .Err(_) => { ok = false },
+                }
+                let t1 = std.perf.now_ns()
+                session_total_ns += t1 - t0
+            }
+            let kp_iters = 50u64
+            let kp_total_ns = 0u64
+            let kp_ok = 0u64
+            match bdiscord_voice.DaveProvider.create_session(2000u64, 1u16, "123456789012345678", .None) {
+                .Ok(id) => {
+                    for i in 0..kp_iters {
+                        let _ = i
+                        let t0 = std.perf.now_ns()
+                        match bdiscord_voice.DaveProvider.key_package(id) {
+                            .Ok(kp) => if kp.len() > 0u64 { kp_ok += 1u64 },
+                            .Err(_) => { ok = false },
+                        }
+                        let t1 = std.perf.now_ns()
+                        kp_total_ns += t1 - t0
+                    }
+                    let _ = bdiscord_voice.DaveProvider.destroy_session(id)
+                },
+                .Err(_) => { ok = false },
+            }
+            let guild_iters = 20u64
+            let guild_total_ns = 0u64
+            let guild_ok = 0u64
+            for i in 0..guild_iters {
+                let t0 = std.perf.now_ns()
+                let ids: Vec<u64> = []
+                let group_ok = true
+                for g in 0..4u64 {
+                    match bdiscord_voice.DaveProvider.create_session(3000u64 + i * 10u64 + g, 1u16, "123456789012345678", .None) {
+                        .Ok(id) => {
+                            ids.push(id)
+                            if bdiscord_voice.DaveProvider.key_package(id) is .Err(_) { group_ok = false }
+                        },
+                        .Err(_) => { group_ok = false },
+                    }
+                }
+                for id in ids { let _ = bdiscord_voice.DaveProvider.destroy_session(id) }
+                if group_ok { guild_ok += 1u64 } else { ok = false }
+                let t1 = std.perf.now_ns()
+                guild_total_ns += t1 - t0
+            }
+            let probe_iters = 50u64
+            let probe_total_ns = 0u64
+            let probe_ok = 0u64
+            for i in 0..probe_iters {
+                let _ = i
+                let t0 = std.perf.now_ns()
+                if bdiscord_voice.DaveProvider.probe_media_fail_closed() is .Ok(true) { probe_ok += 1u64 }
+                let t1 = std.perf.now_ns()
+                probe_total_ns += t1 - t0
+            }
+            let diag = bdiscord_voice.DaveProvider.diagnostics()
+            let info = bdiscord_voice.DaveProvider.info()
+            if diag.active_sessions != 0u64 || info.active_sessions != 0u64 { ok = false }
+            let heap_after = std.perf.heap_bytes()
+            let rss_after = std.perf.rss_bytes() ?? 0u64
+            let out = std.text.with_capacity(1024u64)
+            out.push("{\"ok\":${if ok && sessions_ok == session_iters && kp_ok == 50u64 && guild_ok == guild_iters && probe_ok == probe_iters { "true" } else { "false" }}")
+            out.push(",\"library\":${bdiscord.json_string(info.library)},\"library_version\":${bdiscord.json_string(info.library_version)},\"integrity_verified\":${if info.integrity_verified { "true" } else { "false" }}")
+            out.push(",\"layer_iters\":${layer_iters},\"layer_total_ns\":${layer_total_ns},\"layer_avg_ns\":${avg_ns(layer_total_ns, layer_iters)}")
+            out.push(",\"session_iters\":${session_iters},\"session_total_ns\":${session_total_ns},\"session_avg_ns\":${avg_ns(session_total_ns, session_iters)}")
+            out.push(",\"key_package_iters\":50,\"key_package_total_ns\":${kp_total_ns},\"key_package_avg_ns\":${avg_ns(kp_total_ns, 50u64)}")
+            out.push(",\"four_guild_iters\":${guild_iters},\"four_guild_total_ns\":${guild_total_ns},\"four_guild_avg_ns\":${avg_ns(guild_total_ns, guild_iters)}")
+            out.push(",\"media_probe_iters\":${probe_iters},\"media_probe_total_ns\":${probe_total_ns},\"media_probe_avg_ns\":${avg_ns(probe_total_ns, probe_iters)}")
+            out.push(",\"native_logs_discarded\":${diag.native_logs_discarded},\"active_sessions\":${diag.active_sessions},\"sessions_created\":${diag.sessions_created},\"sessions_destroyed\":${diag.sessions_destroyed}")
+            out.push(",\"heap_before\":${heap_before},\"heap_after\":${heap_after},\"rss_before\":${rss_before},\"rss_after\":${rss_after}")
+            out.push(",\"diagnostics\":${bdiscord_voice.DaveDiagnostics.json(diag)}}")
+            std.sys.Stdio.write_out("${out}\n") ?? return 1u8
+            if !ok || sessions_ok != session_iters || kp_ok != 50u64 || guild_ok != guild_iters || probe_ok != probe_iters { return 1u8 }
+        }
+    }
+    0u8
+}

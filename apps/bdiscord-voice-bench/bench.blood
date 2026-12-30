@@ -104,3 +104,59 @@ pub fn bench_voice_log_redacted_json(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+pub fn bench_voice_dave_frame_parse(mut b: std.perf.Bencher) -> u64 {
+    let frame: Vec<u8> = [0u8, 7u8, 29u8, 1u8, 2u8, 3u8, 4u8, 5u8]
+    let acc = 0u64
+    while b.step() {
+        let parsed: Result<bdiscord_voice.DaveBinaryFrame, bdiscord_voice.VoiceError> = try {
+            .Ok(bdiscord_voice.parse_dave_server_binary(frame.view_of())?)
+        } catch {
+            e => .Err(e),
+        }
+        match parsed {
+            .Ok(f) => { acc = acc.wrapping_add(f.seq.to_u64() + f.payload.len()) },
+            .Err(_) => (),
+        }
+    }
+    acc
+}
+
+pub fn bench_voice_dave_readiness_transition(mut b: std.perf.Bencher) -> u64 {
+    let acc = 0u64
+    while b.step() {
+        let r = bdiscord_voice.MediaReadiness.evaluate(bdiscord_voice.MediaPrerequisites { transport_ready: true, dave_required: true, dave_ready: true, audio_ready: false })
+        if r.transport_ready && r.dave_ready && !r.media_ready { acc = acc.wrapping_add(1u64) }
+    }
+    acc
+}
+
+pub fn bench_voice_dave_diagnostics_json(mut b: std.perf.Bencher) -> u64 {
+    let d = bdiscord_voice.DaveDiagnostics { sessions_created: 4u64, sessions_destroyed: 3u64, active_sessions: 1u64, key_packages_generated: 4u64, native_logs_discarded: 2u64 }
+    let acc = 0u64
+    while b.step() {
+        let j = bdiscord_voice.DaveDiagnostics.json(d)
+        acc = acc.wrapping_add(j.len())
+    }
+    acc
+}
+
+pub fn bench_voice_dave_provider_info_json(mut b: std.perf.Bencher) -> u64 {
+    let info = bdiscord_voice.DaveProviderInfo { available: true, integrity_verified: true, library_loaded: true, max_protocol_version: 1u16, native_logs_discarded: 2u64, active_sessions: 1u64 }
+    let acc = 0u64
+    while b.step() {
+        let j = bdiscord_voice.DaveProviderInfo.json(info)
+        acc = acc.wrapping_add(j.len())
+    }
+    acc
+}
+
+pub fn bench_voice_dave_unavailable_provider(mut b: std.perf.Bencher) -> u64 {
+    let acc = 0u64
+    while b.step() {
+        provide { bdiscord_voice.DaveProvider.Unavailable } {
+            if bdiscord_voice.DaveProvider.create_session(1u64, 1u16, "123456789012345678", .None) is .Err(_) { acc = acc.wrapping_add(1u64) }
+        }
+    }
+    acc
+}
