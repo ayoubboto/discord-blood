@@ -9,6 +9,10 @@ pub const AUDIO_SAMPLE_RATE: u32 = 48000u32;
 pub const DEFAULT_OPUS_FRAME_SAMPLES: u32 = 960u32; // 20 ms at 48 kHz
 pub const MAX_OPUS_FRAME_SAMPLES: u32 = 5760u32; // 120 ms at 48 kHz
 pub const MAX_AUDIO_FRAMES: u64 = 2_880_000u64; // 60 s at 48 kHz
+/// Explicit budgets for whole-in-memory audio sources (pre-encoded frames, Ogg bytes and PCM).
+pub const MAX_IN_MEMORY_AUDIO_BYTES: u64 = 32u64 * 1024u64 * 1024u64; // 32 MiB retained source bytes
+pub const MAX_IN_MEMORY_OPUS_FRAMES: u64 = 180_000u64; // 1 hour at 20 ms/frame
+pub const MAX_IN_MEMORY_OPUS_SAMPLES: u64 = 48_000u64 * 3600u64; // 1 hour at 48 kHz
 
 @derive(Copy, Eq, Show)
 pub enum PlaybackState { Idle, Buffering, Playing, Paused, Stopped, Completed, Failed }
@@ -346,9 +350,17 @@ pub struct OggOpusClip {
     pub pre_skip: u16 = 0u16,
     pub channels: u8 = 2u8,
     pub input_sample_rate: u32 = 48000u32,
+    pub granule_position: u64 = 0u64,
+    pub playable_samples: u64 = 0u64,
 }
 
 pub fn parse_ogg_opus(bytes: [u8]) -> Result<OggOpusClip, PlaybackError> {
+    parse_ogg_opus_limited(bytes, MAX_IN_MEMORY_AUDIO_BYTES, MAX_IN_MEMORY_OPUS_FRAMES, MAX_IN_MEMORY_OPUS_SAMPLES)
+}
+
+pub fn parse_ogg_opus_limited(bytes: [u8], max_bytes: u64, max_frames: u64, max_samples: u64) -> Result<OggOpusClip, PlaybackError> {
+    if bytes.len() == 0u64 || bytes.len() > max_bytes { return .Err(.InvalidAudio) }
+    if max_frames == 0u64 || max_samples == 0u64 { return .Err(.InvalidAudio) }
     let frames: Vec<OpusFrame> = []
     let current: Vec<u8> = []
     let packet_index = 0u64
@@ -361,10 +373,17 @@ pub fn parse_ogg_opus(bytes: [u8]) -> Result<OggOpusClip, PlaybackError> {
     let expected_seq: u32 = 0u32
     let pos = 0u64
     let pages = 0u64
+    let saw_eos = false
+    let final_granule = 0u64
+    let tags_page = 0u64
+    let retained_bytes = 0u64
+    let total_samples = 0u64
     while pos < bytes.len() {
+        if saw_eos { return .Err(.InvalidAudio) }
         if bytes.len() - pos < 27u64 { return .Err(.InvalidAudio) }
         if !tag_eq(bytes, pos, "OggS") || bytes[pos + 4u64] != 0u8 { return .Err(.InvalidAudio) }
         let header_type = bytes[pos + 5u64]
+        let granule = std.bytes.load_u64_le(bytes, pos + 6u64)
         let page_serial = std.bytes.load_u32_le(bytes, pos + 14u64)
         let page_seq = std.bytes.load_u32_le(bytes, pos + 18u64)
         let stored_crc = std.bytes.load_u32_le(bytes, pos + 22u64)
@@ -379,23 +398,31 @@ pub fn parse_ogg_opus(bytes: [u8]) -> Result<OggOpusClip, PlaybackError> {
         let crc = ogg_crc_page(bytes[pos..(pos + page_len)], 22u64, stored_crc)
         if crc != stored_crc { return .Err(.InvalidAudio) }
         if pages == 0u64 {
+            if (header_type & 0x02u8) == 0u8 || page_seq != 0u32 { return .Err(.InvalidAudio) }
             serial = page_serial
         } else {
+            if (header_type & 0x02u8) != 0u8 { return .Err(.InvalidAudio) }
             if page_serial != serial { return .Err(.UnsupportedFormat) }
             if page_seq != expected_seq { return .Err(.InvalidAudio) }
         }
+        // Continuation flag must match whether a packet is actually pending.
+        if (header_type & 0x01u8) != 0u8 && current.len() == 0u64 { return .Err(.InvalidAudio) }
+        if (header_type & 0x01u8) == 0u8 && current.len() != 0u64 { return .Err(.InvalidAudio) }
         expected_seq = page_seq.wrapping_add(1u32)
         pages += 1u64
+        let is_eos = (header_type & 0x04u8) != 0u8
+        if is_eos {
+            if granule == 0xffff_ffff_ffff_ffffu64 { return .Err(.InvalidAudio) }
+            saw_eos = true
+            final_granule = granule
+        }
         let body = pos + 27u64 + segments
         let body_at = body
-        if (header_type & 0x01u8) != 0u8 && current.len() == 0u64 {
-            // A continuation page with no pending packet is malformed for our single stream.
-            return .Err(.InvalidAudio)
-        }
         for i in 0..segments {
             let seg_len = bytes[seg_table + i].to_u64()
             if body_at + seg_len > body + body_len { return .Err(.InvalidAudio) }
             for j in 0..seg_len { current.push_byte(bytes[body_at + j]) }
+            if current.len() > max_bytes { return .Err(.InvalidAudio) }
             body_at += seg_len
             if seg_len < 255u64 {
                 if packet_index == 0u64 {
@@ -407,20 +434,49 @@ pub fn parse_ogg_opus(bytes: [u8]) -> Result<OggOpusClip, PlaybackError> {
                 } else if packet_index == 1u64 {
                     if !parse_opus_tags(current.view_of()) { return .Err(.InvalidAudio) }
                     has_tags = true
+                    tags_page = pages
                 } else {
+                    if tags_page == 0u64 || pages == tags_page { return .Err(.InvalidAudio) }
                     let .Ok(samples) = opus_packet_samples(current.view_of()) else { return .Err(.InvalidAudio) }
                     let .Ok(frame) = OpusFrame.new(current.clone(), samples) else { return .Err(.InvalidAudio) }
+                    if frames.len() + 1u64 > max_frames { return .Err(.InvalidAudio) }
+                    if total_samples + samples.to_u64() > max_samples { return .Err(.InvalidAudio) }
+                    retained_bytes += frame.bytes.len()
+                    if retained_bytes > max_bytes { return .Err(.InvalidAudio) }
+                    total_samples += samples.to_u64()
                     frames.push(frame)
-                    if frames.len() > 100000u64 { return .Err(.InvalidAudio) }
                 }
                 current.clear()
                 packet_index += 1u64
             }
         }
+        if pages == 1u64 {
+            if !has_head || packet_index != 1u64 || current.len() != 0u64 { return .Err(.InvalidAudio) }
+        }
+        if has_tags && tags_page == pages && packet_index > 2u64 { return .Err(.InvalidAudio) }
         pos += page_len
     }
-    if !has_head || !has_tags || frames.len() == 0u64 { return .Err(.InvalidAudio) }
-    .Ok(OggOpusClip { frames, pre_skip, channels, input_sample_rate: input_rate })
+    if !has_head || !has_tags || !saw_eos || current.len() != 0u64 || frames.len() == 0u64 { return .Err(.InvalidAudio) }
+    if final_granule == 0u64 || final_granule > total_samples || final_granule <= pre_skip.to_u64() { return .Err(.InvalidAudio) }
+    // Trim pre-skip and final-granule padding to the effective playable frame range.
+    let trimmed: Vec<OpusFrame> = []
+    let cursor = 0u64
+    for frame in move frames {
+        let start = cursor
+        let end = cursor + frame.samples.to_u64()
+        cursor = end
+        let from = if start > pre_skip.to_u64() { start } else { pre_skip.to_u64() }
+        let to = if end < final_granule { end } else { final_granule }
+        if to > from {
+            let effective = (to - from).to_u32()
+            let kept = frame
+            kept.samples = effective
+            trimmed.push(move kept)
+        }
+    }
+    if trimmed.len() == 0u64 { return .Err(.InvalidAudio) }
+    let playable = final_granule - pre_skip.to_u64()
+    .Ok(OggOpusClip { frames: trimmed, pre_skip, channels, input_sample_rate: input_rate, granule_position: final_granule, playable_samples: playable })
 }
 
 @derive(Copy, Eq, Show)
@@ -551,10 +607,14 @@ pub struct AudioTrack {
 }
 
 pub fn AudioTrack.from_opus_frames(move frames: Vec<OpusFrame>) -> Result<AudioTrack, PlaybackError> {
-    if frames.len() == 0u64 || frames.len() > 100000u64 { return .Err(.InvalidAudio) }
+    if frames.len() == 0u64 || frames.len() > MAX_IN_MEMORY_OPUS_FRAMES { return .Err(.InvalidAudio) }
     let total: u64 = 0u64
+    let retained: u64 = 0u64
     for f in frames {
         if f.bytes.len() == 0u64 || f.bytes.len() > 4096u64 || f.samples == 0u32 || f.samples > MAX_OPUS_FRAME_SAMPLES { return .Err(.InvalidAudio) }
+        if total + f.samples.to_u64() > MAX_IN_MEMORY_OPUS_SAMPLES { return .Err(.InvalidAudio) }
+        retained += f.bytes.len()
+        if retained > MAX_IN_MEMORY_AUDIO_BYTES { return .Err(.InvalidAudio) }
         total += f.samples.to_u64()
     }
     .Ok(AudioTrack {
@@ -572,12 +632,12 @@ pub fn AudioTrack.from_ogg_opus(bytes: [u8]) -> Result<AudioTrack, PlaybackError
     let src_rate = clip.input_sample_rate
     let src_ch = clip.channels.to_u16()
     let pre = clip.pre_skip
+    let playable = clip.playable_samples
     let track = match AudioTrack.from_opus_frames(clip.frames) {
         .Ok(t) => t,
         .Err(e) => return .Err(e),
     }
     let total = track.total_samples
-    let playable = if total > pre.to_u64() { total - pre.to_u64() } else { 0u64 }
     .Ok(AudioTrack {
         kind: "ogg_opus", source_sample_rate: src_rate, source_channels: src_ch,
         sample_rate: AUDIO_SAMPLE_RATE, channels: 2u16, total_samples: total,

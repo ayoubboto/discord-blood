@@ -60,6 +60,7 @@ priv fn stream_player_close(p: StreamingAudioPlayer) needs { AudioStreamProvider
 }
 
 pub fn StreamingAudioPlayer.load_source(mut p: StreamingAudioPlayer, move spec: AudioSourceSpec) -> Result<(), PlaybackError> needs { AudioStreamProvider } {
+    let skipped_on_replace = p.queue.len()
     stream_player_close(p)
     let handle = match AudioStreamProvider.open(move spec) {
         .Ok(h) => h,
@@ -80,6 +81,7 @@ pub fn StreamingAudioPlayer.load_source(mut p: StreamingAudioPlayer, move spec: 
     p.prev_drift_ms = 0i64
     p.played_samples = 0u64
     p.metrics = PlaybackMetrics {}
+    p.metrics.frames_skipped = skipped_on_replace
     // Prefetch a bounded initial queue.
     match AudioStreamProvider.next_frames(handle, p.config.buffer_capacity_frames) {
         .Ok(chunk) => {
@@ -138,6 +140,7 @@ pub fn StreamingAudioPlayer.resume(mut p: StreamingAudioPlayer, now_ms: u64) -> 
 
 pub fn StreamingAudioPlayer.stop(mut p: StreamingAudioPlayer, now_ms: u64) -> PlaybackMetrics needs { AudioStreamProvider } {
     p.last_now_ms = now_ms
+    p.metrics.frames_skipped += p.queue.len()
     p.queue.clear()
     stream_player_close(p)
     p.stream = .None
@@ -147,6 +150,7 @@ pub fn StreamingAudioPlayer.stop(mut p: StreamingAudioPlayer, now_ms: u64) -> Pl
 
 pub fn StreamingAudioPlayer.cancel(mut p: StreamingAudioPlayer, now_ms: u64) -> PlaybackMetrics needs { AudioStreamProvider } {
     p.last_now_ms = now_ms
+    p.metrics.frames_skipped += p.queue.len()
     p.queue.clear()
     stream_player_close(p)
     p.stream = .None
@@ -156,6 +160,7 @@ pub fn StreamingAudioPlayer.cancel(mut p: StreamingAudioPlayer, now_ms: u64) -> 
 }
 
 pub fn StreamingAudioPlayer.destroy(mut p: StreamingAudioPlayer) needs { AudioStreamProvider } {
+    p.metrics.frames_skipped += p.queue.len()
     p.queue.clear()
     stream_player_close(p)
     p.stream = .None
@@ -232,6 +237,7 @@ priv fn stream_emit_state(p: StreamingAudioPlayer) needs { AudioSink } {
 pub fn StreamingAudioPlayer.pump(mut p: StreamingAudioPlayer, now_ms: u64, cancel: Option<std.tasks.CancelToken>) -> PlaybackPumpReport needs { AudioStreamProvider, AudioEncoder, AudioSink, std.tasks.Tasks } {
     let previous = p.state
     if stream_is_cancelled(cancel) {
+        p.metrics.frames_skipped += p.queue.len()
         p.queue.clear()
         stream_player_close(p)
         p.stream = .None
@@ -269,7 +275,7 @@ pub fn StreamingAudioPlayer.pump(mut p: StreamingAudioPlayer, now_ms: u64, cance
             let raw_frame = p.queue[0u64].clone()
             let frame = match stream_volume_frame(move raw_frame, p.volume) {
                 .Ok(f) => f,
-                .Err(_) => { p.state = .Failed; break },
+                .Err(_) => { p.metrics.frames_dropped += 1u64; p.state = .Failed; break },
             }
             let due_ms = p.next_due_ms
             let result = AudioSink.push(p.guild_id, frame.bytes.view_of(), frame.samples, due_ms)
@@ -302,6 +308,7 @@ pub fn StreamingAudioPlayer.pump(mut p: StreamingAudioPlayer, now_ms: u64, cance
                 },
                 .Failed => {
                     p.metrics.underruns += 1u64
+                    p.metrics.frames_dropped += 1u64
                     p.state = .Failed
                     break
                 },
@@ -326,9 +333,11 @@ pub fn StreamingAudioPlayer.pump(mut p: StreamingAudioPlayer, now_ms: u64, cance
     PlaybackPumpReport { state: p.state, frames_sent: 0u64, underruns: p.metrics.underruns, overruns: p.metrics.overruns, buffer_len: p.queue.len(), drift_ms: p.metrics.drift_ms }
 }
 
-pub fn StreamingAudioPlayer.pump_voice(mut p: StreamingAudioPlayer, mut manager: VoiceManager, now_ms: u64, cancel: Option<std.tasks.CancelToken>) -> PlaybackPumpReport needs { VoiceUdp, DaveProvider, AudioStreamProvider, AudioEncoder, std.tasks.Tasks } {
+pub fn StreamingAudioPlayer.pump_voice(mut p: StreamingAudioPlayer, mut manager: VoiceManager, now_ms: u64, cancel: Option<std.tasks.CancelToken>) -> PlaybackPumpReport needs { VoiceTransport, VoiceUdp, DaveProvider, AudioStreamProvider, AudioEncoder, std.tasks.Tasks } {
     let previous = p.state
     if stream_is_cancelled(cancel) {
+        let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
+        p.metrics.frames_skipped += p.queue.len()
         p.queue.clear()
         stream_player_close(p)
         p.stream = .None
@@ -365,7 +374,7 @@ pub fn StreamingAudioPlayer.pump_voice(mut p: StreamingAudioPlayer, mut manager:
             let raw_frame = p.queue[0u64].clone()
             let frame = match stream_volume_frame(move raw_frame, p.volume) {
                 .Ok(f) => f,
-                .Err(_) => { p.state = .Failed; break },
+                .Err(_) => { p.metrics.frames_dropped += 1u64; p.state = .Failed; break },
             }
             let due_ms = p.next_due_ms
             let send_res = VoiceManager.send_audio_frame_at_with_dave(mut manager, p.guild_id, frame.bytes.view_of(), frame.samples, now_ms)
@@ -392,11 +401,13 @@ pub fn StreamingAudioPlayer.pump_voice(mut p: StreamingAudioPlayer, mut manager:
                     sent += 1u64
                 },
                 .Err(e) => {
-                    if e is .QueueFull {
+                    if e is .QueueFull || e is .DAVEUnavailable || e is .NotReady || e is .TransportUnavailable {
+                        // Retryable DAVE transition/epoch, reconnect or outbound backpressure.
                         p.metrics.backpressure_events += 1u64
                         p.metrics.underruns += 1u64
                     } else {
                         p.metrics.underruns += 1u64
+                        p.metrics.frames_dropped += 1u64
                         p.state = .Failed
                     }
                     break
@@ -407,6 +418,7 @@ pub fn StreamingAudioPlayer.pump_voice(mut p: StreamingAudioPlayer, mut manager:
             p.state = .Completed
         }
         if p.state is .Completed || p.state is .Failed {
+            let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
             stream_player_close(p)
             p.stream = .None
         }
@@ -436,7 +448,7 @@ pub fn StreamingAudioPlayer.run_wall_clock(mut p: StreamingAudioPlayer, max_runt
     report
 }
 
-pub fn StreamingAudioPlayer.run_wall_clock_voice(mut p: StreamingAudioPlayer, mut manager: VoiceManager, max_runtime_ms: u64, cancel: Option<std.tasks.CancelToken>) -> PlaybackPumpReport needs { VoiceUdp, DaveProvider, AudioStreamProvider, AudioEncoder, std.sys.Clock, std.tasks.Tasks } {
+pub fn StreamingAudioPlayer.run_wall_clock_voice(mut p: StreamingAudioPlayer, mut manager: VoiceManager, max_runtime_ms: u64, cancel: Option<std.tasks.CancelToken>) -> PlaybackPumpReport needs { VoiceTransport, VoiceUdp, DaveProvider, AudioStreamProvider, AudioEncoder, std.sys.Clock, std.tasks.Tasks } {
     let start = std.sys.Clock.now() / 1_000_000u64
     let limit = if max_runtime_ms == 0u64 { STREAM_PLAYER_DEFAULT_MAX_RUNTIME_MS } else { max_runtime_ms }
     let report = PlaybackPumpReport { state: p.state }

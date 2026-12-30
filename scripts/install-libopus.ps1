@@ -2,6 +2,7 @@ param(
     [string]$Destination = "apps/bdiscord-voice-opus/vendor",
     [string]$DllPath = "",
     [string]$SourceArchive = "",
+    [string]$ExpectedSha256 = "",
     [switch]$Build
 )
 
@@ -22,15 +23,32 @@ New-Item -ItemType Directory -Path $destFull -Force | Out-Null
 $licenseDir = Join-Path $destFull "licenses"
 New-Item -ItemType Directory -Path $licenseDir -Force | Out-Null
 
+function Write-Provenance([string]$ActualHash, [string]$Verification) {
+    $lines = @(
+        "library=xiph/opus",
+        "version=$version",
+        "platform=windows",
+        "source_url=$sourceUrl",
+        "source_sha256=$sourceSha256",
+        "library_file=libopus.dll",
+        "library_sha256=$ActualHash",
+        "verification=$Verification"
+    )
+    Set-Content -Path (Join-Path $destFull "libopus-provenance.txt") -Value $lines -Encoding utf8
+}
+
 if ($DllPath -ne "") {
     if (-not (Test-Path $DllPath)) { throw "install-libopus: DLL not found: $DllPath" }
+    $expected = if ($ExpectedSha256 -ne "") { $ExpectedSha256.ToLowerInvariant() } else { $windowsDllSha256 }
+    $verification = if ($ExpectedSha256 -ne "") { "explicit_expected_sha256" } else { "pinned_windows_x64_sha256" }
     $actual = (Get-FileHash -Path $DllPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actual -ne $windowsDllSha256) {
-        throw "install-libopus: library SHA-256 mismatch: expected $windowsDllSha256, got $actual"
+    if ($actual -ne $expected) {
+        throw "install-libopus: library SHA-256 mismatch: expected $expected, got $actual"
     }
     Copy-Item -Path $DllPath -Destination (Join-Path $destFull "libopus.dll") -Force
+    Write-Provenance $actual $verification
     Write-Output "libopus $version installed to $(Join-Path $destFull 'libopus.dll')"
-    Write-Output "Library SHA-256: $actual"
+    Write-Output "Library SHA-256: $actual ($verification)"
     if ($SourceArchive -ne "" -and (Test-Path $SourceArchive)) {
         $actualSource = (Get-FileHash -Path $SourceArchive -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($actualSource -ne $sourceSha256) { throw "install-libopus: source archive SHA-256 mismatch: $actualSource" }
@@ -72,13 +90,16 @@ try {
     cmake --build $buildDir
     $built = Join-Path $buildDir "opus.dll"
     if (-not (Test-Path $built)) { throw "install-libopus: build did not produce $built" }
+    $expected = if ($ExpectedSha256 -ne "") { $ExpectedSha256.ToLowerInvariant() } else { $windowsDllSha256 }
+    $verification = if ($ExpectedSha256 -ne "") { "explicit_expected_sha256" } else { "pinned_windows_x64_sha256" }
     $actual = (Get-FileHash -Path $built -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actual -ne $windowsDllSha256) {
-        throw "install-libopus: built library SHA-256 mismatch: expected $windowsDllSha256, got $actual"
+    if ($actual -ne $expected) {
+        throw "install-libopus: built library SHA-256 mismatch: expected $expected, got $actual"
     }
     Copy-Item -Path $built -Destination (Join-Path $destFull "libopus.dll") -Force
+    Write-Provenance $actual $verification
     Write-Output "libopus $version installed to $(Join-Path $destFull 'libopus.dll')"
-    Write-Output "Library SHA-256: $actual"
+    Write-Output "Library SHA-256: $actual ($verification)"
 } finally {
     if (Test-Path $work) { Remove-Item -Path $work -Recurse -Force -ErrorAction SilentlyContinue }
 }

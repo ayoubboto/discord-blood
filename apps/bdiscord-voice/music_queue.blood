@@ -5,6 +5,8 @@ pub const DEFAULT_MUSIC_QUEUE_LIMIT: u64 = 100u64;
 pub const DEFAULT_MUSIC_HISTORY_LIMIT: u64 = 25u64;
 pub const MAX_MUSIC_QUEUE_LIMIT: u64 = 1000u64;
 pub const MAX_QUEUE_PAGE_SIZE: u64 = 25u64;
+pub const DEFAULT_MUSIC_SOURCE_BYTES: u64 = 32u64 * 1024u64 * 1024u64;
+pub const MAX_MUSIC_SOURCE_BYTES_LIMIT: u64 = 128u64 * 1024u64 * 1024u64;
 
 @derive(Eq, Show)
 pub struct QueuePage {
@@ -29,6 +31,7 @@ pub fn QueuePage.json(p: QueuePage) -> str {
 pub struct MusicQueue {
     pub limit: u64 = DEFAULT_MUSIC_QUEUE_LIMIT,
     pub history_limit: u64 = DEFAULT_MUSIC_HISTORY_LIMIT,
+    pub source_limit: u64 = DEFAULT_MUSIC_SOURCE_BYTES,
     priv current: Option<MusicTrack> = .None,
     priv upcoming: Vec<MusicTrack> = [],
     priv history: Vec<MusicTrack> = [],
@@ -54,6 +57,29 @@ pub fn MusicQueue.set_shuffle_seed(mut q: MusicQueue, seed: u64) {
 pub fn MusicQueue.set_history_limit(mut q: MusicQueue, limit: u64) {
     q.history_limit = if limit > MAX_MUSIC_QUEUE_LIMIT { MAX_MUSIC_QUEUE_LIMIT } else { limit }
     while q.history.len() > q.history_limit { q.history.drop_front(1u64) }
+}
+
+pub fn MusicQueue.set_source_limit(mut q: MusicQueue, limit: u64) {
+    q.source_limit = if limit == 0u64 || limit > MAX_MUSIC_SOURCE_BYTES_LIMIT { DEFAULT_MUSIC_SOURCE_BYTES } else { limit }
+    while q.history.len() > 0u64 && MusicQueue.source_bytes(q) > q.source_limit {
+        q.history.drop_front(1u64)
+    }
+}
+
+pub fn MusicQueue.source_bytes(q: MusicQueue) -> u64 {
+    let total = 0u64
+    match q.current {
+        .Some(t) => total += MusicTrack.source_bytes(t),
+        .None => (),
+    }
+    for t in q.upcoming.view_of() { total += MusicTrack.source_bytes(t) }
+    for t in q.history.view_of() { total += MusicTrack.source_bytes(t) }
+    total
+}
+
+priv fn queue_source_within_limit(q: MusicQueue, add_bytes: u64) -> bool {
+    let current = MusicQueue.source_bytes(q)
+    add_bytes <= q.source_limit && current <= q.source_limit - add_bytes
 }
 
 pub fn MusicQueue.total_len(q: MusicQueue) -> u64 {
@@ -114,6 +140,7 @@ priv fn queue_push_history(mut q: MusicQueue, move track: MusicTrack) {
 pub fn MusicQueue.enqueue(mut q: MusicQueue, move track: MusicTrack) -> Result<MusicTrack, PlayerError> {
     MusicTrack.validate(track)?
     if MusicQueue.total_len(q) >= q.limit { return .Err(.QueueFull) }
+    if !queue_source_within_limit(q, MusicTrack.source_bytes(track)) { return .Err(.QueueFull) }
     let stored = queue_assign_id(mut q, move track)?
     let result = stored.clone()
     if q.current is .None { q.current = .Some(stored) } else { q.upcoming.push(stored) }
@@ -123,7 +150,14 @@ pub fn MusicQueue.enqueue(mut q: MusicQueue, move track: MusicTrack) -> Result<M
 pub fn MusicQueue.enqueue_many(mut q: MusicQueue, move tracks: Vec<MusicTrack>) -> Result<Vec<MusicTrack>, PlayerError> {
     if tracks.len() == 0u64 { return .Ok([]) }
     if MusicQueue.total_len(q) + tracks.len() > q.limit { return .Err(.QueueFull) }
-    for i in 0..tracks.len() { MusicTrack.validate(tracks[i])? }
+    let add_bytes = 0u64
+    for i in 0..tracks.len() {
+        MusicTrack.validate(tracks[i])?
+        let b = MusicTrack.source_bytes(tracks[i])
+        if add_bytes > q.source_limit || b > q.source_limit - add_bytes { return .Err(.QueueFull) }
+        add_bytes += b
+    }
+    if !queue_source_within_limit(q, add_bytes) { return .Err(.QueueFull) }
     let out: Vec<MusicTrack> = []
     for i in 0..tracks.len() {
         let t = tracks[i].clone()
@@ -138,6 +172,7 @@ pub fn MusicQueue.insert(mut q: MusicQueue, position: u64, move track: MusicTrac
     MusicTrack.validate(track)?
     if position > q.upcoming.len() { return .Err(.NotFound) }
     if MusicQueue.total_len(q) >= q.limit { return .Err(.QueueFull) }
+    if !queue_source_within_limit(q, MusicTrack.source_bytes(track)) { return .Err(.QueueFull) }
     let stored = queue_assign_id(mut q, move track)?
     let result = stored.clone()
     if q.current is .None && position == 0u64 {

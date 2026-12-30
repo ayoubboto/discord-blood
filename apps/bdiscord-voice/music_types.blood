@@ -212,6 +212,23 @@ pub fn MusicTrack.source_kind(t: MusicTrack) -> str {
     }
 }
 
+/// Retained in-memory bytes for a track source. File paths, synthetic sources and custom
+/// provider handles retain no decoded audio in the queue; whole-in-memory sources are counted
+/// explicitly so queue-level budgets bound aggregate memory.
+pub fn MusicTrack.source_bytes(t: MusicTrack) -> u64 {
+    match t.source {
+        .Pcm { samples, .. } => samples.len() * 2u64,
+        .WavBytes { bytes } => bytes.len(),
+        .OggOpusBytes { bytes } => bytes.len(),
+        .OpusFrames { frames } => {
+            let total = 0u64
+            for f in frames.view_of() { total += f.bytes.len() }
+            total
+        },
+        .WavFile { .. } | .OggOpusFile { .. } | .Synthetic { .. } | .Custom { .. } => 0u64,
+    }
+}
+
 pub fn MusicTrack.validate(t: MusicTrack) -> Result<(), PlayerError> {
     let title = t.title.trim()
     if title.len() == 0u64 || title.len() > 200u64 { return .Err(.InvalidTrack) }
@@ -232,7 +249,24 @@ pub fn MusicTrack.validate(t: MusicTrack) -> Result<(), PlayerError> {
         .Synthetic { frames, .. } => if frames == 0u64 || frames > STREAM_MAX_SOURCE_FRAMES { return .Err(.InvalidTrack) },
         .WavFile { path } | .OggOpusFile { path } => if path.len() == 0u64 || path.len() > 4096u64 { return .Err(.InvalidTrack) },
         .Custom { provider, source_id } => if provider.len() == 0u64 || source_id.len() == 0u64 { return .Err(.InvalidTrack) },
-        _ => (),
+        .Pcm { format, samples } => {
+            if format.bits_per_sample != 16u16 || format.channels == 0u16 || format.channels > 2u16 || format.sample_rate == 0u32 { return .Err(.InvalidTrack) }
+            if samples.len() == 0u64 || samples.len() % format.channels.to_u64() != 0u64 { return .Err(.InvalidTrack) }
+            if samples.len() * 2u64 > MAX_IN_MEMORY_AUDIO_BYTES { return .Err(.InvalidTrack) }
+        },
+        .WavBytes { bytes } => if bytes.len() == 0u64 || bytes.len() > MAX_IN_MEMORY_AUDIO_BYTES { return .Err(.InvalidTrack) },
+        .OggOpusBytes { bytes } => if bytes.len() == 0u64 || bytes.len() > MAX_IN_MEMORY_AUDIO_BYTES { return .Err(.InvalidTrack) },
+        .OpusFrames { frames } => {
+            if frames.len() == 0u64 || frames.len() > MAX_IN_MEMORY_OPUS_FRAMES { return .Err(.InvalidTrack) }
+            let total_bytes = 0u64
+            let total_samples = 0u64
+            for f in frames.view_of() {
+                if f.bytes.len() == 0u64 || f.bytes.len() > 4096u64 || f.samples == 0u32 || f.samples > MAX_OPUS_FRAME_SAMPLES { return .Err(.InvalidTrack) }
+                total_bytes += f.bytes.len()
+                total_samples += f.samples.to_u64()
+                if total_bytes > MAX_IN_MEMORY_AUDIO_BYTES || total_samples > MAX_IN_MEMORY_OPUS_SAMPLES { return .Err(.InvalidTrack) }
+            }
+        },
     }
     .Ok(())
 }

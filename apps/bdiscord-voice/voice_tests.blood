@@ -1854,9 +1854,11 @@ test "M4 media send with opt-in encrypts DAVE and transport then delivers to fak
         assert opened.payload == expected_payload
         assert m.diagnostics().media_frames_sent == 1u64 && m.diagnostics().media_bytes_sent == 38u64
 
-        // Speaking op5 is queued and flushed by the next pump without blocking.
-        m.pump_at_with_dave(60u64)
+        // Speaking op5 was flushed immediately before the first UDP frame (not deferred to pump).
         assert sent_has_text("\"op\":5")
+        let before_pump_text = FakeVoiceCtl.sent_text_count()
+        m.pump_at_with_dave(60u64)
+        assert FakeVoiceCtl.sent_text_count() == before_pump_text
         // Second frame advances RTP sequence, timestamp and nonce suffix.
         assert (m.send_audio_frame_at_with_dave("71", [0xF8u8, 9u8], 960u32, 70u64)) is .Ok(_)
         let sent2 = FakeUdpCtl.sent()
@@ -1971,6 +1973,88 @@ test "M4 AudioPlayer pump_voice drives manager media transport and fails closed 
         let _ = m.shutdown_with_dave(110u64)
         assert MockDaveCtl.session_count() == 0u64
         assert FakeUdpCtl.active() == 0u64
+    }
+}
+
+test "M4 speaking ordering DAVE transition recovery binary control frames and cleanup" {
+    provide { FakeVoiceTransport, FakeVoiceUdp, MockDaveProvider, TestAudioEncoder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        MockDaveCtl.reset()
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        let cfg = VoiceConfig { media_transport_enabled: true }
+        let m = VoiceManager.new(cfg)
+        connect_ready_dave(mut m, "77", "770", 77u32, 0u64)
+        establish_mock_dave(mut m, "77", 30u64)
+        assert m.set_audio_ready("77", true) is .Ok(_)
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+
+        // A DAVE binary control frame during playback must not clear audio/playback readiness.
+        FakeVoiceCtl.push_binary(dave_server_frame(1u16, 25u8, [1u8, 2u8, 3u8]))
+        m.pump_at_with_dave(35u64)
+        assert m.status("77") is .Some(s) && s.readiness.audio_ready && s.readiness.playback_ready && s.readiness.media_ready
+
+        assert (m.send_audio_frame_at_with_dave("77", [0xF8u8, 1u8], 960u32, 40u64)) is .Ok(_)
+        assert FakeUdpCtl.sent_count() == 1u64
+        assert sent_has_text("\"speaking\":1")
+        let after_first = FakeVoiceCtl.sent_text_count()
+
+        // DAVE transition during playback: the player keeps its queued frame and retries instead
+        // of failing permanently; after execute-transition it resumes.
+        FakeVoiceCtl.push_text("{\"op\":21,\"d\":{\"protocol_version\":1,\"transition_id\":9}}")
+        m.pump_at_with_dave(45u64)
+        assert m.status("77") is .Some(s) && s.readiness.dave_required && !s.readiness.dave_ready && s.readiness.audio_ready
+        let .Ok(track) = frames_track(2u64) else { assert false; return }
+        let p = AudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64 })
+        p.bind_guild("77")
+        assert p.load(track) is .Ok(_)
+        assert p.play(46u64) is .Ok(_)
+        let stalled = p.pump_voice(mut m, 46u64, .None)
+        assert stalled.frames_sent == 0u64 && p.state() == PlaybackState.Playing && p.metrics().frames_dropped == 0u64
+        assert FakeUdpCtl.sent_count() == 1u64 && p.buffered_frames() == 2u64
+        FakeVoiceCtl.push_text("{\"op\":22,\"d\":{\"transition_id\":9}}")
+        m.pump_at_with_dave(50u64)
+        assert m.status("77") is .Some(s) && s.readiness.dave_ready && s.readiness.media_ready
+        let resumed = p.pump_voice(mut m, 50u64, .None)
+        assert resumed.frames_sent == 1u64 && FakeUdpCtl.sent_count() == 2u64
+        let speaking_on = 0u64
+        for t in FakeVoiceCtl.sent_text() {
+            if t.contains("\"op\":5") && t.contains("\"speaking\":1") { speaking_on += 1u64 }
+        }
+        assert speaking_on == 1u64 && after_first >= 1u64
+        let completed = p.pump_voice(mut m, 70u64, .None)
+        assert completed.state == PlaybackState.Completed && completed.frames_sent == 1u64
+        let texts = FakeVoiceCtl.sent_text()
+        assert texts[texts.len() - 1u64].contains("\"speaking\":0")
+
+        // Cancellation sends speaking=false before returning.
+        let .Ok(track2) = frames_track(2u64) else { assert false; return }
+        let p2 = AudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64 })
+        p2.bind_guild("77")
+        assert p2.load(track2) is .Ok(_)
+        assert p2.play(80u64) is .Ok(_)
+        assert p2.pump_voice(mut m, 80u64, .None).frames_sent == 1u64
+        let src = std.tasks.CancelSource.new()
+        src.cancel()
+        let cancelled = p2.pump_voice(mut m, 90u64, .Some(src.token()))
+        std.tasks.CancelSource.close(move src)
+        assert cancelled.state == PlaybackState.Stopped && cancelled.frames_sent == 0u64
+        let texts2 = FakeVoiceCtl.sent_text()
+        assert texts2[texts2.len() - 1u64].contains("\"speaking\":0")
+
+        // Leaving while speaking flushes speaking=false and cleans UDP/native resources.
+        let .Ok(track3) = frames_track(2u64) else { assert false; return }
+        let p3 = AudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64 })
+        p3.bind_guild("77")
+        assert p3.load(track3) is .Ok(_)
+        assert p3.play(100u64) is .Ok(_)
+        assert p3.pump_voice(mut m, 100u64, .None).frames_sent == 1u64
+        FakeVoiceCtl.clear_logs()
+        assert m.leave_at_with_dave("77", 110u64) is .Ok(_)
+        let leave_texts = FakeVoiceCtl.sent_text()
+        assert leave_texts.len() >= 1u64 && leave_texts[leave_texts.len() - 1u64].contains("\"speaking\":0")
+        assert FakeUdpCtl.active() == 0u64 && MockDaveCtl.session_count() == 0u64
+        let _ = m.shutdown_with_dave(120u64)
     }
 }
 

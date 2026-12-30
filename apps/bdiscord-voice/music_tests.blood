@@ -363,6 +363,33 @@ test "M5 duplicate controls max consecutive failures and repeated cleanup cycles
     }
 }
 
+test "M5 queue and player enforce aggregate source byte budgets atomically" {
+    let q = MusicQueue.new(10u64, 5u64)
+    q.set_source_limit(100u64)
+    let b60: Vec<u8> = Vec.filled(60u64, 1u8)
+    let b40: Vec<u8> = Vec.filled(40u64, 2u8)
+    let t1 = MusicTrack { title: "a", source: AudioSourceSpec.WavBytes { bytes: b60.clone() } }
+    let t2 = MusicTrack { title: "b", source: AudioSourceSpec.WavBytes { bytes: b60.clone() } }
+    let t3 = MusicTrack { title: "c", source: AudioSourceSpec.WavBytes { bytes: b40.clone() } }
+    assert MusicTrack.source_bytes(t1) == 60u64
+    let .Ok(_) = q.enqueue(t1) else { assert false; return }
+    assert MusicQueue.source_bytes(q) == 60u64
+    assert q.enqueue(t2) is .Err(PlayerError.QueueFull)
+    assert q.total_len() == 1u64 && MusicQueue.source_bytes(q) == 60u64
+    let many: Vec<MusicTrack> = []
+    many.push(MusicTrack { title: "m1", source: AudioSourceSpec.WavBytes { bytes: b40.clone() } })
+    many.push(MusicTrack { title: "m2", source: AudioSourceSpec.WavBytes { bytes: b40.clone() } })
+    assert q.enqueue_many(move many) is .Err(PlayerError.QueueFull)
+    assert q.total_len() == 1u64 && MusicQueue.source_bytes(q) == 60u64
+    assert q.enqueue(t3) is .Ok(_)
+    assert MusicQueue.source_bytes(q) == 100u64
+    let bad_cfg = MusicPlayerConfig { max_queue_source_bytes: 0u64 }
+    assert MusicPlayerConfig.validate(bad_cfg) is .Err(PlayerError.InvalidState)
+    let p = MusicPlayer.new(MusicPlayerConfig { max_queue_source_bytes: 100u64 }, "400")
+    assert p.enqueue(MusicTrack { title: "p1", source: AudioSourceSpec.WavBytes { bytes: b60.clone() } }) is .Ok(_)
+    assert p.enqueue(MusicTrack { title: "p2", source: AudioSourceSpec.WavBytes { bytes: b60.clone() } }) is .Err(PlayerError.QueueFull)
+}
+
 test "M5 music queue and player bounded stress preserves limits ids isolation and cleanup" {
     provide { std.sys.SystemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
         TestSinkCtl.reset()

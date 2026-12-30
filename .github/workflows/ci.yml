@@ -31,8 +31,8 @@ jobs:
       - name: Install official libdave v1.3.0 (verified)
         shell: bash
         run: sh scripts/install-libdave.sh
-      - name: Test (native engine)
-        run: blood test --engine native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot
+      - name: Test (native engine, pure/offline lane)
+        run: blood test --engine native --skip-tag native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot
       - name: Native libdave measurement smoke test
         shell: bash
         run: |
@@ -152,8 +152,8 @@ jobs:
       - name: Install official libdave v1.3.0 (verified)
         shell: pwsh
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-libdave.ps1
-      - name: Test (native engine)
-        run: blood test --engine native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot
+      - name: Test (native engine, pure/offline lane)
+        run: blood test --engine native --skip-tag native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot
       - name: Native libdave measurement smoke test
         shell: pwsh
         run: |
@@ -254,6 +254,31 @@ jobs:
           $code = $LASTEXITCODE
           $ErrorActionPreference = "Stop"
           if ($code -ne 2) { throw "expected exit 2 without token, got $code" }
+
+  native-providers:
+    name: strict native provider verification (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install the Blood toolchain
+        run: |
+          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz -o "$RUNNER_TEMP/blood.tgz"
+          echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  $RUNNER_TEMP/blood.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/blood-sdk"
+          tar -xzf "$RUNNER_TEMP/blood.tgz" -C "$RUNNER_TEMP/blood-sdk"
+          echo "$RUNNER_TEMP/blood-sdk" >> "$GITHUB_PATH"
+      - name: Install native tools and FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y clang lld cmake ninja-build ffmpeg
+      - name: Install official libdave v1.3.0 (verified)
+        run: sh scripts/install-libdave.sh
+      - name: Build official libopus 1.6.1 and report its actual hash
+        run: |
+          sh scripts/install-libopus.sh --build
+          echo "BDISCORD_LIBOPUS_PATH=$PWD/apps/bdiscord-voice-opus/vendor/libopus.so" >> "$GITHUB_ENV"
+          echo "BDISCORD_LIBOPUS_SHA256=$(sha256sum apps/bdiscord-voice-opus/vendor/libopus.so | cut -d ' ' -f 1)" >> "$GITHUB_ENV"
+      - name: Strict native provider tests (no early-return passes)
+        run: sh scripts/test-native-providers.sh
 
   bench:
     name: benchmarks (report-only, Linux)

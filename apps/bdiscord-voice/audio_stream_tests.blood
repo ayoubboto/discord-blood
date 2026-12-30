@@ -111,6 +111,50 @@ test "M4.1 streaming synthetic Ogg file and variable-duration in-memory sources"
     }
 }
 
+test "M4.1 streaming Ogg file trims pre-skip and rejects missing EOS plus playback failure recovery" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        let raw_frames: Vec<Vec<u8>> = []
+        raw_frames.push([0xF8u8, 1u8])
+        raw_frames.push([0xF8u8, 2u8])
+        let ogg = build_ogg_opus(43u32, 2u8, 312u16, 48000u32, raw_frames)
+        std.test.with_temp_dir("bdiscord-stream-ogg-trim-", |dir| {
+            let path = "${dir}/trim.ogg"
+            std.sys.Fs.write(path, ogg.clone()) catch { std.sys.IoError { .. } => { assert false; return } }
+            let .Ok(oh) = AudioStreamProvider.open(AudioSourceSpec.ogg_opus_file(path)) else { assert false; return }
+            let .Ok(chunk) = AudioStreamProvider.next_frames(oh, 8u64) else { assert false; return }
+            assert chunk.frames.len() == 2u64 && chunk.frames[0u64].samples == 648u32 && chunk.frames[1u64].samples == 960u32 && chunk.ended
+            AudioStreamProvider.close(oh)
+            let no_eos: Vec<u8> = []
+            no_eos.push_bytes(ogg_page_granule(43u32, 0u32, 0x02u8, 0u64, opus_head_packet(2u8, 0u16, 48000u32)).view_of())
+            no_eos.push_bytes(ogg_page_granule(43u32, 1u32, 0x00u8, 0u64, opus_tags_packet()).view_of())
+            no_eos.push_bytes(ogg_page_granule(43u32, 2u32, 0x00u8, 960u64, [0xF8u8, 1u8]).view_of())
+            let bad = "${dir}/no-eos.ogg"
+            std.sys.Fs.write(bad, no_eos) catch { std.sys.IoError { .. } => { assert false; return } }
+            let .Ok(bh) = AudioStreamProvider.open(AudioSourceSpec.ogg_opus_file(bad)) else { assert false; return }
+            assert AudioStreamProvider.next_frames(bh, 4u64) is .Err(PlaybackError.InvalidAudio)
+            AudioStreamProvider.close(bh)
+            let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => { assert false } }
+            let _ = std.sys.Fs.remove(bad) catch { std.sys.IoError { .. } => { assert false } }
+        })?;
+
+        // Sink failure closes the stream and counts the dropped frame; the player can reload.
+        TestSinkCtl.set_fail_at(1u64)
+        let p = StreamingAudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64 })
+        let .Ok(track) = frames_track(2u64) else { assert false; return }
+        assert p.load_source(AudioSourceSpec.OpusFrames { frames: track.frames }) is .Ok(_)
+        assert p.play(0u64) is .Ok(_)
+        let failed = p.pump(0u64, .None)
+        assert failed.state == PlaybackState.Failed && p.metrics().frames_dropped == 1u64 && !p.loaded()
+        TestSinkCtl.set_fail_at(0u64)
+        let .Ok(track2) = frames_track(1u64) else { assert false; return }
+        assert p.load_source(AudioSourceSpec.OpusFrames { frames: track2.frames }) is .Ok(_)
+        assert p.play(10u64) is .Ok(_)
+        let recovered = p.pump(10u64, .None)
+        assert recovered.state == PlaybackState.Completed && recovered.frames_sent == 1u64
+    }
+}
+
 test "M4.1 StreamingAudioPlayer schedules variable durations pause resume seek cancel and wall-clock loop" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
         TestSinkCtl.reset()

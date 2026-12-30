@@ -10,6 +10,7 @@ pub struct MusicPlayerConfig {
     pub audio: AudioPlayerConfig = AudioPlayerConfig {},
     pub queue_limit: u64 = DEFAULT_MUSIC_QUEUE_LIMIT,
     pub history_limit: u64 = DEFAULT_MUSIC_HISTORY_LIMIT,
+    pub max_queue_source_bytes: u64 = DEFAULT_MUSIC_SOURCE_BYTES,
     pub event_history_limit: u64 = DEFAULT_MUSIC_EVENT_HISTORY,
     pub volume: f32 = 1.0f32,
     pub repeat_mode: RepeatMode = RepeatMode.Off,
@@ -25,6 +26,7 @@ pub fn MusicPlayerConfig.validate(c: MusicPlayerConfig) -> Result<(), PlayerErro
     if !(c.volume >= 0.0f32 && c.volume <= 2.0f32) { return .Err(.InvalidVolume) }
     if c.queue_limit == 0u64 || c.queue_limit > MAX_MUSIC_QUEUE_LIMIT { return .Err(.InvalidState) }
     if c.history_limit > MAX_MUSIC_QUEUE_LIMIT { return .Err(.InvalidState) }
+    if c.max_queue_source_bytes == 0u64 || c.max_queue_source_bytes > MAX_MUSIC_SOURCE_BYTES_LIMIT { return .Err(.InvalidState) }
     if c.event_history_limit == 0u64 || c.event_history_limit > 1024u64 { return .Err(.InvalidState) }
     if c.idle_timeout_ms > 86_400_000u64 { return .Err(.InvalidState) }
     if c.max_consecutive_failures == 0u64 || c.max_consecutive_failures > 32u64 { return .Err(.InvalidState) }
@@ -93,6 +95,7 @@ pub struct MusicPlayer {
 pub fn MusicPlayer.new(config: MusicPlayerConfig, guild_id: str) -> MusicPlayer {
     let cfg = if MusicPlayerConfig.validate(config) is .Ok(_) { config } else { MusicPlayerConfig.default() }
     let q = MusicQueue.new(cfg.queue_limit, cfg.history_limit)
+    q.set_source_limit(cfg.max_queue_source_bytes)
     q.set_shuffle_seed(cfg.shuffle_seed)
     let engine = StreamingAudioPlayer.new(cfg.audio)
     let _ = engine.set_volume(cfg.volume)
@@ -589,6 +592,7 @@ pub fn MusicPlayer.tick_voice(mut p: MusicPlayer, mut manager: VoiceManager, now
     }
     if !voice_ready {
         if p.connected {
+            let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
             p.connected = false
             if p.engine.state() is .Playing {
                 let _ = p.engine.pause(now_ms)
@@ -617,6 +621,7 @@ pub fn MusicPlayer.tick_voice(mut p: MusicPlayer, mut manager: VoiceManager, now
         }
     }
     if p.last_generation != 0u64 && gen != p.last_generation {
+        let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
         p.engine.stop(now_ms)
         p.engine.destroy()
         p.state = .Stopped

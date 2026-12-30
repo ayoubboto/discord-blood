@@ -50,8 +50,10 @@ extern service LibOpusShim {
     fn release() -> i32 = "bopus_release";
     fn is_loaded() -> i32 = "bopus_is_loaded";
     fn version(mut out: [u8]) -> i32 = "bopus_version";
-    fn encode(pcm: [i16], frame_samples: i32, mut out: [u8], mut out_len: std.ffi.CSize) -> i32 = "bopus_encode";
-    fn decode(data: [u8], frame_samples: i32, mut out: [i16], mut out_samples: std.ffi.CSize) -> i32 = "bopus_decode";
+    fn context_open(mut out_token: u64) -> i32 = "bopus_context_open";
+    fn context_close(token: u64) -> i32 = "bopus_context_close";
+    fn encode(token: u64, pcm: [i16], frame_samples: i32, mut out: [u8], mut out_len: std.ffi.CSize) -> i32 = "bopus_encode";
+    fn decode(token: u64, data: [u8], frame_samples: i32, mut out: [i16], mut out_samples: std.ffi.CSize) -> i32 = "bopus_decode";
 }
 
 @derive(Eq, Show)
@@ -89,6 +91,8 @@ priv struct LibOpusState {
     pub integrity_verified: bool = false,
     pub library_loaded: bool = false,
     pub native_version: str = "",
+    pub context: u64 = 0u64,
+    pub context_open: bool = false,
     pub error: str = "",
     pub frames_encoded: u64 = 0u64,
     pub frames_decoded: u64 = 0u64,
@@ -158,11 +162,29 @@ priv fn libopus_state_new(config: LibOpusConfig) -> LibOpusState needs { std.sys
         state.error = "incompatible_version"
         return state
     }
+    let token = 0u64
+    let open_rc = LibOpusShim.context_open(mut token)
+    if open_rc != 0i32 || token == 0u64 {
+        let _ = LibOpusShim.release()
+        state.acquired = false
+        state.library_loaded = false
+        state.error = match open_rc {
+            -5i32 => "codec_init_failed",
+            -6i32 => "context_limit",
+            _ => "codec_init_failed",
+        }
+        return state
+    }
+    state.context = token
+    state.context_open = true
     state.available = true
     state
 }
 
 priv fn libopus_state_drop(move s: LibOpusState) needs { LibOpusShim } {
+    if s.context_open && s.context != 0u64 {
+        let _ = LibOpusShim.context_close(s.context)
+    }
     if s.acquired {
         let _ = LibOpusShim.release()
     }
@@ -187,7 +209,7 @@ pub layer LibOpus.Live(config: LibOpusConfig): bdiscord_voice.AudioEncoder, LibO
 
     fn available() -> bool {
         std.sync.Shared.with_mutex<LibOpusState, bool>(state, |mut s: LibOpusState| -> bool {
-            s.available && LibOpusShim.is_loaded() == 1i32
+            s.available && s.context_open && LibOpusShim.is_loaded() == 1i32
         })
     }
 
@@ -196,7 +218,7 @@ pub layer LibOpus.Live(config: LibOpusConfig): bdiscord_voice.AudioEncoder, LibO
     fn info() -> LibOpusInfo {
         std.sync.Shared.with_mutex<LibOpusState, LibOpusInfo>(state, |mut s: LibOpusState| -> LibOpusInfo {
             LibOpusInfo {
-                available: s.available && LibOpusShim.is_loaded() == 1i32,
+                available: s.available && s.context_open && LibOpusShim.is_loaded() == 1i32,
                 integrity_verified: s.integrity_verified,
                 library_loaded: LibOpusShim.is_loaded() == 1i32,
                 native_version: s.native_version.clone(),
@@ -211,7 +233,7 @@ pub layer LibOpus.Live(config: LibOpusConfig): bdiscord_voice.AudioEncoder, LibO
 
     fn encode_pcm_48k_stereo(pcm: [i16], frame_samples: u32) -> Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError> {
         std.sync.Shared.with_mutex<LibOpusState, Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError>>(state, |mut s: LibOpusState| -> Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError> {
-            if !s.available || LibOpusShim.is_loaded() != 1i32 { return .Err(.MissingDependency) }
+            if !s.available || !s.context_open || LibOpusShim.is_loaded() != 1i32 { return .Err(.MissingDependency) }
             if !libopus_valid_frame_samples(frame_samples) { s.encode_failures += 1u64; return .Err(.InvalidAudio) }
             if pcm.len() == 0u64 || pcm.len() % 2u64 != 0u64 { s.encode_failures += 1u64; return .Err(.InvalidAudio) }
             let frames: Vec<bdiscord_voice.OpusFrame> = []
@@ -224,7 +246,7 @@ pub layer LibOpus.Live(config: LibOpusConfig): bdiscord_voice.AudioEncoder, LibO
                 for i in 0..take { frame_pcm[i] = pcm[at + i] }
                 let out_buf = Vec.filled(MAX_OPUS_PACKET_BYTES, 0u8)
                 let out_len = std.ffi.CSize.from_u64(0u64)
-                let rc = LibOpusShim.encode(frame_pcm.view_of(), frame_samples.to_i32(), mut out_buf, mut out_len)
+                let rc = LibOpusShim.encode(s.context, frame_pcm.view_of(), frame_samples.to_i32(), mut out_buf, mut out_len)
                 let n = out_len.to_u64()
                 if rc != 0i32 || n == 0u64 || n > MAX_OPUS_PACKET_BYTES {
                     s.encode_failures += 1u64
@@ -246,12 +268,12 @@ pub layer LibOpus.Live(config: LibOpusConfig): bdiscord_voice.AudioEncoder, LibO
 
     fn decode_opus_48k_stereo(frame: [u8], frame_samples: u32) -> Result<Vec<i16>, bdiscord_voice.PlaybackError> {
         std.sync.Shared.with_mutex<LibOpusState, Result<Vec<i16>, bdiscord_voice.PlaybackError>>(state, |mut s: LibOpusState| -> Result<Vec<i16>, bdiscord_voice.PlaybackError> {
-            if !s.available || LibOpusShim.is_loaded() != 1i32 { return .Err(.MissingDependency) }
+            if !s.available || !s.context_open || LibOpusShim.is_loaded() != 1i32 { return .Err(.MissingDependency) }
             if frame.len() == 0u64 || frame.len() > MAX_OPUS_PACKET_BYTES { s.decode_failures += 1u64; return .Err(.InvalidAudio) }
             if frame_samples == 0u32 || frame_samples > bdiscord_voice.MAX_OPUS_FRAME_SAMPLES { s.decode_failures += 1u64; return .Err(.InvalidAudio) }
             let pcm = Vec.filled(frame_samples.to_u64() * 2u64, 0i16)
             let out_samples = std.ffi.CSize.from_u64(0u64)
-            let rc = LibOpusShim.decode(frame, frame_samples.to_i32(), mut pcm, mut out_samples)
+            let rc = LibOpusShim.decode(s.context, frame, frame_samples.to_i32(), mut pcm, mut out_samples)
             let n = out_samples.to_u64()
             if rc != 0i32 || n == 0u64 || n > frame_samples.to_u64() {
                 s.decode_failures += 1u64

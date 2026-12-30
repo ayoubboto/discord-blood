@@ -16,6 +16,13 @@
 
 import { generateKeyPairSync, sign } from 'node:crypto';
 
+// Hard safety bound for the offline fixture so a hung parent/test cannot leave Node alive.
+const watchdog = setTimeout(() => {
+  process.stderr.write('fixture error: timeout\n');
+  process.exit(2);
+}, 8000);
+watchdog.unref();
+
 function uint(value, size) {
   const out = Buffer.alloc(size);
   let remaining = BigInt(value);
@@ -167,7 +174,9 @@ function main() {
 
 try {
   main();
+  clearTimeout(watchdog);
 } catch (error) {
+  clearTimeout(watchdog);
   process.stderr.write(`fixture error: ${error instanceof Error ? error.message : String(error)}\n`);
   process.exit(1);
 }

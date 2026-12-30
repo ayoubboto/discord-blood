@@ -56,21 +56,19 @@ test "ffmpeg optional bridge fails closed when missing and validates configurati
         assert !info.available && info.error == "missing_dependency"
         let json = FfmpegInfo.json(info)
         assert json.contains("\"available\":false") && json.contains("missing_dependency")
-    }
-}
-
-test "ffmpeg optional bridge decodes a synthetic local fixture when installed" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let wav = synthetic_wav()
-        if !Ffmpeg.available("ffmpeg") {
-            assert Ffmpeg.decode_to_wav(FfmpegConfig.default(), "synthetic.wav") is .Err(bdiscord_voice.PlaybackError.MissingDependency)
-            return
-        }
         assert is_local_audio_path("fixture.wav") && is_local_audio_path("C:/temp/fixture.wav")
         assert !is_local_audio_path("") && !is_local_audio_path("-") && !is_local_audio_path("-i")
         assert !is_local_audio_path("http://example.invalid/a.wav") && !is_local_audio_path("file:fixture.wav")
         assert !is_local_audio_path("pipe:0") && !is_local_audio_path("concat:a.wav|b.wav")
         assert Ffmpeg.decode_to_wav(FfmpegConfig.default(), "http://example.invalid/a.wav") is .Err(bdiscord_voice.PlaybackError.InvalidAudio)
+    }
+}
+
+@tag("native")
+test "ffmpeg optional bridge decodes a synthetic local fixture when installed" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let wav = synthetic_wav()
+        assert Ffmpeg.available("ffmpeg")
         let info = Ffmpeg.info("ffmpeg")
         assert info.available && info.version.contains("ffmpeg")
         let version = Ffmpeg.version("ffmpeg")

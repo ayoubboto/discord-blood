@@ -12,6 +12,7 @@ priv fn official_config() -> LibDaveConfig {
     LibDaveConfig.official("apps/bdiscord-voice-dave/vendor/${libdave_platform_filename()}")
 }
 
+@tag("native")
 test "libdave provider verifies the official library and fails closed on unsupported operations" {
     provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks, LibDaveShim, LibDave.Live(official_config()) } {
         let info = bdiscord_voice.DaveProvider.info()
@@ -46,8 +47,10 @@ test "libdave provider verifies the official library and fails closed on unsuppo
     }
 }
 
+@tag("native")
 test "libdave provider checks cancellation before and during initialization" {
     provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks, LibDaveShim, LibDave.Live(official_config()) } {
+        assert bdiscord_voice.DaveProvider.available()
         let src = std.tasks.CancelSource.new()
         src.cancel()
         let res = bdiscord_voice.DaveProvider.create_session(42u64, 1u16, "123456789012345678", .Some(src.token()))
@@ -59,7 +62,7 @@ test "libdave provider checks cancellation before and during initialization" {
     }
 }
 
-test "libdave provider fails closed for missing library wrong hash and incompatible protocol" {
+test "libdave provider fails closed for missing library and unverified hash" {
     provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks, LibDaveShim } {
         let missing = LibDaveConfig.official("apps/bdiscord-voice-dave/vendor/not-installed-libdave")
         provide { LibDave.Live(missing) } {
@@ -67,8 +70,10 @@ test "libdave provider fails closed for missing library wrong hash and incompati
             assert bdiscord_voice.DaveProvider.info().error == "library_unreadable"
             assert bdiscord_voice.DaveProvider.create_session(1u64, 1u16, "123456789012345678", .None) is .Err(bdiscord_voice.DaveError.ProviderUnavailable)
         }
+        // Hash verification happens before dynamic loading, so an ordinary local file is enough
+        // to exercise the pure fail-closed path without a native provider binary.
         let wrong = LibDaveConfig {
-            library_path: official_config().library_path,
+            library_path: "workspace.blood",
             expected_sha256: "0000000000000000000000000000000000000000000000000000000000000000",
         }
         provide { LibDave.Live(wrong) } {
@@ -77,6 +82,12 @@ test "libdave provider fails closed for missing library wrong hash and incompati
             assert !bdiscord_voice.DaveProvider.info().integrity_verified
             assert bdiscord_voice.DaveProvider.create_session(1u64, 1u16, "123456789012345678", .None) is .Err(bdiscord_voice.DaveError.IntegrityFailed)
         }
+    }
+}
+
+@tag("native")
+test "libdave provider rejects incompatible protocol version" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks, LibDaveShim } {
         let incompatible = LibDaveConfig {
             library_path: official_config().library_path,
             expected_sha256: libdave_official_sha256(),
@@ -90,6 +101,7 @@ test "libdave provider fails closed for missing library wrong hash and incompati
     }
 }
 
+@tag("native")
 test "libdave provider isolates guild sessions and survives repeated create destroy cycles" {
     provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks, LibDaveShim, LibDave.Live(official_config()) } {
         let heap_before = std.perf.heap_bytes()
@@ -284,8 +296,10 @@ priv fn dtest_count_binary_opcode(sent: Vec<Vec<u8>>, opcode: u8) -> u64 {
     n
 }
 
+@tag("native")
 test "real libdave provider integrates with VoiceManager fail-closed recovery and cleanup" {
     provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks, LibDaveShim, LibDave.Live(official_config()), DTestTransport, DTestUdp } {
+        assert bdiscord_voice.DaveProvider.available()
         let m = bdiscord_voice.VoiceManager.new(bdiscord_voice.VoiceConfig.default())
         let _ = m.join_at_with_dave("70", "700", bdiscord_voice.JoinOptions {}, 0u64)
         let _ = m.on_gateway_event_with_dave(bdiscord.GatewayVoiceEvent.VoiceState {
@@ -384,12 +398,16 @@ priv fn fixture_field(out: std.sys.Output, key: str) -> Option<str> {
 priv fn fixture_run(args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Process } {
     let cmd = std.sys.command("node")
     for a in args { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = 10_000_000_000u64
     let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    if out.timed_out { return .None }
     if out.status is .Code { code: 0 } { .Some(out) } else { .None }
 }
 
+@tag("native")
 test "official libdave interoperability establishes an MLS group and encrypts Opus frames offline" {
     provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Process = std.sys.SystemProcess, LibDaveShim, LibDave.Live(official_config()) } {
+        assert bdiscord_voice.DaveProvider.available()
         let group_id = 1234567890u64
         let user_a = "1234123412341234"
         let user_b = "5678567856785678"

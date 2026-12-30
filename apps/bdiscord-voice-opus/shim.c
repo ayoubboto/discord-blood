@@ -2,8 +2,9 @@
  * Minimal C ABI shim for the official Xiph.Org libopus shared library.
  *
  * No codec or cryptography is implemented here. The shim dynamically loads the installed
- * official libopus shared library, validates its exported symbols, owns one 48 kHz stereo
- * encoder and decoder, and marshals PCM/Opus buffers into caller-provided Blood slices.
+ * official libopus shared library, validates its exported symbols, owns a bounded table of
+ * isolated per-provider-layer 48 kHz stereo encoder/decoder contexts, and marshals PCM/Opus
+ * buffers into caller-provided Blood slices. Contexts are destroyed on layer shutdown.
  *
  * The declarations match the public libopus 1.6.1 API in include/opus.h (BSD).
  */
@@ -69,14 +70,49 @@ static fn_decoder_destroy p_decoder_destroy;
 static fn_decode p_decode;
 static fn_get_version_string p_get_version_string;
 
-static OpusEncoder* g_encoder = NULL;
-static OpusDecoder* g_decoder = NULL;
+#define BOPUS_MAX_PATH_BYTES 1023
+#define BOPUS_MAX_CONTEXTS 64
+#define BOPUS_APPLICATION_AUDIO 2049
+#define BOPUS_SET_BITRATE_REQUEST 4002
+
+typedef struct {
+    int in_use;
+    uint32_t generation;
+    OpusEncoder* encoder;
+    OpusDecoder* decoder;
+} bopus_context;
+
+static bopus_context g_contexts[BOPUS_MAX_CONTEXTS];
 static int g_refs = 0;
 static char g_loaded_path[1024];
 
-#define BOPUS_MAX_PATH_BYTES 1023
-#define BOPUS_APPLICATION_AUDIO 2049
-#define BOPUS_SET_BITRATE_REQUEST 4002
+static bopus_context* bopus_resolve(uint64_t token) {
+    if (token == 0ULL) {
+        return NULL;
+    }
+    uint32_t idx = (uint32_t)((token & 0xffffffffu) - 1u);
+    uint32_t gen = (uint32_t)(token >> 32);
+    if (idx >= BOPUS_MAX_CONTEXTS) {
+        return NULL;
+    }
+    bopus_context* ctx = &g_contexts[idx];
+    if (!ctx->in_use || ctx->generation != gen) {
+        return NULL;
+    }
+    return ctx;
+}
+
+static void bopus_destroy_context(bopus_context* ctx) {
+    if (ctx->decoder) {
+        p_decoder_destroy(ctx->decoder);
+        ctx->decoder = NULL;
+    }
+    if (ctx->encoder) {
+        p_encoder_destroy(ctx->encoder);
+        ctx->encoder = NULL;
+    }
+    ctx->in_use = 0;
+}
 
 static int bopus_load_symbol(void* target, size_t target_size, const char* name) {
     void* sym = bopus_get_symbol(name);
@@ -121,27 +157,7 @@ int bopus_acquire(const uint8_t* path, size_t len) {
     BOPUS_LOAD(p_decoder_destroy, "opus_decoder_destroy");
     BOPUS_LOAD(p_decode, "opus_decode");
     BOPUS_LOAD(p_get_version_string, "opus_get_version_string");
-    int err = 0;
-    g_encoder = p_encoder_create(48000, 2, BOPUS_APPLICATION_AUDIO, &err);
-    if (!g_encoder || err != 0) {
-        if (g_encoder) p_encoder_destroy(g_encoder);
-        g_encoder = NULL;
-        bopus_unload_library();
-        g_loaded_path[0] = '\0';
-        return -5;
-    }
-    err = 0;
-    g_decoder = p_decoder_create(48000, 2, &err);
-    if (!g_decoder || err != 0) {
-        if (g_decoder) p_decoder_destroy(g_decoder);
-        g_decoder = NULL;
-        p_encoder_destroy(g_encoder);
-        g_encoder = NULL;
-        bopus_unload_library();
-        g_loaded_path[0] = '\0';
-        return -5;
-    }
-    (void)p_encoder_ctl(g_encoder, BOPUS_SET_BITRATE_REQUEST, 96000);
+    memset(g_contexts, 0, sizeof(g_contexts));
     memcpy(g_loaded_path, path_buf, len + 1);
     g_refs = 1;
     return 0;
@@ -153,8 +169,11 @@ int bopus_release(void) {
     }
     g_refs -= 1;
     if (g_refs == 0) {
-        if (g_decoder) { p_decoder_destroy(g_decoder); g_decoder = NULL; }
-        if (g_encoder) { p_encoder_destroy(g_encoder); g_encoder = NULL; }
+        for (int i = 0; i < BOPUS_MAX_CONTEXTS; ++i) {
+            if (g_contexts[i].in_use) {
+                bopus_destroy_context(&g_contexts[i]);
+            }
+        }
         bopus_unload_library();
         g_loaded_path[0] = '\0';
     }
@@ -162,7 +181,47 @@ int bopus_release(void) {
 }
 
 int bopus_is_loaded(void) {
-    return g_refs > 0 && g_lib != NULL && g_encoder != NULL && g_decoder != NULL ? 1 : 0;
+    return g_refs > 0 && g_lib != NULL ? 1 : 0;
+}
+
+int bopus_context_open(uint64_t* out_token) {
+    if (!out_token) return -2;
+    *out_token = 0ULL;
+    if (g_refs <= 0 || !g_lib) return -1;
+    for (uint32_t i = 0; i < BOPUS_MAX_CONTEXTS; ++i) {
+        if (!g_contexts[i].in_use) {
+            int err = 0;
+            OpusEncoder* enc = p_encoder_create(48000, 2, BOPUS_APPLICATION_AUDIO, &err);
+            if (!enc || err != 0) {
+                if (enc) p_encoder_destroy(enc);
+                return -5;
+            }
+            err = 0;
+            OpusDecoder* dec = p_decoder_create(48000, 2, &err);
+            if (!dec || err != 0) {
+                if (dec) p_decoder_destroy(dec);
+                p_encoder_destroy(enc);
+                return -5;
+            }
+            (void)p_encoder_ctl(enc, BOPUS_SET_BITRATE_REQUEST, 96000);
+            uint32_t gen = g_contexts[i].generation + 1u;
+            if (gen == 0u) gen = 1u;
+            g_contexts[i].generation = gen;
+            g_contexts[i].encoder = enc;
+            g_contexts[i].decoder = dec;
+            g_contexts[i].in_use = 1;
+            *out_token = (((uint64_t)gen) << 32) | (uint64_t)(i + 1u);
+            return 0;
+        }
+    }
+    return -6;
+}
+
+int bopus_context_close(uint64_t token) {
+    bopus_context* ctx = bopus_resolve(token);
+    if (!ctx) return -1;
+    bopus_destroy_context(ctx);
+    return 0;
 }
 
 int bopus_version(char* out, size_t out_size) {
@@ -186,24 +245,26 @@ int bopus_version(char* out, size_t out_size) {
     return (int)n;
 }
 
-int bopus_encode(const int16_t* pcm, size_t pcm_len, int frame_samples, uint8_t* out, size_t max_out, size_t* out_len) {
+int bopus_encode(uint64_t token, const int16_t* pcm, size_t pcm_len, int frame_samples, uint8_t* out, size_t max_out, size_t* out_len) {
     (void)pcm_len;
     if (!out_len) return -2;
     *out_len = 0;
-    if (g_refs <= 0 || !g_encoder || !pcm || !out) return -1;
+    bopus_context* ctx = bopus_resolve(token);
+    if (g_refs <= 0 || !ctx || !ctx->encoder || !pcm || !out) return -1;
     if (frame_samples <= 0 || max_out == 0 || max_out > 65536) return -2;
-    int n = p_encode(g_encoder, pcm, frame_samples, out, (int)max_out);
+    int n = p_encode(ctx->encoder, pcm, frame_samples, out, (int)max_out);
     if (n <= 0) return -3;
     *out_len = (size_t)n;
     return 0;
 }
 
-int bopus_decode(const uint8_t* data, size_t len, int frame_samples, int16_t* out, size_t max_samples_per_channel, size_t* out_samples) {
+int bopus_decode(uint64_t token, const uint8_t* data, size_t len, int frame_samples, int16_t* out, size_t max_samples_per_channel, size_t* out_samples) {
     if (!out_samples) return -2;
     *out_samples = 0;
-    if (g_refs <= 0 || !g_decoder || !data || !out) return -1;
+    bopus_context* ctx = bopus_resolve(token);
+    if (g_refs <= 0 || !ctx || !ctx->decoder || !data || !out) return -1;
     if (len == 0 || len > 4096 || frame_samples <= 0 || max_samples_per_channel < (size_t)frame_samples) return -2;
-    int n = p_decode(g_decoder, data, (int)len, out, frame_samples, 0);
+    int n = p_decode(ctx->decoder, data, (int)len, out, frame_samples, 0);
     if (n <= 0) return -3;
     if ((size_t)n > max_samples_per_channel) return -3;
     *out_samples = (size_t)n;

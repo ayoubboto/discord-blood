@@ -6,8 +6,15 @@ priv fn dave_config() -> bdiscord_voice_dave.LibDaveConfig {
     bdiscord_voice_dave.LibDaveConfig.official("apps/bdiscord-voice-dave/vendor/${bdiscord_voice_dave.libdave_platform_filename()}")
 }
 
-priv fn opus_config() -> bdiscord_voice_opus.LibOpusConfig {
-    bdiscord_voice_opus.LibOpusConfig.official("apps/bdiscord-voice-opus/vendor/${bdiscord_voice_opus.libopus_platform_filename()}")
+priv fn opus_config() -> bdiscord_voice_opus.LibOpusConfig needs { std.sys.Env } {
+    let .Some(path) = std.sys.Env.var_non_empty("BDISCORD_LIBOPUS_PATH") else {
+        return bdiscord_voice_opus.LibOpusConfig.official("apps/bdiscord-voice-opus/vendor/${bdiscord_voice_opus.libopus_platform_filename()}")
+    }
+    let expected = match std.sys.Env.var_non_empty("BDISCORD_LIBOPUS_SHA256") {
+        .Some(hash) => hash,
+        .None => bdiscord_voice_opus.libopus_official_sha256(),
+    }
+    bdiscord_voice_opus.LibOpusConfig { library_path: path, expected_sha256: expected }
 }
 
 priv fn hex_value(b: u8) -> u8 {
@@ -46,7 +53,9 @@ priv fn hex_decode(text: str) -> Option<Vec<u8>> {
 priv fn fixture_run(args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Process } {
     let cmd = std.sys.command("node")
     for a in args { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = 10_000_000_000u64
     let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    if out.timed_out { return .None }
     if out.status is .Code { code: 0 } { .Some(out) } else { .None }
 }
 
@@ -108,14 +117,15 @@ priv fn udp_roundtrip(packet: [u8]) -> Result<Vec<u8>, bdiscord_voice.PlaybackEr
     .Err(.Io)
 }
 
+@tag("native")
 test "full offline pipeline: PCM -> libopus -> libdave -> transport -> localhost UDP -> decrypt -> decode" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks, bdiscord_voice_dave.LibDaveShim, bdiscord_voice_dave.LibDave.Live(dave_config()), bdiscord_voice_opus.LibOpusShim, bdiscord_voice_opus.LibOpus.Live(opus_config()) } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks, bdiscord_voice_dave.LibDaveShim, bdiscord_voice_opus.LibOpusShim } {
+      let dcfg = dave_config()
+      let ocfg = opus_config()
+      provide { bdiscord_voice_dave.LibDave.Live(dcfg), bdiscord_voice_opus.LibOpus.Live(ocfg) } {
         let dave_info = bdiscord_voice.DaveProvider.info()
         let opus_info = bdiscord_voice_opus.LibOpusDiagnostics.info()
-        if !dave_info.available || !opus_info.available {
-            assert dave_info.error == "library_unreadable" || opus_info.error == "library_unreadable"
-            return
-        }
+        assert dave_info.available && opus_info.available
         let group_id = 987654321u64
         let user_a = "1111222233334444"
         let user_b = "5555666677778888"
@@ -181,6 +191,7 @@ test "full offline pipeline: PCM -> libopus -> libdave -> transport -> localhost
         assert bdiscord_voice.DaveProvider.destroy_session(a) is .Ok(_)
         assert bdiscord_voice.DaveProvider.destroy_session(b) is .Ok(_)
         assert bdiscord_voice.DaveProvider.diagnostics().active_sessions == 0u64
+      }
     }
 }
 

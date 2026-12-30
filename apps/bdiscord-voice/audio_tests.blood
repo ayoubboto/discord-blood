@@ -118,7 +118,7 @@ priv fn test_ogg_crc_byte(crc_in: u32, byte: u8) -> u32 {
     crc
 }
 
-priv fn ogg_page(serial: u32, seq: u32, header_type: u8, packet: Vec<u8>) -> Vec<u8> {
+priv fn ogg_page_granule(serial: u32, seq: u32, header_type: u8, granule: u64, packet: Vec<u8>) -> Vec<u8> {
     let segs: Vec<u8> = []
     let remaining = packet.len()
     if remaining == 0u64 {
@@ -135,7 +135,7 @@ priv fn ogg_page(serial: u32, seq: u32, header_type: u8, packet: Vec<u8>) -> Vec
     push_tag(mut page, "OggS")
     page.push_byte(0u8)
     page.push_byte(header_type)
-    for _ in 0..8u64 { page.push_byte(0u8) }
+    push_u64_le(mut page, granule)
     push_u32_le(mut page, serial)
     push_u32_le(mut page, seq)
     for _ in 0..4u64 { page.push_byte(0u8) }
@@ -149,6 +149,42 @@ priv fn ogg_page(serial: u32, seq: u32, header_type: u8, packet: Vec<u8>) -> Vec
     page[24u64] = ((crc >> 16u32) & 0xffu32).to_u8()
     page[25u64] = ((crc >> 24u32) & 0xffu32).to_u8()
     page
+}
+
+priv fn ogg_raw_page(serial: u32, seq: u32, header_type: u8, granule: u64, segs: Vec<u8>, body: Vec<u8>) -> Vec<u8> {
+    let page: Vec<u8> = []
+    push_tag(mut page, "OggS")
+    page.push_byte(0u8)
+    page.push_byte(header_type)
+    push_u64_le(mut page, granule)
+    push_u32_le(mut page, serial)
+    push_u32_le(mut page, seq)
+    for _ in 0..4u64 { page.push_byte(0u8) }
+    page.push_byte(segs.len().to_u8())
+    page.push_bytes(segs.view_of())
+    page.push_bytes(body.view_of())
+    let crc = 0u32
+    for b in page { crc = test_ogg_crc_byte(crc, b) }
+    page[22u64] = (crc & 0xffu32).to_u8()
+    page[23u64] = ((crc >> 8u32) & 0xffu32).to_u8()
+    page[24u64] = ((crc >> 16u32) & 0xffu32).to_u8()
+    page[25u64] = ((crc >> 24u32) & 0xffu32).to_u8()
+    page
+}
+
+priv fn ogg_page(serial: u32, seq: u32, header_type: u8, packet: Vec<u8>) -> Vec<u8> {
+    let granule = 0u64
+    if (header_type & 0x04u8) != 0u8 && packet.len() >= 3u64 && packet[0u64] != 0x4fu8 {
+        let samples = match opus_packet_samples(packet.view_of()) { .Ok(s) => s, .Err(_) => 0u32 }
+        granule = samples.to_u64()
+    }
+    ogg_page_granule(serial, seq, header_type, granule, packet)
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    for i in 0..8u64 {
+        out.push_byte(((v >> (8u64 * i).to_u32()) & 0xffu64).to_u8())
+    }
 }
 
 priv fn opus_head_packet(channels: u8, pre_skip: u16, rate: u32) -> Vec<u8> {
@@ -174,12 +210,15 @@ priv fn opus_tags_packet() -> Vec<u8> {
 
 priv fn build_ogg_opus(serial: u32, channels: u8, pre_skip: u16, rate: u32, frames: Vec<Vec<u8>>) -> Vec<u8> {
     let out: Vec<u8> = []
-    out.push_bytes(ogg_page(serial, 0u32, 0x02u8, opus_head_packet(channels, pre_skip, rate)).view_of())
-    out.push_bytes(ogg_page(serial, 1u32, 0x00u8, opus_tags_packet()).view_of())
+    out.push_bytes(ogg_page_granule(serial, 0u32, 0x02u8, 0u64, opus_head_packet(channels, pre_skip, rate)).view_of())
+    out.push_bytes(ogg_page_granule(serial, 1u32, 0x00u8, 0u64, opus_tags_packet()).view_of())
     let seq = 2u32
+    let granule = 0u64
     for i in 0..frames.len() {
+        let samples = match opus_packet_samples(frames[i].view_of()) { .Ok(s) => s, .Err(_) => 960u32 }
+        granule += samples.to_u64()
         let flag = if i + 1u64 == frames.len() { 0x04u8 } else { 0x00u8 }
-        out.push_bytes(ogg_page(serial, seq, flag, frames[i].clone()).view_of())
+        out.push_bytes(ogg_page_granule(serial, seq, flag, granule, frames[i].clone()).view_of())
         seq += 1u32
     }
     out
@@ -445,10 +484,11 @@ test "M4 Ogg Opus demuxer parses OpusHead OpusTags and packet durations" {
     let ogg = build_ogg_opus(0x12345678u32, 2u8, 312u16, 48000u32, frames)
     let .Ok(clip) = parse_ogg_opus(ogg.view_of()) else { assert false; return }
     assert clip.pre_skip == 312u16 && clip.channels == 2u8 && clip.input_sample_rate == 48000u32
-    assert clip.frames.len() == 2u64 && clip.frames[0u64].samples == 960u32 && clip.frames[1u64].samples == 960u32
+    assert clip.granule_position == 1920u64 && clip.playable_samples == 1608u64
+    assert clip.frames.len() == 2u64 && clip.frames[0u64].samples == 648u32 && clip.frames[1u64].samples == 960u32
     let .Ok(track) = AudioTrack.from_ogg_opus(ogg.view_of()) else { assert false; return }
-    assert track.kind == "ogg_opus" && track.total_samples == 1920u64 && track.pre_skip == 312u16
-    assert track.duration_ms == 34u64 // (1920 - 312) = 1608 samples -> 33.5 ms rounded to 34
+    assert track.kind == "ogg_opus" && track.total_samples == 1608u64 && track.pre_skip == 312u16
+    assert track.duration_ms == 34u64 // 1608 samples -> 33.5 ms rounded to 34
     let source_track: Result<AudioTrack, PlaybackError> = provide { TestAudioEncoder } { AudioTrack.from_source(AudioSource.ogg_opus(ogg.clone())) }
     assert source_track is .Ok(t) && t.frames.len() == 2u64
 
@@ -514,6 +554,72 @@ test "M4 Ogg Opus demuxer rejects CRC truncation serial mismatch and malformed h
 // Media transport crypto known-answer and roundtrip tests
 // ---------------------------------------------------------------------------------------------
 
+test "M4 Ogg Opus strict BOS EOS continuation granule trimming and source budgets" {
+    let frames: Vec<Vec<u8>> = []
+    frames.push([0xF8u8, 0x11u8])
+    frames.push([0xF8u8, 0x22u8])
+    let valid = build_ogg_opus(55u32, 2u8, 0u16, 48000u32, frames)
+    let .Ok(clip) = parse_ogg_opus(valid.view_of()) else { assert false; return }
+    assert clip.granule_position == 1920u64 && clip.playable_samples == 1920u64 && clip.frames.len() == 2u64
+
+    // Bounded parse rejects aggregate bytes, frame count and sample budgets explicitly.
+    assert parse_ogg_opus_limited(valid.view_of(), valid.len() - 1u64, 10u64, 100_000u64) is .Err(PlaybackError.InvalidAudio)
+    assert parse_ogg_opus_limited(valid.view_of(), valid.len(), 1u64, 100_000u64) is .Err(PlaybackError.InvalidAudio)
+    assert parse_ogg_opus_limited(valid.view_of(), valid.len(), 10u64, 1000u64) is .Err(PlaybackError.InvalidAudio)
+    assert parse_ogg_opus_limited(valid.view_of(), valid.len(), 10u64, 100_000u64) is .Ok(_)
+
+    // Final EOS granule trims trailing padding samples.
+    let trimmed_ogg: Vec<u8> = []
+    trimmed_ogg.push_bytes(ogg_page_granule(55u32, 0u32, 0x02u8, 0u64, opus_head_packet(2u8, 0u16, 48000u32)).view_of())
+    trimmed_ogg.push_bytes(ogg_page_granule(55u32, 1u32, 0x00u8, 0u64, opus_tags_packet()).view_of())
+    trimmed_ogg.push_bytes(ogg_page_granule(55u32, 2u32, 0x00u8, 960u64, [0xF8u8, 1u8]).view_of())
+    trimmed_ogg.push_bytes(ogg_page_granule(55u32, 3u32, 0x04u8, 1500u64, [0xF8u8, 2u8]).view_of())
+    let .Ok(tclip) = parse_ogg_opus(trimmed_ogg.view_of()) else { assert false; return }
+    assert tclip.granule_position == 1500u64 && tclip.playable_samples == 1500u64
+    assert tclip.frames.len() == 2u64 && tclip.frames[0u64].samples == 960u32 && tclip.frames[1u64].samples == 540u32
+    let .Ok(track) = AudioTrack.from_ogg_opus(trimmed_ogg.view_of()) else { assert false; return }
+    assert track.total_samples == 1500u64 && track.duration_ms == 31u64
+
+    // Missing BOS, missing EOS and a continuation flag with no pending packet fail closed.
+    let no_bos: Vec<u8> = []
+    no_bos.push_bytes(ogg_page_granule(55u32, 0u32, 0x00u8, 0u64, opus_head_packet(2u8, 0u16, 48000u32)).view_of())
+    no_bos.push_bytes(ogg_page_granule(55u32, 1u32, 0x00u8, 0u64, opus_tags_packet()).view_of())
+    no_bos.push_bytes(ogg_page_granule(55u32, 2u32, 0x04u8, 960u64, [0xF8u8, 1u8]).view_of())
+    assert parse_ogg_opus(no_bos.view_of()) is .Err(PlaybackError.InvalidAudio)
+    let no_eos: Vec<u8> = []
+    no_eos.push_bytes(ogg_page_granule(55u32, 0u32, 0x02u8, 0u64, opus_head_packet(2u8, 0u16, 48000u32)).view_of())
+    no_eos.push_bytes(ogg_page_granule(55u32, 1u32, 0x00u8, 0u64, opus_tags_packet()).view_of())
+    no_eos.push_bytes(ogg_page_granule(55u32, 2u32, 0x00u8, 960u64, [0xF8u8, 1u8]).view_of())
+    assert parse_ogg_opus(no_eos.view_of()) is .Err(PlaybackError.InvalidAudio)
+    let bad_cont: Vec<u8> = []
+    bad_cont.push_bytes(ogg_page_granule(55u32, 0u32, 0x02u8, 0u64, opus_head_packet(2u8, 0u16, 48000u32)).view_of())
+    bad_cont.push_bytes(ogg_raw_page(55u32, 1u32, 0x01u8, 0u64, [20u8], opus_tags_packet()).view_of())
+    bad_cont.push_bytes(ogg_page_granule(55u32, 2u32, 0x04u8, 960u64, [0xF8u8, 1u8]).view_of())
+    assert parse_ogg_opus(bad_cont.view_of()) is .Err(PlaybackError.InvalidAudio)
+
+    // Multi-page packet continuation: valid continuation parses; missing continuation fails.
+    let packet: Vec<u8> = []
+    packet.push_byte(0xF8u8)
+    for i in 1..300u64 { packet.push_byte((i & 0xffu64).to_u8()) }
+    let head_part: Vec<u8> = []
+    for i in 0..255u64 { head_part.push_byte(packet[i]) }
+    let tail_part: Vec<u8> = []
+    for i in 255..300u64 { tail_part.push_byte(packet[i]) }
+    let multi: Vec<u8> = []
+    multi.push_bytes(ogg_page_granule(55u32, 0u32, 0x02u8, 0u64, opus_head_packet(2u8, 0u16, 48000u32)).view_of())
+    multi.push_bytes(ogg_page_granule(55u32, 1u32, 0x00u8, 0u64, opus_tags_packet()).view_of())
+    multi.push_bytes(ogg_raw_page(55u32, 2u32, 0x00u8, 0u64, [255u8], head_part).view_of())
+    multi.push_bytes(ogg_raw_page(55u32, 3u32, 0x05u8, 960u64, [45u8], tail_part).view_of())
+    let .Ok(mclip) = parse_ogg_opus(multi.view_of()) else { assert false; return }
+    assert mclip.frames.len() == 1u64 && mclip.frames[0u64].samples == 960u32
+    let missing_cont: Vec<u8> = []
+    missing_cont.push_bytes(ogg_page_granule(55u32, 0u32, 0x02u8, 0u64, opus_head_packet(2u8, 0u16, 48000u32)).view_of())
+    missing_cont.push_bytes(ogg_page_granule(55u32, 1u32, 0x00u8, 0u64, opus_tags_packet()).view_of())
+    missing_cont.push_bytes(ogg_raw_page(55u32, 2u32, 0x00u8, 0u64, [255u8], head_part).view_of())
+    missing_cont.push_bytes(ogg_raw_page(55u32, 3u32, 0x04u8, 960u64, [45u8], tail_part).view_of())
+    assert parse_ogg_opus(missing_cont.view_of()) is .Err(PlaybackError.InvalidAudio)
+}
+
 test "M4 media transport AES-256-GCM RTP matches known-answer packet and opens locally" {
     let key = key_1_to_32()
     let .Ok(sender) = MediaTransport.new("aead_aes256_gcm_rtpsize", key.view_of(), 0x11223344u32, 0u16, 0u32) else { assert false; return }
@@ -566,6 +672,15 @@ test "M4 media transport XChaCha20-Poly1305 RTP matches known-answer packet and 
     assert aes_receiver.open_packet(packet.view_of()) is .Err(MediaTransportError.CryptoFailed)
 }
 
+test "M4 media prerequisites fail closed by default and require explicit opt-in" {
+    let r = MediaReadiness.evaluate(MediaPrerequisites { transport_ready: true, audio_ready: true })
+    assert !r.media_ready && !r.playback_ready && !r.media_transport_enabled
+    let r2 = MediaReadiness.evaluate(MediaPrerequisites { transport_ready: true, audio_ready: true, playback_ready: true, media_transport_enabled: true })
+    assert r2.media_ready
+    let r3 = MediaReadiness.evaluate(MediaPrerequisites { transport_ready: true, dave_required: true, dave_ready: false, audio_ready: true, playback_ready: true, media_transport_enabled: true })
+    assert !r3.media_ready && r3.dave_required && !r3.dave_ready
+}
+
 test "M4 media transport validates mode key frame and wipes state" {
     let key = key_1_to_32()
     assert MediaTransport.new("plaintext", key.view_of(), 1u32, 0u16, 0u32) is .Err(MediaTransportError.UnsupportedMode)
@@ -584,6 +699,13 @@ test "M4 media transport validates mode key frame and wipes state" {
     assert t.sequence() == 0u16 && t.timestamp() == 0u32
     assert t.open_packet([]) is .Err(MediaTransportError.MalformedPacket)
     assert t.open_packet([0x80u8, 0x78u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]) is .Err(MediaTransportError.CryptoFailed)
+    // Wipe zeroes key material: packets after wipe use the zero key, not the old key.
+    let .Ok(after_wipe) = t.seal_opus([0xF8u8, 1u8], 960u32) else { assert false; return }
+    let zero: [u8; 32] = [0u8; 32]
+    let .Ok(zero_rx) = MediaTransport.new("aead_aes256_gcm_rtpsize", zero, 1u32, 0u16, 0u32) else { assert false; return }
+    assert zero_rx.open_packet(after_wipe.view_of()) is .Ok(_)
+    let .Ok(old_rx) = MediaTransport.new("aead_aes256_gcm_rtpsize", key.view_of(), 1u32, 0u16, 0u32) else { assert false; return }
+    assert old_rx.open_packet(after_wipe.view_of()) is .Err(MediaTransportError.CryptoFailed)
 }
 
 
@@ -779,7 +901,7 @@ test "M4 AudioPlayer handles backpressure sink failure overruns and drift bounds
         assert p.metrics().drift_ms == 0i64
         assert p.pump(520u64, .None).state == PlaybackState.Completed
 
-        // Sink failure moves player to Failed and retains no invalid state.
+        // Sink failure moves player to Failed, counts a dropped frame and retains no invalid state.
         TestSinkCtl.reset()
         TestSinkCtl.set_fail_at(1u64)
         let .Ok(track2) = frames_track(2u64) else { assert false; return }
@@ -787,10 +909,14 @@ test "M4 AudioPlayer handles backpressure sink failure overruns and drift bounds
         assert p.play(0u64) is .Ok(_)
         let failed = p.pump(0u64, .None)
         assert failed.state == PlaybackState.Failed && failed.frames_sent == 0u64
-        assert p.state() == PlaybackState.Failed && p.metrics().underruns == 1u64
-        // Failed player can be reloaded and played again.
+        assert p.state() == PlaybackState.Failed && p.metrics().underruns == 1u64 && p.metrics().frames_dropped == 1u64
+        // Failed player can be reloaded and played again; reload counts discarded queued frames.
         assert p.load(track2) is .Ok(_)
-        assert p.play(0u64) is .Ok(_) && p.pump(0u64, .None).frames_sent == 1u64
+        assert p.play(0u64) is .Ok(_)
+        let _ = p.pump(0u64, .None)
+        assert p.metrics().frames_played == 1u64
+        let stopped = p.stop(20u64)
+        assert stopped.frames_skipped == 3u64 && p.buffered_frames() == 0u64
     }
 }
 

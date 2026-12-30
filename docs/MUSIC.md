@@ -155,8 +155,12 @@ The example declares all commands with `@derive(bdiscord.Command)` and dispatche
 
 - **Queue model:** one `current` track, bounded `upcoming` list and bounded `history` list. The
   queue limit is configurable (default 100, max 1000); history is bounded separately (default 25).
-  `enqueue_many` is atomic with respect to the queue limit. IDs are stable `t-<n>` and are never
-  reused after removal. Removing the current track promotes the next upcoming track.
+  `enqueue_many` is atomic with respect to the queue limit. A queue-level aggregate retained-source
+  byte budget (`source_limit` / `MusicPlayerConfig.max_queue_source_bytes`, default 32 MiB, max
+  128 MiB) counts whole in-memory PCM/WAV/Ogg/Opus-frame sources across current, upcoming and
+  history; individual sources also enforce retained byte/frame/sample budgets. IDs are stable
+  `t-<n>` and are never reused after removal. Removing the current track promotes the next
+  upcoming track.
 - **Ordering:** `insert(position)`, `play_next`, `remove(id)`, `move_track(from, to)` (upcoming
   indices), `clear_upcoming`, `clear_queue`, and pagination (`offset`, capped page size 25) are
   deterministic. `previous` restores the latest history entry to `current` and keeps the old
@@ -172,7 +176,13 @@ The example declares all commands with `@derive(bdiscord.Command)` and dispatche
   `PlayerDisconnected{reason:"voice_unavailable"}` when voice drops; a same-generation reconnect
   resumes playback automatically. A session replacement (new generation) stops the engine and
   emits `PlayerDisconnected{reason:"session_replaced"}`; an explicit `resume` restarts the current
-  track. Idle timeout auto-disconnects and emits `PlayerDisconnected{reason:"idle"}`.
+  track. Idle timeout auto-disconnects and emits `PlayerDisconnected{reason:"idle"}`. Speaking
+  opcode 5 is flushed before the first UDP audio frame; completion/failure/cancel and runtime
+  pause/stop/skip/previous/clear/leave/shutdown paths send `speaking:0` best-effort, as do manager
+  leave/move/replacement/reconnect paths. DAVE transitions are transient: players keep the frame
+  queued and retry instead of failing permanently. `PlaybackMetrics.frames_dropped` counts frames
+  rejected by a sink/send failure and `frames_skipped` counts queued frames discarded by
+  stop/cancel/reload/volume refresh.
 - **Events:** bounded per-player/manager event history with `TrackQueued`, `TrackStarted`,
   `TrackEnded`, `TrackSkipped`, `TrackFailed`, `PlaybackPaused`, `PlaybackResumed`,
   `QueueFinished`, `PlayerDisconnected`, `PlayerDestroyed` and `PlaybackError`; `json()` is
@@ -217,7 +227,10 @@ lock; all playback state lives in `MusicRuntime`.
 - Production deployments should provide `bdiscord_voice_opus.LibOpus.Live` (verified official
   libopus 1.6.1) for real PCM/WAV/volume encode/decode and `bdiscord_voice_dave.LibDave.Live`
   (verified official libdave v1.3.0) for DAVE-required sessions. Both are optional packages; core
-  and pure `bdiscord_voice` consumers need neither native library nor FFI.
+  and pure `bdiscord_voice` consumers need neither native library nor FFI. libopus has a pinned
+  Windows x64 DLL hash and source archive hash; other platforms require an explicit verified
+  `expected_sha256` (no fabricated non-Windows hashes). Install scripts copy build output into the
+  destination before cleanup and write `libopus-provenance.txt`.
 - Missing encoder dependency is reported as `PlayerError.MissingDependency` / `PlaybackError.
   MissingDependency` and fails closed without sending frames. Pre-encoded Opus frames at unity
   volume play without invoking the encoder; changing volume or playing PCM/WAV requires a working
@@ -230,8 +243,9 @@ lock; all playback state lives in `MusicRuntime`.
 
 - Windows x86-64 offline verification is complete for this checkpoint; Linux/macOS execution and
   live Discord voice/media verification remain unavailable in this environment (GitHub Actions
-  remains billing-blocked). Install scripts pin hashes for other platforms but those hosts are
-  assessment-only until executed.
+  remains billing-blocked). libdave pins platform hashes; libopus pins only the source archive and
+  Windows x64 DLL, requiring explicit verified hashes on other platforms. Native-provider tests are
+  tagged `native` and run in a strict lane that fails when providers are missing.
 - No live Discord voice connection, real Discord audio transmission, audio receive/recording,
   authenticated Discord operation, publication, push, release tag or upstream Blood compiler
   change is performed or claimed.

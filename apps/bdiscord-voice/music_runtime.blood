@@ -108,6 +108,7 @@ pub layer MusicRuntime.Live(move manager: VoiceManager, config: MusicRuntimeConf
     fn leave(guild_id: str, now_ms: u64) -> Result<(), PlayerError> {
         std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
             if s.closed { return .Err(.InvalidState) }
+            let _ = VoiceManager.set_speaking_at(mut s.manager, guild_id, false, now_ms)
             if s.players.has_player(guild_id) {
                 match s.players.stop(guild_id, now_ms) {
                     .Ok(_) => (),
@@ -203,6 +204,7 @@ pub layer MusicRuntime.Live(move manager: VoiceManager, config: MusicRuntimeConf
     fn clear_queue(guild_id: str, now_ms: u64) -> Result<u64, PlayerError> {
         std.sync.Mutex.with<MusicRuntimeState, Result<u64, PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<u64, PlayerError> {
             if s.closed { return .Err(.InvalidState) }
+            let _ = VoiceManager.set_speaking_at(mut s.manager, guild_id, false, now_ms)
             s.players.clear_queue(guild_id, now_ms)
         })
     }
@@ -210,7 +212,9 @@ pub layer MusicRuntime.Live(move manager: VoiceManager, config: MusicRuntimeConf
     fn pause(guild_id: str, now_ms: u64) -> Result<(), PlayerError> {
         std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
             if s.closed { return .Err(.InvalidState) }
-            s.players.pause(guild_id, now_ms)
+            let result = s.players.pause(guild_id, now_ms)
+            if result is .Ok(_) { let _ = VoiceManager.set_speaking_at(mut s.manager, guild_id, false, now_ms) }
+            result
         })
     }
 
@@ -224,6 +228,7 @@ pub layer MusicRuntime.Live(move manager: VoiceManager, config: MusicRuntimeConf
     fn skip(guild_id: str, now_ms: u64) -> Result<MusicTrack, PlayerError> {
         std.sync.Mutex.with<MusicRuntimeState, Result<MusicTrack, PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<MusicTrack, PlayerError> {
             if s.closed { return .Err(.InvalidState) }
+            let _ = VoiceManager.set_speaking_at(mut s.manager, guild_id, false, now_ms)
             s.players.skip(guild_id, now_ms)
         })
     }
@@ -231,6 +236,7 @@ pub layer MusicRuntime.Live(move manager: VoiceManager, config: MusicRuntimeConf
     fn previous(guild_id: str, now_ms: u64) -> Result<MusicTrack, PlayerError> {
         std.sync.Mutex.with<MusicRuntimeState, Result<MusicTrack, PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<MusicTrack, PlayerError> {
             if s.closed { return .Err(.InvalidState) }
+            let _ = VoiceManager.set_speaking_at(mut s.manager, guild_id, false, now_ms)
             s.players.previous(guild_id, now_ms)
         })
     }
@@ -238,7 +244,9 @@ pub layer MusicRuntime.Live(move manager: VoiceManager, config: MusicRuntimeConf
     fn stop(guild_id: str, now_ms: u64) -> Result<(), PlayerError> {
         std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
             if s.closed { return .Err(.InvalidState) }
-            s.players.stop(guild_id, now_ms)
+            let result = s.players.stop(guild_id, now_ms)
+            if result is .Ok(_) { let _ = VoiceManager.set_speaking_at(mut s.manager, guild_id, false, now_ms) }
+            result
         })
     }
 

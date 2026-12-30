@@ -3,8 +3,15 @@
 /// SHA-256 and exercise real encode/decode plus the Blood AudioEncoder/AudioTrack integration.
 namespace bdiscord_voice_opus;
 
-priv fn official_config() -> LibOpusConfig {
-    LibOpusConfig.official("apps/bdiscord-voice-opus/vendor/${libopus_platform_filename()}")
+priv fn official_config() -> LibOpusConfig needs { std.sys.Env } {
+    let .Some(path) = std.sys.Env.var_non_empty("BDISCORD_LIBOPUS_PATH") else {
+        return LibOpusConfig.official("apps/bdiscord-voice-opus/vendor/${libopus_platform_filename()}")
+    }
+    let expected = match std.sys.Env.var_non_empty("BDISCORD_LIBOPUS_SHA256") {
+        .Some(hash) => hash,
+        .None => libopus_official_sha256(),
+    }
+    LibOpusConfig { library_path: path, expected_sha256: expected }
 }
 
 priv fn pcm_pattern(frames: u64) -> Vec<i16> {
@@ -29,13 +36,12 @@ priv fn pcm_energy(pcm: [i16]) -> u64 {
     sum
 }
 
+@tag("native")
 test "libopus provider verifies official library and roundtrips real Opus frames" {
-    provide { std.sys.SystemFs, LibOpusShim, LibOpus.Live(official_config()) } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, LibOpusShim } {
+      let cfg = official_config()
+      provide { LibOpus.Live(cfg) } {
         let info = LibOpusDiagnostics.info()
-        if !info.available {
-            assert info.error == "library_unreadable" || info.error == "unsupported_platform"
-            return
-        }
         assert info.available && info.integrity_verified && info.library_loaded
         assert info.library == "xiph/opus" && info.library_version == "1.6.1"
         assert info.native_version.contains("1.6.1")
@@ -61,12 +67,16 @@ test "libopus provider verifies official library and roundtrips real Opus frames
         let after = LibOpusDiagnostics.info()
         assert after.frames_encoded == 4u64 && after.frames_decoded == 4u64
         assert after.encode_failures == 0u64 && after.decode_failures == 0u64
+      }
     }
 }
 
+@tag("native")
 test "libopus provider integrates with WAV AudioTrack volume and AudioPlayer" {
-    provide { std.sys.SystemFs, LibOpusShim, LibOpus.Live(official_config()), bdiscord_voice.AudioSink.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
-        if !bdiscord_voice.AudioEncoder.available() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, LibOpusShim } {
+      let cfg = official_config()
+      provide { LibOpus.Live(cfg), bdiscord_voice.AudioSink.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert bdiscord_voice.AudioEncoder.available()
         // 960 stereo frames at 48 kHz = exactly one 20 ms Opus frame.
         let pcm = pcm_pattern(960u64)
         let data: Vec<u8> = []
@@ -106,15 +116,16 @@ test "libopus provider integrates with WAV AudioTrack volume and AudioPlayer" {
         let report = p.pump(0u64, .None)
         assert report.frames_sent == 1u64 && report.state == bdiscord_voice.PlaybackState.Completed
         assert p.metrics().frames_played == 1u64 && p.metrics().underruns == 0u64
+      }
     }
 }
 
-test "libopus provider handles partial frames invalid input and fail-closed configuration" {
-    provide { std.sys.SystemFs, LibOpusShim, LibOpus.Live(official_config()) } {
-        if !bdiscord_voice.AudioEncoder.available() {
-            assert bdiscord_voice.AudioEncoder.encode_pcm_48k_stereo([1i16, 2i16], 960u32) is .Err(bdiscord_voice.PlaybackError.MissingDependency)
-            return
-        }
+@tag("native")
+test "libopus provider handles partial frames and invalid input" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, LibOpusShim } {
+      let cfg = official_config()
+      provide { LibOpus.Live(cfg) } {
+        assert bdiscord_voice.AudioEncoder.available()
         // Partial trailing frame is padded with silence and still yields full Opus frames.
         let pcm = pcm_pattern(960u64)
         let partial: Vec<i16> = []
@@ -129,16 +140,24 @@ test "libopus provider handles partial frames invalid input and fail-closed conf
         assert bdiscord_voice.AudioEncoder.decode_opus_48k_stereo([0xFFu8, 0xFFu8, 0xFFu8], 960u32) is .Err(bdiscord_voice.PlaybackError.DecoderFailed)
         let diag = LibOpusDiagnostics.info()
         assert diag.encode_failures == 3u64 && diag.decode_failures == 3u64
+      }
     }
+}
+
+test "libopus provider fails closed for missing unverified and malformed configuration" {
     provide { std.sys.SystemFs, LibOpusShim } {
-        let missing = LibOpusConfig.official("apps/bdiscord-voice-opus/vendor/not-installed-libopus")
+        let missing = LibOpusConfig {
+            library_path: "apps/bdiscord-voice-opus/vendor/not-installed-libopus",
+            expected_sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        }
         provide { LibOpus.Live(missing) } {
             provide { bdiscord_voice.AudioEncoder.Unavailable } { assert !bdiscord_voice.AudioEncoder.available() }
             assert LibOpusDiagnostics.info().error == "library_unreadable"
             assert bdiscord_voice.AudioEncoder.encode_pcm_48k_stereo([1i16, 2i16], 960u32) is .Err(bdiscord_voice.PlaybackError.MissingDependency)
         }
+        // Hash verification happens before native loading; any local file exercises the pure path.
         let wrong = LibOpusConfig {
-            library_path: official_config().library_path,
+            library_path: "workspace.blood",
             expected_sha256: "0000000000000000000000000000000000000000000000000000000000000000",
         }
         provide { LibOpus.Live(wrong) } {
@@ -147,20 +166,20 @@ test "libopus provider handles partial frames invalid input and fail-closed conf
             assert info.error == "integrity_failed" && !info.integrity_verified
             assert bdiscord_voice.AudioEncoder.decode_opus_48k_stereo([0xF8u8, 1u8], 960u32) is .Err(bdiscord_voice.PlaybackError.MissingDependency)
         }
-        let bad_expected = LibOpusConfig { library_path: official_config().library_path, expected_sha256: "short" }
+        let bad_expected = LibOpusConfig { library_path: "workspace.blood", expected_sha256: "short" }
         provide { LibOpus.Live(bad_expected) } {
             assert LibOpusDiagnostics.info().error == "unsupported_platform"
         }
     }
 }
 
+@tag("native")
 test "libopus provider survives repeated layers and frame loops without native leaks" {
     let heap_before = std.perf.heap_bytes()
-    provide { std.sys.SystemFs, LibOpusShim } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, LibOpusShim } {
         let pcm = pcm_pattern(1u64)
         for _ in 0..8u64 {
             provide { LibOpus.Live(official_config()) } {
-                if !bdiscord_voice.AudioEncoder.available() { return }
                 assert bdiscord_voice.AudioEncoder.available()
                 let .Ok(frames) = bdiscord_voice.AudioEncoder.encode_pcm_48k_stereo(pcm.view_of(), 960u32) else { assert false; return }
                 for _ in 0..25u64 {

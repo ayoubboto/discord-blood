@@ -7,6 +7,10 @@
  * caller-provided Blood slices. All protected operations are performed by libdave.
  *
  * The declarations below match the public C API in libdave's include/dave/dave.h (MIT).
+ * libdave v1.3.0 ownership rules: daveEncryptorSetKeyRatchet and
+ * daveDecryptorTransitionToKeyRatchet do not take ownership of the supplied key ratchet.
+ * This shim therefore keeps the encryptor's ratchet alive until daveEncryptorDestroy and keeps
+ * the decryptor's ratchet alive through decrypt and daveDecryptorDestroy.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -147,6 +151,9 @@ typedef struct {
     uint32_t generation;
     DAVESessionHandle handle;
     DAVEEncryptorHandle encryptor;
+    /* daveEncryptorSetKeyRatchet does not take ownership; keep the ratchet alive until the
+     * encryptor is destroyed. */
+    DAVEKeyRatchetHandle encryptor_ratchet;
     int failure_count;
 } bdave_slot;
 
@@ -350,6 +357,7 @@ int bdave_session_create(uint64_t* out_token) {
             g_slots[i].in_use = 1;
             g_slots[i].failure_count = 0;
             g_slots[i].encryptor = NULL;
+            g_slots[i].encryptor_ratchet = NULL;
             g_slots[i].handle = p_session_create(NULL, NULL, bdave_mls_failure, &g_slots[i]);
             if (!g_slots[i].handle) {
                 g_slots[i].in_use = 0;
@@ -372,6 +380,10 @@ int bdave_session_destroy(uint64_t token) {
     if (slot->encryptor) {
         p_encryptor_destroy(slot->encryptor);
         slot->encryptor = NULL;
+    }
+    if (slot->encryptor_ratchet) {
+        p_key_ratchet_destroy(slot->encryptor_ratchet);
+        slot->encryptor_ratchet = NULL;
     }
     p_session_destroy(handle);
     slot->handle = NULL;
@@ -411,6 +423,10 @@ int bdave_session_reset(uint64_t token) {
     if (slot->encryptor) {
         p_encryptor_destroy(slot->encryptor);
         slot->encryptor = NULL;
+    }
+    if (slot->encryptor_ratchet) {
+        p_key_ratchet_destroy(slot->encryptor_ratchet);
+        slot->encryptor_ratchet = NULL;
     }
     p_session_reset(slot->handle);
     return 0;
@@ -605,6 +621,10 @@ int bdave_session_prepare_media(uint64_t token, const uint8_t* self_user_id, siz
         p_encryptor_destroy(slot->encryptor);
         slot->encryptor = NULL;
     }
+    if (slot->encryptor_ratchet) {
+        p_key_ratchet_destroy(slot->encryptor_ratchet);
+        slot->encryptor_ratchet = NULL;
+    }
     DAVEEncryptorHandle enc = p_encryptor_create();
     if (!enc) {
         return -3;
@@ -615,9 +635,9 @@ int bdave_session_prepare_media(uint64_t token, const uint8_t* self_user_id, siz
         return -4;
     }
     p_encryptor_set_key_ratchet(enc, ratchet);
-    p_key_ratchet_destroy(ratchet);
     p_encryptor_set_passthrough_mode(enc, false);
     slot->encryptor = enc;
+    slot->encryptor_ratchet = ratchet;
     return 0;
 }
 
@@ -673,15 +693,18 @@ int bdave_session_decrypt_media(uint64_t token, const uint8_t* user_id, size_t i
         return -4;
     }
     p_decryptor_transition_to_key_ratchet(dec, ratchet);
-    p_key_ratchet_destroy(ratchet);
     size_t max_plain = p_decryptor_get_max_plaintext_byte_size(dec, 0 /* audio */, len);
     if (max_plain == 0 || max_plain > cap) {
         p_decryptor_destroy(dec);
+        p_key_ratchet_destroy(ratchet);
         return -2;
     }
     size_t out_len = 0;
     int result = p_decryptor_decrypt(dec, 0, frame, len, out, cap, &out_len);
     p_decryptor_destroy(dec);
+    /* daveDecryptorTransitionToKeyRatchet does not take ownership; keep the ratchet alive until
+     * the decryptor has been destroyed. */
+    p_key_ratchet_destroy(ratchet);
     if (result == 0) {
         if (out_len == 0 || out_len > cap) {
             return -2;

@@ -153,6 +153,7 @@ pub fn AudioPlayer.load(mut p: AudioPlayer, move track: AudioTrack) -> Result<()
     if p.volume != 1.0f32 {
         loaded.apply_volume(p.volume)?
     }
+    let skipped_on_replace = p.queue.len()
     p.track = .Some(loaded)
     p.queue.clear()
     p.next_source_index = 0u64
@@ -162,6 +163,7 @@ pub fn AudioPlayer.load(mut p: AudioPlayer, move track: AudioTrack) -> Result<()
     p.total_scheduled_ms = 0u64
     p.prev_drift_ms = 0i64
     p.metrics = PlaybackMetrics {}
+    p.metrics.frames_skipped = skipped_on_replace
     refill_queue(mut p)
     if p.queue.len() == 0u64 { return .Err(.InvalidAudio) }
     .Ok(())
@@ -187,6 +189,7 @@ pub fn AudioPlayer.set_volume(mut p: AudioPlayer, volume: f32) -> Result<(), Pla
             return .Err(e)
         }
         let consumed = p.next_source_index - p.queue.len()
+        p.metrics.frames_skipped += p.queue.len()
         p.track = .Some(track)
         p.queue.clear()
         p.next_source_index = consumed
@@ -225,6 +228,7 @@ pub fn AudioPlayer.pause(mut p: AudioPlayer, now_ms: u64) -> Result<(), Playback
 
 pub fn AudioPlayer.stop(mut p: AudioPlayer, now_ms: u64) -> PlaybackMetrics {
     p.last_now_ms = now_ms
+    p.metrics.frames_skipped += p.queue.len()
     p.queue.clear()
     p.track = .None
     p.next_source_index = 0u64
@@ -234,6 +238,7 @@ pub fn AudioPlayer.stop(mut p: AudioPlayer, now_ms: u64) -> PlaybackMetrics {
 
 pub fn AudioPlayer.cancel(mut p: AudioPlayer, now_ms: u64) -> PlaybackMetrics {
     p.last_now_ms = now_ms
+    p.metrics.frames_skipped += p.queue.len()
     p.queue.clear()
     p.track = .None
     p.next_source_index = 0u64
@@ -245,6 +250,7 @@ pub fn AudioPlayer.cancel(mut p: AudioPlayer, now_ms: u64) -> PlaybackMetrics {
 pub fn AudioPlayer.pump(mut p: AudioPlayer, now_ms: u64, cancel: Option<std.tasks.CancelToken>) -> PlaybackPumpReport needs { AudioSink, std.tasks.Tasks } {
     let previous = p.state
     if is_cancelled(cancel) {
+        p.metrics.frames_skipped += p.queue.len()
         p.queue.clear()
         p.track = .None
         p.next_source_index = 0u64
@@ -311,6 +317,7 @@ pub fn AudioPlayer.pump(mut p: AudioPlayer, now_ms: u64, cancel: Option<std.task
                 },
                 .Failed => {
                     p.metrics.underruns += 1u64
+                    p.metrics.frames_dropped += 1u64
                     p.state = .Failed
                     break
                 },
@@ -329,9 +336,11 @@ pub fn AudioPlayer.pump(mut p: AudioPlayer, now_ms: u64, cancel: Option<std.task
 
 /// Drive the real `VoiceManager` media transport path with scheduled Opus frames. The manager
 /// performs DAVE frame encryption (when required/ready), transport encryption and UDP delivery.
-pub fn AudioPlayer.pump_voice(mut p: AudioPlayer, mut manager: VoiceManager, now_ms: u64, cancel: Option<std.tasks.CancelToken>) -> PlaybackPumpReport needs { VoiceUdp, DaveProvider, std.tasks.Tasks } {
+pub fn AudioPlayer.pump_voice(mut p: AudioPlayer, mut manager: VoiceManager, now_ms: u64, cancel: Option<std.tasks.CancelToken>) -> PlaybackPumpReport needs { VoiceTransport, VoiceUdp, DaveProvider, std.tasks.Tasks } {
     let previous = p.state
     if is_cancelled(cancel) {
+        let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
+        p.metrics.frames_skipped += p.queue.len()
         p.queue.clear()
         p.track = .None
         p.next_source_index = 0u64
@@ -391,11 +400,14 @@ pub fn AudioPlayer.pump_voice(mut p: AudioPlayer, mut manager: VoiceManager, now
                     sent += 1u64
                 },
                 .Err(e) => {
-                    if e is .QueueFull {
+                    if e is .QueueFull || e is .DAVEUnavailable || e is .NotReady || e is .TransportUnavailable {
+                        // Retryable: DAVE transition/epoch, reconnect or outbound backpressure.
+                        // Keep the frame queued; pump_voice retries on a later tick.
                         p.metrics.backpressure_events += 1u64
                         p.metrics.underruns += 1u64
                     } else {
                         p.metrics.underruns += 1u64
+                        p.metrics.frames_dropped += 1u64
                         p.state = .Failed
                     }
                     break
@@ -404,6 +416,9 @@ pub fn AudioPlayer.pump_voice(mut p: AudioPlayer, mut manager: VoiceManager, now
         }
         if p.state is .Playing && p.queue.len() == 0u64 && p.next_source_index >= track_total_frames(p) {
             p.state = .Completed
+        }
+        if p.state is .Completed || p.state is .Failed {
+            let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
         }
         refill_queue(mut p)
         return PlaybackPumpReport { state: p.state, frames_sent: sent, underruns: p.metrics.underruns, overruns: p.metrics.overruns, buffer_len: p.queue.len(), drift_ms: p.metrics.drift_ms }

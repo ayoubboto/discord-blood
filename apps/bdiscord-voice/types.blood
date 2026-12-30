@@ -175,10 +175,10 @@ pub struct MediaPrerequisites {
     pub dave_required: bool = false,
     pub dave_ready: bool = false,
     pub audio_ready: bool = false,
-    /// Defaults true so existing M3 `evaluate` callers keep their original media_ready formula;
-    /// VoiceManager passes its explicit opt-in media transport setting.
-    pub playback_ready: bool = true,
-    pub media_transport_enabled: bool = true,
+    /// Fail-closed defaults: callers must opt in to playback readiness and media transport
+    /// explicitly (VoiceManager supplies both from its session/config state).
+    pub playback_ready: bool = false,
+    pub media_transport_enabled: bool = false,
 }
 
 pub fn MediaReadiness.evaluate(p: MediaPrerequisites) -> MediaReadiness {

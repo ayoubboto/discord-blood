@@ -9,6 +9,7 @@ namespace bdiscord_voice;
 pub const STREAM_SOURCE_READ_FRAMES: u64 = 2048u64;
 pub const STREAM_WAV_HEADER_LIMIT: u64 = 65536u64;
 pub const STREAM_MAX_SOURCE_FRAMES: u64 = 48_000u64 * 3600u64; // 1 hour bound for streaming sources
+pub const STREAM_MAX_OGG_PACKET_BYTES: u64 = 1024u64 * 1024u64; // bounded reassembly for one Ogg packet
 
 @derive(Eq, Show)
 pub enum AudioSourceSpec {
@@ -129,6 +130,12 @@ priv struct StreamSlot {
     ogg_rate: u32 = 48000u32,
     ogg_has_head: bool = false,
     ogg_has_tags: bool = false,
+    ogg_tags_page: u64 = 0u64,
+    ogg_eos_seen: bool = false,
+    ogg_final_granule: u64 = 0u64,
+    ogg_decoded_samples: u64 = 0u64,
+    ogg_audio_frames: u64 = 0u64,
+    ogg_page_frames: Vec<OpusFrame> = [],
 }
 
 priv struct StreamProviderState {
@@ -341,6 +348,11 @@ priv fn stream_open_ogg_file(mut slot: StreamSlot, path: str) -> Result<(), Play
     slot.ogg_packet_index = 0u64
     slot.ogg_has_head = false
     slot.ogg_has_tags = false
+    slot.ogg_tags_page = 0u64
+    slot.ogg_eos_seen = false
+    slot.ogg_final_granule = 0u64
+    slot.ogg_decoded_samples = 0u64
+    slot.ogg_audio_frames = 0u64
     slot.seekable = false
     slot.duration_ms = 0u64
     .Ok(())
@@ -423,33 +435,57 @@ priv fn stream_parse_opus_tags(packet: [u8]) -> bool {
 }
 
 /// Pull the next Ogg Opus frame from an incrementally read file. Returns `.None` at EOF.
+/// BOS/EOS/sequence/continuation flags are strict; pre-skip and the EOS granule position trim
+/// the effective frame sample counts without loading the whole file into memory.
 priv fn stream_ogg_next_frame(mut slot: StreamSlot) -> Result<Option<OpusFrame>, PlaybackError> needs { std.sys.Fs } {
+    if slot.ogg_page_frames.len() > 0u64 {
+        let .Some(f) = slot.ogg_page_frames.try_remove(0u64) else { return .Err(.InvalidAudio) }
+        return .Ok(.Some(f))
+    }
     if slot.ended { return .Ok(.None) }
     while true {
+        if slot.ogg_eos_seen {
+            slot.ended = true
+            if !slot.ogg_has_head || !slot.ogg_has_tags || slot.ogg_audio_frames == 0u64 { return .Err(.InvalidAudio) }
+            return .Ok(.None)
+        }
         let page_opt = stream_ogg_read_page(mut slot)?
         let .Some(page) = page_opt else {
             slot.ended = true
+            if !slot.ogg_eos_seen || !slot.ogg_has_head || !slot.ogg_has_tags || slot.ogg_audio_frames == 0u64 { return .Err(.InvalidAudio) }
+            if slot.ogg_current.len() != 0u64 { return .Err(.InvalidAudio) }
             return .Ok(.None)
         }
         let header_type = page[5u64]
+        let granule = std.bytes.load_u64_le(page.view_of(), 6u64)
         let page_serial = std.bytes.load_u32_le(page.view_of(), 14u64)
         let page_seq = std.bytes.load_u32_le(page.view_of(), 18u64)
         if slot.ogg_pages == 0u64 {
+            if (header_type & 0x02u8) == 0u8 || page_seq != 0u32 { return .Err(.InvalidAudio) }
             slot.ogg_serial = page_serial
         } else {
+            if (header_type & 0x02u8) != 0u8 { return .Err(.InvalidAudio) }
             if page_serial != slot.ogg_serial { return .Err(.UnsupportedFormat) }
             if page_seq != slot.ogg_expected_seq { return .Err(.InvalidAudio) }
         }
+        if (header_type & 0x01u8) != 0u8 && slot.ogg_current.len() == 0u64 { return .Err(.InvalidAudio) }
+        if (header_type & 0x01u8) == 0u8 && slot.ogg_current.len() != 0u64 { return .Err(.InvalidAudio) }
         slot.ogg_expected_seq = page_seq.wrapping_add(1u32)
         slot.ogg_pages += 1u64
+        let is_eos = (header_type & 0x04u8) != 0u8
+        if is_eos {
+            if granule == 0xffff_ffff_ffff_ffffu64 { return .Err(.InvalidAudio) }
+            slot.ogg_eos_seen = true
+            slot.ogg_final_granule = granule
+        }
         let segments = page[26u64].to_u64()
         let body = 27u64 + segments
         let body_at = body
-        if (header_type & 0x01u8) != 0u8 && slot.ogg_current.len() == 0u64 { return .Err(.InvalidAudio) }
         for i in 0..segments {
             let seg_len = page[27u64 + i].to_u64()
             if body_at + seg_len > page.len() { return .Err(.InvalidAudio) }
             for j in 0..seg_len { slot.ogg_current.push_byte(page[body_at + j]) }
+            if slot.ogg_current.len() > STREAM_MAX_OGG_PACKET_BYTES { return .Err(.InvalidAudio) }
             body_at += seg_len
             if seg_len < 255u64 {
                 if slot.ogg_packet_index == 0u64 {
@@ -460,20 +496,48 @@ priv fn stream_ogg_next_frame(mut slot: StreamSlot) -> Result<Option<OpusFrame>,
                     slot.ogg_has_head = true
                     slot.ogg_current.clear()
                     slot.ogg_packet_index += 1u64
+                    if slot.ogg_pages != 1u64 { return .Err(.InvalidAudio) }
                 } else if slot.ogg_packet_index == 1u64 {
                     if !stream_parse_opus_tags(slot.ogg_current.view_of()) { return .Err(.InvalidAudio) }
                     slot.ogg_has_tags = true
+                    slot.ogg_tags_page = slot.ogg_pages
                     slot.ogg_current.clear()
                     slot.ogg_packet_index += 1u64
                 } else {
+                    if slot.ogg_tags_page == 0u64 || slot.ogg_pages == slot.ogg_tags_page { return .Err(.InvalidAudio) }
                     let .Ok(samples) = opus_packet_samples(slot.ogg_current.view_of()) else { return .Err(.InvalidAudio) }
                     let .Ok(frame) = OpusFrame.new(slot.ogg_current.clone(), samples) else { return .Err(.InvalidAudio) }
                     slot.ogg_current.clear()
                     slot.ogg_packet_index += 1u64
-                    return .Ok(.Some(frame))
+                    slot.ogg_audio_frames += 1u64
+                    let start = slot.ogg_decoded_samples
+                    let end = start + samples.to_u64()
+                    slot.ogg_decoded_samples = end
+                    if slot.ogg_eos_seen && slot.ogg_final_granule > slot.ogg_decoded_samples && i + 1u64 == segments {
+                        // Final granule cannot exceed the total decoded samples; checked at EOF too.
+                    }
+                    let from = if start > slot.ogg_pre_skip.to_u64() { start } else { slot.ogg_pre_skip.to_u64() }
+                    let to = if slot.ogg_eos_seen && end > slot.ogg_final_granule { slot.ogg_final_granule } else { end }
+                    if to <= from { continue }
+                    let effective = (to - from).to_u32()
+                    let kept = frame
+                    kept.samples = effective
+                    slot.ogg_page_frames.push(move kept)
                 }
             }
         }
+        if slot.ogg_pages == 1u64 && (slot.ogg_packet_index != 1u64 || slot.ogg_current.len() != 0u64) { return .Err(.InvalidAudio) }
+        if slot.ogg_has_tags && slot.ogg_tags_page == slot.ogg_pages && slot.ogg_packet_index > 2u64 { return .Err(.InvalidAudio) }
+        if slot.ogg_eos_seen {
+            if !slot.ogg_has_head || !slot.ogg_has_tags || slot.ogg_audio_frames == 0u64 || slot.ogg_current.len() != 0u64 { return .Err(.InvalidAudio) }
+            if slot.ogg_final_granule == 0u64 || slot.ogg_final_granule > slot.ogg_decoded_samples || slot.ogg_final_granule <= slot.ogg_pre_skip.to_u64() { return .Err(.InvalidAudio) }
+            if slot.ogg_page_frames.len() == 0u64 { slot.ended = true }
+        }
+        if slot.ogg_page_frames.len() > 0u64 {
+            let .Some(f) = slot.ogg_page_frames.try_remove(0u64) else { return .Err(.InvalidAudio) }
+            return .Ok(.Some(f))
+        }
+        if slot.ogg_eos_seen { return .Ok(.None) }
     }
     .Err(.InvalidAudio)
 }
@@ -648,6 +712,7 @@ priv fn stream_close_slot(mut slot: StreamSlot) needs { std.sys.Fs } {
     slot.active = false
     slot.frames.clear()
     slot.frames_pending.clear()
+    slot.ogg_page_frames.clear()
     slot.pcm_pending.clear()
     slot.src_buffer.clear()
     if slot.fd_raw >= 0i32 {
@@ -685,8 +750,16 @@ pub layer AudioStreamProvider.Builtin: AudioStreamProvider needs { std.sys.Fs, A
                     slot.ended = false
                 },
                 .OpusFrames { frames } => {
+                    if frames.len() == 0u64 || frames.len() > MAX_IN_MEMORY_OPUS_FRAMES { return .Err(.InvalidAudio) }
                     let total = 0u64
-                    for f in frames.view_of() { total += f.samples.to_u64() }
+                    let retained = 0u64
+                    for f in frames.view_of() {
+                        if f.bytes.len() == 0u64 || f.bytes.len() > 4096u64 || f.samples == 0u32 || f.samples > MAX_OPUS_FRAME_SAMPLES { return .Err(.InvalidAudio) }
+                        if total + f.samples.to_u64() > MAX_IN_MEMORY_OPUS_SAMPLES { return .Err(.InvalidAudio) }
+                        retained += f.bytes.len()
+                        if retained > MAX_IN_MEMORY_AUDIO_BYTES { return .Err(.InvalidAudio) }
+                        total += f.samples.to_u64()
+                    }
                     let dur = (total * 1000u64 + 24000u64) / 48000u64
                     stream_prepare_opus_frames(mut slot, move frames, dur, total)?
                     slot.kind = "opus_frames"
@@ -698,7 +771,7 @@ pub layer AudioStreamProvider.Builtin: AudioStreamProvider needs { std.sys.Fs, A
                     }
                     let total = 0u64
                     for f in clip.frames.view_of() { total += f.samples.to_u64() }
-                    let playable = if total > clip.pre_skip.to_u64() { total - clip.pre_skip.to_u64() } else { 0u64 }
+                    let playable = clip.playable_samples
                     let dur = (playable * 1000u64 + 24000u64) / 48000u64
                     stream_prepare_opus_frames(mut slot, move clip.frames, dur, total)?
                     slot.kind = "ogg_opus"
