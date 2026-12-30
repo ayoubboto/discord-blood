@@ -52,6 +52,20 @@ blood bench apps/bdiscord-bench --samples 10 --min-ms 200 --json
 blood bench apps/bdiscord-voice-bench --samples 10 --min-ms 200 --json
 ```
 
+## Continuous integration and external contributions
+
+- `pull_request` CI runs check, lint, pure/offline tests (`--skip-tag native`), builds and the
+  independent consumer smoke test only. It does not download or install native provider libraries
+  and does not run the strict native-provider job.
+- Native-provider installation/execution (libdave download, libopus build, native smoke tests and
+  `native-providers`) is restricted to trusted `push` runs on `main` and manual
+  `workflow_dispatch` runs by maintainers. The workflow keeps `permissions: contents: read`, pins
+  action commits, and does not use `pull_request_target`.
+- External contributor pull requests require manual maintainer review and approval. A maintainer
+  must explicitly dispatch the trusted workflow (or merge to the trusted branch) before
+  native-provider lanes run; do not fetch, execute or merge unrelated external pull-request code
+  as part of local or automated verification.
+
 ## Tests and security fixes
 
 - Preserve existing tests; add focused regression tests for every security or behavior fix.

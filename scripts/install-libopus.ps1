@@ -87,19 +87,31 @@ try {
     }
     $buildDir = Join-Path $work "build-win"
     cmake -S $src -B $buildDir -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPUS_BUILD_SHARED_LIBRARY=ON -DOPUS_BUILD_TESTING=OFF -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_FIXED_POINT=OFF
+    if ($LASTEXITCODE -ne 0) { throw "install-libopus: CMake configure failed" }
     cmake --build $buildDir
+    if ($LASTEXITCODE -ne 0) { throw "install-libopus: CMake build failed" }
     $built = Join-Path $buildDir "opus.dll"
     if (-not (Test-Path $built)) { throw "install-libopus: build did not produce $built" }
-    $expected = if ($ExpectedSha256 -ne "") { $ExpectedSha256.ToLowerInvariant() } else { $windowsDllSha256 }
-    $verification = if ($ExpectedSha256 -ne "") { "explicit_expected_sha256" } else { "pinned_windows_x64_sha256" }
     $actual = (Get-FileHash -Path $built -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actual -ne $expected) {
-        throw "install-libopus: built library SHA-256 mismatch: expected $expected, got $actual"
+    # A locally built DLL depends on the local compiler/toolchain and will not match the pinned
+    # official release DLL hash. Report its actual SHA-256 for explicit LibOpusConfig verification
+    # unless the caller explicitly pinned an expected build hash.
+    if ($ExpectedSha256 -ne "") {
+        $expected = $ExpectedSha256.ToLowerInvariant()
+        if ($actual -ne $expected) {
+            throw "install-libopus: built library SHA-256 mismatch: expected $expected, got $actual"
+        }
+        $verification = "explicit_expected_sha256"
+    } else {
+        $verification = "built_reported_sha256"
     }
     Copy-Item -Path $built -Destination (Join-Path $destFull "libopus.dll") -Force
     Write-Provenance $actual $verification
-    Write-Output "libopus $version installed to $(Join-Path $destFull 'libopus.dll')"
+    Write-Output "libopus $version built and installed to $(Join-Path $destFull 'libopus.dll')"
     Write-Output "Library SHA-256: $actual ($verification)"
+    if ($verification -eq "built_reported_sha256") {
+        Write-Output "Pass this explicit SHA-256 to LibOpusConfig.expected_sha256; locally built DLL hashes are not silently pinned."
+    }
 } finally {
     if (Test-Path $work) { Remove-Item -Path $work -Recurse -Force -ErrorAction SilentlyContinue }
 }

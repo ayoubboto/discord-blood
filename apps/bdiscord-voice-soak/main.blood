@@ -1,0 +1,459 @@
+/// Real wall-clock offline soak for streaming music playback, multi-guild interleaving,
+/// cancellation, stream-handle churn and resource cleanup. Run through `scripts/run-soak.ps1`
+/// with a duration of at least 600 seconds for the M5.6 verification checkpoint.
+namespace bdiscord_voice_soak;
+
+priv fn soak_pcm_packet(pcm: [i16], frame_samples: u32) -> Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError> {
+    if pcm.len() == 0u64 || frame_samples == 0u32 || frame_samples > bdiscord_voice.MAX_OPUS_FRAME_SAMPLES {
+        return .Err(.InvalidAudio)
+    }
+    let frames: Vec<bdiscord_voice.OpusFrame> = []
+    let at = 0u64
+    let left = pcm.len()
+    let frame_i16 = frame_samples.to_u64() * 2u64
+    while left > 0u64 {
+        let take = if left < frame_i16 { left } else { frame_i16 }
+        let samples = (take / 2u64).to_u32()
+        let raw: Vec<u8> = []
+        raw.push_byte(0xAAu8)
+        raw.push_byte(0x55u8)
+        for i in 0..take {
+            let v = pcm[at + i].to_u16()
+            raw.push_byte((v & 0xffu16).to_u8())
+            raw.push_byte(((v >> 8u16) & 0xffu16).to_u8())
+        }
+        let .Ok(frame) = bdiscord_voice.OpusFrame.new(raw, samples) else { return .Err(.EncoderFailed) }
+        frames.push(frame)
+        at += take
+        left -= take
+    }
+    .Ok(frames)
+}
+
+priv fn soak_decode(frame: [u8]) -> Result<Vec<i16>, bdiscord_voice.PlaybackError> {
+    if frame.len() < 4u64 || frame[0u64] != 0xAAu8 || frame[1u64] != 0x55u8 || (frame.len() - 2u64) % 4u64 != 0u64 {
+        return .Err(.DecoderFailed)
+    }
+    let pcm: Vec<i16> = []
+    let at = 2u64
+    while at < frame.len() {
+        pcm.push(std.bytes.load_i16_le(frame, at))
+        at += 2u64
+    }
+    .Ok(pcm)
+}
+
+priv struct SoakCodecState {
+    next_handle: u64 = 1u64,
+    active: Vec<u64> = [],
+    opened: u64 = 0u64,
+    closed: u64 = 0u64,
+    resets: u64 = 0u64,
+    max_active: u64 = 0u64,
+}
+
+priv fn soak_codec_shutdown(move state: std.sync.Mutex<SoakCodecState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv fn soak_codec_contains(s: SoakCodecState, handle: u64) -> bool {
+    for i in 0..s.active.len() {
+        if s.active[i] == handle { return true }
+    }
+    false
+}
+
+priv service SoakCodecCtl {
+    fn reset();
+    fn active() -> u64;
+    fn opened() -> u64;
+    fn closed() -> u64;
+    fn resets() -> u64;
+    fn max_active() -> u64;
+}
+
+priv layer SoakEncoder: bdiscord_voice.AudioEncoder, bdiscord_voice.AudioCodecContexts, SoakCodecCtl {
+    let state: std.sync.Mutex<SoakCodecState> = std.sync.Mutex.new(SoakCodecState {})
+    defer soak_codec_shutdown(move state)
+
+    fn available() -> bool { true }
+    fn name() -> str { "soak-pcm" }
+    fn encode_pcm_48k_stereo(pcm: [i16], frame_samples: u32) -> Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError> {
+        soak_pcm_packet(pcm, frame_samples)
+    }
+    fn decode_opus_48k_stereo(frame: [u8], frame_samples: u32) -> Result<Vec<i16>, bdiscord_voice.PlaybackError> {
+        let _ = frame_samples
+        soak_decode(frame)
+    }
+    fn contexts_available() -> bool { true }
+    fn contexts_open() -> Result<u64, bdiscord_voice.PlaybackError> {
+        std.sync.Mutex.with<SoakCodecState, Result<u64, bdiscord_voice.PlaybackError>>(state, |mut s: SoakCodecState| -> Result<u64, bdiscord_voice.PlaybackError> {
+            let id = s.next_handle
+            s.next_handle += 1u64
+            s.active.push(id)
+            s.opened += 1u64
+            if s.active.len() > s.max_active { s.max_active = s.active.len() }
+            .Ok(id)
+        })
+    }
+    fn contexts_close(handle: u64) {
+        std.sync.Mutex.with<SoakCodecState, ()>(state, |mut s: SoakCodecState| {
+            for i in 0..s.active.len() {
+                if s.active[i] == handle {
+                    let _ = s.active.try_remove(i)
+                    s.closed += 1u64
+                    return
+                }
+            }
+        })
+    }
+    fn contexts_reset(handle: u64) -> Result<(), bdiscord_voice.PlaybackError> {
+        std.sync.Mutex.with<SoakCodecState, Result<(), bdiscord_voice.PlaybackError>>(state, |mut s: SoakCodecState| -> Result<(), bdiscord_voice.PlaybackError> {
+            if !soak_codec_contains(s, handle) { return .Err(.InvalidState) }
+            s.resets += 1u64
+            .Ok(())
+        })
+    }
+    fn contexts_encode(handle: u64, pcm: [i16], frame_samples: u32) -> Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError> {
+        std.sync.Mutex.with<SoakCodecState, Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError>>(state, |mut s: SoakCodecState| -> Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError> {
+            if !soak_codec_contains(s, handle) { return .Err(.InvalidState) }
+            soak_pcm_packet(pcm, frame_samples)
+        })
+    }
+    fn contexts_decode(handle: u64, frame: [u8], frame_samples: u32) -> Result<Vec<i16>, bdiscord_voice.PlaybackError> {
+        std.sync.Mutex.with<SoakCodecState, Result<Vec<i16>, bdiscord_voice.PlaybackError>>(state, |mut s: SoakCodecState| -> Result<Vec<i16>, bdiscord_voice.PlaybackError> {
+            let _ = frame_samples
+            if !soak_codec_contains(s, handle) { return .Err(.InvalidState) }
+            soak_decode(frame)
+        })
+    }
+    fn reset() {
+        std.sync.Mutex.with<SoakCodecState, ()>(state, |mut s: SoakCodecState| {
+            s.next_handle = 1u64
+            s.active.clear()
+            s.opened = 0u64
+            s.closed = 0u64
+            s.resets = 0u64
+            s.max_active = 0u64
+        })
+    }
+    fn active() -> u64 { std.sync.Mutex.with<SoakCodecState, u64>(state, |mut s: SoakCodecState| -> u64 { s.active.len() }) }
+    fn opened() -> u64 { std.sync.Mutex.with<SoakCodecState, u64>(state, |mut s: SoakCodecState| -> u64 { s.opened }) }
+    fn closed() -> u64 { std.sync.Mutex.with<SoakCodecState, u64>(state, |mut s: SoakCodecState| -> u64 { s.closed }) }
+    fn resets() -> u64 { std.sync.Mutex.with<SoakCodecState, u64>(state, |mut s: SoakCodecState| -> u64 { s.resets }) }
+    fn max_active() -> u64 { std.sync.Mutex.with<SoakCodecState, u64>(state, |mut s: SoakCodecState| -> u64 { s.max_active }) }
+}
+
+@derive(Copy)
+priv struct SoakSinkState {
+    pushes: u64 = 0u64,
+    bytes: u64 = 0u64,
+    state_changes: u64 = 0u64,
+}
+
+priv fn soak_sink_shutdown(move state: std.sync.Mutex<SoakSinkState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv service SoakSinkCtl {
+    fn reset();
+    fn pushes() -> u64;
+    fn bytes() -> u64;
+    fn state_changes() -> u64;
+}
+
+priv layer SoakSink: bdiscord_voice.AudioSink, SoakSinkCtl {
+    let state: std.sync.Mutex<SoakSinkState> = std.sync.Mutex.new(SoakSinkState {})
+    defer soak_sink_shutdown(move state)
+
+    fn push(guild_id: str, frame: [u8], samples: u32, due_ms: u64) -> bdiscord_voice.SinkResult {
+        let _ = guild_id
+        let _ = samples
+        let _ = due_ms
+        std.sync.Mutex.with<SoakSinkState, bdiscord_voice.SinkResult>(state, |mut s: SoakSinkState| -> bdiscord_voice.SinkResult {
+            s.pushes += 1u64
+            s.bytes += frame.len()
+            .Accepted
+        })
+    }
+    fn state_changed(guild_id: str, st: bdiscord_voice.PlaybackState, metrics: bdiscord_voice.PlaybackMetrics) {
+        let _ = guild_id
+        let _ = st
+        let _ = metrics
+        std.sync.Mutex.with<SoakSinkState, ()>(state, |mut s: SoakSinkState| { s.state_changes += 1u64 })
+    }
+    fn reset() {
+        std.sync.Mutex.with<SoakSinkState, ()>(state, |mut s: SoakSinkState| {
+            s.pushes = 0u64
+            s.bytes = 0u64
+            s.state_changes = 0u64
+        })
+    }
+    fn pushes() -> u64 { std.sync.Mutex.with<SoakSinkState, u64>(state, |mut s: SoakSinkState| -> u64 { s.pushes }) }
+    fn bytes() -> u64 { std.sync.Mutex.with<SoakSinkState, u64>(state, |mut s: SoakSinkState| -> u64 { s.bytes }) }
+    fn state_changes() -> u64 { std.sync.Mutex.with<SoakSinkState, u64>(state, |mut s: SoakSinkState| -> u64 { s.state_changes }) }
+}
+
+priv fn soak_seconds() -> u64 needs { std.sys.Env } {
+    let raw: str = ""
+    let args: Vec<std.bytes.Bytes> = std.os.args_bytes()
+    if args.len() > 0u64 {
+        raw = std.text.from_utf8_lossy(args[0u64].view_of()).trim().clone()
+    } else {
+        match std.sys.Env.var_non_empty("BDISCORD_SOAK_SECONDS") {
+            .Some(v) => raw = v.trim().clone(),
+            .None => (),
+        }
+    }
+    if raw.len() > 0u64 {
+        let parsed = std.num.parse_u64(raw) ?? 0u64
+        if parsed > 0u64 {
+            if parsed > 3600u64 { return 3600u64 }
+            return parsed
+        }
+    }
+    600u64
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let requested_seconds = 600u64
+    let heap_start = std.perf.heap_bytes()
+    let allocs_start = std.perf.heap_allocs()
+    let rss_start = std.perf.rss_bytes() ?? 0u64
+    let ok = true
+    let elapsed_ms = 0u64
+    let frames_played = 0u64
+    let underruns = 0u64
+    let overruns = 0u64
+    let max_drift_ms = 0u64
+    let max_jitter_ms = 0u64
+    let frame_buffer_high_water = 0u64
+    let track_queue_high_water = 0u64
+    let tracks_started = 0u64
+    let tracks_ended = 0u64
+    let tracks_failed = 0u64
+    let contexts_opened = 0u64
+    let contexts_closed = 0u64
+    let contexts_resets = 0u64
+    let contexts_max_active = 0u64
+    let contexts_active_final = 0u64
+    let rss_peak = rss_start
+    let rss_end = rss_start
+    let cancel_ops = 0u64
+    let cancel_total_ns = 0u64
+    let cancel_max_ns = 0u64
+    let provider_cycles = 0u64
+    let provider_errors = 0u64
+    let loop_ticks = 0u64
+    let sink_pushes = 0u64
+    let sink_bytes = 0u64
+    let sink_state_changes = 0u64
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Threads.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        SoakEncoder,
+        SoakSink,
+        bdiscord_voice.AudioStreamProvider.Builtin,
+    } {
+        requested_seconds = soak_seconds()
+        SoakCodecCtl.reset()
+        SoakSinkCtl.reset()
+        let pm = bdiscord_voice.PlayerManager.new(bdiscord_voice.MusicPlayerConfig {
+            volume: 0.8f32,
+            audio: bdiscord_voice.AudioPlayerConfig {
+                buffer_capacity_frames: 25u64,
+                initial_buffer_frames: 2u64,
+                max_frames_per_pump: 4u64,
+                max_catchup_ms: 200u64,
+            },
+            auto_disconnect_idle: false,
+        })
+        let guilds: Vec<str> = ["1001", "1002", "1003"]
+        let start_ms = std.sys.Clock.now() / 1_000_000u64
+        for i in 0..guilds.len() {
+            let guild = guilds[i].clone()
+            let first = bdiscord_voice.MusicTrack.synthetic("soak-${guild}-0", 480_000u64, 440u32 + i.to_u32() * 110u32, 6000i16)
+            if pm.play(guild, move first, start_ms) is .Err(_) { ok = false }
+            for j in 1..3u64 {
+                let t = bdiscord_voice.MusicTrack.synthetic("soak-${guild}-${j}", 480_000u64, 440u32 + i.to_u32() * 110u32 + j.to_u32() * 20u32, 6000i16)
+                if pm.enqueue(guild, move t) is .Err(_) { ok = false }
+            }
+            pm.set_repeat(guild, bdiscord_voice.RepeatMode.All)
+        }
+        let cancel_player = bdiscord_voice.StreamingAudioPlayer.new(bdiscord_voice.AudioPlayerConfig {
+            volume: 0.8f32,
+            max_frames_per_pump: 1u64,
+            buffer_capacity_frames: 25u64,
+            initial_buffer_frames: 2u64,
+            max_catchup_ms: 200u64,
+        })
+        cancel_player.bind_guild("1099")
+        let last_cancel_ms = 0u64
+        let deadline_ms = start_ms + requested_seconds * 1000u64
+        let last_started: Vec<u64> = [0u64, 0u64, 0u64]
+        let last_frames: Vec<u64> = [0u64, 0u64, 0u64]
+        let last_underruns: Vec<u64> = [0u64, 0u64, 0u64]
+        let last_overruns: Vec<u64> = [0u64, 0u64, 0u64]
+        while std.sys.Clock.now() / 1_000_000u64 < deadline_ms {
+            let tick_start_ns = std.perf.now_ns()
+            let now_ms = tick_start_ns / 1_000_000u64
+            pm.tick(now_ms)
+            loop_ticks += 1u64
+            let active = SoakCodecCtl.active()
+            if active > contexts_max_active { contexts_max_active = active }
+            if active > 8u64 { ok = false }
+            if (loop_ticks % 5u64) == 0u64 {
+                for i in 0..guilds.len() {
+                    match pm.player_snapshot(guilds[i]) {
+                        .Some(s) => {
+                            let m = s.metrics
+                            if m.started_at_ms != 0u64 && m.started_at_ms == last_started[i] {
+                                frames_played += m.frames_played - last_frames[i]
+                                underruns += m.underruns - last_underruns[i]
+                                overruns += m.overruns - last_overruns[i]
+                            } else {
+                                // Metrics reset when a new track is loaded; count the new track so far.
+                                frames_played += m.frames_played
+                                underruns += m.underruns
+                                overruns += m.overruns
+                                last_started[i] = m.started_at_ms
+                            }
+                            last_frames[i] = m.frames_played
+                            last_underruns[i] = m.underruns
+                            last_overruns[i] = m.overruns
+                            if m.max_drift_ms > max_drift_ms { max_drift_ms = m.max_drift_ms }
+                            if m.jitter_ms > max_jitter_ms { max_jitter_ms = m.jitter_ms }
+                            if m.buffer_high_water > frame_buffer_high_water { frame_buffer_high_water = m.buffer_high_water }
+                            if s.queue_len > track_queue_high_water { track_queue_high_water = s.queue_len }
+                        },
+                        .None => (),
+                    }
+                }
+            }
+            if (loop_ticks % 10u64) == 0u64 {
+                let rss = std.perf.rss_bytes() ?? 0u64
+                if rss > rss_peak { rss_peak = rss }
+            }
+            // Every ~5 seconds run a cancellation latency probe and a direct provider handle cycle.
+            if now_ms >= last_cancel_ms + 5_000u64 {
+                last_cancel_ms = now_ms
+                let load_res = cancel_player.load_source(bdiscord_voice.AudioSourceSpec.synthetic(19_200u64, 520u32, 6000i16))
+                if load_res is .Ok(_) {
+                    let _ = cancel_player.play(now_ms)
+                    let _ = cancel_player.pump(now_ms, .None)
+                    let src = std.tasks.CancelSource.new()
+                    let tok = src.token()
+                    src.cancel()
+                    let c0 = std.perf.now_ns()
+                    let r = cancel_player.pump(now_ms, .Some(tok))
+                    let c1 = std.perf.now_ns()
+                    src.close()
+                    let lat = c1 - c0
+                    cancel_ops += 1u64
+                    cancel_total_ns += lat
+                    if lat > cancel_max_ns { cancel_max_ns = lat }
+                    if r.state != bdiscord_voice.PlaybackState.Stopped || cancel_player.loaded() { ok = false }
+                    cancel_player.destroy()
+                } else {
+                    ok = false
+                }
+                match bdiscord_voice.AudioStreamProvider.open(bdiscord_voice.AudioSourceSpec.synthetic(1920u64, 440u32, 6000i16)) {
+                    .Ok(h) => {
+                        let got = bdiscord_voice.AudioStreamProvider.next_frames(h, 1u64)
+                        if got is .Err(_) { ok = false }
+                        bdiscord_voice.AudioStreamProvider.close(h)
+                        provider_cycles += 1u64
+                        if !(bdiscord_voice.AudioStreamProvider.info(h) is .Err(bdiscord_voice.PlaybackError.InvalidState)) {
+                            provider_errors += 1u64
+                            ok = false
+                        }
+                    },
+                    .Err(_) => { ok = false },
+                }
+                if SoakCodecCtl.active() > 6u64 {
+                    // The dedicated cancel player is destroyed; only the 3 guild players remain.
+                    ok = false
+                }
+            }
+            let tick_end_ns = std.perf.now_ns()
+            let spent_ms = (tick_end_ns - tick_start_ns) / 1_000_000u64
+            if spent_ms < 10u64 {
+                std.sys.Clock.sleep(std.time.millis((10u64 - spent_ms).to_i64()))
+            }
+        }
+        let end_ms = std.sys.Clock.now() / 1_000_000u64
+        elapsed_ms = end_ms - start_ms
+        let d = pm.diagnostics()
+        tracks_started = d.tracks_started
+        tracks_ended = d.tracks_ended
+        tracks_failed = d.tracks_failed
+        if d.queued_tracks > track_queue_high_water { track_queue_high_water = d.queued_tracks }
+        for i in 0..guilds.len() {
+            match pm.player_snapshot(guilds[i]) {
+                .Some(s) => {
+                    let m = s.metrics
+                    if m.started_at_ms != 0u64 && m.started_at_ms == last_started[i] {
+                        frames_played += m.frames_played - last_frames[i]
+                        underruns += m.underruns - last_underruns[i]
+                        overruns += m.overruns - last_overruns[i]
+                    } else {
+                        frames_played += m.frames_played
+                        underruns += m.underruns
+                        overruns += m.overruns
+                        last_started[i] = m.started_at_ms
+                    }
+                    last_frames[i] = m.frames_played
+                    last_underruns[i] = m.underruns
+                    last_overruns[i] = m.overruns
+                    if m.max_drift_ms > max_drift_ms { max_drift_ms = m.max_drift_ms }
+                    if m.jitter_ms > max_jitter_ms { max_jitter_ms = m.jitter_ms }
+                    if m.buffer_high_water > frame_buffer_high_water { frame_buffer_high_water = m.buffer_high_water }
+                    if s.queue_len > track_queue_high_water { track_queue_high_water = s.queue_len }
+                },
+                .None => { ok = false },
+            }
+        }
+        pm.shutdown(end_ms)
+        if pm.player_count() != 0u64 { ok = false }
+        contexts_opened = SoakCodecCtl.opened()
+        contexts_closed = SoakCodecCtl.closed()
+        contexts_resets = SoakCodecCtl.resets()
+        contexts_active_final = SoakCodecCtl.active()
+        if contexts_active_final != 0u64 || contexts_opened != contexts_closed { ok = false }
+        if cancel_ops == 0u64 || provider_cycles == 0u64 { ok = false }
+        if frames_played == 0u64 || tracks_started < 3u64 { ok = false }
+        if elapsed_ms < requested_seconds * 1000u64 { ok = false }
+        if provider_errors != 0u64 { ok = false }
+        rss_end = std.perf.rss_bytes() ?? 0u64
+        if rss_end > rss_peak { rss_peak = rss_end }
+        sink_pushes = SoakSinkCtl.pushes()
+        sink_bytes = SoakSinkCtl.bytes()
+        sink_state_changes = SoakSinkCtl.state_changes()
+    }
+
+    let heap_end = std.perf.heap_bytes()
+    let allocs_end = std.perf.heap_allocs()
+    let cancel_avg_ns = if cancel_ops > 0u64 { cancel_total_ns / cancel_ops } else { 0u64 }
+    let out = std.text.with_capacity(1024u64)
+    out.push("SOAK_RESULT {\"ok\":${if ok { "true" } else { "false" }}")
+    out.push(",\"requested_seconds\":${requested_seconds},\"elapsed_ms\":${elapsed_ms},\"loop_ticks\":${loop_ticks}")
+    out.push(",\"guilds\":3,\"frames_played\":${frames_played},\"underruns\":${underruns},\"overruns\":${overruns}")
+    out.push(",\"max_drift_ms\":${max_drift_ms},\"max_jitter_ms\":${max_jitter_ms}")
+    out.push(",\"frame_buffer_high_water\":${frame_buffer_high_water},\"track_queue_high_water\":${track_queue_high_water}")
+    out.push(",\"tracks_started\":${tracks_started},\"tracks_ended\":${tracks_ended},\"tracks_failed\":${tracks_failed}")
+    out.push(",\"cancel_ops\":${cancel_ops},\"cancel_latency_avg_ns\":${cancel_avg_ns},\"cancel_latency_max_ns\":${cancel_max_ns}")
+    out.push(",\"provider_cycles\":${provider_cycles},\"provider_errors\":${provider_errors}")
+    out.push(",\"contexts_opened\":${contexts_opened},\"contexts_closed\":${contexts_closed},\"contexts_resets\":${contexts_resets}")
+    out.push(",\"contexts_max_active\":${contexts_max_active},\"contexts_active_final\":${contexts_active_final}")
+    out.push(",\"sink_pushes\":${sink_pushes},\"sink_bytes\":${sink_bytes},\"sink_state_changes\":${sink_state_changes}")
+    out.push(",\"rss_start_bytes\":${rss_start},\"rss_peak_bytes\":${rss_peak},\"rss_end_bytes\":${rss_end}")
+    out.push(",\"heap_start_bytes\":${heap_start},\"heap_end_bytes\":${heap_end},\"heap_delta_bytes\":${heap_end - heap_start}")
+    out.push(",\"heap_allocs_delta\":${allocs_end - allocs_start}}\n")
+    std.sys.Stdio.write_out(out) ?? return 1u8
+    if ok { 0u8 } else { 1u8 }
+}

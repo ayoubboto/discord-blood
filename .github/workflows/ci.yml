@@ -4,7 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
+# Least privilege. Native provider installation/execution (libdave download, libopus build,
+# strict native tests) is restricted to trusted push/workflow_dispatch runs and never runs on
+# untrusted pull_request events. No pull_request_target trigger is used.
 permissions:
   contents: read
 
@@ -25,15 +29,17 @@ jobs:
       - name: Install a native linker toolchain
         run: sudo apt-get update && sudo apt-get install -y clang lld
       - name: Check
-        run: blood check apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg apps/bdiscord-voice-interop apps/bdiscord-voice-bench apps/bdiscord-voice-dave-bench apps/bdiscord-voice-audio-bench apps/bdiscord-cli apps/hello apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot
+        run: blood check apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg apps/bdiscord-voice-interop apps/bdiscord-voice-bench apps/bdiscord-voice-dave-bench apps/bdiscord-voice-audio-bench apps/bdiscord-voice-soak apps/bdiscord-cli apps/hello apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot
       - name: Lint
-        run: blood lint apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg apps/bdiscord-voice-interop apps/bdiscord-voice-bench apps/bdiscord-voice-dave-bench apps/bdiscord-voice-audio-bench apps/bdiscord-cli apps/hello apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot
-      - name: Install official libdave v1.3.0 (verified)
+        run: blood lint apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg apps/bdiscord-voice-interop apps/bdiscord-voice-bench apps/bdiscord-voice-dave-bench apps/bdiscord-voice-audio-bench apps/bdiscord-voice-soak apps/bdiscord-cli apps/hello apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot
+      - name: Install official libdave v1.3.0 (verified, trusted runs only)
+        if: github.event_name != 'pull_request'
         shell: bash
         run: sh scripts/install-libdave.sh
       - name: Test (native engine, pure/offline lane)
         run: blood test --engine native --skip-tag native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot
-      - name: Native libdave measurement smoke test
+      - name: Native libdave measurement smoke test (trusted runs only)
+        if: github.event_name != 'pull_request'
         shell: bash
         run: |
           blood build --dev apps/bdiscord-voice-dave-bench -o voice-dave-bench
@@ -146,15 +152,17 @@ jobs:
           Expand-Archive -Path $zip -DestinationPath (Join-Path $env:RUNNER_TEMP "blood-sdk") -Force
           (Join-Path $env:RUNNER_TEMP "blood-sdk\bin") | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Check
-        run: blood check apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg apps/bdiscord-voice-interop apps/bdiscord-voice-bench apps/bdiscord-voice-dave-bench apps/bdiscord-voice-audio-bench apps/bdiscord-cli apps/hello apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot
+        run: blood check apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg apps/bdiscord-voice-interop apps/bdiscord-voice-bench apps/bdiscord-voice-dave-bench apps/bdiscord-voice-audio-bench apps/bdiscord-voice-soak apps/bdiscord-cli apps/hello apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot
       - name: Lint
-        run: blood lint apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg apps/bdiscord-voice-interop apps/bdiscord-voice-bench apps/bdiscord-voice-dave-bench apps/bdiscord-voice-audio-bench apps/bdiscord-cli apps/hello apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot
-      - name: Install official libdave v1.3.0 (verified)
+        run: blood lint apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg apps/bdiscord-voice-interop apps/bdiscord-voice-bench apps/bdiscord-voice-dave-bench apps/bdiscord-voice-audio-bench apps/bdiscord-voice-soak apps/bdiscord-cli apps/hello apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot
+      - name: Install official libdave v1.3.0 (verified, trusted runs only)
+        if: github.event_name != 'pull_request'
         shell: pwsh
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-libdave.ps1
       - name: Test (native engine, pure/offline lane)
         run: blood test --engine native --skip-tag native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot
-      - name: Native libdave measurement smoke test
+      - name: Native libdave measurement smoke test (trusted runs only)
+        if: github.event_name != 'pull_request'
         shell: pwsh
         run: |
           blood build --dev apps/bdiscord-voice-dave-bench -o voice-dave-bench
@@ -256,7 +264,8 @@ jobs:
           if ($code -ne 2) { throw "expected exit 2 without token, got $code" }
 
   native-providers:
-    name: strict native provider verification (Linux)
+    name: strict native provider verification (Linux, trusted runs only)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
