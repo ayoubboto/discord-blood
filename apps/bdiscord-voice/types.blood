@@ -158,6 +158,8 @@ pub struct MediaReadiness {
     pub dave_required: bool = false,
     pub dave_ready: bool = false,
     pub audio_ready: bool = false,
+    pub playback_ready: bool = false,
+    pub media_transport_enabled: bool = false,
     pub media_ready: bool = false,
 }
 
@@ -173,11 +175,19 @@ pub struct MediaPrerequisites {
     pub dave_required: bool = false,
     pub dave_ready: bool = false,
     pub audio_ready: bool = false,
+    /// Defaults true so existing M3 `evaluate` callers keep their original media_ready formula;
+    /// VoiceManager passes its explicit opt-in media transport setting.
+    pub playback_ready: bool = true,
+    pub media_transport_enabled: bool = true,
 }
 
 pub fn MediaReadiness.evaluate(p: MediaPrerequisites) -> MediaReadiness {
-    let media_ready = p.transport_ready && p.audio_ready && (!p.dave_required || p.dave_ready)
-    MediaReadiness { transport_ready: p.transport_ready, dave_required: p.dave_required, dave_ready: p.dave_ready, audio_ready: p.audio_ready, media_ready }
+    let media_ready = p.transport_ready && p.audio_ready && p.playback_ready && p.media_transport_enabled && (!p.dave_required || p.dave_ready)
+    MediaReadiness {
+        transport_ready: p.transport_ready, dave_required: p.dave_required, dave_ready: p.dave_ready,
+        audio_ready: p.audio_ready, playback_ready: p.playback_ready,
+        media_transport_enabled: p.media_transport_enabled, media_ready,
+    }
 }
 
 /// Voice manager configuration. `intents` must include `GUILD_VOICE_STATES` unless a per-join
@@ -198,6 +208,9 @@ pub struct VoiceConfig {
     pub max_sessions: u64 = MAX_SESSIONS,
     pub max_dave_protocol_version: u16 = MAX_DAVE_PROTOCOL_VERSION,
     pub require_voice_intent: bool = true,
+    /// Explicit opt-in for the M4 offline-verified media transport path. Default false keeps live
+    /// media transmission disabled unless the application opts in.
+    pub media_transport_enabled: bool = false,
 }
 
 pub fn VoiceConfig.default() -> VoiceConfig { VoiceConfig {} }
@@ -275,6 +288,9 @@ pub struct VoiceDiagnostics {
     pub outbound_dropped: u64 = 0u64,
     pub backpressure_events: u64 = 0u64,
     pub media_sends_blocked: u64 = 0u64,
+    pub media_frames_sent: u64 = 0u64,
+    pub media_bytes_sent: u64 = 0u64,
+    pub media_send_failures: u64 = 0u64,
     pub active_sessions: u64 = 0u64,
     pub open_ws: u64 = 0u64,
     pub open_udp: u64 = 0u64,
@@ -301,7 +317,7 @@ pub fn VoiceDiagnostics.json(d: VoiceDiagnostics) -> str {
     out.push(",\"heartbeats_sent\":${d.heartbeats_sent},\"heartbeats_acked\":${d.heartbeats_acked},\"resumes_sent\":${d.resumes_sent},\"resumes_succeeded\":${d.resumes_succeeded}")
     out.push(",\"reconnects\":${d.reconnects},\"close_frames\":${d.close_frames},\"aborted_sockets\":${d.aborted_sockets},\"gateway_requests\":${d.gateway_requests}")
     out.push(",\"events_ignored\":${d.events_ignored},\"events_stale\":${d.events_stale},\"outbound_dropped\":${d.outbound_dropped},\"backpressure_events\":${d.backpressure_events}")
-    out.push(",\"media_sends_blocked\":${d.media_sends_blocked},\"active_sessions\":${d.active_sessions},\"open_ws\":${d.open_ws},\"open_udp\":${d.open_udp},\"queued_outbound\":${d.queued_outbound}")
+    out.push(",\"media_sends_blocked\":${d.media_sends_blocked},\"media_frames_sent\":${d.media_frames_sent},\"media_bytes_sent\":${d.media_bytes_sent},\"media_send_failures\":${d.media_send_failures},\"active_sessions\":${d.active_sessions},\"open_ws\":${d.open_ws},\"open_udp\":${d.open_udp},\"queued_outbound\":${d.queued_outbound}")
     out.push(",\"dave_sessions_created\":${d.dave_sessions_created},\"dave_sessions_destroyed\":${d.dave_sessions_destroyed},\"dave_init_failures\":${d.dave_init_failures}")
     out.push(",\"dave_key_packages_sent\":${d.dave_key_packages_sent},\"dave_external_senders\":${d.dave_external_senders},\"dave_proposals_sent\":${d.dave_proposals_sent}")
     out.push(",\"dave_commits_processed\":${d.dave_commits_processed},\"dave_welcomes_processed\":${d.dave_welcomes_processed},\"dave_transition_ready_sent\":${d.dave_transition_ready_sent}")

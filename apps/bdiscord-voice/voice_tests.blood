@@ -15,6 +15,11 @@ priv enum FakeStep {
     ClosedError,
 }
 
+priv struct FakeRoute {
+    id: u64 = 0u64,
+    steps: Vec<FakeStep> = [],
+}
+
 priv struct FakeTransportState {
     next_id: u64 = 1u64,
     connects: u64 = 0u64,
@@ -24,6 +29,7 @@ priv struct FakeTransportState {
     closed: Vec<u16> = [],
     aborted: u64 = 0u64,
     steps: Vec<FakeStep> = [],
+    routed: Vec<FakeRoute> = [],
     pos: u64 = 0u64,
     urls: Vec<str> = [],
     send_error: bool = false,
@@ -37,6 +43,8 @@ priv fn fake_transport_shutdown(move state: std.sync.Mutex<FakeTransportState>) 
 priv service FakeVoiceCtl {
     fn push_text(text: str);
     fn push_binary(bytes: Vec<u8>);
+    fn push_text_for(id: u64, text: str);
+    fn push_binary_for(id: u64, bytes: Vec<u8>);
     fn push_closed(code: u16);
     fn push_transport_error();
     fn push_protocol_error();
@@ -97,11 +105,24 @@ priv layer FakeVoiceTransport: VoiceTransport, FakeVoiceCtl {
     }
 
     fn next_event(id: u64, deadline_ms: u64) -> Result<Option<VoiceEvent>, VoiceTransportError> {
-        let _ = id
         let _ = deadline_ms
         std.sync.Mutex.with<FakeTransportState, Result<Option<VoiceEvent>, VoiceTransportError>>(state, |mut s: FakeTransportState| -> Result<Option<VoiceEvent>, VoiceTransportError> {
             if s.active == 0u64 { return .Err(VoiceTransportError { kind: .Closed, detail: "fake closed" }) }
-            let .Some(step) = s.steps.try_remove(0u64) else { return .Err(VoiceTransportError { kind: .Timeout, detail: "fake timeout" }) }
+            let routed_step: Option<FakeStep> = .None
+            for i in 0..s.routed.len() {
+                if s.routed[i].id == id && s.routed[i].steps.len() > 0u64 {
+                    let .Some(st) = s.routed[i].steps.try_remove(0u64) else { break }
+                    routed_step = .Some(st)
+                    break
+                }
+            }
+            let step = match routed_step {
+                .Some(st) => st,
+                .None => match s.steps.try_remove(0u64) {
+                    .Some(st) => st,
+                    .None => return .Err(VoiceTransportError { kind: .Timeout, detail: "fake timeout" }),
+                },
+            }
             match move step {
                 .Text { text } => .Ok(Option.Some(VoiceEvent.Text { text })),
                 .Binary { bytes } => .Ok(Option.Some(VoiceEvent.Binary { bytes })),
@@ -135,6 +156,22 @@ priv layer FakeVoiceTransport: VoiceTransport, FakeVoiceCtl {
     }
     fn push_binary(bytes: Vec<u8>) {
         std.sync.Mutex.with<FakeTransportState, ()>(state, |mut s: FakeTransportState| { s.steps.push(FakeStep.Binary { bytes: bytes.clone() }) })
+    }
+    fn push_text_for(id: u64, text: str) {
+        std.sync.Mutex.with<FakeTransportState, ()>(state, |mut s: FakeTransportState| {
+            for i in 0..s.routed.len() {
+                if s.routed[i].id == id { s.routed[i].steps.push(FakeStep.Text { text: text.clone() }); return }
+            }
+            s.routed.push(FakeRoute { id, steps: [FakeStep.Text { text: text.clone() }] })
+        })
+    }
+    fn push_binary_for(id: u64, bytes: Vec<u8>) {
+        std.sync.Mutex.with<FakeTransportState, ()>(state, |mut s: FakeTransportState| {
+            for i in 0..s.routed.len() {
+                if s.routed[i].id == id { s.routed[i].steps.push(FakeStep.Binary { bytes: bytes.clone() }); return }
+            }
+            s.routed.push(FakeRoute { id, steps: [FakeStep.Binary { bytes: bytes.clone() }] })
+        })
     }
     fn push_closed(code: u16) {
         std.sync.Mutex.with<FakeTransportState, ()>(state, |mut s: FakeTransportState| { s.steps.push(FakeStep.Closed { code }) })
@@ -1449,6 +1486,35 @@ priv layer MockDaveProvider: DaveProvider, MockDaveCtl needs { std.tasks.Tasks }
         })
     }
     fn probe_media_fail_closed() -> Result<bool, DaveError> { .Ok(true) }
+    fn prepare_media(session_id: u64, self_user_id: str) -> Result<(), DaveError> {
+        std.sync.Mutex.with<MockDaveState, Result<(), DaveError>>(state, |mut s: MockDaveState| -> Result<(), DaveError> {
+            let .Some(i) = mock_dave_slot(s, session_id) else { return .Err(.NotInitialized) }
+            let _ = self_user_id
+            if !s.sessions[i].ratchet { return .Err(.KeyRatchetFailed) }
+            .Ok(())
+        })
+    }
+    fn encrypt_media(session_id: u64, ssrc: u32, frame: [u8]) -> Result<Vec<u8>, DaveError> {
+        std.sync.Mutex.with<MockDaveState, Result<Vec<u8>, DaveError>>(state, |mut s: MockDaveState| -> Result<Vec<u8>, DaveError> {
+            let .Some(i) = mock_dave_slot(s, session_id) else { return .Err(.NotInitialized) }
+            let _ = ssrc
+            if !s.sessions[i].ratchet { return .Err(.KeyRatchetFailed) }
+            let out: Vec<u8> = [0xDAu8, 0x7Eu8]
+            for b in frame { out.push_byte(b) }
+            .Ok(out)
+        })
+    }
+    fn decrypt_media(session_id: u64, user_id: str, frame: [u8]) -> Result<Vec<u8>, DaveError> {
+        std.sync.Mutex.with<MockDaveState, Result<Vec<u8>, DaveError>>(state, |mut s: MockDaveState| -> Result<Vec<u8>, DaveError> {
+            let .Some(i) = mock_dave_slot(s, session_id) else { return .Err(.NotInitialized) }
+            let _ = user_id
+            if !s.sessions[i].ratchet { return .Err(.KeyRatchetFailed) }
+            if frame.len() < 2u64 || frame[0u64] != 0xDAu8 || frame[1u64] != 0x7Eu8 { return .Err(.CryptoFailed) }
+            let out: Vec<u8> = []
+            for j in 2u64..frame.len() { out.push_byte(frame[j]) }
+            .Ok(out)
+        })
+    }
 
     fn reset() {
         std.sync.Mutex.with<MockDaveState, ()>(state, |mut s: MockDaveState| {
@@ -1702,3 +1768,260 @@ test "M3 voice command runtime with DAVE provider owns and cleans up manager ses
         bdiscord.GatewayBridge.close(move bridge)
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// M4 media transport integration tests (fake transport + mock DAVE provider, fully offline)
+// ---------------------------------------------------------------------------------------------
+
+priv fn connect_ready_plain(mut m: VoiceManager, guild: str, channel: str, ssrc: u32, mode: str, dave_version: u16, now_ms: u64) needs { FakeVoiceCtl, VoiceTransport, VoiceUdp } {
+    let _ = m.join_at(guild, channel, JoinOptions {}, now_ms)
+    push_steps([FakeStep.Text { text: hello_text(1_000u64) }, FakeStep.Text { text: ready_text(ssrc, "[\"${mode}\"]") }])
+    m.on_gateway_event(voice_state_event(guild, channel, "1000", "sess-${guild}"), now_ms)
+    m.on_gateway_event(voice_server_event(guild, "voice-token-${guild}", "voice-${guild}.example.test:443"), now_ms)
+    m.pump_at(now_ms + 10u64)
+    FakeVoiceCtl.push_text(session_text(mode, dave_version))
+    m.pump_at(now_ms + 20u64)
+}
+
+priv fn establish_mock_dave(mut m: VoiceManager, guild: str, now_ms: u64) needs { FakeVoiceCtl, VoiceTransport, VoiceUdp, DaveProvider } {
+    let _ = guild
+    FakeVoiceCtl.push_binary(dave_server_frame(1u16, 29u8, [0u8, 7u8, 0xAAu8]))
+    m.pump_at_with_dave(now_ms)
+    FakeVoiceCtl.push_text("{\"op\":22,\"d\":{\"transition_id\":7}}")
+    m.pump_at_with_dave(now_ms + 10u64)
+}
+
+test "M4 media send fails closed until opt-in transport DAVE and audio playback are all ready" {
+    provide { FakeVoiceTransport, FakeVoiceUdp, MockDaveProvider, std.tasks.Tasks = std.tasks.PoolTasks } {
+        MockDaveCtl.reset()
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        let m = VoiceManager.new(VoiceConfig.default())
+        connect_ready_dave(mut m, "70", "700", 70u32, 0u64)
+        establish_mock_dave(mut m, "70", 30u64)
+        assert m.status("70") is .Some(s) && s.readiness.dave_ready && !s.readiness.audio_ready && !s.readiness.playback_ready
+        assert m.status("70") is .Some(s) && !s.readiness.media_transport_enabled && !s.readiness.media_ready
+        FakeUdpCtl.clear_logs()
+
+        // Opt-in disabled by default.
+        assert (m.send_audio_frame_at_with_dave("70", [0xF8u8, 1u8], 960u32, 50u64)) is .Err(VoiceError.MediaNotReady)
+        assert FakeUdpCtl.sent_count() == 0u64
+        // Source-only or playback-only readiness is still insufficient.
+        assert m.set_audio_source_ready("70", true) is .Ok(_)
+        assert m.status("70") is .Some(s) && s.readiness.audio_ready && !s.readiness.playback_ready && !s.readiness.media_ready
+        assert (m.send_audio_frame_at_with_dave("70", [0xF8u8, 1u8], 960u32, 60u64)) is .Err(VoiceError.MediaNotReady)
+        assert m.set_playback_ready("70", true) is .Ok(_)
+        assert m.status("70") is .Some(s) && s.readiness.audio_ready && s.readiness.playback_ready && !s.readiness.media_transport_enabled && !s.readiness.media_ready
+        assert (m.send_audio_frame_at_with_dave("70", [0xF8u8, 1u8], 960u32, 70u64)) is .Err(VoiceError.MediaNotReady)
+        // Legacy send_audio remains fail-closed even with every M4 prerequisite set.
+        assert (m.send_audio("70", [0xF8u8, 1u8])) is .Err(VoiceError.MediaNotReady)
+        assert FakeUdpCtl.sent_count() == 0u64
+        assert m.diagnostics().media_sends_blocked == 4u64 && m.diagnostics().media_frames_sent == 0u64
+        let _ = m.shutdown_with_dave(80u64)
+        assert MockDaveCtl.session_count() == 0u64
+        assert FakeUdpCtl.active() == 0u64
+    }
+}
+
+test "M4 media send with opt-in encrypts DAVE and transport then delivers to fake UDP" {
+    provide { FakeVoiceTransport, FakeVoiceUdp, MockDaveProvider, std.tasks.Tasks = std.tasks.PoolTasks } {
+        MockDaveCtl.reset()
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        let cfg = VoiceConfig { media_transport_enabled: true }
+        let m = VoiceManager.new(cfg)
+        connect_ready_dave(mut m, "71", "710", 71u32, 0u64)
+        establish_mock_dave(mut m, "71", 30u64)
+        FakeUdpCtl.clear_logs()
+        FakeVoiceCtl.clear_logs()
+        assert m.set_audio_ready("71", true) is .Ok(_)
+        assert m.status("71") is .Some(s) && s.readiness.media_transport_enabled && s.readiness.media_ready
+
+        // Invalid frames are refused without UDP output.
+        assert (m.send_audio_frame_at_with_dave("71", [], 960u32, 40u64)) is .Err(VoiceError.MediaNotReady)
+        assert (m.send_audio_frame_at_with_dave("71", [0xF8u8], 0u32, 41u64)) is .Err(VoiceError.MediaNotReady)
+        assert FakeUdpCtl.sent_count() == 0u64
+
+        assert (m.send_audio_frame_at_with_dave("71", [0xF8u8, 1u8, 2u8, 3u8], 960u32, 50u64)) is .Ok(_)
+        assert FakeUdpCtl.sent_count() == 1u64
+        let sent = FakeUdpCtl.sent()
+        assert sent[0u64].len() == 38u64
+        let key = key_1_to_32()
+        let .Ok(rx) = MediaTransport.new("aead_aes256_gcm_rtpsize", key.view_of(), 71u32, 0u16, 0u32) else { assert false; return }
+        let .Ok(opened) = rx.open_packet(sent[0u64].view_of()) else { assert false; return }
+        assert opened.ssrc == 71u32 && opened.sequence == 0u16 && opened.timestamp == 0u32
+        let expected_payload: Vec<u8> = [0xDAu8, 0x7Eu8, 0xF8u8, 1u8, 2u8, 3u8]
+        assert opened.payload == expected_payload
+        assert m.diagnostics().media_frames_sent == 1u64 && m.diagnostics().media_bytes_sent == 38u64
+
+        // Speaking op5 is queued and flushed by the next pump without blocking.
+        m.pump_at_with_dave(60u64)
+        assert sent_has_text("\"op\":5")
+        // Second frame advances RTP sequence, timestamp and nonce suffix.
+        assert (m.send_audio_frame_at_with_dave("71", [0xF8u8, 9u8], 960u32, 70u64)) is .Ok(_)
+        let sent2 = FakeUdpCtl.sent()
+        assert sent2.len() == 2u64 && sent2[1u64][2u64] == 0u8 && sent2[1u64][3u64] == 1u8
+        assert sent2[1u64][7u64] == 0xC0u8 && sent2[1u64][sent2[1u64].len() - 1u64] == 2u8
+        assert m.diagnostics().media_frames_sent == 2u64 && m.diagnostics().media_bytes_sent == 74u64
+        let d = m.diagnostics()
+        assert d.media_send_failures == 2u64 && d.media_sends_blocked == 2u64
+        let _ = m.shutdown_with_dave(80u64)
+        assert MockDaveCtl.session_count() == 0u64
+        assert FakeUdpCtl.active() == 0u64
+    }
+}
+
+test "M4 media send fails closed without DAVE readiness or when DAVE provider unavailable" {
+    provide { FakeVoiceTransport, FakeVoiceUdp, MockDaveProvider, std.tasks.Tasks = std.tasks.PoolTasks } {
+        MockDaveCtl.reset()
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        let cfg = VoiceConfig { media_transport_enabled: true }
+        let m = VoiceManager.new(cfg)
+        connect_ready_dave(mut m, "72", "720", 72u32, 0u64)
+        // DAVE not established yet.
+        assert m.set_audio_ready("72", true) is .Ok(_)
+        FakeUdpCtl.clear_logs()
+        assert (m.send_audio_frame_at_with_dave("72", [0xF8u8, 1u8], 960u32, 30u64)) is .Err(VoiceError.DAVEUnavailable)
+        assert FakeUdpCtl.sent_count() == 0u64
+        // Default provider path is fail-closed too.
+        assert (m.send_audio_frame_at("72", [0xF8u8, 1u8], 960u32, 31u64)) is .Err(VoiceError.DAVEUnavailable)
+        assert FakeUdpCtl.sent_count() == 0u64
+        // After DAVE becomes ready, the default provider path still refuses (no silent plaintext).
+        establish_mock_dave(mut m, "72", 40u64)
+        assert m.set_audio_ready("72", true) is .Ok(_)
+        assert m.status("72") is .Some(s) && s.readiness.media_ready
+        assert (m.send_audio_frame_at("72", [0xF8u8, 1u8], 960u32, 60u64)) is .Err(VoiceError.DAVEUnavailable)
+        assert FakeUdpCtl.sent_count() == 0u64
+        // Explicit mock provider succeeds only when opted in and ready.
+        assert (m.send_audio_frame_at_with_dave("72", [0xF8u8, 1u8], 960u32, 61u64)) is .Ok(_)
+        assert FakeUdpCtl.sent_count() == 1u64
+        assert m.diagnostics().media_frames_sent == 1u64
+        let _ = m.shutdown_with_dave(70u64)
+        assert MockDaveCtl.session_count() == 0u64
+    }
+}
+
+test "M4 media send without negotiated DAVE uses transport encryption only" {
+    provide { FakeVoiceTransport, FakeVoiceUdp, std.tasks.Tasks = std.tasks.PoolTasks } {
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        let cfg = VoiceConfig { media_transport_enabled: true }
+        let m = VoiceManager.new(cfg)
+        connect_ready_plain(mut m, "73", "730", 73u32, "aead_xchacha20_poly1305_rtpsize", 0u16, 0u64)
+        assert m.status("73") is .Some(s) && s.phase == .Ready && !s.readiness.dave_required && s.readiness.transport_ready
+        assert m.set_audio_ready("73", true) is .Ok(_)
+        assert m.status("73") is .Some(s) && s.readiness.media_ready
+        FakeUdpCtl.clear_logs()
+        assert (m.send_audio_frame_at("73", [0xF8u8, 4u8, 5u8], 960u32, 30u64)) is .Ok(_)
+        let sent = FakeUdpCtl.sent()
+        assert sent.len() == 1u64 && sent[0u64].len() == 35u64
+        let key = key_1_to_32()
+        let .Ok(rx) = MediaTransport.new("aead_xchacha20_poly1305_rtpsize", key.view_of(), 73u32, 0u16, 0u32) else { assert false; return }
+        let .Ok(opened) = rx.open_packet(sent[0u64].view_of()) else { assert false; return }
+        let expected: Vec<u8> = [0xF8u8, 4u8, 5u8]
+        assert opened.payload == expected && opened.ssrc == 73u32
+        let _ = m.shutdown(40u64)
+        assert FakeUdpCtl.active() == 0u64
+    }
+}
+
+test "M4 AudioPlayer pump_voice drives manager media transport and fails closed safely" {
+    provide { FakeVoiceTransport, FakeVoiceUdp, MockDaveProvider, TestAudioEncoder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        MockDaveCtl.reset()
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        let cfg = VoiceConfig { media_transport_enabled: true }
+        let m = VoiceManager.new(cfg)
+        connect_ready_dave(mut m, "74", "740", 74u32, 0u64)
+        establish_mock_dave(mut m, "74", 30u64)
+        assert m.set_audio_ready("74", true) is .Ok(_)
+        FakeUdpCtl.clear_logs()
+        let .Ok(track) = frames_track(3u64) else { assert false; return }
+        let p = AudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64 })
+        p.bind_guild("74")
+        assert p.load(track) is .Ok(_)
+        assert p.play(0u64) is .Ok(_)
+        assert p.pump_voice(mut m, 0u64, .None).frames_sent == 1u64
+        assert p.pump_voice(mut m, 20u64, .None).frames_sent == 1u64
+        let done = p.pump_voice(mut m, 40u64, .None)
+        assert done.state == PlaybackState.Completed && done.frames_sent == 1u64
+        assert FakeUdpCtl.sent_count() == 3u64
+        assert m.diagnostics().media_frames_sent == 3u64
+        let sent = FakeUdpCtl.sent()
+        let key = key_1_to_32()
+        let .Ok(rx) = MediaTransport.new("aead_aes256_gcm_rtpsize", key.view_of(), 74u32, 0u16, 0u32) else { assert false; return }
+        let .Ok(opened) = rx.open_packet(sent[2u64].view_of()) else { assert false; return }
+        let expected: Vec<u8> = [0xDAu8, 0x7Eu8, 0xF8u8, 2u8, 0x5Au8]
+        assert opened.payload == expected && opened.sequence == 2u16 && opened.timestamp == 1920u32
+        assert p.metrics().frames_played == 3u64 && p.metrics().underruns == 0u64
+
+        // When the manager is not ready, pump_voice fails the player safely with no UDP output.
+        FakeUdpCtl.clear_logs()
+        let .Ok(track2) = frames_track(2u64) else { assert false; return }
+        let p2 = AudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64 })
+        p2.bind_guild("74")
+        assert p2.load(track2) is .Ok(_)
+        assert m.set_audio_ready("74", false) is .Ok(_)
+        assert p2.play(0u64) is .Ok(_)
+        let failed = p2.pump_voice(mut m, 100u64, .None)
+        assert failed.state == PlaybackState.Failed && failed.frames_sent == 0u64
+        assert p2.state() == PlaybackState.Failed && p2.metrics().underruns == 1u64
+        assert FakeUdpCtl.sent_count() == 0u64
+        let _ = m.shutdown_with_dave(110u64)
+        assert MockDaveCtl.session_count() == 0u64
+        assert FakeUdpCtl.active() == 0u64
+    }
+}
+
+test "M4 multiple guilds deliver media independently and cleanup closes every resource" {
+    provide { FakeVoiceTransport, FakeVoiceUdp, MockDaveProvider, std.tasks.Tasks = std.tasks.PoolTasks } {
+        MockDaveCtl.reset()
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        let cfg = VoiceConfig { media_transport_enabled: true }
+        let m = VoiceManager.new(cfg)
+        connect_ready_dave(mut m, "75", "750", 75u32, 0u64)
+        establish_mock_dave(mut m, "75", 30u64)
+        // Second guild uses routed fake-transport events so the already-ready first session
+        // cannot consume the second handshake.
+        let _ = m.join_at_with_dave("76", "760", JoinOptions {}, 0u64)
+        FakeVoiceCtl.push_text_for(2u64, hello_text(1_000u64))
+        FakeVoiceCtl.push_text_for(2u64, ready_text(76u32, "[\"aead_aes256_gcm_rtpsize\"]"))
+        m.on_gateway_event_with_dave(voice_state_event("76", "760", "1000", "sess-76"), 0u64)
+        m.on_gateway_event_with_dave(voice_server_event("76", "voice-token-76", "voice-76.example.test:443"), 0u64)
+        m.pump_at_with_dave(10u64)
+        FakeVoiceCtl.push_text_for(2u64, session_text("aead_aes256_gcm_rtpsize", 1u16))
+        m.pump_at_with_dave(20u64)
+        FakeVoiceCtl.push_binary_for(2u64, dave_server_frame(1u16, 29u8, [0u8, 8u8, 0xBBu8]))
+        m.pump_at_with_dave(40u64)
+        FakeVoiceCtl.push_text_for(2u64, "{\"op\":22,\"d\":{\"transition_id\":8}}")
+        m.pump_at_with_dave(50u64)
+        assert m.set_audio_ready("75", true) is .Ok(_)
+        assert m.set_audio_ready("76", true) is .Ok(_)
+        assert m.status("75") is .Some(s) && s.readiness.media_ready
+        assert m.status("76") is .Some(s) && s.readiness.media_ready
+        FakeUdpCtl.clear_logs()
+        assert (m.send_audio_frame_at_with_dave("75", [0xF8u8, 0x75u8], 960u32, 70u64)) is .Ok(_)
+        assert (m.send_audio_frame_at_with_dave("76", [0xF8u8, 0x76u8], 960u32, 71u64)) is .Ok(_)
+        assert FakeUdpCtl.sent_count() == 2u64
+        let sent = FakeUdpCtl.sent()
+        let key = key_1_to_32()
+        let .Ok(rx75) = MediaTransport.new("aead_aes256_gcm_rtpsize", key.view_of(), 75u32, 0u16, 0u32) else { assert false; return }
+        let .Ok(p75) = rx75.open_packet(sent[0u64].view_of()) else { assert false; return }
+        assert p75.ssrc == 75u32 && p75.payload[3u64] == 0x75u8
+        let .Ok(rx76) = MediaTransport.new("aead_aes256_gcm_rtpsize", key.view_of(), 76u32, 0u16, 0u32) else { assert false; return }
+        let .Ok(p76) = rx76.open_packet(sent[1u64].view_of()) else { assert false; return }
+        assert p76.ssrc == 76u32 && p76.payload[3u64] == 0x76u8
+        assert m.diagnostics().active_sessions == 2u64 && m.diagnostics().media_frames_sent == 2u64
+        let d = m.shutdown_with_dave(80u64)
+        assert d.active_sessions == 0u64 && d.open_ws == 0u64 && d.open_udp == 0u64
+        assert MockDaveCtl.session_count() == 0u64 && FakeUdpCtl.active() == 0u64
+    }
+}
+
+
+
+
+
+

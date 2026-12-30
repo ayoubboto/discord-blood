@@ -1,0 +1,409 @@
+/// Bounded offline audio playback scheduler and metrics.
+///
+/// The player is deterministic: callers pass `now_ms` to `pump`, so playback timing, drift,
+/// buffering, backpressure, underrun/overrun handling and cancellation are testable without wall
+/// clock sleeps. It produces one Opus frame per scheduled 20 ms (or packet-duration) slot and
+/// calls either an `AudioSink` or the real `VoiceManager` media-transport path.
+namespace bdiscord_voice;
+
+pub const DEFAULT_AUDIO_BUFFER_CAPACITY_FRAMES: u64 = 25u64;
+pub const DEFAULT_AUDIO_INITIAL_BUFFER_FRAMES: u64 = 2u64;
+pub const DEFAULT_AUDIO_MAX_FRAMES_PER_PUMP: u64 = 8u64;
+pub const DEFAULT_AUDIO_MAX_CATCHUP_MS: u64 = 200u64;
+
+@derive(Copy, Eq, Show)
+pub struct AudioPlayerConfig {
+    pub volume: f32 = 1.0f32,
+    pub buffer_capacity_frames: u64 = DEFAULT_AUDIO_BUFFER_CAPACITY_FRAMES,
+    pub initial_buffer_frames: u64 = DEFAULT_AUDIO_INITIAL_BUFFER_FRAMES,
+    pub max_frames_per_pump: u64 = DEFAULT_AUDIO_MAX_FRAMES_PER_PUMP,
+    pub max_catchup_ms: u64 = DEFAULT_AUDIO_MAX_CATCHUP_MS,
+}
+
+pub fn AudioPlayerConfig.default() -> AudioPlayerConfig { AudioPlayerConfig {} }
+
+pub fn AudioPlayerConfig.validate(c: AudioPlayerConfig) -> Result<(), PlaybackError> {
+    if !(c.volume >= 0.0f32 && c.volume <= 2.0f32) { return .Err(.InvalidVolume) }
+    if c.buffer_capacity_frames == 0u64 || c.buffer_capacity_frames > 1000u64 { return .Err(.InvalidAudio) }
+    if c.initial_buffer_frames == 0u64 || c.initial_buffer_frames > c.buffer_capacity_frames { return .Err(.InvalidAudio) }
+    if c.max_frames_per_pump == 0u64 || c.max_frames_per_pump > 64u64 { return .Err(.InvalidAudio) }
+    if c.max_catchup_ms > 10_000u64 { return .Err(.InvalidAudio) }
+    .Ok(())
+}
+
+@derive(Copy, Eq, Show)
+pub enum SinkResult { Accepted, Backpressure, Failed }
+
+/// Optional playback destination seam. `AudioSink.Null` accepts frames without I/O; examples and
+/// tests can provide a fake transport sink, while `AudioPlayer.pump_voice` drives VoiceManager
+/// directly.
+pub service AudioSink default AudioSink.Null {
+    fn push(guild_id: str, frame: [u8], samples: u32, due_ms: u64) -> SinkResult;
+    fn state_changed(guild_id: str, state: PlaybackState, metrics: PlaybackMetrics);
+}
+
+pub layer AudioSink.Null: AudioSink {
+    fn push(guild_id: str, frame: [u8], samples: u32, due_ms: u64) -> SinkResult {
+        let _ = guild_id
+        let _ = frame
+        let _ = samples
+        let _ = due_ms
+        .Accepted
+    }
+    fn state_changed(guild_id: str, state: PlaybackState, metrics: PlaybackMetrics) {
+        let _ = guild_id
+        let _ = state
+        let _ = metrics
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlaybackPumpReport {
+    pub state: PlaybackState = .Idle,
+    pub frames_sent: u64 = 0u64,
+    pub underruns: u64 = 0u64,
+    pub overruns: u64 = 0u64,
+    pub buffer_len: u64 = 0u64,
+    pub drift_ms: i64 = 0i64,
+}
+
+pub fn PlaybackPumpReport.json(r: PlaybackPumpReport) -> str {
+    "{\"state\":${bdiscord.json_string(r.state.name())},\"frames_sent\":${r.frames_sent},\"underruns\":${r.underruns},\"overruns\":${r.overruns},\"buffer_len\":${r.buffer_len},\"drift_ms\":${r.drift_ms}}"
+}
+
+pub struct AudioPlayer {
+    priv config: AudioPlayerConfig = AudioPlayerConfig {},
+    priv track: Option<AudioTrack> = .None,
+    priv queue: Vec<OpusFrame> = [],
+    priv next_source_index: u64 = 0u64,
+    priv state: PlaybackState = .Idle,
+    priv volume: f32 = 1.0f32,
+    priv next_due_ms: u64 = 0u64,
+    priv last_now_ms: u64 = 0u64,
+    priv total_scheduled_ms: u64 = 0u64,
+    priv metrics: PlaybackMetrics = PlaybackMetrics {},
+    pub guild_id: str = "",
+}
+
+pub fn AudioPlayer.new(config: AudioPlayerConfig) -> AudioPlayer {
+    let cfg = if AudioPlayerConfig.validate(config) is .Ok(_) { config } else { AudioPlayerConfig.default() }
+    AudioPlayer { config: cfg, volume: cfg.volume, metrics: PlaybackMetrics {}, state: .Idle }
+}
+
+pub fn AudioPlayer.config(p: AudioPlayer) -> AudioPlayerConfig { p.config }
+pub fn AudioPlayer.state(p: AudioPlayer) -> PlaybackState { p.state }
+pub fn AudioPlayer.volume(p: AudioPlayer) -> f32 { p.volume }
+pub fn AudioPlayer.metrics(p: AudioPlayer) -> PlaybackMetrics { p.metrics.clone() }
+pub fn AudioPlayer.buffered_frames(p: AudioPlayer) -> u64 { p.queue.len() }
+pub fn AudioPlayer.track_loaded(p: AudioPlayer) -> bool { p.track is .Some(_) }
+pub fn AudioPlayer.guild_id(p: AudioPlayer) -> str { p.guild_id.clone() }
+
+pub fn AudioPlayer.bind_guild(mut p: AudioPlayer, guild_id: str) {
+    p.guild_id = guild_id.clone()
+}
+
+pub fn AudioPlayer.track_duration_ms(p: AudioPlayer) -> u64 {
+    match p.track {
+        .Some(t) => t.duration_ms,
+        .None => 0u64,
+    }
+}
+
+priv fn track_total_frames(p: AudioPlayer) -> u64 {
+    match p.track {
+        .Some(t) => t.frames.len(),
+        .None => 0u64,
+    }
+}
+
+priv fn frame_duration_ms(samples: u32) -> u64 {
+    let ms = (samples.to_u64() * 1000u64 + 24000u64) / 48000u64
+    if ms == 0u64 { 1u64 } else { ms }
+}
+
+priv fn refill_queue(mut p: AudioPlayer) {
+    let total = track_total_frames(p)
+    while p.queue.len() < p.config.buffer_capacity_frames && p.next_source_index < total {
+        let frame = match p.track {
+            .Some(t) => t.frames[p.next_source_index].clone(),
+            .None => break,
+        }
+        p.queue.push(move frame)
+        p.next_source_index += 1u64
+        p.metrics.frames_enqueued += 1u64
+    }
+    if p.queue.len() > p.metrics.buffer_high_water { p.metrics.buffer_high_water = p.queue.len() }
+}
+
+priv fn emit_state(p: AudioPlayer) needs { AudioSink } {
+    AudioSink.state_changed(p.guild_id, p.state, p.metrics)
+}
+
+priv fn is_cancelled(cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    match cancel {
+        .Some(t) => t.is_cancelled(),
+        .None => false,
+    }
+}
+
+pub fn AudioPlayer.load(mut p: AudioPlayer, move track: AudioTrack) -> Result<(), PlaybackError> needs { AudioEncoder } {
+    let loaded = track
+    if loaded.frames.len() == 0u64 { return .Err(.InvalidAudio) }
+    if p.volume != 1.0f32 {
+        loaded.apply_volume(p.volume)?
+    }
+    p.track = .Some(loaded)
+    p.queue.clear()
+    p.next_source_index = 0u64
+    p.state = .Buffering
+    p.next_due_ms = 0u64
+    p.last_now_ms = 0u64
+    p.total_scheduled_ms = 0u64
+    p.metrics = PlaybackMetrics {}
+    refill_queue(mut p)
+    if p.queue.len() == 0u64 { return .Err(.InvalidAudio) }
+    .Ok(())
+}
+
+pub fn AudioPlayer.load_source(mut p: AudioPlayer, move source: AudioSource) -> Result<(), PlaybackError> needs { AudioEncoder } {
+    let track = match AudioTrack.from_source(source) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    p.load(track)
+}
+
+pub fn AudioPlayer.set_volume(mut p: AudioPlayer, volume: f32) -> Result<(), PlaybackError> needs { AudioEncoder } {
+    if !(volume >= 0.0f32 && volume <= 2.0f32) { return .Err(.InvalidVolume) }
+    if p.track is .Some(_) && volume != p.volume {
+        let old_track = std.mem.take(mut p.track)
+        let .Some(track) = old_track else { p.volume = volume; return .Ok(()) }
+        let res = track.apply_volume(volume)
+        if res is .Err(_) {
+            let .Err(e) = res else { return .Err(.EncoderFailed) }
+            p.track = .Some(track)
+            return .Err(e)
+        }
+        let consumed = p.next_source_index - p.queue.len()
+        p.track = .Some(track)
+        p.queue.clear()
+        p.next_source_index = consumed
+        refill_queue(mut p)
+    }
+    p.volume = volume
+    .Ok(())
+}
+
+pub fn AudioPlayer.play(mut p: AudioPlayer, now_ms: u64) -> Result<(), PlaybackError> {
+    if p.track is .None { return .Err(.NotLoaded) }
+    match p.state {
+        .Playing => .Ok(()),
+        .Paused | .Buffering | .Idle | .Stopped | .Completed | .Failed => {
+            if p.queue.len() == 0u64 { refill_queue(mut p) }
+            if p.queue.len() == 0u64 {
+                if track_total_frames(p) == 0u64 { return .Err(.InvalidAudio) }
+                p.state = .Completed
+                return .Ok(())
+            }
+            if p.metrics.started_at_ms == 0u64 { p.metrics.started_at_ms = now_ms }
+            p.state = .Playing
+            p.next_due_ms = now_ms
+            p.last_now_ms = now_ms
+            .Ok(())
+        },
+    }
+}
+
+pub fn AudioPlayer.pause(mut p: AudioPlayer, now_ms: u64) -> Result<(), PlaybackError> {
+    if !(p.state is .Playing) { return .Err(.InvalidState) }
+    p.state = .Paused
+    p.last_now_ms = now_ms
+    .Ok(())
+}
+
+pub fn AudioPlayer.stop(mut p: AudioPlayer, now_ms: u64) -> PlaybackMetrics {
+    p.last_now_ms = now_ms
+    p.queue.clear()
+    p.track = .None
+    p.next_source_index = 0u64
+    p.state = .Stopped
+    p.metrics.clone()
+}
+
+pub fn AudioPlayer.cancel(mut p: AudioPlayer, now_ms: u64) -> PlaybackMetrics {
+    p.last_now_ms = now_ms
+    p.queue.clear()
+    p.track = .None
+    p.next_source_index = 0u64
+    p.state = .Stopped
+    p.metrics.cancellations += 1u64
+    p.metrics.clone()
+}
+
+pub fn AudioPlayer.pump(mut p: AudioPlayer, now_ms: u64, cancel: Option<std.tasks.CancelToken>) -> PlaybackPumpReport needs { AudioSink, std.tasks.Tasks } {
+    let previous = p.state
+    if is_cancelled(cancel) {
+        p.queue.clear()
+        p.track = .None
+        p.next_source_index = 0u64
+        p.state = .Stopped
+        p.metrics.cancellations += 1u64
+        emit_state(p)
+        return PlaybackPumpReport { state: p.state, frames_sent: 0u64, underruns: p.metrics.underruns, overruns: p.metrics.overruns, buffer_len: p.queue.len(), drift_ms: p.metrics.drift_ms }
+    }
+    if p.state is .Buffering {
+        refill_queue(mut p)
+        if p.queue.len() >= p.config.initial_buffer_frames || p.queue.len() == track_total_frames(p) {
+            if p.metrics.started_at_ms == 0u64 { p.metrics.started_at_ms = now_ms }
+            p.state = .Playing
+            p.next_due_ms = now_ms
+        }
+    }
+    p.last_now_ms = now_ms
+    if p.state is .Playing {
+        refill_queue(mut p)
+        let sent = 0u64
+        while sent < p.config.max_frames_per_pump {
+            if p.queue.len() == 0u64 {
+                if p.next_source_index >= track_total_frames(p) {
+                    p.state = .Completed
+                } else {
+                    p.metrics.underruns += 1u64
+                }
+                break
+            }
+            if now_ms < p.next_due_ms { break }
+            if now_ms > p.next_due_ms && now_ms - p.next_due_ms > p.config.max_catchup_ms {
+                p.metrics.overruns += 1u64
+                p.next_due_ms = now_ms
+            }
+            let bytes = p.queue[0u64].bytes.clone()
+            let samples = p.queue[0u64].samples
+            let due_ms = p.next_due_ms
+            let result = AudioSink.push(p.guild_id, bytes.view_of(), samples, due_ms)
+            match result {
+                .Accepted => {
+                    let .Some(popped) = p.queue.try_remove(0u64) else { break }
+                    let _ = popped
+                    p.metrics.frames_played += 1u64
+                    p.metrics.bytes_sent += bytes.len()
+                    p.metrics.last_frame_at_ms = now_ms
+                    let dur = frame_duration_ms(samples)
+                    p.total_scheduled_ms += dur
+                    p.metrics.scheduled_ms = p.total_scheduled_ms
+                    p.next_due_ms = due_ms.wrapping_add(dur)
+                    let drift = now_ms.to_i64() - due_ms.to_i64()
+                    p.metrics.drift_ms = drift
+                    let abs_drift = if drift < 0i64 { (-drift).to_u64() } else { drift.to_u64() }
+                    if abs_drift > p.metrics.max_drift_ms { p.metrics.max_drift_ms = abs_drift }
+                    sent += 1u64
+                },
+                .Backpressure => {
+                    p.metrics.backpressure_events += 1u64
+                    p.metrics.underruns += 1u64
+                    break
+                },
+                .Failed => {
+                    p.metrics.underruns += 1u64
+                    p.state = .Failed
+                    break
+                },
+            }
+        }
+        if p.state is .Playing && p.queue.len() == 0u64 && p.next_source_index >= track_total_frames(p) {
+            p.state = .Completed
+        }
+        refill_queue(mut p)
+        if p.state != previous { emit_state(p) }
+        return PlaybackPumpReport { state: p.state, frames_sent: sent, underruns: p.metrics.underruns, overruns: p.metrics.overruns, buffer_len: p.queue.len(), drift_ms: p.metrics.drift_ms }
+    }
+    if p.state != previous { emit_state(p) }
+    PlaybackPumpReport { state: p.state, frames_sent: 0u64, underruns: p.metrics.underruns, overruns: p.metrics.overruns, buffer_len: p.queue.len(), drift_ms: p.metrics.drift_ms }
+}
+
+/// Drive the real `VoiceManager` media transport path with scheduled Opus frames. The manager
+/// performs DAVE frame encryption (when required/ready), transport encryption and UDP delivery.
+pub fn AudioPlayer.pump_voice(mut p: AudioPlayer, mut manager: VoiceManager, now_ms: u64, cancel: Option<std.tasks.CancelToken>) -> PlaybackPumpReport needs { VoiceUdp, DaveProvider, std.tasks.Tasks } {
+    let previous = p.state
+    if is_cancelled(cancel) {
+        p.queue.clear()
+        p.track = .None
+        p.next_source_index = 0u64
+        p.state = .Stopped
+        p.metrics.cancellations += 1u64
+        return PlaybackPumpReport { state: p.state, frames_sent: 0u64, underruns: p.metrics.underruns, overruns: p.metrics.overruns, buffer_len: p.queue.len(), drift_ms: p.metrics.drift_ms }
+    }
+    if p.state is .Buffering {
+        refill_queue(mut p)
+        if p.queue.len() >= p.config.initial_buffer_frames || p.queue.len() == track_total_frames(p) {
+            if p.metrics.started_at_ms == 0u64 { p.metrics.started_at_ms = now_ms }
+            p.state = .Playing
+            p.next_due_ms = now_ms
+        }
+    }
+    p.last_now_ms = now_ms
+    if p.state is .Playing {
+        refill_queue(mut p)
+        let sent = 0u64
+        while sent < p.config.max_frames_per_pump {
+            if p.queue.len() == 0u64 {
+                if p.next_source_index >= track_total_frames(p) {
+                    p.state = .Completed
+                } else {
+                    p.metrics.underruns += 1u64
+                }
+                break
+            }
+            if now_ms < p.next_due_ms { break }
+            if now_ms > p.next_due_ms && now_ms - p.next_due_ms > p.config.max_catchup_ms {
+                p.metrics.overruns += 1u64
+                p.next_due_ms = now_ms
+            }
+            let bytes = p.queue[0u64].bytes.clone()
+            let samples = p.queue[0u64].samples
+            let due_ms = p.next_due_ms
+            let send_res = VoiceManager.send_audio_frame_at_with_dave(mut manager, p.guild_id, bytes.view_of(), samples, now_ms)
+            match send_res {
+                .Ok(_) => {
+                    let .Some(popped) = p.queue.try_remove(0u64) else { break }
+                    let _ = popped
+                    p.metrics.frames_played += 1u64
+                    p.metrics.bytes_sent += bytes.len()
+                    p.metrics.last_frame_at_ms = now_ms
+                    let dur = frame_duration_ms(samples)
+                    p.total_scheduled_ms += dur
+                    p.metrics.scheduled_ms = p.total_scheduled_ms
+                    p.next_due_ms = due_ms.wrapping_add(dur)
+                    let drift = now_ms.to_i64() - due_ms.to_i64()
+                    p.metrics.drift_ms = drift
+                    let abs_drift = if drift < 0i64 { (-drift).to_u64() } else { drift.to_u64() }
+                    if abs_drift > p.metrics.max_drift_ms { p.metrics.max_drift_ms = abs_drift }
+                    sent += 1u64
+                },
+                .Err(e) => {
+                    if e is .QueueFull {
+                        p.metrics.backpressure_events += 1u64
+                        p.metrics.underruns += 1u64
+                    } else {
+                        p.metrics.underruns += 1u64
+                        p.state = .Failed
+                    }
+                    break
+                },
+            }
+        }
+        if p.state is .Playing && p.queue.len() == 0u64 && p.next_source_index >= track_total_frames(p) {
+            p.state = .Completed
+        }
+        refill_queue(mut p)
+        return PlaybackPumpReport { state: p.state, frames_sent: sent, underruns: p.metrics.underruns, overruns: p.metrics.overruns, buffer_len: p.queue.len(), drift_ms: p.metrics.drift_ms }
+    }
+    if p.state != previous { let _ = previous }
+    PlaybackPumpReport { state: p.state, frames_sent: 0u64, underruns: p.metrics.underruns, overruns: p.metrics.overruns, buffer_len: p.queue.len(), drift_ms: p.metrics.drift_ms }
+}
+
+
+
+
+
+

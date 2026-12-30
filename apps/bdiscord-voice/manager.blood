@@ -47,10 +47,13 @@ priv struct Session {
     selected_mode: str = "",
     select_protocol_sent: bool = false,
     secret_key_len: u64 = 0u64,
+    secret_key: [u8; 32] = [0u8; 32],
+    media: Option<MediaTransport> = .None,
     dave_protocol_version: u16 = 0u16,
     dave_required: bool = false,
     dave_ready: bool = false,
     audio_ready: bool = false,
+    playback_ready: bool = false,
     speaking_sent: bool = false,
     speaking_flag: u8 = 0u8,
     seq_ack: i64 = -1i64,
@@ -122,8 +125,12 @@ priv fn phase_name(p: ConnectionPhase) -> str {
     }
 }
 
-priv fn readiness_of(s: Session) -> MediaReadiness {
-    MediaReadiness.evaluate(MediaPrerequisites { transport_ready: s.phase is .Ready, dave_required: s.dave_required, dave_ready: s.dave_ready, audio_ready: s.audio_ready })
+priv fn readiness_of(s: Session, config: VoiceConfig) -> MediaReadiness {
+    MediaReadiness.evaluate(MediaPrerequisites {
+        transport_ready: s.phase is .Ready, dave_required: s.dave_required, dave_ready: s.dave_ready,
+        audio_ready: s.audio_ready, playback_ready: s.playback_ready,
+        media_transport_enabled: config.media_transport_enabled,
+    })
 }
 
 priv fn dave_self_user_id(s: Session, config: VoiceConfig) -> str {
@@ -353,6 +360,16 @@ priv fn update_dave_ready(mut m: VoiceManager, idx: u64) needs { DaveProvider } 
     match DaveProvider.has_key_ratchet(id, self_id) {
         .Ok(true) => {
             let was = m.sessions[idx].dave_ready
+            if !was {
+                match DaveProvider.prepare_media(id, self_id) {
+                    .Ok(_) => (),
+                    .Err(e) => {
+                        m.sessions[idx].dave_ready = false
+                        dave_set_error(mut m, idx, e)
+                        return
+                    },
+                }
+            }
             m.sessions[idx].dave_ready = true
             m.sessions[idx].dave_error = ""
             if !was { m.diagnostics.dave_ready_events += 1u64 }
@@ -459,7 +476,7 @@ pub fn VoiceManager.status(m: VoiceManager, guild_id: str) -> Option<VoiceStatus
         guild_id: s.guild_id.clone(),
         channel_id: s.channel_id.clone(),
         phase: s.phase,
-        readiness: readiness_of(s),
+        readiness: readiness_of(s, m.config),
         self_mute: s.self_mute,
         self_deaf: s.self_deaf,
         selected_mode: s.selected_mode.clone(),
@@ -488,7 +505,7 @@ pub fn VoiceManager.statuses(m: VoiceManager) -> Vec<VoiceStatus> {
             guild_id: s.guild_id.clone(),
             channel_id: s.channel_id.clone(),
             phase: s.phase,
-            readiness: readiness_of(s),
+            readiness: readiness_of(s, m.config),
             self_mute: s.self_mute,
             self_deaf: s.self_deaf,
             selected_mode: s.selected_mode.clone(),
@@ -509,22 +526,131 @@ pub fn VoiceManager.statuses(m: VoiceManager) -> Vec<VoiceStatus> {
 
 pub fn VoiceManager.media_readiness(m: VoiceManager, guild_id: str) -> Result<MediaReadiness, VoiceError> {
     let .Some(idx) = find_session(m, guild_id) else { return .Err(.NotInVoice) }
-    .Ok(readiness_of(m.sessions[idx]))
+    .Ok(readiness_of(m.sessions[idx], m.config))
 }
 
-/// M2 boundary: audio transmission is always refused until M3 DAVE and M4 audio are complete.
+/// Mark the audio source (for example a prepared `AudioTrack`) ready for this guild.
+pub fn VoiceManager.set_audio_source_ready(mut m: VoiceManager, guild_id: str, ready: bool) -> Result<(), VoiceError> {
+    let .Some(idx) = find_session(m, guild_id) else { return .Err(.NotInVoice) }
+    m.sessions[idx].audio_ready = ready
+    .Ok(())
+}
+
+/// Mark the audio player/playback scheduler ready for this guild.
+pub fn VoiceManager.set_playback_ready(mut m: VoiceManager, guild_id: str, ready: bool) -> Result<(), VoiceError> {
+    let .Some(idx) = find_session(m, guild_id) else { return .Err(.NotInVoice) }
+    m.sessions[idx].playback_ready = ready
+    .Ok(())
+}
+
+/// Convenience for callers that treat source + player readiness as one audio readiness step.
+pub fn VoiceManager.set_audio_ready(mut m: VoiceManager, guild_id: str, ready: bool) -> Result<(), VoiceError> {
+    let .Some(idx) = find_session(m, guild_id) else { return .Err(.NotInVoice) }
+    m.sessions[idx].audio_ready = ready
+    m.sessions[idx].playback_ready = ready
+    .Ok(())
+}
+
+/// Legacy M2/M3 boundary: this method never sends plaintext or unverified media. Use the M4
+/// `send_audio_frame_at` / `AudioPlayer.pump_voice` path when all prerequisites are satisfied.
 pub fn VoiceManager.send_audio(mut m: VoiceManager, guild_id: str, frame: [u8]) -> Result<(), VoiceError> {
     let _ = frame
     let .Some(idx) = find_session(m, guild_id) else { return .Err(.NotInVoice) }
-    let ready = readiness_of(m.sessions[idx])
+    let ready = readiness_of(m.sessions[idx], m.config)
     if !ready.media_ready {
         m.diagnostics.media_sends_blocked += 1u64
         if ready.transport_ready && ready.dave_required && !ready.dave_ready { return .Err(.DAVEUnavailable) }
         return .Err(.MediaNotReady)
     }
-    // M2 does not implement transport or DAVE media encryption; never send plaintext audio.
     m.diagnostics.media_sends_blocked += 1u64
     .Err(.MediaNotReady)
+}
+
+/// Send one Opus frame through the M4 media transport path. Requires transport readiness, audio
+/// source/playback readiness, `VoiceConfig.media_transport_enabled`, and (when negotiated) a ready
+/// official DAVE provider. Uses the fail-closed `DaveProvider.Unavailable` default.
+pub fn VoiceManager.send_audio_frame_at(mut m: VoiceManager, guild_id: str, frame: [u8], samples: u32, now_ms: u64) -> Result<(), VoiceError> needs { VoiceUdp } {
+    provide { DaveProvider.Unavailable } {
+        m.send_audio_frame_at_with_dave(guild_id, frame, samples, now_ms)
+    }
+}
+
+/// M4 media send with explicit DAVE provider. Order: DAVE frame encryption (if required) ->
+/// RTP/transport encryption -> bounded UDP send. No live Discord transmission is performed by
+/// offline tests; all errors fail closed and no unencrypted frame is sent.
+pub fn VoiceManager.send_audio_frame_at_with_dave(mut m: VoiceManager, guild_id: str, frame: [u8], samples: u32, now_ms: u64) -> Result<(), VoiceError> needs { VoiceUdp, DaveProvider } {
+    let .Some(idx) = find_session(m, guild_id) else { return .Err(.NotInVoice) }
+    let ready = readiness_of(m.sessions[idx], m.config)
+    if !ready.media_ready {
+        m.diagnostics.media_sends_blocked += 1u64
+        if ready.transport_ready && ready.dave_required && !ready.dave_ready { return .Err(.DAVEUnavailable) }
+        if !ready.transport_ready { return .Err(.NotReady) }
+        return .Err(.MediaNotReady)
+    }
+    if frame.len() == 0u64 || frame.len() > 4096u64 || samples == 0u32 || samples > MAX_OPUS_FRAME_SAMPLES {
+        m.diagnostics.media_sends_blocked += 1u64
+        m.diagnostics.media_send_failures += 1u64
+        return .Err(.MediaNotReady)
+    }
+    match m.request_speaking_at(guild_id, true, now_ms) {
+        .Ok(_) => (),
+        .Err(e) => { m.diagnostics.media_sends_blocked += 1u64; return .Err(e) },
+    }
+    let encrypted: Vec<u8> = if m.sessions[idx].dave_required {
+        let .Some(dave_id) = m.sessions[idx].dave_session else {
+            m.diagnostics.media_sends_blocked += 1u64
+            m.diagnostics.media_send_failures += 1u64
+            return .Err(.DAVEUnavailable)
+        }
+        match DaveProvider.encrypt_media(dave_id, m.sessions[idx].ssrc, frame) {
+            .Ok(bytes) => bytes,
+            .Err(e) => {
+                m.diagnostics.media_sends_blocked += 1u64
+                m.diagnostics.media_send_failures += 1u64
+                m.diagnostics.dave_failures += 1u64
+                m.sessions[idx].dave_error = DaveError.name(e)
+                if e is .KeyRatchetFailed || e is .ProviderUnavailable || e is .NotInitialized {
+                    return .Err(.DAVEUnavailable)
+                }
+                return .Err(.MediaNotReady)
+            },
+        }
+    } else {
+        let copy: Vec<u8> = []
+        for b in frame { copy.push_byte(b) }
+        copy
+    }
+    let .Some(mt) = std.mem.take(mut m.sessions[idx].media) else {
+        m.diagnostics.media_sends_blocked += 1u64
+        m.diagnostics.media_send_failures += 1u64
+        return .Err(.MediaNotReady)
+    }
+    let sealed = mt.seal_opus(encrypted.view_of(), samples)
+    m.sessions[idx].media = .Some(mt)
+    let .Ok(packet) = sealed else {
+        m.diagnostics.media_sends_blocked += 1u64
+        m.diagnostics.media_send_failures += 1u64
+        return .Err(.MediaNotReady)
+    }
+    let .Some(udp_id) = m.sessions[idx].udp_id else {
+        m.diagnostics.media_sends_blocked += 1u64
+        m.diagnostics.media_send_failures += 1u64
+        return .Err(.NotReady)
+    }
+    let ip = m.sessions[idx].udp_ip.clone()
+    let port = m.sessions[idx].udp_port
+    match VoiceUdp.send_to(udp_id, ip, port, packet.view_of()) {
+        .Ok(_) => {
+            m.diagnostics.media_frames_sent += 1u64
+            m.diagnostics.media_bytes_sent += packet.len()
+            .Ok(())
+        },
+        .Err(_) => {
+            m.diagnostics.media_sends_blocked += 1u64
+            m.diagnostics.media_send_failures += 1u64
+            .Err(.TransportUnavailable)
+        },
+    }
 }
 
 pub fn VoiceManager.diagnostics(m: VoiceManager) -> VoiceDiagnostics {
@@ -946,11 +1072,18 @@ priv fn reset_transport_fields(mut s: Session) {
     s.udp_port = 0u16
     s.selected_mode = ""
     s.select_protocol_sent = false
+    let old_media = std.mem.take(mut s.media)
+    match move old_media {
+        .Some(mt) => mt.wipe(),
+        .None => (),
+    }
+    std.mem.volatile_zero(mut s.secret_key)
     s.secret_key_len = 0u64
     s.dave_protocol_version = 0u16
     s.dave_required = false
     s.dave_ready = false
     s.audio_ready = false
+    s.playback_ready = false
     s.speaking_sent = false
     s.speaking_flag = 0u8
     s.seq_ack = -1i64
@@ -1510,14 +1643,33 @@ priv fn on_session_description(mut m: VoiceManager, idx: u64, v: std.json.Value,
     if mode != m.sessions[idx].selected_mode { fail_session(mut m, idx, .ProtocolError, now_ms); return }
     let .Some(key) = d.get_view("secret_key") else { fail_session(mut m, idx, .ProtocolError, now_ms); return }
     if !key.is_array() || key.len() != 32u64 { fail_session(mut m, idx, .ProtocolError, now_ms); return }
+    let key_bytes: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        let .Some(item) = key.at_view(i) else { fail_session(mut m, idx, .ProtocolError, now_ms); return }
+        let .Some(value) = item.as_u64() else { fail_session(mut m, idx, .ProtocolError, now_ms); return }
+        if value > 255u64 { fail_session(mut m, idx, .ProtocolError, now_ms); return }
+        key_bytes[i] = value.to_u8()
+    }
     let dave_raw = need_u64(d, "dave_protocol_version") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .ProtocolError, now_ms); return } }
     let dave_version = dave_raw.to_u16()
     if dave_version > m.config.max_dave_protocol_version { fail_session(mut m, idx, .DAVEUnavailable, now_ms); return }
+    let .Ok(media) = MediaTransport.new(mode, key_bytes, m.sessions[idx].ssrc, 0u16, 0u32) else {
+        fail_session(mut m, idx, .UnsupportedEncryptionMode, now_ms)
+        return
+    }
+    let old_media = std.mem.take(mut m.sessions[idx].media)
+    match move old_media {
+        .Some(mt) => mt.wipe(),
+        .None => (),
+    }
+    m.sessions[idx].secret_key = key_bytes
+    m.sessions[idx].media = .Some(media)
     m.sessions[idx].secret_key_len = key.len()
     m.sessions[idx].dave_protocol_version = dave_version
     m.sessions[idx].dave_required = dave_version > 0u16
     m.sessions[idx].dave_ready = false
     m.sessions[idx].audio_ready = false
+    m.sessions[idx].playback_ready = false
     m.sessions[idx].phase = .Ready
     m.sessions[idx].connect_deadline_ms = 0u64
     m.sessions[idx].discovery_deadline_ms = 0u64
@@ -1674,4 +1826,5 @@ priv fn handle_transport_closed(mut m: VoiceManager, idx: u64, code: u16, now_ms
         },
     }
 }
+
 

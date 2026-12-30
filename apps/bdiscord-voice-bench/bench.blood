@@ -1,4 +1,4 @@
-﻿/// Native benchmarks for optional voice protocol/queue/lifecycle hot paths.
+/// Native benchmarks for optional voice protocol/queue/lifecycle hot paths.
 /// Run with: `blood bench apps/bdiscord-voice-bench`.
 namespace bdiscord_voice_bench;
 
@@ -160,3 +160,123 @@ pub fn bench_voice_dave_unavailable_provider(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+// ---------------------------------------------------------------------------------------------
+// M4 audio/media transport benchmarks
+// ---------------------------------------------------------------------------------------------
+
+pub fn bench_voice_media_seal_aes(mut b: std.perf.Bencher) -> u64 {
+    let key: [u8; 32] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8]
+    let .Ok(t) = bdiscord_voice.MediaTransport.new("aead_aes256_gcm_rtpsize", key, 77u32, 0u16, 0u32) else { return 0u64 }
+    let payload: Vec<u8> = [0xF8u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+    let acc = 0u64
+    while b.step() {
+        match t.seal_opus(payload.view_of(), 960u32) {
+            .Ok(packet) => { acc = acc.wrapping_add(packet.len()) },
+            .Err(_) => (),
+        }
+    }
+    acc
+}
+
+pub fn bench_voice_media_seal_xchacha(mut b: std.perf.Bencher) -> u64 {
+    let key: [u8; 32] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8]
+    let .Ok(t) = bdiscord_voice.MediaTransport.new("aead_xchacha20_poly1305_rtpsize", key, 77u32, 0u16, 0u32) else { return 0u64 }
+    let payload: Vec<u8> = [0xF8u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+    let acc = 0u64
+    while b.step() {
+        match t.seal_opus(payload.view_of(), 960u32) {
+            .Ok(packet) => { acc = acc.wrapping_add(packet.len()) },
+            .Err(_) => (),
+        }
+    }
+    acc
+}
+
+pub fn bench_voice_media_open_aes(mut b: std.perf.Bencher) -> u64 {
+    let key: [u8; 32] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8]
+    let .Ok(t) = bdiscord_voice.MediaTransport.new("aead_aes256_gcm_rtpsize", key, 77u32, 0u16, 0u32) else { return 0u64 }
+    let payload: Vec<u8> = [0xF8u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+    let .Ok(packet) = t.seal_opus(payload.view_of(), 960u32) else { return 0u64 }
+    let .Ok(r) = bdiscord_voice.MediaTransport.new("aead_aes256_gcm_rtpsize", key, 77u32, 0u16, 0u32) else { return 0u64 }
+    let acc = 0u64
+    while b.step() {
+        match r.open_packet(packet.view_of()) {
+            .Ok(opened) => { acc = acc.wrapping_add(opened.payload.len()) },
+            .Err(_) => (),
+        }
+    }
+    acc
+}
+
+pub fn bench_voice_wav_parse(mut b: std.perf.Bencher) -> u64 {
+    let data: Vec<u8> = []
+    for i in 0..3840u64 {
+        let v = ((i % 200u64).to_i32() * 100i32 - 10000i32).to_i16().to_u16()
+        data.push_byte((v & 0xffu16).to_u8())
+        data.push_byte(((v >> 8u16) & 0xffu16).to_u8())
+    }
+    let wav: Vec<u8> = []
+    push_tag4(mut wav, "RIFF")
+    push_u32_le4(mut wav, (36u64 + data.len()).to_u32())
+    push_tag4(mut wav, "WAVE")
+    push_tag4(mut wav, "fmt ")
+    push_u32_le4(mut wav, 16u32)
+    push_u16_le4(mut wav, 1u16)
+    push_u16_le4(mut wav, 2u16)
+    push_u32_le4(mut wav, 48000u32)
+    push_u32_le4(mut wav, 192000u32)
+    push_u16_le4(mut wav, 4u16)
+    push_u16_le4(mut wav, 16u16)
+    push_tag4(mut wav, "data")
+    push_u32_le4(mut wav, data.len().to_u32())
+    wav.push_bytes(data.view_of())
+    let acc = 0u64
+    while b.step() {
+        match bdiscord_voice.decode_wav(wav.view_of()) {
+            .Ok(clip) => { acc = acc.wrapping_add(clip.samples.len()) },
+            .Err(_) => (),
+        }
+    }
+    acc
+}
+
+pub fn bench_voice_opus_frames_track(mut b: std.perf.Bencher) -> u64 {
+    let frames: Vec<bdiscord_voice.OpusFrame> = []
+    for i in 0..25u64 {
+        let bytes: Vec<u8> = [0xF8u8, (i & 0xffu64).to_u8(), 0x5Au8]
+        if bdiscord_voice.OpusFrame.new(bytes, 960u32) is .Ok(f) { frames.push(f) }
+    }
+    let acc = 0u64
+    while b.step() {
+        match bdiscord_voice.AudioTrack.from_opus_frames(frames.clone()) {
+            .Ok(track) => { acc = acc.wrapping_add(track.frames.len() + track.duration_ms) },
+            .Err(_) => (),
+        }
+    }
+    acc
+}
+pub fn bench_voice_playback_metrics_json(mut b: std.perf.Bencher) -> u64 {
+    let m = bdiscord_voice.PlaybackMetrics { frames_enqueued: 100u64, frames_played: 98u64, frames_dropped: 1u64, frames_skipped: 1u64, underruns: 2u64, overruns: 1u64, buffer_high_water: 25u64, bytes_sent: 3000u64, scheduled_ms: 2000u64 }
+    let acc = 0u64
+    while b.step() {
+        let j = bdiscord_voice.PlaybackMetrics.json(m)
+        acc = acc.wrapping_add(j.len())
+    }
+    acc
+}
+
+priv fn push_tag4(mut out: Vec<u8>, tag: str) {
+    for i in 0..4u64 { out.push_byte(tag.byte(i)) }
+}
+priv fn push_u16_le4(mut out: Vec<u8>, v: u16) {
+    out.push_byte((v & 0xffu16).to_u8())
+    out.push_byte(((v >> 8u16) & 0xffu16).to_u8())
+}
+priv fn push_u32_le4(mut out: Vec<u8>, v: u32) {
+    out.push_byte((v & 0xffu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xffu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xffu32).to_u8())
+    out.push_byte(((v >> 24u32) & 0xffu32).to_u8())
+}
+
