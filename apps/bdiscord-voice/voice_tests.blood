@@ -1205,7 +1205,9 @@ test "live WebSocket loopback adapter exchanges text binary and close with a loc
                 match VoiceTransport.connect(url, 0u64) {
                     .Ok(id) => {
                         let result = ""
-                        match VoiceTransport.next_event(id, 2_000u64) {
+                        // Manager pump uses deadline 0 for a non-blocking poll; the live adapter
+                        // must still drain the queued Hello instead of treating it as expired.
+                        match VoiceTransport.next_event(id, 0u64) {
                             .Ok(.Some(VoiceEvent.Text { text })) => if !text.contains("\"op\":8") { result = "missing hello" },
                             .Err(e) => { let _ = e.kind; result = "hello failed" },
                             _ => result = "bad hello event",

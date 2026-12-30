@@ -224,7 +224,11 @@ priv fn live_voice_next_event(state: std.sync.Mutex<LiveVoiceTransportState>, id
     match move slot {
         .Some(conn) => {
             let result: Result<Option<VoiceEvent>, VoiceTransportError> = try {
-                let deadline_ns = std.sys.Clock.now() + deadline_ms * 1_000_000u64
+                // Manager polls with deadline 0 each pump; a literal zero deadline is already
+                // expired for http.WsConn and would return Timeout without reading. Use a short
+                // bounded poll so queued voice frames (Hello/Ready/DAVE) are actually drained.
+                let effective_ms = if deadline_ms == 0u64 { 1u64 } else { deadline_ms }
+                let deadline_ns = std.sys.Clock.now() + effective_ms * 1_000_000u64
                 let event = conn.next_event(deadline_ns)?
                 let mapped: Option<VoiceEvent> = match event {
                     Option.Some(http.WsEvent.Message(http.WsMessage.Text(text))) => Option.Some(VoiceEvent.Text { text: text }),
