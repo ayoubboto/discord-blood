@@ -226,6 +226,7 @@ pub struct ScaleCaseReport {
     pub tick_p99_us: u64 = 0u64,
     pub tick_max_us: u64 = 0u64,
     pub fairness_spread_ms: u64 = 0u64,
+    pub fairness_window_ms: u64 = 0u64,
     pub pause_isolated: bool = false,
     pub contexts_opened: u64 = 0u64,
     pub contexts_closed: u64 = 0u64,
@@ -240,7 +241,7 @@ pub struct ScaleCaseReport {
 }
 
 pub fn ScaleCaseReport.json(r: ScaleCaseReport) -> str {
-    "{\"guilds\":${r.guilds},\"ok\":${if r.ok { "true" } else { "false" }},\"ticks\":${r.ticks},\"frames_sent\":${r.frames_sent},\"tracks_ended\":${r.tracks_ended},\"tick_median_us\":${r.tick_median_us},\"tick_p95_us\":${r.tick_p95_us},\"tick_p99_us\":${r.tick_p99_us},\"tick_max_us\":${r.tick_max_us},\"fairness_spread_ms\":${r.fairness_spread_ms},\"pause_isolated\":${if r.pause_isolated { "true" } else { "false" }},\"contexts_opened\":${r.contexts_opened},\"contexts_closed\":${r.contexts_closed},\"contexts_active_final\":${r.contexts_active_final},\"sessions_final\":${r.sessions_final},\"transport_active_final\":${r.transport_active_final},\"udp_active_final\":${r.udp_active_final},\"rss_start_bytes\":${r.rss_start_bytes},\"rss_peak_bytes\":${r.rss_peak_bytes},\"rss_end_bytes\":${r.rss_end_bytes},\"rss_delta_bytes\":${r.rss_delta_bytes}}"
+    "{\"guilds\":${r.guilds},\"ok\":${if r.ok { "true" } else { "false" }},\"ticks\":${r.ticks},\"frames_sent\":${r.frames_sent},\"tracks_ended\":${r.tracks_ended},\"tick_median_us\":${r.tick_median_us},\"tick_p95_us\":${r.tick_p95_us},\"tick_p99_us\":${r.tick_p99_us},\"tick_max_us\":${r.tick_max_us},\"fairness_spread_ms\":${r.fairness_spread_ms},\"fairness_window_ms\":${r.fairness_window_ms},\"pause_isolated\":${if r.pause_isolated { "true" } else { "false" }},\"contexts_opened\":${r.contexts_opened},\"contexts_closed\":${r.contexts_closed},\"contexts_active_final\":${r.contexts_active_final},\"sessions_final\":${r.sessions_final},\"transport_active_final\":${r.transport_active_final},\"udp_active_final\":${r.udp_active_final},\"rss_start_bytes\":${r.rss_start_bytes},\"rss_peak_bytes\":${r.rss_peak_bytes},\"rss_end_bytes\":${r.rss_end_bytes},\"rss_delta_bytes\":${r.rss_delta_bytes}}"
 }
 
 pub fn run_scale_case(guild_count: u64) -> ScaleCaseReport needs {
@@ -321,9 +322,9 @@ pub fn run_scale_case(guild_count: u64) -> ScaleCaseReport needs {
         let ticks = (track_frames / 960u64) * tracks + 8u64
         let pause_isolated = true
         let fairness_spread = 0u64
+        let fairness_start: Vec<u64> = Vec.filled(guild_count, 0u64)
         let paused = false
         let resume_at = 8u64
-        let sample_at = 14u64
         let tick = 0u64
         while tick < ticks {
             if guild_count >= 2u64 && tick == 4u64 {
@@ -354,23 +355,31 @@ pub fn run_scale_case(guild_count: u64) -> ScaleCaseReport needs {
             tick_samples.push(t1 - t0)
             now += 20u64
             tick += 1u64
-            if tick == sample_at && guild_count >= 2u64 {
-                let min_pos = 0u64
-                let max_pos = 0u64
+            if tick == 8u64 {
+                for i in 0..guild_count {
+                    let guild = "${2000u64 + i}"
+                    fairness_start[i] = match bdiscord_voice.MusicRuntime.snapshot(guild) { .Some(s) => s.position_ms, .None => 0u64 }
+                }
+            }
+            if tick == 18u64 && guild_count >= 2u64 {
+                let min_delta = 0u64
+                let max_delta = 0u64
                 let first = true
                 for i in 0..guild_count {
                     let guild = "${2000u64 + i}"
                     let pos = match bdiscord_voice.MusicRuntime.snapshot(guild) { .Some(s) => s.position_ms, .None => 0u64 }
+                    let delta = if pos >= fairness_start[i] { pos - fairness_start[i] } else { 0u64 }
                     if first {
-                        min_pos = pos
-                        max_pos = pos
+                        min_delta = delta
+                        max_delta = delta
                         first = false
                     } else {
-                        if pos < min_pos { min_pos = pos }
-                        if pos > max_pos { max_pos = pos }
+                        if delta < min_delta { min_delta = delta }
+                        if delta > max_delta { max_delta = delta }
                     }
                 }
-                fairness_spread = max_pos - min_pos
+                fairness_spread = max_delta - min_delta
+                report.fairness_window_ms = 200u64
             }
             let rss = std.perf.rss_bytes() ?? 0u64
             if rss > rss_peak { rss_peak = rss }

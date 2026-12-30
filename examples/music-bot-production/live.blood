@@ -37,6 +37,7 @@ pub fn run_production_live_until(token: str, config: ProductionConfig, self_user
     std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net,
     std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks,
     bdiscord_voice.DaveProvider, bdiscord_voice.AudioEncoder, bdiscord_voice.AudioCodecContexts,
+    bdiscord_voice_opus.LibOpusDiagnostics,
 } {
     let handler_config = config.bot.handler.clone()
     let app_config = config.bot.clone()
@@ -68,11 +69,24 @@ pub fn run_production_live_until(token: str, config: ProductionConfig, self_user
         let pump_stop = bdiscord.RunControl.new()
         let gate = std.sync.Channel.new<bdiscord.StartGate>(1u64)
         let _ = gate.send(bdiscord.StartGate.new(bdiscord.SessionStartLimit { remaining: 1u64, max_concurrency: 1u64 }))
+        let run_start_ms = std.sys.Clock.now() / 1_000_000u64
+        let diag_enabled = config.diagnostics.enabled
+        let diag_interval_ms = config.diagnostics.interval_ms
+        let diag_guild = config.bot.handler.guild_id.clone()
         let report = scope {
             let pumper = fork {
+                let next_diag_ms = run_start_ms + diag_interval_ms
                 while !pump_stop.is_stopping() && !control.is_stopping() {
                     let now = std.sys.Clock.now() / 1_000_000u64
                     let _ = bdiscord_voice.MusicRuntime.pump(now)
+                    if diag_enabled && now >= next_diag_ms {
+                        let opus_info = bdiscord_voice_opus.LibOpusDiagnostics.info()
+                        let dave_info = bdiscord_voice.DaveProvider.info()
+                        let dave_diag = bdiscord_voice.DaveProvider.diagnostics()
+                        let snap = production_diagnostics_snapshot(diag_guild, "periodic", now - run_start_ms, opus_info, dave_info, dave_diag)
+                        production_emit_diagnostics(true, snap.json())
+                        next_diag_ms = now + diag_interval_ms
+                    }
                     std.sys.Clock.sleep(std.time.millis(config.pump_interval_ms.to_i64()))
                 }
             }
@@ -82,12 +96,64 @@ pub fn run_production_live_until(token: str, config: ProductionConfig, self_user
             r
         }
         let _ = std.sync.Channel.into_vec(move gate)
-        let _ = bdiscord_voice.MusicRuntime.shutdown(std.sys.Clock.now() / 1_000_000u64)
+        let shutdown_start_ms = std.sys.Clock.now() / 1_000_000u64
+        let _ = bdiscord_voice.MusicRuntime.shutdown(shutdown_start_ms)
+        let shutdown_ms = (std.sys.Clock.now() / 1_000_000u64) - shutdown_start_ms
         let summary = std.text.with_capacity(320u64)
-        summary.push("music-bot-production: live run completion=${report.completion} effect_jobs=${report.effect.jobs_completed}/${report.effect.jobs_enqueued} ack_deferred=${report.effect.ack_deferred} ack_failed=${report.effect.ack_failed}\n")
+        summary.push("music-bot-production: live run completion=${report.completion} effect_jobs=${report.effect.jobs_completed}/${report.effect.jobs_enqueued} ack_deferred=${report.effect.ack_deferred} ack_failed=${report.effect.ack_failed} shutdown_ms=${shutdown_ms}\n")
         std.sys.Stdio.write_out(summary) ?? return 1u8
+        if diag_enabled {
+            let opus_info = bdiscord_voice_opus.LibOpusDiagnostics.info()
+            let dave_info = bdiscord_voice.DaveProvider.info()
+            let dave_diag = bdiscord_voice.DaveProvider.diagnostics()
+            let final_snap = production_diagnostics_snapshot(diag_guild, "final", std.sys.Clock.now() / 1_000_000u64 - run_start_ms, opus_info, dave_info, dave_diag)
+            final_snap.shutdown_duration_ms = shutdown_ms
+            final_snap.shutdown_bounded = shutdown_ms <= 5_000u64
+            production_emit_diagnostics(true, final_snap.json())
+        }
         if report.ok { 0u8 } else { 1u8 }
     }
+}
+
+/// Cooperative signal watcher for production live mode. Requests a graceful stop through the
+/// public RunControl on SIGINT/SIGTERM and keeps the watcher open until the owning scope marks
+/// done, so a repeated Ctrl-C cannot terminate before diagnostics/cleanup flush.
+pub fn production_signal_watch(control: bdiscord.RunControl, done: std.sync.Atomic<bool>) needs { std.sys.Signals } {
+    let opened: Result<std.sys.SignalWatcher, str> = try {
+        .Ok(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+    } catch {
+        std.sys.IoError { .. } => .Err("signal watcher unavailable"),
+    }
+    let watcher = match opened {
+        .Ok(w) => w,
+        .Err(_) => return,
+    }
+    let requested = false
+    while !done.load(std.sync.Ordering.Acquire) {
+        let got: Result<Option<std.sys.Signal>, str> = try {
+            .Ok(std.sys.Signals.wait(watcher, .Some(250_000_000u64))?)
+        } catch {
+            std.sys.IoError { .. } => .Err("signal wait failed"),
+        }
+        match got {
+            .Ok(.Some(sig)) => {
+                let _ = sig
+                if !requested {
+                    let _ = control.stop()
+                    requested = true
+                }
+            },
+            .Ok(.None) => (),
+            .Err(_) => break,
+        }
+    }
+    let closed: Result<(), str> = try {
+        std.sys.Signals.close(move watcher)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("signal watcher close failed"),
+    }
+    let _ = closed
 }
 
 /// Production live entry: validate configuration, initialize official providers, identify the bot
@@ -95,7 +161,7 @@ pub fn run_production_live_until(token: str, config: ProductionConfig, self_user
 pub fn run_production_live_main() -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net,
     std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks,
-    bdiscord_voice_opus.LibOpusShim, bdiscord_voice_dave.LibDaveShim,
+    std.sys.Signals, bdiscord_voice_opus.LibOpusShim, bdiscord_voice_dave.LibDaveShim,
 } {
     let .Some((token, config)) = production_config_from_env() else { return 2 }
     let opus_cfg = config.opus.clone()
@@ -122,6 +188,13 @@ pub fn run_production_live_main() -> u8 needs {
             },
         }
         let control = bdiscord.RunControl.new()
-        run_production_live_until(token, config, self_user_id, control)
+        let done = std.sync.Atomic.new<bool>(false)
+        scope {
+            let watcher = fork { production_signal_watch(control, done) }
+            let code = run_production_live_until(token, config, self_user_id, control)
+            done.store(true, std.sync.Ordering.Release)
+            let _ = std.tasks.Task.join(move watcher)
+            code
+        }
     }
 }

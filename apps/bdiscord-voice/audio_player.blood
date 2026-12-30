@@ -88,10 +88,47 @@ pub struct AudioPlayer {
     priv last_now_ms: u64 = 0u64,
     priv total_scheduled_ms: u64 = 0u64,
     priv prev_drift_ms: i64 = 0i64,
+    priv late_streak: u64 = 0u64,
     priv metrics: PlaybackMetrics = PlaybackMetrics {},
     priv codec: Option<u64> = .None,
     priv recovery_started_ms: Option<u64> = .None,
     pub guild_id: str = "",
+}
+
+/// Record both original-deadline lateness (before any overrun re-anchor) and post-recovery
+/// scheduling drift (against the effective scheduled deadline). Returns updated drift and
+/// consecutive-late streak.
+priv fn audio_timing_record(
+    mut m: PlaybackMetrics,
+    now_ms: u64,
+    original_due_ms: u64,
+    scheduled_due_ms: u64,
+    prev_drift_ms: i64,
+    late_streak: u64,
+) -> (i64, u64) {
+    if m.frames_played > 0u64 && now_ms >= m.last_frame_at_ms {
+        let gap = now_ms - m.last_frame_at_ms
+        if gap > m.max_delivery_gap_ms { m.max_delivery_gap_ms = gap }
+    }
+    let deadline_late = if now_ms > original_due_ms { now_ms - original_due_ms } else { 0u64 }
+    m.deadline_lateness_ms = deadline_late
+    if deadline_late > m.max_deadline_lateness_ms { m.max_deadline_lateness_ms = deadline_late }
+    let next_streak = if deadline_late > 0u64 {
+        m.late_frames += 1u64
+        if deadline_late >= 20u64 { m.missed_deadlines += 1u64 }
+        late_streak + 1u64
+    } else {
+        0u64
+    }
+    if next_streak > m.max_consecutive_late_frames { m.max_consecutive_late_frames = next_streak }
+    let drift = now_ms.to_i64() - scheduled_due_ms.to_i64()
+    m.drift_ms = drift
+    let abs_drift = if drift < 0i64 { (-drift).to_u64() } else { drift.to_u64() }
+    if abs_drift > m.max_drift_ms { m.max_drift_ms = abs_drift }
+    let jd = drift - prev_drift_ms
+    let abs_j = if jd < 0i64 { (-jd).to_u64() } else { jd.to_u64() }
+    if abs_j > m.jitter_ms { m.jitter_ms = abs_j }
+    (drift, next_streak)
 }
 
 @derive(Copy, Eq, Show)
@@ -252,6 +289,7 @@ pub fn AudioPlayer.load(mut p: AudioPlayer, move track: AudioTrack) -> Result<()
     p.last_now_ms = 0u64
     p.total_scheduled_ms = 0u64
     p.prev_drift_ms = 0i64
+    p.late_streak = 0u64
     p.recovery_started_ms = .None
     p.metrics = PlaybackMetrics {}
     p.metrics.frames_skipped = skipped_on_replace
@@ -407,6 +445,7 @@ pub fn AudioPlayer.pump(mut p: AudioPlayer, now_ms: u64, cancel: Option<std.task
     if p.state is .Playing {
         refill_queue(mut p)
         let sent = 0u64
+        let pump_started_late = false
         while sent < p.config.max_frames_per_pump {
             if p.queue.len() == 0u64 {
                 if p.next_source_index >= track_total_frames(p) {
@@ -417,38 +456,36 @@ pub fn AudioPlayer.pump(mut p: AudioPlayer, now_ms: u64, cancel: Option<std.task
                 break
             }
             if now_ms < p.next_due_ms { break }
+            let original_due_ms = p.next_due_ms
+            if now_ms > p.next_due_ms { pump_started_late = true }
             if now_ms > p.next_due_ms && now_ms - p.next_due_ms > p.config.max_catchup_ms {
                 p.metrics.overruns += 1u64
                 p.next_due_ms = now_ms
             }
+            let scheduled_due_ms = p.next_due_ms
             let bytes = p.queue[0u64].bytes.clone()
             let samples = p.queue[0u64].samples
-            let due_ms = p.next_due_ms
-            let result = AudioSink.push(p.guild_id, bytes.view_of(), samples, due_ms)
+            let result = AudioSink.push(p.guild_id, bytes.view_of(), samples, original_due_ms)
             match result {
                 .Accepted => {
                     let .Some(popped) = p.queue.try_remove(0u64) else { break }
                     let _ = popped
+                    let (next_drift, next_streak) = audio_timing_record(mut p.metrics, now_ms, original_due_ms, scheduled_due_ms, p.prev_drift_ms, p.late_streak)
+                    p.prev_drift_ms = next_drift
+                    p.late_streak = next_streak
                     p.metrics.frames_played += 1u64
                     p.metrics.bytes_sent += bytes.len()
                     p.metrics.last_frame_at_ms = now_ms
                     let dur = frame_duration_ms(samples)
                     p.total_scheduled_ms += dur
                     p.metrics.scheduled_ms = p.total_scheduled_ms
-                    p.next_due_ms = due_ms.wrapping_add(dur)
-                    let drift = now_ms.to_i64() - due_ms.to_i64()
-                    p.metrics.drift_ms = drift
-                    let abs_drift = if drift < 0i64 { (-drift).to_u64() } else { drift.to_u64() }
-                    if abs_drift > p.metrics.max_drift_ms { p.metrics.max_drift_ms = abs_drift }
-                    let jd = drift - p.prev_drift_ms
-                    let abs_j = if jd < 0i64 { (-jd).to_u64() } else { jd.to_u64() }
-                    if abs_j > p.metrics.jitter_ms { p.metrics.jitter_ms = abs_j }
-                    p.prev_drift_ms = drift
+                    p.next_due_ms = scheduled_due_ms.wrapping_add(dur)
                     sent += 1u64
                 },
                 .Backpressure => {
                     p.metrics.backpressure_events += 1u64
                     p.metrics.underruns += 1u64
+                    p.metrics.delayed_frames += 1u64
                     break
                 },
                 .Failed => {
@@ -458,6 +495,10 @@ pub fn AudioPlayer.pump(mut p: AudioPlayer, now_ms: u64, cancel: Option<std.task
                     break
                 },
             }
+        }
+        if sent > 1u64 && pump_started_late {
+            p.metrics.catch_up_bursts += 1u64
+            if sent > p.metrics.max_catch_up_frames { p.metrics.max_catch_up_frames = sent }
         }
         if p.state is .Playing && p.queue.len() == 0u64 && p.next_source_index >= track_total_frames(p) {
             p.state = .Completed
@@ -501,6 +542,7 @@ pub fn AudioPlayer.pump_voice(mut p: AudioPlayer, mut manager: VoiceManager, now
     if p.state is .Playing {
         refill_queue(mut p)
         let sent = 0u64
+        let pump_started_late = false
         while sent < p.config.max_frames_per_pump {
             if p.queue.len() == 0u64 {
                 if p.next_source_index >= track_total_frames(p) {
@@ -511,12 +553,16 @@ pub fn AudioPlayer.pump_voice(mut p: AudioPlayer, mut manager: VoiceManager, now
                 break
             }
             if now_ms < p.next_due_ms { break }
+            let original_due_ms = p.next_due_ms
+            if now_ms > p.next_due_ms { pump_started_late = true }
             if now_ms > p.next_due_ms && now_ms - p.next_due_ms > p.config.max_catchup_ms {
                 p.metrics.overruns += 1u64
                 p.next_due_ms = now_ms
             }
+            let scheduled_due_ms = p.next_due_ms
             let gate = voice_send_gate(manager, p.guild_id)
             if gate is .Transient {
+                p.metrics.delayed_frames += 1u64
                 let _ = audio_player_recovery_wait(mut p, now_ms)
                 break
             }
@@ -526,34 +572,29 @@ pub fn AudioPlayer.pump_voice(mut p: AudioPlayer, mut manager: VoiceManager, now
             }
             let bytes = p.queue[0u64].bytes.clone()
             let samples = p.queue[0u64].samples
-            let due_ms = p.next_due_ms
             let send_res = VoiceManager.send_audio_frame_at_with_dave(mut manager, p.guild_id, bytes.view_of(), samples, now_ms)
             match send_res {
                 .Ok(_) => {
                     let .Some(popped) = p.queue.try_remove(0u64) else { break }
                     let _ = popped
                     p.recovery_started_ms = .None
+                    let (next_drift, next_streak) = audio_timing_record(mut p.metrics, now_ms, original_due_ms, scheduled_due_ms, p.prev_drift_ms, p.late_streak)
+                    p.prev_drift_ms = next_drift
+                    p.late_streak = next_streak
                     p.metrics.frames_played += 1u64
                     p.metrics.bytes_sent += bytes.len()
                     p.metrics.last_frame_at_ms = now_ms
                     let dur = frame_duration_ms(samples)
                     p.total_scheduled_ms += dur
                     p.metrics.scheduled_ms = p.total_scheduled_ms
-                    p.next_due_ms = due_ms.wrapping_add(dur)
-                    let drift = now_ms.to_i64() - due_ms.to_i64()
-                    p.metrics.drift_ms = drift
-                    let abs_drift = if drift < 0i64 { (-drift).to_u64() } else { drift.to_u64() }
-                    if abs_drift > p.metrics.max_drift_ms { p.metrics.max_drift_ms = abs_drift }
-                    let jd = drift - p.prev_drift_ms
-                    let abs_j = if jd < 0i64 { (-jd).to_u64() } else { jd.to_u64() }
-                    if abs_j > p.metrics.jitter_ms { p.metrics.jitter_ms = abs_j }
-                    p.prev_drift_ms = drift
+                    p.next_due_ms = scheduled_due_ms.wrapping_add(dur)
                     sent += 1u64
                 },
                 .Err(e) => {
                     if e is .QueueFull || e is .DAVEUnavailable || e is .NotReady || e is .TransportUnavailable {
                         // Transient: DAVE transition/epoch, reconnect or outbound backpressure.
                         // Keep the frame queued and retry on a later tick until the recovery deadline.
+                        p.metrics.delayed_frames += 1u64
                         let _ = audio_player_recovery_wait(mut p, now_ms)
                     } else {
                         // Permanent (for example invalid frame, seal failure, missing media or a
@@ -563,6 +604,10 @@ pub fn AudioPlayer.pump_voice(mut p: AudioPlayer, mut manager: VoiceManager, now
                     break
                 },
             }
+        }
+        if sent > 1u64 && pump_started_late {
+            p.metrics.catch_up_bursts += 1u64
+            if sent > p.metrics.max_catch_up_frames { p.metrics.max_catch_up_frames = sent }
         }
         if p.state is .Playing && p.queue.len() == 0u64 && p.next_source_index >= track_total_frames(p) {
             p.state = .Completed

@@ -1312,3 +1312,69 @@ test "M5.7 partial-trim Ogg volume conversion fails closed across streaming and 
         assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
     }
 }
+
+test "M6.1 AudioPlayer timing preserves original deadline lateness catch-up bursts and overrun re-anchor" {
+    provide { TestAudioEncoder, TestAudioSink, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        let .Ok(track) = frames_track(8u64) else { assert false; return }
+        let p = AudioPlayer.new(AudioPlayerConfig { buffer_capacity_frames: 8u64, initial_buffer_frames: 2u64, max_frames_per_pump: 4u64, max_catchup_ms: 50u64 })
+        assert p.load(track) is .Ok(_)
+        assert p.play(0u64) is .Ok(_)
+        assert p.pump(0u64, .None).frames_sent == 1u64
+        // A 30 ms late pump catches up two frames within max_catchup_ms without overrun.
+        let burst = p.pump(50u64, .None)
+        assert burst.frames_sent == 2u64
+        let m1 = p.metrics()
+        assert m1.overruns == 0u64 && m1.catch_up_bursts == 1u64 && m1.max_catch_up_frames == 2u64
+        assert m1.deadline_lateness_ms == 10u64 && m1.max_deadline_lateness_ms == 30u64
+        assert m1.late_frames == 2u64 && m1.missed_deadlines == 1u64 && m1.max_consecutive_late_frames == 2u64
+        assert m1.delayed_frames == 0u64
+        // A large late pump exceeds max_catchup_ms: overrun re-anchors scheduling drift to zero,
+        // but original deadline lateness is retained and the sink sees the original deadline.
+        let over = p.pump(200u64, .None)
+        assert over.frames_sent == 1u64
+        let m2 = p.metrics()
+        assert m2.overruns == 1u64 && m2.drift_ms == 0i64
+        assert m2.deadline_lateness_ms == 140u64 && m2.max_deadline_lateness_ms == 140u64
+        assert m2.late_frames == 3u64 && m2.missed_deadlines == 2u64 && m2.max_consecutive_late_frames == 3u64
+        assert m2.max_delivery_gap_ms == 150u64
+        let dues = TestSinkCtl.due_times()
+        assert dues.len() == 4u64 && dues[3u64] == 60u64
+        // On-time delivery resets the consecutive-late streak.
+        assert p.pump(220u64, .None).frames_sent == 1u64
+        let m3 = p.metrics()
+        assert m3.deadline_lateness_ms == 0u64 && m3.late_frames == 3u64
+        assert p.pump(240u64, .None).frames_sent == 1u64
+        assert p.pump(260u64, .None).frames_sent == 1u64
+        assert p.pump(280u64, .None).state == PlaybackState.Completed
+        let m4 = p.metrics()
+        assert m4.frames_played == 8u64 && m4.overruns == 1u64 && m4.max_consecutive_late_frames == 3u64
+        assert m4.max_deadline_lateness_ms == 140u64
+    }
+}
+
+test "M6.1 StreamingAudioPlayer timing preserves original deadline lateness and overrun re-anchor" {
+    provide { std.sys.MemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        TestCodecCtl.reset()
+        let sp = StreamingAudioPlayer.new(AudioPlayerConfig { buffer_capacity_frames: 8u64, initial_buffer_frames: 2u64, max_frames_per_pump: 4u64, max_catchup_ms: 50u64 })
+        assert sp.load_source(AudioSourceSpec.synthetic(7680u64, 440u32, 6000i16)) is .Ok(_)
+        assert sp.play(0u64) is .Ok(_)
+        assert sp.pump(0u64, .None).frames_sent == 1u64
+        let burst = sp.pump(50u64, .None)
+        assert burst.frames_sent == 2u64
+        let m1 = sp.metrics()
+        assert m1.catch_up_bursts == 1u64 && m1.max_catch_up_frames == 2u64
+        assert m1.max_deadline_lateness_ms == 30u64 && m1.late_frames == 2u64 && m1.missed_deadlines == 1u64
+        let over = sp.pump(200u64, .None)
+        assert over.frames_sent == 1u64
+        let m2 = sp.metrics()
+        assert m2.overruns == 1u64 && m2.drift_ms == 0i64
+        assert m2.deadline_lateness_ms == 140u64 && m2.max_deadline_lateness_ms == 140u64
+        assert m2.missed_deadlines == 2u64 && m2.max_delivery_gap_ms == 150u64
+        let dues = TestSinkCtl.due_times()
+        assert dues.len() == 4u64 && dues[3u64] == 60u64
+        let _ = sp.stop(220u64)
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+    }
+}

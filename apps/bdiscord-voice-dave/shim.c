@@ -58,25 +58,21 @@ static void bdave_unload_library(void) {
  * The Blood provider layers also serialize their own calls with a Shared mutex; this lock makes
  * multiple provider layers or worker threads sharing the same native library safe as well. */
 #ifdef _WIN32
-static volatile LONG g_bdave_lock = 0;
+static SRWLOCK g_bdave_lock = SRWLOCK_INIT;
 static void bdave_lock_acquire(void) {
-    while (InterlockedCompareExchange(&g_bdave_lock, 1, 0) != 0) {
-        Sleep(0);
-    }
+    AcquireSRWLockExclusive(&g_bdave_lock);
 }
 static void bdave_lock_release(void) {
-    InterlockedExchange(&g_bdave_lock, 0);
+    ReleaseSRWLockExclusive(&g_bdave_lock);
 }
 #else
-#include <sched.h>
-static volatile int g_bdave_lock = 0;
+#include <pthread.h>
+static pthread_mutex_t g_bdave_lock = PTHREAD_MUTEX_INITIALIZER;
 static void bdave_lock_acquire(void) {
-    while (__sync_lock_test_and_set(&g_bdave_lock, 1) != 0) {
-        sched_yield();
-    }
+    pthread_mutex_lock(&g_bdave_lock);
 }
 static void bdave_lock_release(void) {
-    __sync_lock_release(&g_bdave_lock);
+    pthread_mutex_unlock(&g_bdave_lock);
 }
 #endif
 
@@ -190,15 +186,42 @@ static char g_loaded_path[BDAVE_MAX_PATH_BYTES + 1];
 static int g_log_counts[5];
 
 /* Native logs are always discarded before session creation. Only fixed severity counters are
- * retained; message text, file paths and raw protocol/key material are never copied or logged. */
+ * retained; message text, file paths and raw protocol/key material are never copied or logged.
+ * Counters use atomic increments so a native callback cannot race a diagnostics read. */
+static void bdave_log_count_inc(int idx) {
+#ifdef _WIN32
+    InterlockedIncrement((volatile LONG*)&g_log_counts[idx]);
+#else
+    __sync_fetch_and_add(&g_log_counts[idx], 1);
+#endif
+}
+
+static int bdave_log_count_get(int idx) {
+#ifdef _WIN32
+    return (int)InterlockedCompareExchange((volatile LONG*)&g_log_counts[idx], 0, 0);
+#else
+    return __sync_fetch_and_add(&g_log_counts[idx], 0);
+#endif
+}
+
+static void bdave_log_counts_clear(void) {
+    for (int i = 0; i < 5; ++i) {
+#ifdef _WIN32
+        InterlockedExchange((volatile LONG*)&g_log_counts[i], 0);
+#else
+        __sync_lock_test_and_set(&g_log_counts[i], 0);
+#endif
+    }
+}
+
 static void bdave_log_sink(int severity, const char* file, int line, const char* message) {
     (void)file;
     (void)line;
     (void)message;
     if (severity < 0 || severity > 4) {
-        g_log_counts[4] += 1;
+        bdave_log_count_inc(4);
     } else {
-        g_log_counts[severity] += 1;
+        bdave_log_count_inc(severity);
     }
 }
 
@@ -317,7 +340,7 @@ static int bdave_acquire_locked(const uint8_t* path, size_t len) {
     BDAVE_LOAD(p_decryptor_decrypt, "daveDecryptorDecrypt");
 
     memset(g_slots, 0, sizeof(g_slots));
-    memset(g_log_counts, 0, sizeof(g_log_counts));
+    bdave_log_counts_clear();
     g_active_sessions = 0;
     memcpy(g_loaded_path, path_buf, len + 1);
     g_refs = 1;
@@ -361,11 +384,11 @@ static int bdave_log_count_locked(int severity) {
     if (severity < 0 || severity > 4) {
         return 0;
     }
-    return g_log_counts[severity];
+    return bdave_log_count_get(severity);
 }
 
 static void bdave_reset_log_counts_locked(void) {
-    memset(g_log_counts, 0, sizeof(g_log_counts));
+    bdave_log_counts_clear();
 }
 
 static int bdave_session_create_locked(uint64_t* out_token) {

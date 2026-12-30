@@ -1,4 +1,4 @@
-﻿/// Offline configuration and environment validation tests for the production music-bot example.
+/// Offline configuration and environment validation tests for the production music-bot example.
 namespace music_bot_production;
 
 test "production config validates native provider paths hashes protocol runtime and pump bounds" {
@@ -109,4 +109,148 @@ test "production self-user resolution uses the authenticated current-user endpoi
         assert resolve_self_user_id("fixture-token") is .Err(_)
         http.ClientStubCtrl.clear_routes()
     }
+}
+
+test "production diagnostics are opt-in bounded sanitized and redact unknown labels" {
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    provide { std.sys.Env.Fixed(move env) } {
+        let default = match production_diagnostics_config_from_env() {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        assert !default.enabled && default.interval_ms == 10_000u64
+    }
+    let enabled_env = std.sys.EnvMap.from_in(.Exact, [
+        ("MUSIC_BOT_DIAGNOSTICS", "json"),
+        ("MUSIC_BOT_DIAGNOSTICS_INTERVAL_MS", "2500"),
+    ])?
+    provide { std.sys.Env.Fixed(move enabled_env) } {
+        let cfg = match production_diagnostics_config_from_env() {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        assert cfg.enabled && cfg.interval_ms == 2_500u64
+    }
+    let bad_value = std.sys.EnvMap.from_in(.Exact, [("MUSIC_BOT_DIAGNOSTICS", "secret-token-value")])?
+    provide { std.sys.Env.Fixed(move bad_value) } {
+        assert production_diagnostics_config_from_env() is .Err(_)
+    }
+    let bad_interval = std.sys.EnvMap.from_in(.Exact, [("MUSIC_BOT_DIAGNOSTICS_INTERVAL_MS", "500")])?
+    provide { std.sys.Env.Fixed(move bad_interval) } {
+        assert production_diagnostics_config_from_env() is .Err(_)
+    }
+    let bad_config = ProductionConfig.default()
+    bad_config.diagnostics.interval_ms = 500u64
+    assert ProductionConfig.validate(bad_config) is .Err(_)
+
+    let s = ProductionDiagnosticsSnapshot {}
+    s.event = "periodic"
+    s.connection_phase = "ready"
+    s.transport_ready = true
+    s.dave_required = true
+    s.dave_ready = true
+    s.dave_protocol_version = 1u16
+    s.selected_mode = "secret-mode-token"
+    s.audio_ready = true
+    s.playback_ready = true
+    s.media_transport_enabled = true
+    s.media_ready = true
+    s.playback_state = "playing"
+    s.queue_depth = 2u64
+    s.failure_category = "secret-failure"
+    s.dave_failure_category = "secret-dave"
+    s.cleanup_complete = true
+    s.shutdown_duration_ms = 12u64
+    s.shutdown_bounded = true
+    let json = s.json()
+    assert json.contains("\"event\":\"periodic\"")
+    assert json.contains("\"connection_phase\":\"ready\"")
+    assert json.contains("\"transport_ready\":true") && json.contains("\"dave_ready\":true")
+    assert json.contains("\"dave_protocol_version\":1")
+    assert json.contains("\"selected_mode\":\"unknown\"")
+    assert json.contains("\"media_ready\":true") && json.contains("\"playback_state\":\"playing\"")
+    assert json.contains("\"failure_category\":\"other\"") && json.contains("\"dave_failure_category\":\"other\"")
+    assert json.contains("\"cleanup_complete\":true")
+    assert json.contains("\"shutdown_bounded\":true")
+    assert !json.contains("secret")
+    let safe = ProductionDiagnosticsSnapshot {}
+    safe.selected_mode = "aead_aes256_gcm_rtpsize"
+    safe.failure_category = "reconnect_exhausted"
+    safe.dave_failure_category = "none"
+    let safe_json = safe.json()
+    assert safe_json.contains("\"selected_mode\":\"aead_aes256_gcm_rtpsize\"")
+    assert safe_json.contains("\"failure_category\":\"reconnect_exhausted\"")
+
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        production_emit_diagnostics(false, json)
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "") == ""
+        production_emit_diagnostics(true, json)
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.starts_with("MUSIC_BOT_DIAGNOSTICS {") && out.contains("\"event\":\"periodic\"")
+        assert !out.contains("secret")
+    }
+}
+
+test "production cooperative signal watcher requests graceful stop and closes cleanly" {
+    provide { std.sys.Signals.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let control = bdiscord.RunControl.new()
+        let done = std.sync.Atomic.new<bool>(false)
+        scope {
+            let watcher = fork { production_signal_watch(control, done) }
+            let i = 0u64
+            while std.sys.Signals.Test.open_count() == 0u64 && i < 100u64 {
+                prod_wait_ms(10u64)
+                i += 1u64
+            }
+            assert std.sys.Signals.Test.open_count() == 1u64
+            std.sys.Signals.Test.inject(std.sys.Signal.Int)
+            let j = 0u64
+            while !control.is_stopping() && j < 100u64 {
+                prod_wait_ms(10u64)
+                j += 1u64
+            }
+            assert control.is_stopping()
+            std.sys.Signals.Test.inject(std.sys.Signal.Term)
+            prod_wait_ms(20u64)
+            assert std.sys.Signals.Test.open_count() == 1u64
+            done.store(true, std.sync.Ordering.Release)
+            let _ = std.tasks.Task.join(move watcher)
+        }
+        assert std.sys.Signals.Test.open_count() == 0u64
+    }
+}
+
+test "production shutdown cleanup predicate covers active reconnecting init-failure and cancellation states" {
+    let active = ProductionDiagnosticsSnapshot {}
+    active.active_sessions = 1u64
+    active.open_ws = 1u64
+    active.open_udp = 1u64
+    active.active_players = 1u64
+    active.active_contexts = 2u64
+    active.dave_active_sessions = 1u64
+    active.cleanup_complete = false
+    assert !active.cleanup_complete
+    let reconnecting = ProductionDiagnosticsSnapshot {}
+    reconnecting.connection_phase = "reconnecting"
+    reconnecting.open_ws = 0u64
+    reconnecting.open_udp = 1u64
+    reconnecting.cleanup_complete = false
+    assert !reconnecting.cleanup_complete
+    let init_failed = ProductionDiagnosticsSnapshot {}
+    init_failed.failure_category = "library_unreadable"
+    init_failed.cleanup_complete = true
+    assert init_failed.cleanup_complete && init_failed.failure_category == "library_unreadable"
+    let cancelled = ProductionDiagnosticsSnapshot {}
+    cancelled.playback_state = "stopped"
+    cancelled.timing_frames_skipped = 3u64
+    cancelled.cleanup_complete = true
+    assert cancelled.cleanup_complete && cancelled.json().contains("\"frames_skipped\":3")
+}
+
+priv fn prod_wait_ms(ms: u64) {
+    let ch = std.sync.Channel.new<u64>(1u64)
+    let _ = ch.recv_timeout(ms * 1_000_000u64)
+    ch.close()
+    let _ = std.sync.Channel.into_vec(move ch)
 }

@@ -53,25 +53,21 @@ static void bopus_unload_library(void) {
  * The Blood provider layers also serialize their own calls with a Shared mutex; this lock makes
  * multiple provider layers or worker threads sharing the same native library safe as well. */
 #ifdef _WIN32
-static volatile LONG g_bopus_lock = 0;
+static SRWLOCK g_bopus_lock = SRWLOCK_INIT;
 static void bopus_lock_acquire(void) {
-    while (InterlockedCompareExchange(&g_bopus_lock, 1, 0) != 0) {
-        Sleep(0);
-    }
+    AcquireSRWLockExclusive(&g_bopus_lock);
 }
 static void bopus_lock_release(void) {
-    InterlockedExchange(&g_bopus_lock, 0);
+    ReleaseSRWLockExclusive(&g_bopus_lock);
 }
 #else
-#include <sched.h>
-static volatile int g_bopus_lock = 0;
+#include <pthread.h>
+static pthread_mutex_t g_bopus_lock = PTHREAD_MUTEX_INITIALIZER;
 static void bopus_lock_acquire(void) {
-    while (__sync_lock_test_and_set(&g_bopus_lock, 1) != 0) {
-        sched_yield();
-    }
+    pthread_mutex_lock(&g_bopus_lock);
 }
 static void bopus_lock_release(void) {
-    __sync_lock_release(&g_bopus_lock);
+    pthread_mutex_unlock(&g_bopus_lock);
 }
 #endif
 

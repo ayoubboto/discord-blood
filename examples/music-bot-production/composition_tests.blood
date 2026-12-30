@@ -627,6 +627,20 @@ test "production composition offline: effectful dispatch, official libopus+libda
             let opus_info = bdiscord_voice_opus.LibOpusDiagnostics.info()
             assert opus_info.frames_encoded > 0u64 && opus_info.frames_decoded > 0u64 && opus_info.active_contexts == 0u64
             assert ProdVoiceCtl.active() == 0u64 && ProdUdpCtl.active() == 0u64
+            let final_snap = production_diagnostics_snapshot(
+                "10", "final", 0u64,
+                bdiscord_voice_opus.LibOpusDiagnostics.info(),
+                bdiscord_voice.DaveProvider.info(),
+                bdiscord_voice.DaveProvider.diagnostics(),
+            )
+            final_snap.shutdown_duration_ms = 1u64
+            final_snap.shutdown_bounded = true
+            let final_json = final_snap.json()
+            assert final_json.contains("\"event\":\"final\"")
+            assert final_json.contains("\"cleanup_complete\":true")
+            assert final_json.contains("\"shutdown_bounded\":true")
+            assert final_json.contains("\"media_frames_sent\"") == false
+            assert !final_json.contains("fixture") && !final_json.contains("tok1")
         }
       }
     }

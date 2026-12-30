@@ -100,10 +100,28 @@ pub struct PlaybackMetrics {
     pub drift_ms: i64 = 0i64,
     pub max_drift_ms: u64 = 0u64,
     pub jitter_ms: u64 = 0u64,
+    /// Original deadline lateness for the last delivered frame (before any overrun re-anchor).
+    pub deadline_lateness_ms: u64 = 0u64,
+    /// Maximum original deadline lateness across delivered frames.
+    pub max_deadline_lateness_ms: u64 = 0u64,
+    /// Delivered frames whose original deadline was missed (lateness > 0).
+    pub late_frames: u64 = 0u64,
+    /// Delivered frames whose original deadline was missed by at least one 20 ms cadence slot.
+    pub missed_deadlines: u64 = 0u64,
+    /// Maximum consecutive late delivered frames per player.
+    pub max_consecutive_late_frames: u64 = 0u64,
+    /// Pumps that delivered more than one frame after starting behind schedule.
+    pub catch_up_bursts: u64 = 0u64,
+    /// Maximum frames delivered in one catch-up pump.
+    pub max_catch_up_frames: u64 = 0u64,
+    /// Maximum gap between consecutive delivered frames.
+    pub max_delivery_gap_ms: u64 = 0u64,
+    /// Frames retained/retried because of backpressure or transient readiness.
+    pub delayed_frames: u64 = 0u64,
 }
 
 pub fn PlaybackMetrics.json(m: PlaybackMetrics) -> str {
-    "{\"frames_enqueued\":${m.frames_enqueued},\"frames_played\":${m.frames_played},\"frames_dropped\":${m.frames_dropped},\"frames_skipped\":${m.frames_skipped},\"underruns\":${m.underruns},\"overruns\":${m.overruns},\"backpressure_events\":${m.backpressure_events},\"buffer_high_water\":${m.buffer_high_water},\"bytes_sent\":${m.bytes_sent},\"cancellations\":${m.cancellations},\"started_at_ms\":${m.started_at_ms},\"last_frame_at_ms\":${m.last_frame_at_ms},\"scheduled_ms\":${m.scheduled_ms},\"drift_ms\":${m.drift_ms},\"max_drift_ms\":${m.max_drift_ms},\"jitter_ms\":${m.jitter_ms}}"
+    "{\"frames_enqueued\":${m.frames_enqueued},\"frames_played\":${m.frames_played},\"frames_dropped\":${m.frames_dropped},\"frames_skipped\":${m.frames_skipped},\"underruns\":${m.underruns},\"overruns\":${m.overruns},\"backpressure_events\":${m.backpressure_events},\"buffer_high_water\":${m.buffer_high_water},\"bytes_sent\":${m.bytes_sent},\"cancellations\":${m.cancellations},\"started_at_ms\":${m.started_at_ms},\"last_frame_at_ms\":${m.last_frame_at_ms},\"scheduled_ms\":${m.scheduled_ms},\"drift_ms\":${m.drift_ms},\"max_drift_ms\":${m.max_drift_ms},\"jitter_ms\":${m.jitter_ms},\"deadline_lateness_ms\":${m.deadline_lateness_ms},\"max_deadline_lateness_ms\":${m.max_deadline_lateness_ms},\"late_frames\":${m.late_frames},\"missed_deadlines\":${m.missed_deadlines},\"max_consecutive_late_frames\":${m.max_consecutive_late_frames},\"catch_up_bursts\":${m.catch_up_bursts},\"max_catch_up_frames\":${m.max_catch_up_frames},\"max_delivery_gap_ms\":${m.max_delivery_gap_ms},\"delayed_frames\":${m.delayed_frames}}"
 }
 
 @derive(Copy, Eq, Show)

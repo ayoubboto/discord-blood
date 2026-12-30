@@ -9,6 +9,7 @@ pub struct ProductionConfig {
     pub dave: bdiscord_voice_dave.LibDaveConfig = bdiscord_voice_dave.LibDaveConfig.default(),
     pub max_runtime_seconds: u64 = 86_400u64,
     pub pump_interval_ms: u64 = 20u64,
+    pub diagnostics: ProductionDiagnosticsConfig = ProductionDiagnosticsConfig.default(),
 }
 
 pub fn production_opus_config() -> bdiscord_voice_opus.LibOpusConfig {
@@ -55,6 +56,10 @@ pub fn ProductionConfig.validate(c: ProductionConfig) -> Result<(), str> {
     if c.dave.max_sessions == 0u64 || c.dave.max_sessions > 1024u64 { return .Err("libdave max_sessions out of range") }
     if c.max_runtime_seconds == 0u64 || c.max_runtime_seconds > 315_360_000u64 { return .Err("max_runtime_seconds out of range") }
     if c.pump_interval_ms == 0u64 || c.pump_interval_ms > 1_000u64 { return .Err("pump_interval_ms out of range") }
+    match ProductionDiagnosticsConfig.validate(c.diagnostics) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
     .Ok(())
 }
 
@@ -100,6 +105,13 @@ pub fn production_config_from_env() -> Option<(str, ProductionConfig)> needs { s
             return .None
         }
         config.pump_interval_ms = ms
+    }
+    match production_diagnostics_config_from_env() {
+        .Ok(c) => config.diagnostics = c,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("music-bot-production: invalid diagnostics configuration: ${e}")
+            return .None
+        },
     }
     match ProductionConfig.validate(config) {
         .Ok(_) => .Some((token, config)),

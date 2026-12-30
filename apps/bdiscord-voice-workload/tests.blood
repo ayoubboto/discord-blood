@@ -112,3 +112,34 @@ test "M6 bounded resource stress cleans up contexts sessions streams and memory"
         }
     }
 }
+
+@tag("native")
+test "M6.1 native provider contention completes safely with clean counters and resources" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        bdiscord_voice_opus.LibOpusShim,
+        bdiscord_voice_dave.LibDaveShim,
+    } {
+        let opus_cfg = wl_opus_config()
+        let dave_cfg = wl_dave_config()
+        provide {
+            bdiscord_voice_opus.LibOpus.Live(opus_cfg),
+            bdiscord_voice_dave.LibDave.Live(dave_cfg),
+        } {
+            assert bdiscord_voice_opus.LibOpusDiagnostics.info().available
+            assert bdiscord_voice.DaveProvider.info().available
+            let r = run_concurrency_case()
+            assert r.ok && r.completed
+            assert r.workers == 4u64 && r.iterations == 64u64 && r.dave_iterations == 32u64
+            assert r.baseline_opus_errors == 0u64 && r.contended_opus_errors == 0u64
+            assert r.baseline_dave_errors == 0u64 && r.contended_dave_errors == 0u64
+            assert r.contexts_active_final == 0u64 && r.contexts_opened == r.contexts_closed
+            assert r.dave_active_sessions_final == 0u64 && r.dave_sessions_created == r.dave_sessions_destroyed
+            assert ConcurrencyReport.json(r).contains("\"ok\":true")
+        }
+    }
+}
