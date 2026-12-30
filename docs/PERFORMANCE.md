@@ -2,6 +2,19 @@
 
 This document records reproducible native Blood measurements for the SDK hot paths. It is a baseline, not a cross-machine comparison. Re-run on the same machine and compiler before comparing changes.
 
+## 0.17.0 M4.1 + M5 offline music/audio checkpoint (57 core benchmarks preserved + 26 voice/DAVE/audio/music pure benchmarks + native audio measurements)
+
+Pure-Blood benchmarks: `blood bench apps/bdiscord-voice-bench --samples 5 --min-ms 100 --json` exited 0 with **26/26** entries (22 M4 preserved + 4 M5 music). Core suite `blood bench apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler --samples 3 --min-ms 50 --json` exited 0 with **57/57** preserved. Single-run Windows x86-64 medians (host variance applies; no improvement claim):
+
+| M5 music benchmark | Median ns/iter | Allocs/iter |
+| --- | ---: | ---: |
+| `bench_music_queue_enqueue_pagination` | 1,070.12 | 5 |
+| `bench_music_queue_shuffle_move` | 2,667.04 | 5 |
+| `bench_music_policy_authorize` | 21.14 | 0 |
+| `bench_music_snapshot_json` | 569.20 | 23 |
+
+Native audio/music measurement runner (`apps/bdiscord-voice-audio-bench`, Windows x86-64, Blood 0.0.26, official libopus 1.6.1 + FFmpeg 9.0.1, single run): `ok=true`; libopus encode/decode and WAV-to-track timings as recorded in the M4 section below; 1000 music queue stress operations **302,600 ns**; 100-frame music player pump **2,342,600 ns** (100 frames completed, 0 failures); 4 interleaved guild music players x 25 frames **100 frames**; 50 repeated create/play/stop/destroy cycles all cleaned up; `music_player_heap_delta` ~51.8 KB and `music_player_cleanup_delta` ~1.37 MB during the runner (runtime/layer allocations included). M4.1 wall-clock runs: 100 frames (~2 s audio) normal **1,982 ms** and loaded **1,980 ms**, 0 underruns/overruns, max drift **5 ms**, jitter **4 ms**; 60 s WAV (11,520,044 bytes) streamed 100 frames with RSS ~4.30 MB → ~6.46 MB and bounded heap growth; streaming cancellation avg **1.1 us**, max **2.1 us**. These are bounded offline measurements, not live Discord playback or CPU-percentage claims.
+
 ## 0.17.0 M4 offline audio/media checkpoint (57 core benchmarks preserved + 22 voice/DAVE/audio pure benchmarks + native audio measurements)
 
 Pure-Blood benchmarks: `blood bench apps/bdiscord-voice-bench --samples 5 --min-ms 50 --json` exited 0 with **22/22** entries (16 M2/M3 preserved + 6 M4). All **57** core benchmarks remain unchanged/preserved. Single-run Windows x86-64 medians (host variance applies; no improvement claim):

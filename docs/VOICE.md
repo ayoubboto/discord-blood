@@ -1,6 +1,29 @@
-# Optional voice lifecycle, transport, DAVE provider and offline audio (0.17.0 M1–M4 checkpoint)
+# Optional voice lifecycle, transport, DAVE provider, offline audio and music player (0.17.0 M1-M5 checkpoint)
 
-> **Status:** unreleased development checkpoint on `develop/0.17.0` (M1 + M2 + M3 + M4 offline implementation). It provides optional connection lifecycle, voice transport/session management, an optional official `discord/libdave` provider, offline media transport encryption, an offline audio pipeline/player and optional official libopus/FFmpeg integrations. It has **not** been verified against live Discord voice or real encrypted Discord media, does not receive audio, and has no authenticated Discord operations. `v0.16.0-preview` remains the current published pre-release.
+> **Status:** unreleased development checkpoint on `develop/0.17.0` (M1 + M2 + M3 + M4 + M4.1 + M5 offline implementation). It provides optional connection lifecycle, voice transport/session management, an optional official `discord/libdave` provider, offline media transport encryption, a bounded streaming audio pipeline/player, a bounded music queue/player/manager/policy/runtime and optional official libopus/FFmpeg integrations. It has **not** been verified against live Discord voice or real encrypted Discord media, does not receive audio, and has no authenticated Discord operations. `v0.16.0-preview` remains the current published pre-release.
+
+## M5 offline music player, queue and controls checkpoint summary
+
+| Area | Delivered |
+| --- | --- |
+| Public music API | `MusicTrack`, `MusicQueue`, `QueuePage`, `MusicPlayer`, `MusicPlayerConfig`, `PlaybackSnapshot`, `RepeatMode`, `PlayerEvent`, `PlayerError`, `PlayerManager`, `MusicPolicy`/`MusicActor`/`MusicAction`, `MusicRuntime`/`MusicRuntimeConfig`/`MusicRuntimeDiagnostics` in `bdiscord_voice` |
+| Queue semantics | One `current` + bounded `upcoming` + bounded `history`; stable ids `t-<n>`; enqueue/enqueue_many/insert/play_next/remove/move/clear/skip/previous/shuffle/repeat off/one/all/pagination; seeded deterministic shuffle; atomic limit checks; `previous` respects the queue limit |
+| Player controls | play/pause/resume/skip/previous/stop/seek/volume/shuffle/repeat/now-playing/queue/auto-next/bounded failure circuit/idle disconnect/reconnect pause+resume/session replacement + explicit resume; bounded typed events and diagnostics; cleanup closes streams/voice/UDP resources |
+| Policy/safety | `MusicPolicy` checks CONNECT/SPEAK, voice membership, same channel, requester ownership, DJ role, moderator permission, cooldown, per-user/global queue limits, destructive clear moderator+confirmation, stale panel generation and refresh throttling. Component custom ids are routing data only and never authorize |
+| Runtime integration | `MusicRuntime` service wraps linear `VoiceManager` + `PlayerManager` under a mutex; join/play/pump/shutdown, voice status/snapshot/queue/events/diagnostics. `MusicRuntime.play` requires voice `Ready` and marks audio/playback ready |
+| M4.1 pipeline verification | `apps/bdiscord-voice-interop` runs full PCM -> official libopus encode -> two real official libdave v1.3.0 sessions -> AES-256-GCM/XChaCha20 RTP -> real localhost UDP -> open/decrypt -> libopus decode in both modes and RTP rollover. Streaming sources/player are bounded and cancellable; FFmpeg is local-path-only with protocol whitelist, no shell evaluation, bounded output/timeout and cancellable cleanup |
+| Example | Independently compiling `examples/music-bot`: 17 derived/effectful commands (`/join /leave /play /pause /resume /skip /stop /queue /nowplaying /volume /shuffle /repeat /remove /move /clear /seek /panel`), Components V2 control panel with generation-bearing custom IDs, configurable policy/safety/DJ/cooldown/limits/confirmation, extensible catalog, bounded `MusicPresence`, effectful `MusicBotApp`, deterministic offline simulator and demo encoder requiring no native codec |
+| Tests/benchmarks | **834/834** native tests (811 preserved + 23 new: 3 M4.1 streaming, 2 real-provider interop, 11 M5 core/policy/runtime, 2 M5 stress, 5 music-bot example); **83** pure benchmarks (57 core preserved + 26 voice/DAVE/audio/music); audio/music measurement runner `ok=true` |
+| Documentation | [MUSIC.md](MUSIC.md), [examples/music-bot/README.md](../examples/music-bot/README.md), updated VOICE/API/TESTING/PERFORMANCE/COMPATIBILITY/THREAT-MODEL/PLATFORM-SUPPORT/README/CHANGELOG/CI |
+| Limitations | No live Discord voice/audio transmission, no audio receive/recording, no authenticated Discord operations, no Linux/macOS execution in this environment; production codecs require the optional official libopus/libdave providers; example catalog is local/synthetic and application-provided providers handle external media |
+
+### M5 verification details (Windows x86-64, Blood 0.0.26)
+
+- **Native tests:** 834/834 passed (`picked=834 executed=834 passed=834 failed=0 skipped=0 refused=0`), preserving all 811 M4/M4.1 tests and adding 23: 3 M4.1 streaming tests, 2 real-provider localhost UDP interop tests, 11 M5 core/policy/runtime tests, 2 M5 stress tests and 5 music-bot example tests.
+- **Benchmarks:** 57/57 core benchmarks preserved; 26/26 voice/DAVE/audio/music pure benchmarks (22 preserved + 4 M5 music); audio/music measurement runner `ok=true` with official libopus 1.6.1 and FFmpeg 9.0.1.
+- **M4.1 real-provider interop:** `apps/bdiscord-voice-interop` 2/2 passed for both AES-256-GCM and XChaCha20-Poly1305 RTP modes plus RTP rollover over a real localhost UDP socket, with all native sessions and UDP sockets cleaned up.
+- **Music-bot example:** `examples/music-bot` 5/5 tests; `blood run examples/music-bot` prints all 20 scenarios true (`media_frames=8`, `udp_packets=9`, `active_udp=0`, `active_voice=0`); `inspect`/`doctor`/`try` via `simulator_exec_words` work offline.
+- **Independent consumers against local snapshot `v0.17.0-m5-ci`:** core-only (6 verified deps, check/lint 0, 1/1 test, build ok, run exits 2 without token), optional voice (7 deps, 1/1, `voice-consumer-ok=true`), optional DAVE (8 deps, `allow_ffi`, 2/2, real DLL run `dave-consumer-ok=true ... active=0 native_logs_discarded=7`), optional audio (9 deps, `allow_ffi`, 1/1, `audio-consumer-ok=true opus=true wav=true preencoded=true invalid=true ffmpeg_missing=true`), new music consumer (7 deps, 1/1, `music-consumer-ok=true queue=2 policy=true snapshot=true`, queue/policy/snapshot plus Opus-frame player with no native codec), and standalone 76-test bot (6 deps, check/lint 0, **76/76** native tests, build ok).
 
 ## M4 offline audio/media checkpoint summary
 
@@ -299,6 +322,50 @@ pub fn AudioPlayer.pump_voice(mut p: AudioPlayer, mut manager: VoiceManager, now
 ```
 
 `AudioPlayer.pump` is deterministic and does not sleep: callers pass monotonic `now_ms` and a bounded number of frames per pump. Queue capacity, initial buffering, catch-up limit, backpressure, underrun/overrun, drift, cancellation and byte/frame counters are bounded and exposed through `PlaybackMetrics`. `AudioSource.opus_frames` and single-stream Ogg Opus files need no encoder at unity volume; PCM/WAV/volume changes require an `AudioEncoder` provider such as `bdiscord_voice_opus.LibOpus.Live`. Missing dependencies surface `MissingDependency`; malformed input surfaces `InvalidAudio`/`UnsupportedFormat`/`DecoderFailed`.
+
+### Music player, queue and controls API (M5)
+
+```blood
+pub enum RepeatMode { Off, One, All }
+pub enum PlayerEvent { TrackQueued { .. }, TrackStarted { .. }, TrackEnded { .. }, TrackSkipped { .. }, TrackFailed { .. }, PlaybackPaused { .. }, PlaybackResumed { .. }, QueueFinished { .. }, PlayerDisconnected { .. }, PlayerDestroyed { .. }, PlaybackError { .. } }
+pub enum PlayerError { InvalidTrack, InvalidVolume, QueueFull, QueueEmpty, NotConnected, NotInVoiceChannel, NotSameVoiceChannel, ConfirmationRequired, Cooldown, NotPlaying, NotPaused, UnsupportedSeek, InvalidSeek, NoPrevious, MissingDependency, AudioFailure, TransportFailed, Unauthorized, StaleControl, Cancelled, NotFound, InvalidState, DuplicatePlayer, Capacity, Io }
+
+pub struct MusicTrack { pub id: str, pub title: str, pub artist: str, pub requester_id: str, pub source: AudioSourceSpec, pub duration_ms: u64, pub seekable: bool }
+pub struct MusicQueue { .. }
+pub fn MusicQueue.new(limit: u64, history_limit: u64) -> MusicQueue
+pub fn MusicQueue.enqueue(mut q, move track) -> Result<MusicTrack, PlayerError>
+pub fn MusicQueue.enqueue_many(mut q, move tracks) -> Result<Vec<MusicTrack>, PlayerError>
+pub fn MusicQueue.insert(mut q, position, move track) -> Result<MusicTrack, PlayerError>
+pub fn MusicQueue.play_next(mut q, move track) -> Result<MusicTrack, PlayerError>
+pub fn MusicQueue.remove(mut q, id) -> Result<MusicTrack, PlayerError>
+pub fn MusicQueue.move_track(mut q, from, to) -> Result<(), PlayerError>
+pub fn MusicQueue.pagination(q, offset, limit) -> QueuePage
+
+pub struct MusicPlayerConfig { pub audio: AudioPlayerConfig, pub queue_limit: u64, pub history_limit: u64, pub event_history_limit: u64, pub volume: f32, pub repeat_mode: RepeatMode, pub shuffle_seed: u64, pub idle_timeout_ms: u64, pub auto_disconnect_idle: bool, pub max_consecutive_failures: u64 }
+pub fn MusicPlayer.new(config, guild_id) -> MusicPlayer
+pub fn MusicPlayer.play/pause/resume/skip/previous/stop/seek/set_volume/shuffle/set_repeat/cycle_repeat/clear_queue/destroy(...)
+pub fn MusicPlayer.tick(p, now_ms) -> PlaybackPumpReport
+pub fn MusicPlayer.tick_voice(p, mut manager, now_ms) -> PlaybackPumpReport
+pub fn MusicPlayer.snapshot(p) -> PlaybackSnapshot
+
+pub fn PlayerManager.new(config) -> PlayerManager
+pub fn PlayerManager.new_with_limit(config, max_players) -> PlayerManager
+pub fn PlayerManager.ensure_player/play/enqueue/pause/resume/skip/previous/stop/seek/set_volume/set_repeat/shuffle/clear_queue/destroy_player/tick/tick_voice/shutdown/shutdown_voice/events/take_events/diagnostics(...)
+
+pub struct MusicPolicy { pub require_voice_membership: bool, pub require_same_voice_channel: bool, pub require_connect_permission: bool, pub require_speak_permission: bool, pub allow_requester_track_control: bool, pub dj_role_id: str, pub moderator_permission: u64, pub destructive_requires_moderator: bool, pub command_cooldown_ms: u64, pub max_queue_tracks: u64, pub max_tracks_per_user: u64, pub require_clear_confirmation: bool }
+pub fn MusicPolicy.authorize(p, actor, action, target_requester_id, bot_channel_id, last_action_ms, now_ms, confirmed_clear) -> Result<(), PlayerError>
+pub fn MusicPolicy.check_user_queue_limit(p, q, user_id) -> Result<(), PlayerError>
+pub fn MusicPolicy.check_panel_generation(expected, current) -> Result<(), PlayerError>
+pub fn MusicPolicy.refresh_allowed(last_refresh_ms, now_ms, min_interval_ms) -> bool
+
+pub service MusicRuntime {
+    fn join/leave/ensure_player/play/enqueue/enqueue_many/insert/play_next/remove/move_track/clear_upcoming/clear_queue/pause/resume/skip/previous/stop/seek/set_volume/shuffle/set_repeat/cycle_repeat/snapshot/queue/queue_page/history/voice_status/events/take_events/diagnostics/pump/shutdown(...);
+}
+pub layer MusicRuntime.Live(move manager: VoiceManager, config: MusicRuntimeConfig): MusicRuntime
+    needs { VoiceTransport, VoiceUdp, DaveProvider, AudioStreamProvider, AudioEncoder, std.tasks.Tasks }
+```
+
+See [MUSIC.md](MUSIC.md) for the beginner install/basic-bot/commands/queue/components/native-deps/missing-codecs/platform-limits guide and [examples/music-bot](../examples/music-bot/README.md) for the complete effectful command/panel example.
 
 ### Optional libopus provider and FFmpeg bridge
 

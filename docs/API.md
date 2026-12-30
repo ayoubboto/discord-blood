@@ -2,9 +2,19 @@
 
 > **Packaging note:** the SDK is the `bdiscord` library package in `apps/bdiscord`; the `bdiscord` executable is built from the separate `apps/bdiscord-cli` package. Independent projects install the published library with `blood pkg add github:ayoubboto/discord-blood@v0.16.0-preview --path apps/bdiscord`; see [Installation](INSTALL.md). The public `bdiscord` namespace and API are additive from 0.12.1. Blood 0.0.26 is required for the current `v0.16.0-preview` release; the previous `v0.15.0-preview` release used Blood 0.0.25. See [QUICKSTART.md](QUICKSTART.md) for runnable examples. **Status:** `v0.16.0-preview` is the current published pre-release, integrated on Blood 0.0.26. Windows x86-64 offline verification completed with Blood 0.0.26 (**736** tests, **57** benchmarks); M7-B focused live verification executed on 2026-12-29 with live defects fixed and re-verified offline, followed by a focused guided retest against corrected implementation `e5cabf5` (supervised counters/latency captured for runtime-status, public/private echo and cooldown; remaining interactive steps confirmed in the earlier guided attempt), while focused live verification for v0.15.0-preview remains recorded on Blood 0.0.25. Linux and macOS remain unverified and GitHub Actions remains blocked by the existing billing restriction.
 
-## 0.17.0 M1–M4 optional voice/audio additions (unreleased)
+## 0.17.0 M4.1 + M5 optional music/audio additions (unreleased)
 
-These APIs are in separate optional packages and are additive to the published `bdiscord` API: `bdiscord_voice` (`VoiceManager`, `AudioSource`, `AudioTrack`, `AudioPlayer`, `PlaybackState`, `PlaybackError`, `PlaybackMetrics`, `MediaTransport`, `AudioEncoder`/`AudioSink` seams), `bdiscord_voice_dave` (`DaveProvider`/`LibDave.Live`, media prepare/encrypt/decrypt), `bdiscord_voice_opus` (`LibOpus.Live`/`AudioEncoder`), and `bdiscord_voice_ffmpeg` (optional CLI bridge). See [VOICE.md](VOICE.md) for the full M4 API snippets, examples, provider installation/licensing and offline verification limits. Core `bdiscord` consumers remain unchanged.
+These APIs are additive to the published `bdiscord` API and live in optional packages:
+
+- **`bdiscord_voice`:** `VoiceManager`, `AudioSource`, `AudioTrack`, `AudioPlayer`, `PlaybackState`, `PlaybackError`, `PlaybackMetrics`, `MediaTransport`, `AudioEncoder`/`AudioSink` seams; M4.1 bounded streaming `AudioStreamProvider.Builtin` and `StreamingAudioPlayer` (local WAV/Ogg/synthetic/Opus sources, variable durations, seek, cancellation, wall-clock loop); M5 `MusicTrack`, `MusicQueue`, `QueuePage`, `MusicPlayer`, `MusicPlayerConfig`, `PlaybackSnapshot`, `RepeatMode`, `PlayerEvent`, `PlayerError`, `PlayerManager`, `MusicPolicy`/`MusicActor`/`MusicAction`, `MusicRuntime`/`MusicRuntimeConfig`/`MusicRuntimeDiagnostics`.
+- **`bdiscord_voice_dave`:** `DaveProvider`/`LibDave.Live`, media prepare/encrypt/decrypt; offline two-session MLS/frame interoperability with the official v1.3.0 provider.
+- **`bdiscord_voice_opus`:** `LibOpus.Live`/`AudioEncoder` (official libopus 1.6.1).
+- **`bdiscord_voice_ffmpeg`:** optional local-file CLI bridge with protocol whitelist, safe arguments, bounded output/timeout and cancellation cleanup.
+- **`examples/music-bot`:** independently compiling effectful bot example with 17 derived commands, Components V2 control panel, configurable policy/safety, extensible catalog and offline simulator.
+- **Core additive change:** interaction `Event.member_data` is now populated from the interaction `member` payload so examples/policies can evaluate role-based checks such as DJ roles; existing event fields and behavior are unchanged.
+
+See [MUSIC.md](MUSIC.md) for the full music API, commands, queue semantics, panel, native dependency and platform guide; [VOICE.md](VOICE.md) for M4.1/M5 details, provider installation/licensing and offline verification limits. Core `bdiscord` consumers remain unchanged and need no native library or FFI.
+
 
 ## 0.16.0 M7-A/M7-B additions (in v0.16.0-preview)
 
