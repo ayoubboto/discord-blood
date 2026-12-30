@@ -1,6 +1,20 @@
-# Optional voice lifecycle, transport and DAVE provider (0.17.0 M1–M3 checkpoint)
+# Optional voice lifecycle, transport, DAVE provider and offline audio (0.17.0 M1–M4 checkpoint)
 
-> **Status:** unreleased development checkpoint on `develop/0.17.0` (M1 + M2 + M3 offline implementation). It provides optional connection lifecycle, voice transport/session management, and an optional official `discord/libdave` provider behind a fail-closed boundary. It does **not** implement transport media encryption, Opus/FFmpeg audio or audio playback, does not send or receive audio, and has not been verified against live Discord voice. `v0.16.0-preview` remains the current published pre-release.
+> **Status:** unreleased development checkpoint on `develop/0.17.0` (M1 + M2 + M3 + M4 offline implementation). It provides optional connection lifecycle, voice transport/session management, an optional official `discord/libdave` provider, offline media transport encryption, an offline audio pipeline/player and optional official libopus/FFmpeg integrations. It has **not** been verified against live Discord voice or real encrypted Discord media, does not receive audio, and has no authenticated Discord operations. `v0.16.0-preview` remains the current published pre-release.
+
+## M4 offline audio/media checkpoint summary
+
+| Area | Delivered |
+| --- | --- |
+| M3 follow-up / Blood-native boundary | Investigated direct Blood FFI to libdave (`@indirect`, dynamic loader, callbacks, hot-box state). It works in a root program/test, but reusable Blood 0.0.26 library layers require propagating `std.Unsafe` and extern loader/API services to every consumer; the existing minimal C ABI shim (`apps/bdiscord-voice-dave/shim.c`) remains the isolated boundary, documented and free of custom crypto. Shim/provider extended with official libdave frame crypto (`daveEncryptorSetKeyRatchet`, prepare/encrypt/decrypt) and fail-closed default `DaveProvider` media methods |
+| Official libdave interoperability | Offline test `scripts/libdave-interop-fixture.mjs` implements the upstream `WasmBindings-test.ts` external-sender fixture pattern. Node maintained crypto signs the test-only MLS external Add proposal; all MLS group, ratchet and frame crypto is performed by two real official libdave DLL sessions. Group established, key ratchets matched, Opus frames encrypted/decrypted both directions, cleanup 0 active sessions. Library init and DAVE readiness are distinct from encrypted-media readiness |
+| Media transport | Pure-Blood `media.blood`: RTP Opus packetization (`0x80`, payload type `0x78`, sequence/timestamp/SSRC), `aead_aes256_gcm_rtpsize` using maintained `std.crypto.AesGcmKey`, `aead_xchacha20_poly1305_rtpsize` using maintained `std.crypto` ChaCha20/Poly1305 with standard HChaCha20 key derivation, 4-byte nonce suffix, 12-byte RTP header AAD, local open/tamper checks. Known-answer packets verified against independent Node crypto |
+| Audio pipeline | Pure-Blood `audio_source.blood`/`audio_player.blood`: `AudioSource` (`Pcm`, `Wav`, `OggOpus`, `OpusFrames`), `AudioTrack`, `AudioEncoder` seam (fail-closed `Unavailable` default), WAV parser (PCM 8/16/24/32, float32, extensible, chunk bounds), single-stream Ogg Opus demuxer (CRC, OpusHead/Tags, packet duration), linear resampling/folding to 48 kHz stereo, volume re-encode through provider, bounded deterministic `AudioPlayer` with `now_ms` scheduling, buffer capacity/initial buffering, backpressure, underrun/overrun/drift metrics, pause/resume/stop/cancel, cancellation token checks and cleanup |
+| Optional native audio providers | `apps/bdiscord-voice-opus` (`bdiscord_voice_opus`): minimal C shim dynamically loads verified official Xiph.Org libopus 1.6.1 (pinned source and Windows x64 DLL SHA-256), owns one 48 kHz stereo encoder/decoder, implements `AudioEncoder`; real encode/decode/volume/WAV/player tests. `apps/bdiscord-voice-ffmpeg`: optional CLI bridge invoking user-installed FFmpeg to decode local authorized/synthetic files to 48 kHz stereo PCM16 WAV bytes, bounded timeout/output and fail-closed missing/error paths. Neither is linked into core or pure voice packages |
+| VoiceManager media integration | `VoiceConfig.media_transport_enabled` (default false), session key capture into `MediaTransport`, additive `MediaReadiness` fields (`playback_ready`, `media_transport_enabled`), `set_audio_source_ready`/`set_playback_ready`/`set_audio_ready`, `send_audio_frame_at`/`send_audio_frame_at_with_dave` ordering DAVE frame encryption -> transport encryption -> bounded UDP send; legacy `send_audio` remains fail-closed; cleanup wipes key/transport state and closes UDP/provider resources |
+| Developer APIs/examples | `AudioSource`, `AudioTrack`, `AudioPlayer`, `PlaybackState`, `PlaybackError`, `PlaybackMetrics`, `AudioSink`, `AudioEncoder`; independently compiling `examples/voice-audio` demonstrates local WAV, pre-encoded Opus source, start/pause/resume/stop, volume, cancellation, missing dependency, invalid audio and fake voice transport delivery |
+| Tests/benchmarks | **811/811** native tests (all 783 M3 tests preserved + 20 voice/media/audio tests + 1 additional official libdave interop test + 4 libopus + 2 FFmpeg + 1 voice-audio example); **79** pure benchmarks (57 core preserved + 22 voice/DAVE/audio); native libopus/FFmpeg/playback measurement runner `apps/bdiscord-voice-audio-bench` |
+| Limitations | No live Discord voice/audio transmission, no audio receive/reception, no authenticated Discord operations, no Linux/macOS execution in this environment; FFmpeg decode uses external CLI; playback examples/providers are offline-verified; M5 queues/shuffle/repeat/full music controls are intentionally not implemented |
 
 The optional package `apps/bdiscord-voice/` (`bdiscord_voice`) is separate from core `apps/bdiscord/` (`bdiscord`). Ordinary bots that do not depend on it require no voice code, native library, FFI grant or additional capability. Core changes are additive: a generic Gateway bridge and optional bridge-aware run entry points; existing public signatures and non-voice consumers are unchanged.
 
@@ -248,8 +262,77 @@ The installers download only `https://github.com/discord/libdave/releases/downlo
 - The shim validates session tokens with slot generations, so stale/destroyed tokens return `not_initialized`; it rejects overlong IDs/paths and invalid output buffer sizes.
 - `probe_media_fail_closed` uses the official encryptor without a key ratchet and requires the official library's `MISSING_KEY_RATCHET` result; it never enables audio transmission.
 
+## M4 audio pipeline, media transport and provider API
+
+### Audio API (`bdiscord_voice`)
+
+```blood
+pub enum PlaybackState { Idle, Buffering, Playing, Paused, Stopped, Completed, Failed }
+pub enum PlaybackError {
+    InvalidAudio, UnsupportedFormat, MissingDependency, EncoderFailed, DecoderFailed,
+    BufferFull, NotLoaded, InvalidState, Cancelled, Backpressure, TransportFailed,
+    InvalidVolume, Io,
+}
+pub struct PlaybackMetrics { frames_enqueued, frames_played, frames_dropped, frames_skipped,
+    underruns, overruns, backpressure_events, buffer_high_water, bytes_sent,
+    cancellations, started_at_ms, last_frame_at_ms, scheduled_ms, drift_ms, max_drift_ms }
+pub enum AudioSource { Pcm { format, samples }, Wav { bytes }, OggOpus { bytes }, OpusFrames { frames } }
+
+pub service AudioEncoder default AudioEncoder.Unavailable {
+    fn available() -> bool;
+    fn name() -> str;
+    fn encode_pcm_48k_stereo(pcm: [i16], frame_samples: u32) -> Result<Vec<OpusFrame>, PlaybackError>;
+    fn decode_opus_48k_stereo(frame: [u8], frame_samples: u32) -> Result<Vec<i16>, PlaybackError>;
+}
+
+pub struct AudioPlayer { .. }
+pub fn AudioPlayer.new(config: AudioPlayerConfig) -> AudioPlayer
+pub fn AudioPlayer.load(mut p: AudioPlayer, move track: AudioTrack) -> Result<(), PlaybackError> needs { AudioEncoder }
+pub fn AudioPlayer.load_source(mut p: AudioPlayer, move source: AudioSource) -> Result<(), PlaybackError> needs { AudioEncoder }
+pub fn AudioPlayer.set_volume(mut p: AudioPlayer, volume: f32) -> Result<(), PlaybackError> needs { AudioEncoder }
+pub fn AudioPlayer.play(mut p: AudioPlayer, now_ms: u64) -> Result<(), PlaybackError>
+pub fn AudioPlayer.pause(mut p: AudioPlayer, now_ms: u64) -> Result<(), PlaybackError>
+pub fn AudioPlayer.stop(mut p: AudioPlayer, now_ms: u64) -> PlaybackMetrics
+pub fn AudioPlayer.cancel(mut p: AudioPlayer, now_ms: u64) -> PlaybackMetrics
+pub fn AudioPlayer.pump(mut p: AudioPlayer, now_ms: u64, cancel: Option<std.tasks.CancelToken>) -> PlaybackPumpReport needs { AudioSink, std.tasks.Tasks }
+pub fn AudioPlayer.pump_voice(mut p: AudioPlayer, mut manager: VoiceManager, now_ms: u64, cancel: Option<std.tasks.CancelToken>) -> PlaybackPumpReport needs { VoiceUdp, DaveProvider, std.tasks.Tasks }
+```
+
+`AudioPlayer.pump` is deterministic and does not sleep: callers pass monotonic `now_ms` and a bounded number of frames per pump. Queue capacity, initial buffering, catch-up limit, backpressure, underrun/overrun, drift, cancellation and byte/frame counters are bounded and exposed through `PlaybackMetrics`. `AudioSource.opus_frames` and single-stream Ogg Opus files need no encoder at unity volume; PCM/WAV/volume changes require an `AudioEncoder` provider such as `bdiscord_voice_opus.LibOpus.Live`. Missing dependencies surface `MissingDependency`; malformed input surfaces `InvalidAudio`/`UnsupportedFormat`/`DecoderFailed`.
+
+### Optional libopus provider and FFmpeg bridge
+
+```blood
+// libopus provider (dynamic load + SHA-256 + version check; no binary committed)
+let cfg = bdiscord_voice_opus.LibOpusConfig.official(
+    "apps/bdiscord-voice-opus/vendor/libopus.dll") // or .so/.dylib
+provide { std.sys.SystemFs, bdiscord_voice_opus.LibOpusShim,
+           bdiscord_voice_opus.LibOpus.Live(cfg), bdiscord_voice.AudioSink.Null,
+           std.tasks.Tasks = std.tasks.PoolTasks } {
+    let info = bdiscord_voice_opus.LibOpusDiagnostics.info()
+    // encode PCM/WAV through AudioEncoder and play through AudioPlayer
+}
+
+// optional FFmpeg CLI bridge for local authorized/synthetic files
+provide { std.sys.SystemProcess } {
+    let .Ok(wav_bytes) = bdiscord_voice_ffmpeg.Ffmpeg.decode_to_wav(
+        bdiscord_voice_ffmpeg.FfmpegConfig.default(), "fixture.wav") else { return }
+    // pass wav_bytes to AudioSource.wav / AudioTrack.from_wav
+}
+```
+
+`LibOpus.Live` verifies the installed library SHA-256 and requires the official 1.6.1 version string. The verified Windows x64 DLL SHA-256 is `00fdbcf1b0397c0c56d92cda3df15e84f89644cdb777be75c9858c543b83b4be`; the official source archive SHA-256 is `6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1`. Install/build with `scripts/install-libopus.ps1` or `scripts/install-libopus.sh` (prebuilt `-DllPath`/`--dll` or `-Build`/`--build`). libopus is BSD-licensed; see `licenses/opus-COPYING.txt` and `licenses/THIRD-PARTY-NOTICES.md`. FFmpeg is not bundled or linked; the bridge invokes the user's `ffmpeg` executable with bounded timeout/output and fails closed when missing or invalid.
+
+### Media transport integration
+
+`VoiceConfig.media_transport_enabled` defaults to `false`. Even when enabled, `send_audio_frame_at_with_dave` requires transport readiness, audio source readiness, playback readiness, negotiated DAVE readiness when `dave_protocol_version > 0`, and a ready DAVE provider. `send_audio_frame_at` uses the fail-closed `DaveProvider.Unavailable` default. Frames are encrypted by official libdave first (when DAVE is required), then sealed as RTP/transport packets with `MediaTransport`, then delivered through the bounded `VoiceUdp` seam. `send_audio` remains refused for compatibility. Session cleanup wipes the stored transport key/media state and destroys DAVE/UDP resources; media packet `Show` output redacts the key.
+
+`MediaReadiness` now separates `transport_ready`, `dave_required`, `dave_ready`, `audio_ready`, `playback_ready`, `media_transport_enabled` and `media_ready`. `media_ready` is true only when transport, audio source, playback and opt-in media transport are ready and any required DAVE provider is ready. Scheduling is caller-driven (`pump`/`pump_voice`), so it never blocks Gateway heartbeats, ACK processing or REST.
+
 ## Developer examples
 
+- [`examples/voice-audio/`](../examples/voice-audio/main.blood): independently compiling offline M4 demo for local synthetic WAV via optional libopus, pre-encoded Opus source, start/pause/resume/stop, volume, cancellation, missing dependency, invalid audio and fake voice transport media delivery. Run `blood test examples/voice-audio` or `blood run examples/voice-audio`; prints a JSON summary with all scenarios true when the optional libopus DLL is installed (WAV/volume skip safely when absent).
+- [`apps/bdiscord-voice-audio-bench/`](../apps/bdiscord-voice-audio-bench/main.blood): native audio measurement runner (libopus encode/decode, WAV-to-track, 1000-frame deterministic playback, cancellation latency, repeated lifecycle, four-guild players, optional FFmpeg decode, memory).
 - [`examples/voice-runtime/`](../examples/voice-runtime/main.blood): effectful `bdiscord.AppHandlers` layer (`VoiceRuntimeApp`) with `/voice-join`, `/voice-move`, `/voice-leave`, `/voice-status`, `/voice-cancel`, submitting typed commands to `VoiceCommandRuntime` and driving a real `VoiceManager` through `GatewayBridge`. Run offline with `blood test examples/voice-runtime` or `blood build --dev examples/voice-runtime -o voice-runtime`.
 - [`examples/voice-commands/`](../examples/voice-commands/main.blood): derived-command schema/policy demo with permissions, cooldowns, middleware and per-guild `StateStore` state. It remains useful for command declaration/validation; `voice-runtime` is the effectful command-to-manager path.
 - [`examples/voice-recovery/`](../examples/voice-recovery/main.blood): deterministic offline `VoiceManager` run using fake transport/UDP layers: reversed event ordering, two guild sessions, move, interruption/resume with preserved Select Protocol/UDP, cancellation, `4017` DAVE-required failure, media refusal, 100 join/leave stress cycles, redacted logs and resource metrics.
@@ -276,6 +359,16 @@ The installers download only `https://github.com/discord/libdave/releases/downlo
 - **Not performed / not claimed:** establishing a real MLS group with an official external-sender fixture, official encrypted media roundtrip/interoperability, or live Discord voice/DAVE. The official libdave public C API does not expose external-sender creation; the upstream test wrapper is not part of the prebuilt release. The M3 native tests exercise the official library's session/key-package/error/fail-closed paths and the provider's state machine with synthetic opcodes, not encrypted interoperability. A passthrough roundtrip was not used as proof of encrypted DAVE interoperability.
 - **Unverified live behavior:** no authenticated Discord operation, live voice WebSocket/UDP connection, voice credential use, real audio transmission/reception/recording, or real DAVE key exchange was performed. `send_audio` remains permanently refused in M3.
 
+### M4 offline audio/media verification (Windows x86-64, Blood 0.0.26)
+
+- `blood check` and `blood lint`: `ok: check`, `0 lint findings` across core, voice, voice-dave, voice-opus, voice-ffmpeg, voice benchmark packages, audio benchmark, CLI/hello/bench packages and four voice examples.
+- Native tests: **811/811** passed (`picked=811 executed=811 passed=811 failed=0 skipped=0 refused=0`), preserving all 783 M3 tests and adding 28: 20 voice/media/audio tests in `bdiscord-voice` (WAV/float/extensible parsing, normalization, Ogg Opus CRC/duration, AES-GCM/XChaCha RTP known-answer/tamper/open, media/DAVE manager integration, readiness/opt-in/fail-closed, player scheduling/drift/backpressure/underrun/overrun/volume/cancel/stress/multi-guild), 1 additional official libdave MLS-group + bidirectional frame crypto interoperability test (6/6 dave tests), 4 real official libopus 1.6.1 provider tests, 2 optional FFmpeg bridge tests and 1 voice-audio example test.
+- Pure benchmarks: **79** total (57 core preserved + 22 voice/DAVE/audio; 6 new M4 media seal/open, WAV parse, Opus-frame track validation and playback metrics JSON). Native audio measurement runner `apps/bdiscord-voice-audio-bench` `ok=true` with official libopus 1.6.1 and FFmpeg 9.0.1 on synthetic fixtures (single Windows run; medians/measurements in [PERFORMANCE.md](PERFORMANCE.md)).
+- Official libdave offline interoperability: two real libdave v1.3.0 sessions established an MLS group using the upstream-style external-sender fixture pattern (test-only Node maintained crypto signs the external Add proposal; all MLS/DAVE frame crypto by libdave), matched key ratchets, encrypted/decrypted Opus frames both ways and cleaned up to 0 active sessions. No live Discord voice connection, encrypted Discord media fixture, user audio or authenticated operation was used.
+- Audio pipeline stress: bounded 1000-frame (20 s simulated) deterministic playback test and `apps/bdiscord-voice-audio-bench` 1000-pump run completed with 0 underruns/overruns, max drift 0 ms, buffer high-water 25; 100 cancellation pumps and 100 repeated load/play/stop lifecycles completed with cleanup; four independent guild players completed 100 frames each; provider layer repeated acquire/release and frame loops ended with bounded heap.
+- `examples/voice-audio` run printed all scenarios true: `{"local_wav":true,"libopus_available":true,"opus_source":true,"start_stop":true,"volume":true,"cancellation":true,"missing_dependency":true,"invalid_audio":true,"fake_voice_transport":true}`.
+- Limitations unchanged: no live Discord voice/audio transmission, no audio receive, no authenticated Discord operation, no Linux/macOS execution in this environment; FFmpeg depends on an external executable; M5 music queue/shuffle/repeat controls are not implemented.
+
 ### M2 follow-up verification
 
 - Standalone bot: the actual private 76-test bot repository on branch `feature/m7a-0.16.0` (HEAD `7a1940c`, pinned to `v0.16.0-preview`) was located, copied to an isolated temp directory, repointed to a local snapshot of this tree, and verified: `pkg lock` 6 verified dependencies, `check` ok, `lint` 0 findings, **76/76** native tests passed, build ok. The original repository with untracked build artifacts was not modified.
@@ -285,8 +378,8 @@ The installers download only `https://github.com/discord/libdave/releases/downlo
 
 ## Security notes and limitations
 
-- Voice tokens, session ids, MLS frames, key packages, key material and private session data never enter `VoiceStatus`, `VoiceDiagnostics`, `DaveDiagnostics`, `Show` output or logs. The Gateway bridge keeps raw credentials in process memory only and redacts them in `Show`; the voice package stores the transport key length, not the key bytes; the provider stores no self user id, guild id, raw frames or native log text in Blood diagnostics.
+- Voice tokens, session ids, MLS frames, key packages, key material and private session data never enter `VoiceStatus`, `VoiceDiagnostics`, `DaveDiagnostics`, `Show` output or logs. The Gateway bridge keeps raw credentials in process memory only and redacts them in `Show`; the M4 session keeps the 32-byte transport key only inside the per-session `MediaTransport` (redacted in `Show`, wiped on cleanup/reset) and never prints/exposes it in diagnostics; the provider stores no self user id, guild id, raw frames or native log text in Blood diagnostics.
 - `GatewayBridgeService.Shared` consumes its handle at scope exit. `VoiceManager` must be shut down/closed with the matching `shutdown`/`shutdown_with_dave` method to release its handle, close sockets and destroy native provider sessions; provider layer scope exit also destroys any remaining sessions as a safety net.
-- No transport media encryption/RTP send path, Opus/FFmpeg integration or audio playback is implemented. `dave_ready` is a provider readiness signal only; `audio_ready` and `media_ready` stay false and `send_audio` always refuses.
-- No live Discord voice/DAVE verification, no authenticated Discord operations, no Linux/macOS execution in this environment, and no encrypted interoperability proof. GitHub Actions remains blocked by the existing billing restriction.
+- M4 adds an opt-in offline-verified media send path (`media_transport_enabled` default false, `send_audio_frame_at*`/`pump_voice`) and audio playback; legacy `send_audio` still always refuses. Media transmission is never claimed for live Discord, and audio reception/recording is not implemented.
+- No live Discord voice/DAVE verification, no authenticated Discord operations, no Linux/macOS execution in this environment. Official libdave interoperability is offline-only (two real libdave sessions with the test-only external-sender fixture); no encrypted Discord media fixture was used. GitHub Actions remains blocked by the existing billing restriction.
 - Live voice verification requires separate authorization and a dedicated test environment.

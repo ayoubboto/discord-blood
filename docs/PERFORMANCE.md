@@ -2,6 +2,21 @@
 
 This document records reproducible native Blood measurements for the SDK hot paths. It is a baseline, not a cross-machine comparison. Re-run on the same machine and compiler before comparing changes.
 
+## 0.17.0 M4 offline audio/media checkpoint (57 core benchmarks preserved + 22 voice/DAVE/audio pure benchmarks + native audio measurements)
+
+Pure-Blood benchmarks: `blood bench apps/bdiscord-voice-bench --samples 5 --min-ms 50 --json` exited 0 with **22/22** entries (16 M2/M3 preserved + 6 M4). All **57** core benchmarks remain unchanged/preserved. Single-run Windows x86-64 medians (host variance applies; no improvement claim):
+
+| M4 benchmark | Median ns/iter | Allocs/iter |
+| --- | ---: | ---: |
+| `bench_voice_media_seal_aes` | 418.99 | 3 |
+| `bench_voice_media_open_aes` | 427.04 | 1 |
+| `bench_voice_media_seal_xchacha` | 206.37 | 3 |
+| `bench_voice_wav_parse` | 4,938.62 | 10 |
+| `bench_voice_opus_frames_track` | 316.90 | 26 |
+| `bench_voice_playback_metrics_json` | 139.70 | 7 |
+
+Native audio measurement runner (`apps/bdiscord-voice-audio-bench`, Windows x86-64, Blood 0.0.26, official libopus 1.6.1 + FFmpeg 9.0.1, synthetic fixtures, single run): `ok=true`; 200 libopus 20 ms stereo encodes avg **80,944 ns/frame**; 200 decodes avg **18,342 ns/frame**; 20 WAV→AudioTrack conversions of a 200 ms synthetic clip avg **1,069,040 ns**; 1000-frame deterministic continuous playback (20 s simulated, 1 frame/pump at 20 ms cadence) total **291,200 ns**, avg **291 ns/pump**, 0 underruns, 0 overruns, max drift 0 ms, buffer high-water 25 frames; 100 cancellation pumps avg **310 ns**, max **900 ns**; 100 load/play/stop lifecycles total **109,800 ns**; four independent guild players × 100 frames total **138,700 ns**; 3 FFmpeg CLI decodes of a 100 ms synthetic WAV avg **31,576,900 ns** producing 19,278 bytes each; heap 0 → ~13.28 MB and RSS ~4.29 MB → ~6.07 MB during the runner (includes runtime/layer allocations). These are bounded offline measurements, not live Discord playback or CPU-percentage claims.
+
 ## 0.17.0 M1–M3 voice/DAVE checkpoint (57 existing benchmarks preserved + 16 voice/DAVE benchmarks + native provider measurements)
 
 Pure-Blood benchmarks: `blood bench apps/bdiscord-voice-bench --samples 10 --min-ms 200 --json` exited 0 with **16/16** entries (11 M2 preserved + 5 M3). Existing suite `blood bench apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler --samples 5 --min-ms 50 --json` exited 0 with all **57** preserved entries. Single-run Windows x86-64 medians (host variance applies; no improvement claim):

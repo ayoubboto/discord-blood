@@ -33,6 +33,27 @@ Live checks are optional and must use a dedicated test application, a dedicated 
 
 Internal live tooling and runbooks are kept outside the public repository; public source and platform archives contain only the public tree (`.releaseignore` is enforced by `tools/package-public.ps1`, and `.gitattributes export-ignore` omits non-distribution metadata from `git archive` packages).
 
+## 0.17.0 M4 offline audio/media checkpoint (Windows x86-64, Blood 0.0.26)
+
+M4 builds on the M3 follow-up shim/provider media crypto and adds offline media transport, audio pipeline/player, optional official libopus/FFmpeg integrations, examples and benchmarks. No authenticated Discord operation, live voice connection, real Discord audio transmission/reception, user audio, encrypted Discord media fixture or Linux/macOS execution was performed. All 783 prior tests and 73 prior pure benchmarks are preserved.
+
+| Check | Result |
+| --- | --- |
+| `blood check` core/voice/voice-dave/voice-opus/voice-ffmpeg/voice benchmarks/audio bench/CLI/hello/core benchmarks/four voice examples | `ok: check` |
+| `blood lint` same set | `0 lint findings` |
+| `blood test --engine native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio` | `picked=811 executed=811 passed=811 failed=0 skipped=0 refused=0` (783 preserved + 28 new: 20 voice/media/audio + 1 official libdave interop + 4 libopus + 2 FFmpeg + 1 example) |
+| Existing core benchmarks | **57/57** preserved, exit 0 (unchanged) |
+| Voice/DAVE/audio pure benchmarks | **22/22** (16 preserved + 6 M4), total **79** pure benchmarks; medians in [PERFORMANCE.md](PERFORMANCE.md) |
+| Official libdave interoperability | Offline MLS group established between two real official v1.3.0 DLL sessions using upstream-style external-sender fixture; bidirectional Opus frame encrypt/decrypt passed; 0 active sessions after cleanup (`bdiscord_voice_dave` 6/6) |
+| Official libopus 1.6.1 provider | Verified Windows x64 DLL SHA-256 `00fdbcf1...b4be`; real encode/decode/volume/WAV/player/partial-frame/error/cleanup tests passed (4/4); missing/wrong-hash/unsupported-platform fail closed |
+| Optional FFmpeg bridge | FFmpeg 9.0.1 local CLI decoded a synthetic temp WAV to 48 kHz stereo PCM16 WAV; missing program/invalid config/missing input/too-small cap fail closed (2/2) |
+| Native audio measurement runner | `apps/bdiscord-voice-audio-bench` `ok=true`: 200 encodes, 200 decodes, 20 WAV-to-track, 1000-frame continuous playback (0 underruns/overruns/drift), 100 cancellations, 100 lifecycles, 4×100 multi-guild frames, 3 FFmpeg decodes; timings in [PERFORMANCE.md](PERFORMANCE.md) |
+| Voice-audio example | `blood test examples/voice-audio` 1/1; `blood run examples/voice-audio` prints all 8 scenarios true (`local_wav`, `opus_source`, `start_stop`, `volume`, `cancellation`, `missing_dependency`, `invalid_audio`, `fake_voice_transport`) |
+| M3 follow-up | Direct Blood-native libdave FFI investigation documented; minimal C shim retained as isolated boundary; shim/provider extended with official frame crypto; no custom crypto/fallback |
+| Live voice/audio | Not performed/claimed; media transmission disabled by default (`media_transport_enabled=false`); no audio receive/reception/recording; no authenticated Discord ops |
+
+**M4 scope delivered:** pure-Blood `media.blood` RTP/transport crypto; `audio_source.blood`/`audio_player.blood` sources/parsers/encoder seam/player/metrics; `VoiceManager` media integration/readiness/opt-in send path/cleanup; optional `bdiscord_voice_opus` official libopus provider and `bdiscord_voice_ffmpeg` CLI bridge; `examples/voice-audio`; 6 pure audio/media benchmarks; native audio measurement runner; libopus install scripts/pinned hashes/license; docs/CI updates. **M5 remains unimplemented** (no queues/shuffle/repeat/full music controls).
+
 ## 0.17.0 M1–M3 voice lifecycle/transport/DAVE checkpoint (Windows x86-64, Blood 0.0.26)
 
 Branch `develop/0.17.0` from verified baseline `f5b42071`; M1/M2 plus M2 follow-up and M3 official libdave integration. See [VOICE.md](VOICE.md) for architecture, API, opcode matrix, installation/licensing and limitations. No authenticated Discord operation, live voice connection, real audio transmission/reception/recording, encrypted interoperability or M4 playback was performed. The M1–M2 historical record remains below.

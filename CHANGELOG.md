@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.17.0 M4 (unreleased offline audio/media checkpoint)
+
+- **M3 follow-up / native boundary:** investigated direct Blood FFI to official libdave and retained the minimal isolated C ABI shim because Blood 0.0.26 library-layer extern service propagation would force `std.Unsafe`/FFI wiring into every consumer. Extended the shim/provider with official libdave frame crypto (`daveEncryptorSetKeyRatchet`, prepare/encrypt/decrypt) and fail-closed default `DaveProvider` media methods.
+- **Official interoperability:** added offline upstream-style external-sender fixture test using test-only Node maintained crypto for proposal signing and two real official libdave v1.3.0 sessions for MLS group establishment, key ratchets and bidirectional Opus frame encryption/decryption; cleanup leaves 0 active sessions. No live Discord voice or encrypted Discord media fixture was used.
+- **Media transport and audio pipeline:** added pure-Blood RTP Opus packetization and AES-256-GCM/XChaCha20-Poly1305 transport encryption using maintained `std.crypto`; `AudioSource`, `AudioTrack`, `AudioPlayer`, `PlaybackState`, `PlaybackError`, `PlaybackMetrics`, WAV/Ogg Opus parsing, resampling, volume through encoder, deterministic scheduling, buffering, backpressure, underrun/overrun/drift, cancellation and cleanup.
+- **Optional providers:** added `bdiscord_voice_opus` dynamic provider for verified official Xiph.Org libopus 1.6.1 and `bdiscord_voice_ffmpeg` bounded CLI bridge; install scripts, pinned hashes and license notices included; neither is linked into core or pure voice packages.
+- **VoiceManager integration:** added opt-in `media_transport_enabled` (default false), additive readiness fields, audio source/playback readiness setters, DAVE→transport→UDP media send methods, key/media cleanup and diagnostics; legacy `send_audio` remains fail-closed.
+- **Examples/benchmarks/tests:** added `examples/voice-audio` (local WAV, Opus source, start/stop, volume, cancellation, missing dependency, invalid audio, fake voice transport), 6 audio/media pure benchmarks (79 total: 57 core + 22 voice/DAVE/audio), native `bdiscord-voice-audio-bench` measurement runner, and 28 new tests (**811/811** total, all 783 prior tests preserved). Verification includes 76-test standalone bot, independent core-only/voice/DAVE/audio consumers, 0 lint findings and bounded offline playback/cleanup stress. No live Discord voice/audio transmission, authenticated Discord ops, publication, push, merge, release tag or M5 music queue/controls.
+
 ## 0.17.0 M1–M3 (unreleased offline checkpoint)
 
 - **Optional voice lifecycle/transport:** added `bdiscord_voice` package with `VoiceManager`, per-guild sessions, Gateway bridge, voice WebSocket/UDP handshake, IP Discovery, Select Protocol, heartbeats/ACK/sequence/resume, bounded reconnect/queues, close-code handling and fail-closed media boundary.
