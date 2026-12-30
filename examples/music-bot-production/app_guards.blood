@@ -108,6 +108,7 @@ pub layer ProductionAppHandlers(config: music_bot.MusicBotConfig, self_user_id: 
                 match ctx.event.guild_snapshot() {
                     .Some(g) => {
                         ProductionSafety.initialize_guild(guild, g.voice_states, self_user_id)
+                        let safety_cfg = ProductionSafety.config()
                         // Initialize the reusable presence map from the same authoritative
                         // initial snapshot so join/policy checks see the same participant state.
                         music_bot.MusicPresence.clear()
@@ -116,6 +117,9 @@ pub layer ProductionAppHandlers(config: music_bot.MusicBotConfig, self_user_id: 
                             if bdiscord.valid_id(vs.user_id) {
                                 if bdiscord.valid_id(vs.channel) {
                                     music_bot.MusicPresence.set_voice_channel(guild, vs.user_id, vs.channel)
+                                    if vs.channel == safety_cfg.voice_channel_id && vs.user_id != self_user_id {
+                                        bdiscord_voice.MusicRuntime.add_recognized_user(guild, vs.user_id)
+                                    }
                                 } else {
                                     music_bot.MusicPresence.clear_voice_channel(guild, vs.user_id)
                                 }
@@ -125,9 +129,18 @@ pub layer ProductionAppHandlers(config: music_bot.MusicBotConfig, self_user_id: 
                     .None => (),
                 }
             } else if ctx.event.kind == "VOICE_STATE_UPDATE" {
-                match ctx.event.voice_state() {
-                    .Some(vs) => ProductionSafety.record_voice_state(guild, vs.channel, vs.user_id, self_user_id),
-                    .None => ProductionSafety.record_voice_state(guild, ctx.event.channel, ctx.event.user_id, self_user_id),
+                let safety_cfg = ProductionSafety.config()
+                let (vs_channel, vs_user) = match ctx.event.voice_state() {
+                    .Some(vs) => (vs.channel.clone(), vs.user_id.clone()),
+                    .None => (ctx.event.channel.clone(), ctx.event.user_id.clone()),
+                }
+                ProductionSafety.record_voice_state(guild, vs_channel, vs_user, self_user_id)
+                if bdiscord.valid_id(vs_user) && vs_user != self_user_id {
+                    if bdiscord.valid_id(vs_channel) && vs_channel == safety_cfg.voice_channel_id {
+                        bdiscord_voice.MusicRuntime.add_recognized_user(guild, vs_user)
+                    } else {
+                        bdiscord_voice.MusicRuntime.remove_recognized_user(guild, vs_user)
+                    }
                 }
             }
             if ProductionSafety.violation() != "none" {

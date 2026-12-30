@@ -169,6 +169,17 @@ pub struct ProductionDiagnosticsSnapshot {
     pub dave_sessions_created: u64 = 0u64,
     pub dave_sessions_destroyed: u64 = 0u64,
     pub dave_active_sessions: u64 = 0u64,
+    pub dave_key_packages_sent: u64 = 0u64,
+    pub dave_external_senders: u64 = 0u64,
+    pub dave_proposals_sent: u64 = 0u64,
+    pub dave_commits_processed: u64 = 0u64,
+    pub dave_welcomes_processed: u64 = 0u64,
+    pub dave_transition_ready_sent: u64 = 0u64,
+    pub dave_invalid_commit_welcome_sent: u64 = 0u64,
+    pub dave_execute_transitions: u64 = 0u64,
+    pub dave_ready_events: u64 = 0u64,
+    pub dave_external_sender_seen: bool = false,
+    pub dave_recognized_users: u64 = 0u64,
     pub native_logs_discarded: u64 = 0u64,
     pub cleanup_complete: bool = false,
     pub shutdown_duration_ms: u64 = 0u64,
@@ -223,7 +234,12 @@ pub fn ProductionDiagnosticsSnapshot.json(s: ProductionDiagnosticsSnapshot) -> s
     out.push(",\"active_players\":${s.active_players},\"active_contexts\":${s.active_contexts}")
     out.push(",\"contexts_opened\":${s.contexts_opened},\"contexts_closed\":${s.contexts_closed}")
     out.push(",\"dave_sessions_created\":${s.dave_sessions_created},\"dave_sessions_destroyed\":${s.dave_sessions_destroyed}")
-    out.push(",\"dave_active_sessions\":${s.dave_active_sessions},\"native_logs_discarded\":${s.native_logs_discarded}")
+    out.push(",\"dave_active_sessions\":${s.dave_active_sessions},\"dave_key_packages_sent\":${s.dave_key_packages_sent},\"dave_external_senders\":${s.dave_external_senders}")
+    out.push(",\"dave_proposals_sent\":${s.dave_proposals_sent},\"dave_commits_processed\":${s.dave_commits_processed},\"dave_welcomes_processed\":${s.dave_welcomes_processed}")
+    out.push(",\"dave_transition_ready_sent\":${s.dave_transition_ready_sent},\"dave_invalid_commit_welcome_sent\":${s.dave_invalid_commit_welcome_sent}")
+    out.push(",\"dave_execute_transitions\":${s.dave_execute_transitions},\"dave_ready_events\":${s.dave_ready_events}")
+    out.push(",\"dave_external_sender_seen\":${if s.dave_external_sender_seen { "true" } else { "false" }},\"dave_recognized_users\":${s.dave_recognized_users}")
+    out.push(",\"native_logs_discarded\":${s.native_logs_discarded}")
     out.push(",\"cleanup_complete\":${if s.cleanup_complete { "true" } else { "false" }}")
     out.push(",\"shutdown_duration_ms\":${s.shutdown_duration_ms},\"shutdown_bounded\":${if s.shutdown_bounded { "true" } else { "false" }}")
     out.push(",\"safety\":{\"participants_known\":${if s.safety_known { "true" } else { "false" }},\"authorized_present\":${s.safety_authorized_present},\"unauthorized_present\":${s.safety_unauthorized_present},\"blocked_playback\":${s.safety_blocked_playback},\"denied_interactions\":${s.safety_denied_interactions},\"denied_joins\":${s.safety_denied_joins},\"stop_reason\":\"${production_safe_stop_reason(s.safety_stop_reason)}\"}}")
@@ -272,6 +288,8 @@ pub fn production_diagnostics_snapshot(
     let active_players = d.players.players
     let cleanup = active_sessions == 0u64 && open_ws == 0u64 && open_udp == 0u64 && active_players == 0u64 && opus.active_contexts == 0u64 && dave.active_sessions == 0u64
     let provider_error = if dave_info.error.len() == 0u64 { "none" } else { dave_info.error.clone() }
+    let dave_external_sender_seen = match voice { .Some(st) => st.dave_external_sender_seen, .None => false }
+    let dave_recognized_users = match voice { .Some(st) => st.dave_recognized_users, .None => 0u64 }
     ProductionDiagnosticsSnapshot {
         event: event.clone(),
         elapsed_ms,
@@ -339,6 +357,17 @@ pub fn production_diagnostics_snapshot(
         dave_sessions_created: dave.sessions_created,
         dave_sessions_destroyed: dave.sessions_destroyed,
         dave_active_sessions: dave.active_sessions,
+        dave_key_packages_sent: d.voice.dave_key_packages_sent,
+        dave_external_senders: d.voice.dave_external_senders,
+        dave_proposals_sent: d.voice.dave_proposals_sent,
+        dave_commits_processed: d.voice.dave_commits_processed,
+        dave_welcomes_processed: d.voice.dave_welcomes_processed,
+        dave_transition_ready_sent: d.voice.dave_transition_ready_sent,
+        dave_invalid_commit_welcome_sent: d.voice.dave_invalid_commit_welcome_sent,
+        dave_execute_transitions: d.voice.dave_execute_transitions,
+        dave_ready_events: d.voice.dave_ready_events,
+        dave_external_sender_seen,
+        dave_recognized_users,
         native_logs_discarded: dave.native_logs_discarded,
         cleanup_complete: cleanup,
         safety_known: safety.known,

@@ -1769,7 +1769,11 @@ test "M3 mock DAVE provider handles epoch reinit version change and client-only 
     provide { FakeVoiceTransport, FakeVoiceUdp, MockDaveProvider, std.tasks.Tasks = std.tasks.PoolTasks } {
         MockDaveCtl.reset()
         let m = VoiceManager.new(VoiceConfig.default())
+        // A participant registered from the initial snapshot before join is recognized once the
+        // DAVE session is created.
+        VoiceManager.add_recognized_user(mut m, "61", "2000")
         connect_ready_dave(mut m, "61", "610", 61u32, 0u64)
+        assert MockDaveCtl.recognized_count() == 1u64
         // Known users and external sender must survive the epoch-1 re-create.
         FakeVoiceCtl.push_text("{\"op\":11,\"d\":{\"user_ids\":[\"1000\",\"2000\"]}}")
         FakeVoiceCtl.push_binary(dave_server_frame(1u16, 25u8, [9u8, 8u8, 7u8]))

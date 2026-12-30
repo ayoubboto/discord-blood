@@ -73,6 +73,8 @@ pub service MusicRuntime {
     fn queue_page(guild_id: str, offset: u64, limit: u64) -> Option<QueuePage>;
     fn history(guild_id: str) -> Vec<MusicTrack>;
     fn voice_status(guild_id: str) -> Option<VoiceStatus>;
+    fn add_recognized_user(guild_id: str, user_id: str);
+    fn remove_recognized_user(guild_id: str, user_id: str);
     fn events() -> Vec<PlayerEvent>;
     fn take_events() -> Vec<PlayerEvent>;
     fn diagnostics() -> MusicRuntimeDiagnostics;
@@ -370,6 +372,18 @@ pub layer MusicRuntime.Live(move manager: VoiceManager, config: MusicRuntimeConf
     fn voice_status(guild_id: str) -> Option<VoiceStatus> {
         std.sync.Mutex.with<MusicRuntimeState, Option<VoiceStatus>>(state, |mut s: MusicRuntimeState| -> Option<VoiceStatus> {
             VoiceManager.status(s.manager, guild_id)
+        })
+    }
+
+    fn add_recognized_user(guild_id: str, user_id: str) {
+        std.sync.Mutex.with<MusicRuntimeState, ()>(state, |mut s: MusicRuntimeState| {
+            VoiceManager.add_recognized_user(mut s.manager, guild_id, user_id)
+        })
+    }
+
+    fn remove_recognized_user(guild_id: str, user_id: str) {
+        std.sync.Mutex.with<MusicRuntimeState, ()>(state, |mut s: MusicRuntimeState| {
+            VoiceManager.remove_recognized_user(mut s.manager, guild_id, user_id)
         })
     }
 

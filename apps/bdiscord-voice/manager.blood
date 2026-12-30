@@ -85,14 +85,15 @@ pub struct VoiceManager {
     priv diagnostics: VoiceDiagnostics,
     priv bridge: Option<bdiscord.GatewayBridge>,
     priv next_generation: u64 = 1u64,
+    priv recognized_users: Vec<(str, str)> = [],
 }
 
 pub fn VoiceManager.new(config: VoiceConfig) -> VoiceManager {
-    VoiceManager { config: config.clone(), sessions: [], gateway_requests: [], diagnostics: VoiceDiagnostics {}, bridge: .None }
+    VoiceManager { config: config.clone(), sessions: [], gateway_requests: [], diagnostics: VoiceDiagnostics {}, bridge: .None, recognized_users: [] }
 }
 
 pub fn VoiceManager.with_bridge(config: VoiceConfig, move bridge: bdiscord.GatewayBridge) -> VoiceManager {
-    VoiceManager { config: config.clone(), sessions: [], gateway_requests: [], diagnostics: VoiceDiagnostics {}, bridge: .Some(bridge) }
+    VoiceManager { config: config.clone(), sessions: [], gateway_requests: [], diagnostics: VoiceDiagnostics {}, bridge: .Some(bridge), recognized_users: [] }
 }
 
 pub fn VoiceManager.config(m: VoiceManager) -> VoiceConfig { m.config.clone() }
@@ -782,6 +783,11 @@ pub fn VoiceManager.join_at_with_dave(mut m: VoiceManager, guild_id: str, channe
         connect_deadline_ms: now_ms + m.config.connect_timeout_ms,
     }
     m.sessions.push(s)
+    let new_idx = m.sessions.len() - 1u64
+    let pending_users = m.recognized_users.clone()
+    for entry in pending_users {
+        if entry.0 == guild_id { dave_track_user(mut m, new_idx, entry.1) }
+    }
     if queue_gateway_request(mut m, guild_id, channel_id, opts.self_mute, opts.self_deaf) is .Err(e) {
         let _ = m.sessions.remove(m.sessions.len() - 1u64) catch { std.NotFound { .. } => { return .Err(.Internal) } }
         return .Err(e)
@@ -927,7 +933,7 @@ pub fn VoiceManager.shutdown(move m: VoiceManager, now_ms: u64) -> VoiceDiagnost
 
 pub fn VoiceManager.shutdown_with_dave(move m: VoiceManager, now_ms: u64) -> VoiceDiagnostics needs { VoiceTransport, VoiceUdp, DaveProvider } {
     let result = shutdown_resources_with_dave(mut m, now_ms)
-    let VoiceManager { config: _cfg, sessions: _sessions, gateway_requests: _requests, diagnostics: _diag, bridge: remaining_bridge, next_generation: _gen } = move m
+    let VoiceManager { config: _cfg, sessions: _sessions, gateway_requests: _requests, diagnostics: _diag, bridge: remaining_bridge, next_generation: _gen, recognized_users: _recognized } = move m
     match move remaining_bridge {
         .Some(b) => bdiscord.GatewayBridge.close(move b),
         .None => (),
@@ -982,6 +988,32 @@ pub fn VoiceManager.on_gateway_event_with_dave(mut m: VoiceManager, event: bdisc
     process_gateway_event(mut m, event, now_ms)
 }
 
+/// Register a user expected in the guild's DAVE media session (for example from the initial
+/// GUILD_CREATE voice-state snapshot). Stored per guild and applied to existing/future sessions
+/// and across DAVE session re-create/recovery.
+pub fn VoiceManager.add_recognized_user(mut m: VoiceManager, guild_id: str, user_id: str) needs { DaveProvider } {
+    if !bdiscord.valid_id(guild_id) || !bdiscord.valid_id(user_id) { return }
+    let exists = for i in 0..m.recognized_users.len() {
+        if m.recognized_users[i].0 == guild_id && m.recognized_users[i].1 == user_id { break true }
+    } else { false }
+    if !exists {
+        if m.recognized_users.len() >= 4096u64 { m.recognized_users.drop_front(1u64) }
+        m.recognized_users.push((guild_id.clone(), user_id.clone()))
+    }
+    if find_session(m, guild_id) is .Some(idx) { dave_track_user(mut m, idx, user_id) }
+}
+
+pub fn VoiceManager.remove_recognized_user(mut m: VoiceManager, guild_id: str, user_id: str) needs { DaveProvider } {
+    if !bdiscord.valid_id(guild_id) || !bdiscord.valid_id(user_id) { return }
+    for i in 0..m.recognized_users.len() {
+        if m.recognized_users[i].0 == guild_id && m.recognized_users[i].1 == user_id {
+            let _ = m.recognized_users.try_remove(i)
+            break
+        }
+    }
+    if find_session(m, guild_id) is .Some(idx) { dave_remove_user(mut m, idx, user_id) }
+}
+
 pub fn VoiceManager.request_speaking_at(mut m: VoiceManager, guild_id: str, speaking: bool, now_ms: u64) -> Result<(), VoiceError> {
     let _ = now_ms
     let .Some(idx) = find_session(m, guild_id) else { return .Err(.NotInVoice) }
@@ -1029,6 +1061,15 @@ priv fn process_gateway_event(mut m: VoiceManager, event: bdiscord.GatewayVoiceE
             if !phase.is_active() { m.diagnostics.events_stale += 1u64; return }
             let expected = if m.sessions[idx].self_user_id.len() > 0u64 { m.sessions[idx].self_user_id.clone() } else { m.config.self_user_id.clone() }
             if expected.len() > 0u64 && user_id != expected {
+                // Track other participants in the same voice channel for DAVE recognized-user
+                // validation; libdave rejects welcomes/commits naming unrecognized users.
+                if bdiscord.valid_id(user_id) {
+                    if channel.len() > 0u64 && channel == m.sessions[idx].channel_id {
+                        dave_track_user(mut m, idx, user_id)
+                    } else {
+                        dave_remove_user(mut m, idx, user_id)
+                    }
+                }
                 m.diagnostics.events_ignored += 1u64
                 return
             }
