@@ -124,6 +124,9 @@ pub struct DaveDiagnostics {
     pub key_ratchet_checks: u64 = 0u64,
     pub native_logs_discarded: u64 = 0u64,
     pub media_fail_closed_probes: u64 = 0u64,
+    pub media_frames_encrypted: u64 = 0u64,
+    pub media_frames_decrypted: u64 = 0u64,
+    pub media_encrypt_failures: u64 = 0u64,
     pub last_error: str = "",
 }
 
@@ -134,7 +137,8 @@ pub fn DaveDiagnostics.json(d: DaveDiagnostics) -> str {
     out.push(",\"key_packages_generated\":${d.key_packages_generated},\"proposals_processed\":${d.proposals_processed},\"proposal_commits\":${d.proposal_commits}")
     out.push(",\"commits_applied\":${d.commits_applied},\"commits_ignored\":${d.commits_ignored},\"commits_failed\":${d.commits_failed}")
     out.push(",\"welcomes_joined\":${d.welcomes_joined},\"welcomes_failed\":${d.welcomes_failed},\"key_ratchet_checks\":${d.key_ratchet_checks}")
-    out.push(",\"native_logs_discarded\":${d.native_logs_discarded},\"media_fail_closed_probes\":${d.media_fail_closed_probes},\"last_error\":${bdiscord.json_string(d.last_error)}}")
+    out.push(",\"native_logs_discarded\":${d.native_logs_discarded},\"media_fail_closed_probes\":${d.media_fail_closed_probes}")
+    out.push(",\"media_frames_encrypted\":${d.media_frames_encrypted},\"media_frames_decrypted\":${d.media_frames_decrypted},\"media_encrypt_failures\":${d.media_encrypt_failures},\"last_error\":${bdiscord.json_string(d.last_error)}}")
     out
 }
 
@@ -165,6 +169,29 @@ pub service DaveProvider {
     /// Official-library self-test: creates an encryptor without a key ratchet and confirms that
     /// encryption fails closed. It never enables audio transmission.
     fn probe_media_fail_closed() -> Result<bool, DaveError>;
+    /// Prepare the per-session official DAVE encryptor from the self key ratchet. Default
+    /// implementations fail closed.
+    fn prepare_media(session_id: u64, self_user_id: str) -> Result<(), DaveError> {
+        let _ = session_id
+        let _ = self_user_id
+        .Err(.ProviderUnavailable)
+    }
+    /// Encrypt one Opus frame with the official DAVE frame encryptor. Default implementations
+    /// fail closed; no unencrypted frame is returned.
+    fn encrypt_media(session_id: u64, ssrc: u32, frame: [u8]) -> Result<Vec<u8>, DaveError> {
+        let _ = session_id
+        let _ = ssrc
+        let _ = frame
+        .Err(.ProviderUnavailable)
+    }
+    /// Decrypt one Opus frame with the official DAVE frame decryptor for the sender user id.
+    /// Default implementations fail closed.
+    fn decrypt_media(session_id: u64, user_id: str, frame: [u8]) -> Result<Vec<u8>, DaveError> {
+        let _ = session_id
+        let _ = user_id
+        let _ = frame
+        .Err(.ProviderUnavailable)
+    }
 }
 
 /// Fail-closed default provider for callers that do not link a native DAVE implementation.
@@ -201,4 +228,7 @@ pub layer DaveProvider.Unavailable: DaveProvider {
     fn has_key_ratchet(session_id: u64, user_id: str) -> Result<bool, DaveError> { let _ = session_id; let _ = user_id; .Err(.ProviderUnavailable) }
     fn is_established(session_id: u64) -> Result<bool, DaveError> { let _ = session_id; .Err(.ProviderUnavailable) }
     fn probe_media_fail_closed() -> Result<bool, DaveError> { .Err(.ProviderUnavailable) }
+    fn prepare_media(session_id: u64, self_user_id: str) -> Result<(), DaveError> { let _ = session_id; let _ = self_user_id; .Err(.ProviderUnavailable) }
+    fn encrypt_media(session_id: u64, ssrc: u32, frame: [u8]) -> Result<Vec<u8>, DaveError> { let _ = session_id; let _ = ssrc; let _ = frame; .Err(.ProviderUnavailable) }
+    fn decrypt_media(session_id: u64, user_id: str, frame: [u8]) -> Result<Vec<u8>, DaveError> { let _ = session_id; let _ = user_id; let _ = frame; .Err(.ProviderUnavailable) }
 }

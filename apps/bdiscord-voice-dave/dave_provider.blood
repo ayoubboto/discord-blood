@@ -88,6 +88,9 @@ extern service LibDaveShim {
     fn session_has_key_ratchet(token: u64, user_id: [u8]) -> i32 = "bdave_session_has_key_ratchet";
     fn session_is_established(token: u64) -> i32 = "bdave_session_is_established";
     fn media_fail_closed_probe() -> i32 = "bdave_media_fail_closed_probe";
+    fn session_prepare_media(token: u64, self_user_id: [u8]) -> i32 = "bdave_session_prepare_media";
+    fn session_encrypt_media(token: u64, ssrc: u32, frame: [u8], mut out: [u8], mut written: std.ffi.CSize) -> i32 = "bdave_session_encrypt_media";
+    fn session_decrypt_media(token: u64, user_id: [u8], frame: [u8], mut out: [u8], mut written: std.ffi.CSize) -> i32 = "bdave_session_decrypt_media";
 }
 
 priv struct LibDaveState {
@@ -513,6 +516,65 @@ pub layer LibDave.Live(config: LibDaveConfig): bdiscord_voice.DaveProvider needs
             s.metrics.media_fail_closed_probes += 1u64
             if rc == 1i32 { return .Ok(true) }
             if rc == 0i32 { return .Ok(false) }
+            .Err(.CryptoFailed)
+        })
+    }
+
+    fn prepare_media(session_id: u64, self_user_id: str) -> Result<(), bdiscord_voice.DaveError> {
+        std.sync.Shared.with_mutex<LibDaveState, Result<(), bdiscord_voice.DaveError>>(state, |mut s: LibDaveState| -> Result<(), bdiscord_voice.DaveError> {
+            if !s.available { return .Err(libdave_state_error(s)) }
+            if !bdiscord.valid_id(self_user_id) { return .Err(.InvalidArgument) }
+            let user_bytes: [u8] = self_user_id
+            let rc = LibDaveShim.session_prepare_media(session_id, user_bytes)
+            if rc == 0i32 { return .Ok(()) }
+            if rc == -1i32 { return .Err(.NotInitialized) }
+            if rc == -4i32 { return .Err(.KeyRatchetFailed) }
+            if rc == -3i32 { return .Err(.CryptoFailed) }
+            .Err(.InvalidArgument)
+        })
+    }
+
+    fn encrypt_media(session_id: u64, ssrc: u32, frame: [u8]) -> Result<Vec<u8>, bdiscord_voice.DaveError> {
+        std.sync.Shared.with_mutex<LibDaveState, Result<Vec<u8>, bdiscord_voice.DaveError>>(state, |mut s: LibDaveState| -> Result<Vec<u8>, bdiscord_voice.DaveError> {
+            if !s.available { return .Err(libdave_state_error(s)) }
+            if frame.len() == 0u64 || frame.len() > 4096u64 { return .Err(.InvalidArgument) }
+            let buf = libdave_alloc_zero(4096u64)
+            let written = std.ffi.CSize.from_u64(0u64)
+            let rc = LibDaveShim.session_encrypt_media(session_id, ssrc, frame, mut buf, mut written)
+            if rc == 0i32 {
+                let n = written.to_u64()
+                if n == 0u64 || n > 4096u64 { s.metrics.media_encrypt_failures += 1u64; return .Err(.CryptoFailed) }
+                s.metrics.media_frames_encrypted += 1u64
+                return .Ok(buf.slice(0u64, n))
+            }
+            s.metrics.media_encrypt_failures += 1u64
+            if rc == 2i32 { return .Err(.KeyRatchetFailed) }
+            if rc == 3i32 { return .Err(.NotInitialized) }
+            if rc == -1i32 { return .Err(.NotInitialized) }
+            if rc == -2i32 { return .Err(.InvalidArgument) }
+            .Err(.CryptoFailed)
+        })
+    }
+
+    fn decrypt_media(session_id: u64, user_id: str, frame: [u8]) -> Result<Vec<u8>, bdiscord_voice.DaveError> {
+        std.sync.Shared.with_mutex<LibDaveState, Result<Vec<u8>, bdiscord_voice.DaveError>>(state, |mut s: LibDaveState| -> Result<Vec<u8>, bdiscord_voice.DaveError> {
+            if !s.available { return .Err(libdave_state_error(s)) }
+            if !bdiscord.valid_id(user_id) { return .Err(.InvalidArgument) }
+            if frame.len() == 0u64 || frame.len() > 4096u64 { return .Err(.InvalidArgument) }
+            let user_bytes: [u8] = user_id
+            let buf = libdave_alloc_zero(4096u64)
+            let written = std.ffi.CSize.from_u64(0u64)
+            let rc = LibDaveShim.session_decrypt_media(session_id, user_bytes, frame, mut buf, mut written)
+            if rc == 0i32 {
+                let n = written.to_u64()
+                if n == 0u64 || n > 4096u64 { return .Err(.CryptoFailed) }
+                s.metrics.media_frames_decrypted += 1u64
+                return .Ok(buf.slice(0u64, n))
+            }
+            if rc == 2i32 || rc == -4i32 { return .Err(.KeyRatchetFailed) }
+            if rc == 3i32 { return .Err(.CryptoFailed) }
+            if rc == -1i32 { return .Err(.NotInitialized) }
+            if rc == -2i32 { return .Err(.InvalidArgument) }
             .Err(.CryptoFailed)
         })
     }

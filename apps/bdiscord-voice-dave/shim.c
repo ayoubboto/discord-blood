@@ -55,6 +55,7 @@ typedef struct DAVECommitResult_s* DAVECommitResultHandle;
 typedef struct DAVEWelcomeResult_s* DAVEWelcomeResultHandle;
 typedef struct DAVEKeyRatchet_s* DAVEKeyRatchetHandle;
 typedef struct DAVEEncryptor_s* DAVEEncryptorHandle;
+typedef struct DAVEDecryptor_s* DAVEDecryptorHandle;
 
 typedef void (*DAVELogSinkCallback)(int severity, const char* file, int line, const char* message);
 typedef void (*DAVEMLSFailureCallback)(const char* source, const char* reason, void* userData);
@@ -84,12 +85,19 @@ typedef void (*fn_commit_result_destroy)(DAVECommitResultHandle);
 typedef void (*fn_welcome_result_destroy)(DAVEWelcomeResultHandle);
 typedef DAVEEncryptorHandle (*fn_encryptor_create)(void);
 typedef void (*fn_encryptor_destroy)(DAVEEncryptorHandle);
+typedef void (*fn_encryptor_set_key_ratchet)(DAVEEncryptorHandle, DAVEKeyRatchetHandle);
 typedef void (*fn_encryptor_assign_ssrc_to_codec)(DAVEEncryptorHandle, uint32_t, int);
 typedef void (*fn_encryptor_set_passthrough_mode)(DAVEEncryptorHandle, bool);
 typedef bool (*fn_encryptor_has_key_ratchet)(DAVEEncryptorHandle);
 typedef bool (*fn_encryptor_is_passthrough_mode)(DAVEEncryptorHandle);
 typedef size_t (*fn_encryptor_get_max_ciphertext_byte_size)(DAVEEncryptorHandle, int, size_t);
 typedef int (*fn_encryptor_encrypt)(DAVEEncryptorHandle, int, uint32_t, const uint8_t*, size_t, uint8_t*, size_t, size_t*);
+typedef DAVEDecryptorHandle (*fn_decryptor_create)(void);
+typedef void (*fn_decryptor_destroy)(DAVEDecryptorHandle);
+typedef void (*fn_decryptor_transition_to_key_ratchet)(DAVEDecryptorHandle, DAVEKeyRatchetHandle);
+typedef void (*fn_decryptor_transition_to_passthrough_mode)(DAVEDecryptorHandle, bool);
+typedef size_t (*fn_decryptor_get_max_plaintext_byte_size)(DAVEDecryptorHandle, int, size_t);
+typedef int (*fn_decryptor_decrypt)(DAVEDecryptorHandle, int, const uint8_t*, size_t, uint8_t*, size_t, size_t*);
 
 static fn_max_protocol_version p_max_protocol_version;
 static fn_set_log_sink p_set_log_sink;
@@ -116,12 +124,19 @@ static fn_commit_result_destroy p_commit_result_destroy;
 static fn_welcome_result_destroy p_welcome_result_destroy;
 static fn_encryptor_create p_encryptor_create;
 static fn_encryptor_destroy p_encryptor_destroy;
+static fn_encryptor_set_key_ratchet p_encryptor_set_key_ratchet;
 static fn_encryptor_assign_ssrc_to_codec p_encryptor_assign_ssrc_to_codec;
 static fn_encryptor_set_passthrough_mode p_encryptor_set_passthrough_mode;
 static fn_encryptor_has_key_ratchet p_encryptor_has_key_ratchet;
 static fn_encryptor_is_passthrough_mode p_encryptor_is_passthrough_mode;
 static fn_encryptor_get_max_ciphertext_byte_size p_encryptor_get_max_ciphertext_byte_size;
 static fn_encryptor_encrypt p_encryptor_encrypt;
+static fn_decryptor_create p_decryptor_create;
+static fn_decryptor_destroy p_decryptor_destroy;
+static fn_decryptor_transition_to_key_ratchet p_decryptor_transition_to_key_ratchet;
+static fn_decryptor_transition_to_passthrough_mode p_decryptor_transition_to_passthrough_mode;
+static fn_decryptor_get_max_plaintext_byte_size p_decryptor_get_max_plaintext_byte_size;
+static fn_decryptor_decrypt p_decryptor_decrypt;
 
 #define BDAVE_MAX_SESSIONS 256
 #define BDAVE_MAX_ID_BYTES 63
@@ -131,6 +146,7 @@ typedef struct {
     int in_use;
     uint32_t generation;
     DAVESessionHandle handle;
+    DAVEEncryptorHandle encryptor;
     int failure_count;
 } bdave_slot;
 
@@ -253,12 +269,19 @@ int bdave_acquire(const uint8_t* path, size_t len) {
     BDAVE_LOAD(p_welcome_result_destroy, "daveWelcomeResultDestroy");
     BDAVE_LOAD(p_encryptor_create, "daveEncryptorCreate");
     BDAVE_LOAD(p_encryptor_destroy, "daveEncryptorDestroy");
+    BDAVE_LOAD(p_encryptor_set_key_ratchet, "daveEncryptorSetKeyRatchet");
     BDAVE_LOAD(p_encryptor_assign_ssrc_to_codec, "daveEncryptorAssignSsrcToCodec");
     BDAVE_LOAD(p_encryptor_set_passthrough_mode, "daveEncryptorSetPassthroughMode");
     BDAVE_LOAD(p_encryptor_has_key_ratchet, "daveEncryptorHasKeyRatchet");
     BDAVE_LOAD(p_encryptor_is_passthrough_mode, "daveEncryptorIsPassthroughMode");
     BDAVE_LOAD(p_encryptor_get_max_ciphertext_byte_size, "daveEncryptorGetMaxCiphertextByteSize");
     BDAVE_LOAD(p_encryptor_encrypt, "daveEncryptorEncrypt");
+    BDAVE_LOAD(p_decryptor_create, "daveDecryptorCreate");
+    BDAVE_LOAD(p_decryptor_destroy, "daveDecryptorDestroy");
+    BDAVE_LOAD(p_decryptor_transition_to_key_ratchet, "daveDecryptorTransitionToKeyRatchet");
+    BDAVE_LOAD(p_decryptor_transition_to_passthrough_mode, "daveDecryptorTransitionToPassthroughMode");
+    BDAVE_LOAD(p_decryptor_get_max_plaintext_byte_size, "daveDecryptorGetMaxPlaintextByteSize");
+    BDAVE_LOAD(p_decryptor_decrypt, "daveDecryptorDecrypt");
 
     memset(g_slots, 0, sizeof(g_slots));
     memset(g_log_counts, 0, sizeof(g_log_counts));
@@ -326,6 +349,7 @@ int bdave_session_create(uint64_t* out_token) {
             g_slots[i].generation = gen;
             g_slots[i].in_use = 1;
             g_slots[i].failure_count = 0;
+            g_slots[i].encryptor = NULL;
             g_slots[i].handle = p_session_create(NULL, NULL, bdave_mls_failure, &g_slots[i]);
             if (!g_slots[i].handle) {
                 g_slots[i].in_use = 0;
@@ -345,6 +369,10 @@ int bdave_session_destroy(uint64_t token) {
         return -1;
     }
     DAVESessionHandle handle = slot->handle;
+    if (slot->encryptor) {
+        p_encryptor_destroy(slot->encryptor);
+        slot->encryptor = NULL;
+    }
     p_session_destroy(handle);
     slot->handle = NULL;
     slot->in_use = 0;
@@ -379,6 +407,10 @@ int bdave_session_reset(uint64_t token) {
     bdave_slot* slot = bdave_resolve(token);
     if (!slot) {
         return -1;
+    }
+    if (slot->encryptor) {
+        p_encryptor_destroy(slot->encryptor);
+        slot->encryptor = NULL;
     }
     p_session_reset(slot->handle);
     return 0;
@@ -558,6 +590,105 @@ int bdave_session_is_established(uint64_t token) {
         p_free(data);
     }
     return established;
+}
+
+int bdave_session_prepare_media(uint64_t token, const uint8_t* self_user_id, size_t len) {
+    bdave_slot* slot = bdave_resolve(token);
+    if (!slot) {
+        return -1;
+    }
+    char uid[BDAVE_MAX_ID_BYTES + 1];
+    if (bdave_copy_id(self_user_id, len, uid, sizeof(uid)) != 0) {
+        return -2;
+    }
+    if (slot->encryptor) {
+        p_encryptor_destroy(slot->encryptor);
+        slot->encryptor = NULL;
+    }
+    DAVEEncryptorHandle enc = p_encryptor_create();
+    if (!enc) {
+        return -3;
+    }
+    DAVEKeyRatchetHandle ratchet = p_session_get_key_ratchet(slot->handle, uid);
+    if (!ratchet) {
+        p_encryptor_destroy(enc);
+        return -4;
+    }
+    p_encryptor_set_key_ratchet(enc, ratchet);
+    p_key_ratchet_destroy(ratchet);
+    p_encryptor_set_passthrough_mode(enc, false);
+    slot->encryptor = enc;
+    return 0;
+}
+
+int bdave_session_encrypt_media(uint64_t token, uint32_t ssrc, const uint8_t* frame, size_t len, uint8_t* out, size_t cap, size_t* written) {
+    if (written) {
+        *written = 0;
+    }
+    bdave_slot* slot = bdave_resolve(token);
+    if (!slot || !slot->encryptor || !written || (!frame && len > 0) || !out) {
+        return -1;
+    }
+    if (len == 0 || len > 4096 || cap == 0 || cap > 4096) {
+        return -2;
+    }
+    p_encryptor_assign_ssrc_to_codec(slot->encryptor, ssrc, 1 /* DAVE_CODEC_OPUS */);
+    size_t max_cipher = p_encryptor_get_max_ciphertext_byte_size(slot->encryptor, 0 /* audio */, len);
+    if (max_cipher == 0 || max_cipher > cap) {
+        return -2;
+    }
+    size_t out_len = 0;
+    int result = p_encryptor_encrypt(slot->encryptor, 0, ssrc, frame, len, out, cap, &out_len);
+    if (result == 0) {
+        if (out_len == 0 || out_len > cap) {
+            return -2;
+        }
+        *written = out_len;
+    }
+    return result;
+}
+
+int bdave_session_decrypt_media(uint64_t token, const uint8_t* user_id, size_t id_len, const uint8_t* frame, size_t len, uint8_t* out, size_t cap, size_t* written) {
+    if (written) {
+        *written = 0;
+    }
+    bdave_slot* slot = bdave_resolve(token);
+    if (!slot || !written || (!user_id && id_len > 0) || (!frame && len > 0) || !out) {
+        return -1;
+    }
+    char uid[BDAVE_MAX_ID_BYTES + 1];
+    if (bdave_copy_id(user_id, id_len, uid, sizeof(uid)) != 0) {
+        return -2;
+    }
+    if (len == 0 || len > 4096 || cap == 0 || cap > 4096) {
+        return -2;
+    }
+    DAVEDecryptorHandle dec = p_decryptor_create();
+    if (!dec) {
+        return -3;
+    }
+    DAVEKeyRatchetHandle ratchet = p_session_get_key_ratchet(slot->handle, uid);
+    if (!ratchet) {
+        p_decryptor_destroy(dec);
+        return -4;
+    }
+    p_decryptor_transition_to_key_ratchet(dec, ratchet);
+    p_key_ratchet_destroy(ratchet);
+    size_t max_plain = p_decryptor_get_max_plaintext_byte_size(dec, 0 /* audio */, len);
+    if (max_plain == 0 || max_plain > cap) {
+        p_decryptor_destroy(dec);
+        return -2;
+    }
+    size_t out_len = 0;
+    int result = p_decryptor_decrypt(dec, 0, frame, len, out, cap, &out_len);
+    p_decryptor_destroy(dec);
+    if (result == 0) {
+        if (out_len == 0 || out_len > cap) {
+            return -2;
+        }
+        *written = out_len;
+    }
+    return result;
 }
 
 int bdave_media_fail_closed_probe(void) {
