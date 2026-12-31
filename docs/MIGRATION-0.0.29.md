@@ -1,14 +1,16 @@
 # Blood 0.0.29 compiler migration
 
-> **Status:** **unreleased local preparation.** The migration is implemented on submission
-> branch `feat/voice-audio-0.17.0` (isolated worktree), based on `develop/0.17.0` at
+> **Status:** **v0.17.0-preview release candidate (prepared locally; not yet tagged or
+> published).** The migration is implemented on submission branch `feat/voice-audio-0.17.0`
+> (isolated worktree), based on `develop/0.17.0` at
 > `8ce1147deb8089b308d81c9fe77462048d684e0b` and cleanly merged with `origin/main`
 > (`b346894aba08133944fa62a6eaaf44ca5bde6a47`) at `4f0edd6`. Local rollback branch
 > `rollback/develop-0.17.0-blood-0.0.28` preserves `8ce1147`. Published `v0.16.0-preview`
-> remains on Blood 0.0.26 and is unchanged. No push, tag, release, pull request publication or
-> live Discord operation occurred during this migration. Blood 0.0.28 and 0.0.26 toolchains
-> remain available in separate versioned local directories; no global PATH or system install
-> was changed.
+> remains on Blood 0.0.26 and is unchanged. Core SDK/CLI/showcase/core-benchmark and optional
+> voice/audio/music package versions are aligned to `0.17.0` for the release candidate. No
+> public tag, release or live Discord operation occurred during this migration. Blood 0.0.28 and
+> 0.0.26 toolchains remain available in separate versioned local directories; no global PATH or
+> system install was changed.
 
 ## 1. Official release and toolchain verification
 

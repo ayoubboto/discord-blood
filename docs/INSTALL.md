@@ -2,12 +2,12 @@
 
 Discord Blood has two separate installation paths:
 
-- **Unreleased 0.17.0 development tree (Blood 0.0.29):** the development tree in this repository requires **Blood 0.0.29**, explicit `tls.Tls` provider wiring and `source:` on root `Grant` entries. No 0.17.0 release tag or Blood 0.0.29-compatible published SDK package exists yet; install from a local snapshot of a 0.17.0 checkout. Do not use the published `v0.16.0-preview` tag with Blood 0.0.29.
+- **v0.17.0-preview release candidate (Blood 0.0.29):** the candidate tree in this repository requires **Blood 0.0.29**, explicit `tls.Tls` provider wiring and `source:` on root `Grant` entries. Core SDK, CLI, showcase and optional voice/audio/music packages are version `0.17.0`. The `v0.17.0-preview` tag and published SDK package do not exist yet; install from a local snapshot of the candidate or its prepared release archives. Do not use the published `v0.16.0-preview` tag with Blood 0.0.29.
 - **Published `v0.16.0-preview` release (Blood 0.0.26):** the current public pre-release, built with Blood 0.0.26. It remains available on GitHub and its historical manifest/steps are preserved later in this guide. It is not compatible with Blood 0.0.28/0.0.29.
 
-See [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md) and [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md) for the compiler migrations and TLS provider assessment, and [QUICKSTART.md](QUICKSTART.md) for the feature tour.
+See [release-notes-0.17.0-preview.md](release-notes-0.17.0-preview.md), [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md) and [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md) for the release candidate, compiler migrations and TLS provider assessment, and [QUICKSTART.md](QUICKSTART.md) for the feature tour.
 
-## Unreleased 0.17.0 development install (Blood 0.0.29)
+## v0.17.0-preview release candidate install (Blood 0.0.29)
 
 ### Requirements
 
@@ -17,7 +17,7 @@ See [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md) and [MIGRATION-0.0.28.md](MIGRATI
 
 ### 1. Create a local snapshot and a project
 
-From a local checkout of the 0.17.0 development tree (the directory containing `workspace.blood`):
+From a local checkout of the v0.17.0-preview candidate / 0.17.0 tree (the directory containing `workspace.blood`):
 
 ```sh
 git clone <path-to-local-0.17.0-checkout> discord-blood-snapshot
@@ -124,7 +124,7 @@ Notes for the 0.17.0 development manifest:
 
 ## Published `v0.16.0-preview` release install (Blood 0.0.26, historical/current public release)
 
-> **Release status:** `v0.16.0-preview` is the current published pre-release on GitHub and remains on Blood 0.0.26. `v0.15.0-preview` is the previous published pre-release; `v0.14.0-preview` the earlier one. See [release notes](release-notes-0.16.0-preview.md), [live verification](LIVE-VERIFICATION-0.16.0.md) and [platform support](PLATFORM-SUPPORT.md). The 0.0.29 development instructions above are separate and unreleased.
+> **Release status:** `v0.16.0-preview` is the current published pre-release on GitHub and remains on Blood 0.0.26. `v0.15.0-preview` is the previous published pre-release; `v0.14.0-preview` the earlier one. See [release notes](release-notes-0.16.0-preview.md), [live verification](LIVE-VERIFICATION-0.16.0.md) and [platform support](PLATFORM-SUPPORT.md). The v0.17.0-preview release-candidate instructions above are separate and not yet published.
 
 ### 1. Create a project
 
@@ -238,10 +238,11 @@ The core SDK remains dependency-light. Choose the smallest setup that matches th
 bots must not depend on voice, DAVE, Opus or FFmpeg packages. **Important:** the published
 `v0.16.0-preview` tag contains only core `bdiscord` on Blood 0.0.26; it does not contain
 `bdiscord_voice`, `bdiscord_voice_opus`, `bdiscord_voice_dave`, `bdiscord_voice_ffmpeg` or
-`examples/music-bot*`. Those optional packages exist only in the unreleased `0.17.0` tree, so
-their sources must point at the same local 0.17.0 snapshot Git revision/tag (or a workspace
-member `.Path`), never at the published `v0.16.0-preview` tag. These 0.17.0 manifests target
-Blood 0.0.29 and are separate from the published `v0.16.0-preview` install section above. Local
+`examples/music-bot*`. Those optional packages exist only in the `v0.17.0-preview`
+candidate / `0.17.0` tree, so their sources must point at the same local candidate snapshot
+Git revision/tag (or a workspace member `.Path`), never at the published `v0.16.0-preview` tag.
+These 0.17.0 manifests target Blood 0.0.29 and are separate from the published
+`v0.16.0-preview` install section above. Local
 `file://` snapshot consumers that depend on packages transitively need
 `BLOOD_PKG_ALLOW_LOCAL=1` for package commands (local testing only).
 
@@ -309,12 +310,12 @@ FFI entry. For real audio playback, add the optional official providers below.
 ### 3. Music bot with local sources (official providers or offline demo)
 
 - **Offline demo/simulator (no native libraries):** build `examples/music-bot` directly from
-  the unreleased 0.17.0 checkout; it uses a deterministic demo PCM encoder and synthetic
+  the v0.17.0-preview candidate checkout; it uses a deterministic demo PCM encoder and synthetic
   catalog, runs all 17 commands/panel controls offline, and fails closed for `-- live`. This is
   the simplest way to try the music bot without installing codecs. It is not available at the
   published `v0.16.0-preview` tag.
 - **Production music bot with generated/local audio:** depend on the reusable `music_bot`
-  package from `examples/music-bot-core` in the unreleased 0.17.0 checkout, plus `bdiscord`,
+  package from `examples/music-bot-core` in the v0.17.0-preview candidate checkout, plus `bdiscord`,
   `bdiscord_voice`, `bdiscord_voice_opus` (official libopus) and `bdiscord_voice_dave` (official
   libdave), all from that same 0.17.0 checkout/snapshot (not from `v0.16.0-preview`). Both
   provider dependencies need `allow_ffi: true` and the root manifest needs
@@ -339,7 +340,7 @@ FFI entry. For real audio playback, add the optional official providers below.
   unity volume do not call the encoder; volume changes or PCM/WAV playback require a working
   encoder. Streaming Ogg partial-boundary volume conversion remains fail-closed
   (`UnsupportedFormat`/`TrackFailed`); in-memory Ogg exact decode/repack is supported.
-- **FFmpeg (optional):** add `bdiscord_voice_ffmpeg` from the unreleased 0.17.0 candidate only
+- **FFmpeg (optional):** add `bdiscord_voice_ffmpeg` from the v0.17.0-preview candidate only
   when local files need conversion; it invokes the user-installed `ffmpeg` CLI with a
   local-path-only protocol whitelist and bounded output/timeout. It is not linked or required
   for core, voice or music playback of already supported local sources and is not available at

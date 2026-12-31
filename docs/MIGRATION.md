@@ -1,12 +1,15 @@
 # Migration guide
 
-## Migrating to Blood 0.0.29 (unreleased preparation on `feat/voice-audio-0.17.0`)
+## Migrating to Blood 0.0.29 (v0.17.0-preview release candidate)
 
-Blood 0.0.29 migration is locally verified on isolated submission branch `feat/voice-audio-0.17.0`
+Blood 0.0.29 migration is locally verified for the **v0.17.0-preview release candidate**
+(prepared locally; not yet tagged or published) on submission branch `feat/voice-audio-0.17.0`
 (based on `develop/0.17.0` at `8ce1147`, cleanly merged with `origin/main` at `4f0edd6`). Local
-rollback branch `rollback/develop-0.17.0-blood-0.0.28` preserves `8ce1147`. Published
-`v0.16.0-preview` remains on Blood 0.0.26. No push, tag, release, pull request publication or live
-Discord operation occurred. Full assessment and verification: [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md).
+rollback branch `rollback/develop-0.17.0-blood-0.0.28` preserves `8ce1147`. Core SDK, CLI,
+showcase, core benchmark and optional voice/audio/music package versions are aligned to `0.17.0`.
+Published `v0.16.0-preview` remains on Blood 0.0.26. No public tag, release or live Discord
+operation occurred. Full assessment and verification: [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md)
+and [release-notes-0.17.0-preview.md](release-notes-0.17.0-preview.md).
 
 - **Toolchain:** use verified official Blood 0.0.29 (Windows x86-64 SHA-256 `d171ec135ccffc0ef69a218c25bcb349578775ad614adc26799cbc832d1388bb`; Linux x86-64 SHA-256 `9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083`). `blood rewrite` is unavailable on Windows; `UPGRADE.md` was reviewed manually.
 - **Lockfile:** `blood pkg update` moves `html`, `http`, `schedule`, `tls`, `tls.io`, `verify` from `c3b7430d145e` (`v0.0.28`) to `e81cbcb1b714` (`v0.0.29`). Existing `source:` grants, explicit `tls.Tls` provider wiring and legacy `Ffi` sections remain compatible.

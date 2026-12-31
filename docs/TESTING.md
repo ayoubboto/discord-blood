@@ -33,11 +33,14 @@ Live checks are optional and must use a dedicated test application, a dedicated 
 
 Internal live tooling and runbooks are kept outside the public repository; public source and platform archives contain only the public tree (`.releaseignore` is enforced by `tools/package-public.ps1`, and `.gitattributes export-ignore` omits non-distribution metadata from `git archive` packages).
 
-## Blood 0.0.29 compiler migration and submission verification (Windows x86-64, Blood 0.0.29, unreleased `feat/voice-audio-0.17.0`)
+## Blood 0.0.29 compiler migration and v0.17.0-preview release-candidate verification (Windows x86-64, Blood 0.0.29, `feat/voice-audio-0.17.0`)
 
-This is the **current unreleased verification record** on submission branch
+This is the **current v0.17.0-preview release-candidate verification record** on submission branch
 `feat/voice-audio-0.17.0`, based on `develop/0.17.0` at `8ce1147deb8089b308d81c9fe77462048d684e0b` and
 cleanly merged with `origin/main` (`b346894aba08133944fa62a6eaaf44ca5bde6a47`) at `4f0edd6`.
+Release preparation aligns core SDK/CLI/showcase/core-benchmark and optional voice/audio/music
+package versions to `0.17.0`; `v0.17.0-preview` remains a locally prepared candidate (not yet
+tagged or published). Cross-reference: [release-notes-0.17.0-preview.md](release-notes-0.17.0-preview.md).
 Local rollback branch `rollback/develop-0.17.0-blood-0.0.28` preserves `8ce1147`; `develop/0.17.0`
 remains at `8ce1147`. Published `v0.16.0-preview` remains the current public release on Blood
 0.0.26. Nothing was pushed, tagged or published; **no live Discord operation, credential access,
@@ -83,7 +86,7 @@ Complete migration record: [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md).
 | Strict native lane (`--tag native`) | `picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0` (official libdave/libopus in ignored `vendor/` directories verified by pinned SHA-256; FFmpeg 9.0.1 on PATH) |
 | Distinct executions | **942** (**920** pure/offline + **22** strict native) |
 | Package counts | `apps/bdiscord` **732/732** (was 730; +numeric-schema and `std.Log.Sim` regressions); `apps/bdiscord-voice` **115/115**; `apps/hello` **17/17**; `examples/music-bot-production` **27 pure + 1 native**; `examples/music-bot` **7/7**; `examples/music-bot-core` **10/10** |
-| CLI / showcase / simulator | `blood build --dev apps/bdiscord-cli` and `apps/hello` pass; `bdiscord --version` prints `bdiscord 0.16.0`; `showcase --demo` ok; `commands-tour`, `dx-tour`, `feature-tour`, `management-tour` run exit 0; music-bot simulator all 20 flags true (`media_frames=8`, `udp_packets=9`, `active_udp=0`, `active_voice=0`); `m52-ping try` and `m52-help inspect/doctor` exit 0 |
+| CLI / showcase / simulator | `blood build --dev apps/bdiscord-cli` and `apps/hello` pass; release-candidate `bdiscord --version` prints `bdiscord 0.17.0`; `showcase --demo` ok; `commands-tour`, `dx-tour`, `feature-tour`, `management-tour` run exit 0; music-bot simulator all 20 flags true (`media_frames=8`, `udp_packets=9`, `active_udp=0`, `active_voice=0`); `m52-ping try` and `m52-help inspect/doctor` exit 0 |
 | Production example checks | Preflight positive **11/11** (`blood_compiler` = `blood 0.0.29`, official libopus 1.6.1 and libdave 1.3.0 verified); wrong-compiler preflight fails closed exit 1; `help` exit 0; missing-env `plan`, `deploy` without preview/apply, `cleanup-apply` without apply and demo `music-bot -- live` exit 2 |
 | Workload / poll-budget | `scripts/run-workload.ps1 -OutFile docs/workload-0.17.0-0.0.29.json -Blood <0.0.29>` overall `ok=true`: native 3-guild **121** frames verified through official libopus+libdave (`dave_frames_encrypted/decrypted=121/121`, `opus_frames_decoded=121`), 14 contexts and 6 DAVE sessions closed/0 active final, pause/queue/cancel ok; scale/capacity/stress/concurrency and poll-budget cases pass; process CPU avg **22.754%** over **6.661 s** (single host run, host variance applies) |
 | Benchmarks | **87/87** preserved (`ok=true`; 57 core + 30 voice/DAVE/audio/music) with raw [performance-baseline-0.17.0-0.0.29-core.json](performance-baseline-0.17.0-0.0.29-core.json) and [performance-baseline-0.17.0-0.0.29-voice.json](performance-baseline-0.17.0-0.0.29-voice.json) (`--samples 5 --min-ms 50 --json`). Single-run comparison vs 0.0.28: core median delta **+1.52%** (24 faster/33 slower), voice **+9.31%** (9 faster/21 slower), wide dispersion consistent with host/compiler variance; allocation counters unchanged on 81/87 (six core counters differed); no benchmark path changed (apart from the internal stream FD ownership) and no performance improvement is claimed |
@@ -91,6 +94,39 @@ Complete migration record: [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md).
 | Standalone private bot (isolated temp copy) | **6** verified deps, check ok, lint **0 findings**, **76/76** pure tests, build ok against the migrated snapshot; original private bot files and launchers untouched |
 | Soak evidence | No new soak was run under 0.0.29 because no playback scheduling or pump-cadence path changed; corrected 1800 s production-config soak under Blood 0.0.28 remains historical evidence in [soak-0.17.0-m7c-0.0.28.json](soak-0.17.0-m7c-0.0.28.json) (`ok=true`, synthetic in-process, 0 underruns) |
 | Live Discord / M7-C | **No live Discord operation under Blood 0.0.29.** Historical accepted evidence remains M7-B minimal live at `ac2734b` under Blood 0.0.26 and M7-C Phase C short encrypted playback smoke at `3709e5f` under Blood 0.0.28. M7-C Phase D is paused; broader M7-C controls, reconnect/RESUME, second-participant/authorization, moderator/DJ roles, multi-guild live operation, extended live playback and audio receive/recording remain **UNVERIFIED**. Private Phase B manifest, 17 deployed commands and 14 pre-existing commands were untouched |
+
+### v0.17.0-preview release-preparation verification (candidate commit)
+
+- **Version alignment:** core SDK/CLI/showcase/core-benchmark package manifests and
+  `apps/bdiscord/main.blood` `VERSION_TRIPLE` are `0.17.0`; optional voice/audio/music packages
+  and examples are `0.17.0`; production preflight expects `core/voice/production 0.17.0`;
+  `tools/package-public.ps1` defaults to `0.17.0-preview`; CI consumer tag is `v0.17.0-preview-ci`;
+  README version badge is `v0.17.0-preview` pointing to `docs/release-notes-0.17.0-preview.md`.
+- **Regression checks after release-prep edits:** full 36-package `blood check` ok, `blood lint`
+  0 findings; pure/offline lane 910/910, explicit `examples/music-bot-core` 10/10, strict native
+  22/22 (942 distinct); core 57 + voice 30 = **87/87 benchmarks pass**; CLI/showcase build pass,
+  `bdiscord --version` = `bdiscord 0.17.0`, `showcase --demo` exit 0; production preflight
+  **11/11** positive with `core/voice/production 0.17.0` and candidate `sdk_commit` ok, wrong
+  compiler fails closed exit 1; fresh isolated core/voice/Opus/DAVE/FFmpeg consumers 1/1 each pass
+  lock/check/lint/test/build/run (core exits 2 without token); isolated 76-test bot 76/76 and build
+  pass.
+- **Fresh installation:** a fresh `blood new` project with a local `v0.17.0-preview` snapshot
+  passes `blood pkg add --dry-run` (authority approval prompt with exact `Dep`/`Grant` lines,
+  after `apps/bdiscord/package.blood` declared its explicit capabilities ceiling), and the
+  documented local-snapshot manifest locks 6 verified dependencies, checks, builds and exits 2
+  without a token.
+- **Artifacts:** `tools/package-public.ps1 -Version 0.17.0-preview` built a 458-file public source
+  archive (12 metadata/tooling exclusions; no binaries/credentials/vendor/private records). Fresh
+  extraction: full 36-package check ok, lint 0 findings, 749/749 tests (apps/bdiscord 732,
+  apps/hello 17, apps/bdiscord-cli 0); all 36 public app/example package trees present. Windows
+  x86-64 archive rebuilt from candidate binaries/source with `PACKAGE-README.txt`; fresh extraction
+  `bdiscord.exe --version` = `bdiscord 0.17.0`, `showcase.exe --demo` exit 0; `LICENSE` and
+  `licenses/*` preserved unchanged from the base commit and present in both archives; three archive
+  SHA-256 checksums verified against `SHA256SUMS`/`SHA256SUMS.txt`; candidate privacy/credential scan
+  clean; all 74 Markdown files UTF-8 with resolving relative links/assets; new SVG badge valid XML.
+- **No new soak/long test:** playback scheduling and pump cadence are unchanged; the corrected
+  1800 s Blood 0.0.28 soak remains historical evidence. **No live Discord operation was performed
+  under Blood 0.0.29.**
 
 ### Blood 0.0.29 limitations
 
