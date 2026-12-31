@@ -293,6 +293,161 @@ test "production diagnostics are opt-in bounded sanitized and redact unknown lab
     }
 }
 
+test "production diagnostics records parse as strict JSON across lifecycle and lifetime states" {
+    let events: Vec<str> = ["periodic", "final", "startup_failure", "shutdown_timeout"]
+    for event in events.view_of() {
+        let s = ProductionDiagnosticsSnapshot {}
+        s.event = event.clone()
+        s.elapsed_ms = 1_800_000u64
+        s.connection_phase = "ready"
+        s.transport_ready = true
+        s.transport_encryption_ready = true
+        s.dave_required = true
+        s.dave_ready = true
+        s.dave_protocol_version = 1u16
+        s.dave_provider_available = true
+        s.dave_provider_integrity_verified = true
+        s.dave_provider_library_loaded = true
+        s.dave_provider_max_protocol_version = 1u16
+        s.dave_provider_error = "none"
+        s.media_frames_encrypted = 938u64
+        s.media_frames_decrypted = 0u64
+        s.media_encrypt_failures = 0u64
+        s.media_frames_sent = 938u64
+        s.media_frames_blocked = 0u64
+        s.media_send_failures = 0u64
+        s.media_bytes_sent = 52429u64
+        s.selected_mode = "aead_aes256_gcm_rtpsize"
+        s.audio_ready = true
+        s.playback_ready = true
+        s.media_transport_enabled = true
+        s.media_ready = true
+        s.playback_state = "playing"
+        s.queue_depth = 1u64
+        s.upcoming_depth = 0u64
+        s.position_ms = 18_740u64
+        s.duration_ms = 30_000u64
+        s.volume = 0.30f32
+        s.repeat_mode = "off"
+        s.timing_drift_ms = 2i64
+        s.timing_max_drift_ms = 12u64
+        s.timing_jitter_ms = 3u64
+        s.timing_max_deadline_lateness_ms = 25u64
+        s.timing_late_frames = 4u64
+        s.timing_missed_deadlines = 1u64
+        s.timing_max_consecutive_late_frames = 2u64
+        s.timing_overruns = 0u64
+        s.timing_underruns = 0u64
+        s.timing_catch_up_bursts = 1u64
+        s.timing_max_catch_up_frames = 2u64
+        s.timing_max_delivery_gap_ms = 25u64
+        s.timing_frames_played = 938u64
+        s.timing_frames_dropped = 0u64
+        s.timing_frames_skipped = 0u64
+        s.timing_delayed_frames = 0u64
+        s.lifetime = bdiscord_voice.PlaybackLifetimeMetrics {
+            frames_enqueued: 939u64, frames_played: 938u64, overruns: 1u64, underruns: 0u64,
+            late_frames: 4u64, missed_deadlines: 1u64, tracks_reset: 1u64,
+        }
+        s.reconnects = 0u64
+        s.reconnect_attempts = 0u64
+        s.resumes_sent = 0u64
+        s.resumes_succeeded = 0u64
+        s.timeouts = 0u64
+        s.failures = 0u64
+        s.failure_category = "none"
+        s.dave_failure_category = "none"
+        s.active_sessions = 1u64
+        s.open_ws = 1u64
+        s.open_udp = 1u64
+        s.active_players = 1u64
+        s.active_contexts = 2u64
+        s.cleanup_complete = false
+        s.shutdown_duration_ms = 50u64
+        s.shutdown_bounded = true
+        s.safety_known = true
+        s.safety_authorized_present = 1u64
+        s.safety_unauthorized_present = 0u64
+        s.safety_blocked_playback = 0u64
+        s.safety_denied_interactions = 0u64
+        s.safety_denied_joins = 0u64
+        s.safety_stop_reason = "none"
+
+        let json = s.json()
+        let .Ok(v) = bdiscord.decode_json(json) else { assert false; return }
+        assert bdiscord.json_str(v, "event") == event.clone()
+        assert bdiscord.json_str(v, "connection_phase") == "ready"
+        assert bdiscord.json_bool(v, "transport_encryption_ready")
+        assert bdiscord.json_str(v, "selected_mode") == "aead_aes256_gcm_rtpsize"
+        assert bdiscord.json_str(v, "failure_category") == "none"
+
+        let .Some(timing) = bdiscord.json_field(v, "timing") else { assert false; return }
+        assert bdiscord.json_number(timing, "overruns") == "0"
+        assert bdiscord.json_number(timing, "frames_played") == "938"
+        assert bdiscord.json_number(timing, "max_deadline_lateness_ms") == "25"
+
+        let .Some(lifetime) = bdiscord.json_field(v, "lifetime") else { assert false; return }
+        assert bdiscord.json_number(lifetime, "frames_played") == "938"
+        assert bdiscord.json_number(lifetime, "overruns") == "1"
+        assert bdiscord.json_number(lifetime, "tracks_reset") == "1"
+
+        let .Some(media) = bdiscord.json_field(v, "media") else { assert false; return }
+        assert bdiscord.json_number(media, "frames_encrypted") == "938"
+        assert bdiscord.json_number(media, "frames_sent") == "938"
+        assert bdiscord.json_number(media, "encrypt_failures") == "0"
+
+        let .Some(safety) = bdiscord.json_field(v, "safety") else { assert false; return }
+        assert bdiscord.json_bool(safety, "participants_known")
+        assert bdiscord.json_number(safety, "authorized_present") == "1"
+        assert bdiscord.json_str(safety, "stop_reason") == "none"
+    }
+
+    // Failure and redaction values still produce strict JSON without leaking raw strings.
+    let failed = ProductionDiagnosticsSnapshot {}
+    failed.event = "startup_failure"
+    failed.failure_category = "secret-startup-failure"
+    failed.dave_provider_error = "secret-provider-error"
+    failed.dave_failure_category = "secret-dave-failure"
+    failed.selected_mode = "secret-mode"
+    failed.safety_stop_reason = "secret-stop-reason"
+    let failed_json = failed.json()
+    let .Ok(failed_v) = bdiscord.decode_json(failed_json) else { assert false; return }
+    assert bdiscord.json_str(failed_v, "event") == "startup_failure"
+    assert bdiscord.json_str(failed_v, "failure_category") == "other"
+    assert bdiscord.json_str(failed_v, "dave_provider_error") == "other"
+    assert bdiscord.json_str(failed_v, "selected_mode") == "unknown"
+    assert !failed_json.contains("secret")
+    let .Some(failed_safety) = bdiscord.json_field(failed_v, "safety") else { assert false; return }
+    assert bdiscord.json_str(failed_safety, "stop_reason") == "other"
+
+    let safety_status = ProductionSafetyStatus {
+        known: true, authorized_present: 1u64, unauthorized_present: 0u64,
+        blocked_playback: 0u64, denied_interactions: 0u64, denied_joins: 0u64,
+        stop_reason: "no_authorized_participant",
+    }
+    let safety_status_json = safety_status.json()
+    let .Ok(safety_status_v) = bdiscord.decode_json(safety_status_json) else { assert false; return }
+    assert bdiscord.json_str(safety_status_v, "stop_reason") == "no_authorized_participant"
+    assert bdiscord.json_number(safety_status_v, "authorized_present") == "1"
+
+    // Emitted records (prefix + JSON + newline) must parse as strict JSON after stripping prefix.
+    let emitted = ProductionDiagnosticsSnapshot {}
+    emitted.event = "final"
+    emitted.cleanup_complete = true
+    emitted.shutdown_bounded = true
+    emitted.safety_known = true
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        production_emit_diagnostics(true, emitted.json())
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.starts_with("MUSIC_BOT_DIAGNOSTICS {")
+        let payload = out.trim().replace("MUSIC_BOT_DIAGNOSTICS ", "")
+        let .Ok(v) = bdiscord.decode_json(payload) else { assert false; return }
+        assert bdiscord.json_str(v, "event") == "final"
+        assert bdiscord.json_bool(v, "cleanup_complete") && bdiscord.json_bool(v, "shutdown_bounded")
+    }
+}
+
 test "production cooperative signal watcher requests graceful stop and closes cleanly" {
     provide { std.sys.Signals.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
         let control = bdiscord.RunControl.new()

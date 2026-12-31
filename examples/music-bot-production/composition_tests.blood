@@ -702,8 +702,12 @@ test "production composition offline: effectful dispatch, official libopus+libda
             assert final_snap.media_frames_sent > 0u64 && final_snap.media_bytes_sent > 0u64
             assert final_snap.media_encrypt_failures == 0u64 && final_snap.media_send_failures == 0u64
             assert final_snap.native_logs_discarded == dave_diag.native_logs_discarded
+            assert final_snap.timing_frames_played == 0u64
+            assert final_snap.lifetime.frames_played > 0u64
             let final_json = final_snap.json()
             assert final_json.contains("\"event\":\"final\"")
+            assert final_json.contains("\"lifetime\":{\"frames_enqueued\":")
+            assert bdiscord.decode_json(final_json) is .Ok(_)
             assert final_json.contains("\"cleanup_complete\":true")
             assert final_json.contains("\"shutdown_bounded\":true")
             assert final_json.contains("\"participants_known\":true")

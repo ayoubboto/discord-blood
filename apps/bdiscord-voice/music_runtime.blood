@@ -69,6 +69,7 @@ pub service MusicRuntime {
     fn set_repeat(guild_id: str, mode: RepeatMode) -> Result<(), PlayerError>;
     fn cycle_repeat(guild_id: str) -> Result<RepeatMode, PlayerError>;
     fn snapshot(guild_id: str) -> Option<PlaybackSnapshot>;
+    fn lifetime_metrics(guild_id: str) -> PlaybackLifetimeMetrics;
     fn queue(guild_id: str) -> Option<MusicQueue>;
     fn queue_page(guild_id: str, offset: u64, limit: u64) -> Option<QueuePage>;
     fn history(guild_id: str) -> Vec<MusicTrack>;
@@ -350,6 +351,12 @@ pub layer MusicRuntime.Live(move manager: VoiceManager, config: MusicRuntimeConf
     fn snapshot(guild_id: str) -> Option<PlaybackSnapshot> {
         std.sync.Mutex.with<MusicRuntimeState, Option<PlaybackSnapshot>>(state, |mut s: MusicRuntimeState| -> Option<PlaybackSnapshot> {
             s.players.player_snapshot(guild_id)
+        })
+    }
+
+    fn lifetime_metrics(guild_id: str) -> PlaybackLifetimeMetrics {
+        std.sync.Mutex.with<MusicRuntimeState, PlaybackLifetimeMetrics>(state, |mut s: MusicRuntimeState| -> PlaybackLifetimeMetrics {
+            s.players.lifetime_metrics(guild_id)
         })
     }
 

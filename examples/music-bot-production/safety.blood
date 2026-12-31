@@ -137,7 +137,7 @@ pub struct ProductionSafetyStatus {
 }
 
 pub fn ProductionSafetyStatus.json(s: ProductionSafetyStatus) -> str {
-    "{\"known\":${if s.known { "true" } else { "false" }},\"authorized_present\":${s.authorized_present},\"unauthorized_present\":${s.unauthorized_present},\"blocked_playback\":${s.blocked_playback},\"denied_interactions\":${s.denied_interactions},\"denied_joins\":${s.denied_joins},\"stop_reason\":\"${s.stop_reason}\"}"
+    "{\"known\":${if s.known { "true" } else { "false" }},\"authorized_present\":${s.authorized_present},\"unauthorized_present\":${s.unauthorized_present},\"blocked_playback\":${s.blocked_playback},\"denied_interactions\":${s.denied_interactions},\"denied_joins\":${s.denied_joins},\"stop_reason\":${bdiscord.json_string(s.stop_reason)}}"
 }
 
 priv struct ProductionSafetyState {

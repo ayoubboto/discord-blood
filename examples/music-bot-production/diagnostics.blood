@@ -151,6 +151,7 @@ pub struct ProductionDiagnosticsSnapshot {
     pub timing_frames_dropped: u64 = 0u64,
     pub timing_frames_skipped: u64 = 0u64,
     pub timing_delayed_frames: u64 = 0u64,
+    pub lifetime: bdiscord_voice.PlaybackLifetimeMetrics = bdiscord_voice.PlaybackLifetimeMetrics {},
     pub reconnects: u64 = 0u64,
     pub reconnect_attempts: u64 = 0u64,
     pub resumes_sent: u64 = 0u64,
@@ -224,7 +225,8 @@ pub fn ProductionDiagnosticsSnapshot.json(s: ProductionDiagnosticsSnapshot) -> s
     out.push(",\"overruns\":${s.timing_overruns},\"underruns\":${s.timing_underruns}")
     out.push(",\"catch_up_bursts\":${s.timing_catch_up_bursts},\"max_catch_up_frames\":${s.timing_max_catch_up_frames}")
     out.push(",\"max_delivery_gap_ms\":${s.timing_max_delivery_gap_ms},\"frames_played\":${s.timing_frames_played}")
-    out.push(",\"frames_dropped\":${s.timing_frames_dropped},\"frames_skipped\":${s.timing_frames_skipped},\"delayed_frames\":${s.timing_delayed_frames}")
+    out.push(",\"frames_dropped\":${s.timing_frames_dropped},\"frames_skipped\":${s.timing_frames_skipped},\"delayed_frames\":${s.timing_delayed_frames}}")
+    out.push(",\"lifetime\":${bdiscord_voice.PlaybackLifetimeMetrics.json(s.lifetime)}")
     out.push(",\"reconnects\":${s.reconnects},\"reconnect_attempts\":${s.reconnect_attempts}")
     out.push(",\"resumes_sent\":${s.resumes_sent},\"resumes_succeeded\":${s.resumes_succeeded}")
     out.push(",\"timeouts\":${s.timeouts},\"failures\":${s.failures}")
@@ -259,6 +261,7 @@ pub fn production_diagnostics_snapshot(
     let safety = ProductionSafety.status()
     let d = bdiscord_voice.MusicRuntime.diagnostics()
     let snap = bdiscord_voice.MusicRuntime.snapshot(guild_id)
+    let lifetime = bdiscord_voice.MusicRuntime.lifetime_metrics(guild_id)
     let voice = bdiscord_voice.MusicRuntime.voice_status(guild_id)
     let phase = match voice {
         .Some(st) => bdiscord_voice.ConnectionPhase.name(st.phase),
@@ -339,6 +342,7 @@ pub fn production_diagnostics_snapshot(
         timing_frames_dropped: metrics.frames_dropped,
         timing_frames_skipped: metrics.frames_skipped,
         timing_delayed_frames: metrics.delayed_frames,
+        lifetime: lifetime,
         reconnects: d.voice.reconnects,
         reconnect_attempts,
         resumes_sent: d.voice.resumes_sent,

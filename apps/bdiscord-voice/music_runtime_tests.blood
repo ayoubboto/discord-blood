@@ -103,6 +103,45 @@ test "M5 MusicRuntime joins plays controls snapshots events diagnostics and shut
     }
 }
 
+test "M7-C MusicRuntime lifetime metrics retain overruns across player shutdown" {
+    provide { std.sys.SystemFs, FakeVoiceTransport, FakeVoiceUdp, bdiscord_voice.DaveProvider.Unavailable, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        TestSinkCtl.reset()
+        let bridge = bdiscord.GatewayBridge.new()
+        let shared = bdiscord.GatewayBridge.share(bridge)
+        let vm = VoiceManager.with_bridge(VoiceConfig { media_transport_enabled: true }, move shared)
+        let cfg = MusicRuntimeConfig { player: MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64, max_catchup_ms: 20u64 } } }
+        provide { MusicRuntime.Live(move vm, cfg) } {
+            assert MusicRuntime.join("701", "7010", JoinOptions {}, 0u64, .None) is .Ok(_)
+            bdiscord.GatewayBridge.push_voice_event(bridge, bdiscord.GatewayVoiceEvent.VoiceState {
+                guild: "701", channel: "7010", user_id: "1000", session_id: "sess-701", self_mute: false, self_deaf: false,
+            })
+            bdiscord.GatewayBridge.push_voice_event(bridge, bdiscord.GatewayVoiceEvent.VoiceServer {
+                guild: "701", token: "voice-token-701", endpoint: "voice-701.example.test:443",
+            })
+            FakeVoiceCtl.push_text(hello_text(1_000u64))
+            FakeVoiceCtl.push_text(ready_text(701u32, "[\"aead_aes256_gcm_rtpsize\"]"))
+            let _ = MusicRuntime.pump(10u64)
+            FakeVoiceCtl.push_text(session_text("aead_aes256_gcm_rtpsize", 0u16))
+            let _ = MusicRuntime.pump(20u64)
+            assert MusicRuntime.voice_status("701") is .Some(s) && s.phase == .Ready
+            assert MusicRuntime.play("701", music_test_track("lifetime-overrun", 3840u64), 30u64, .None) is .Ok(_)
+            let _ = MusicRuntime.pump(30u64)
+            let _ = MusicRuntime.pump(100u64)
+            let .Some(s1) = MusicRuntime.snapshot("701") else { assert false; return }
+            assert s1.metrics.overruns == 1u64 && s1.lifetime.overruns == 1u64
+            let active = MusicRuntime.lifetime_metrics("701")
+            assert active.overruns == 1u64 && active.frames_played == 2u64
+            let d = MusicRuntime.shutdown(110u64)
+            assert d.closed && d.players.players == 0u64 && d.voice.active_sessions == 0u64
+            let retired = MusicRuntime.lifetime_metrics("701")
+            assert retired.overruns == 1u64 && retired.frames_played == 2u64
+        }
+        bdiscord.GatewayBridge.close(move bridge)
+    }
+}
+
 test "M5 voice reconnect pauses and resumes playback while session replacement stops and allows explicit resume" {
     provide { std.sys.SystemFs, FakeVoiceTransport, FakeVoiceUdp, bdiscord_voice.DaveProvider.Unavailable, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
         FakeVoiceCtl.clear_logs()

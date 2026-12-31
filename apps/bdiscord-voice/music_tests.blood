@@ -151,6 +151,42 @@ test "M7-A music player lifetime counters survive track resets without changing 
     }
 }
 
+test "M7-C lifetime overrun counters survive stop player destruction and manager shutdown" {
+    provide { std.sys.SystemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        let cfg = MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64, max_catchup_ms: 20u64 } }
+        let pm = PlayerManager.new(cfg)
+        let .Ok(_) = pm.play("160", music_test_track("overrun-track", 3840u64), 0u64) else { assert false; return }
+        let _ = pm.tick(0u64)
+        let .Some(s0) = pm.player_snapshot("160") else { assert false; return }
+        assert s0.metrics.overruns == 0u64 && s0.lifetime.overruns == 0u64
+        let _ = pm.tick(100u64)
+        let .Some(s1) = pm.player_snapshot("160") else { assert false; return }
+        assert s1.metrics.overruns == 1u64 && s1.lifetime.overruns == 1u64
+        assert s1.metrics.frames_played == 2u64 && s1.lifetime.frames_played == 2u64
+        assert pm.stop("160", 110u64) is .Ok(_)
+        let .Some(s2) = pm.player_snapshot("160") else { assert false; return }
+        assert s2.metrics.overruns == 1u64 && s2.lifetime.overruns == 1u64
+        let active = pm.lifetime_metrics("160")
+        assert active.overruns == 1u64 && active.frames_played == 2u64
+        // Manual stop keeps the player alive; destroying/removing it must retain the session lifetime.
+        assert pm.destroy_player("160", 120u64) is .Ok(_)
+        assert pm.player_snapshot("160") is .None
+        let retired = pm.lifetime_metrics("160")
+        assert retired.overruns == 1u64 && retired.frames_played == 2u64
+        // Manager shutdown also retires active player lifetime counters for final diagnostics.
+        let .Ok(_) = pm.play("161", music_test_track("shutdown-overrun", 3840u64), 200u64) else { assert false; return }
+        let _ = pm.tick(200u64)
+        let _ = pm.tick(300u64)
+        let .Some(s3) = pm.player_snapshot("161") else { assert false; return }
+        assert s3.metrics.overruns == 1u64 && s3.lifetime.overruns == 1u64
+        pm.shutdown(310u64)
+        assert pm.player_count() == 0u64
+        let after_shutdown = pm.lifetime_metrics("161")
+        assert after_shutdown.overruns == 1u64 && after_shutdown.frames_played == 2u64
+    }
+}
+
 test "M5 music player repeat one and repeat all automatic progression" {
     provide { std.sys.SystemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
         TestSinkCtl.reset()
