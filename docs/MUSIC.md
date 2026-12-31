@@ -28,7 +28,7 @@ authorized**; see [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.m
 slash/panel control live behavior, reconnect/RESUME, second-participant/authorization cases,
 moderator/DJ roles, multi-guild live operation, audio receive/recording, Linux/macOS and GitHub
 Actions remain unverified; no cleanup/deletion occurred after the smoke test. Published
-`v0.16.0-preview` remains the current release and 0.17.0 is unpublished development.
+`v0.17.0-preview` is the current published pre-release on Blood 0.0.29; `v0.16.0-preview` remains the previous release on Blood 0.0.26.
 
 **Default synthetic catalog (M7-C preparation):** three quiet deterministic generated-tone
 fixtures, long enough to exercise controls in one bounded session: `demo`/Demo Tone 440 Hz
@@ -55,9 +55,9 @@ JSON serialization and added persistent lifetime vs current-track counters. See
 [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md), [TESTING.md](TESTING.md) and the updated
 [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md).
 
-## Blood 0.0.29 migration status (unreleased `feat/voice-audio-0.17.0`)
+## Blood 0.0.29 migration status (published `v0.17.0-preview`)
 
-The unreleased 0.17.0 music/voice line is migrated to **Blood 0.0.29** on submission branch
+The published v0.17.0-preview music/voice release is built on **Blood 0.0.29** from release branch
 `feat/voice-audio-0.17.0` (based on `develop/0.17.0` at `8ce1147`, `origin/main` merged at
 `4f0edd6`; rollback branch `rollback/develop-0.17.0-blood-0.0.28` preserves `8ce1147`; published
 `v0.16.0-preview` remains on Blood 0.0.26). The migration updates pure voice stream descriptor
@@ -150,7 +150,7 @@ See [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md) and [TESTING.md](TESTING.md).
 
 ### 1. Requirements
 
-- [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) for the unreleased 0.17.0 migration tree (published `v0.16.0-preview` remains on Blood 0.0.26; see [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md))
+- [Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29) for the published v0.17.0-preview release (previous `v0.16.0-preview` remains on Blood 0.0.26; see [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md))
 - A native linker toolchain (MSVC on Windows, Clang/lld on Linux)
 - For the bundled offline example: **no native codec library is required**. The example uses a
   small deterministic PCM demo encoder and synthetic/pre-encoded sources so it runs anywhere the

@@ -1,9 +1,9 @@
 # Migration guide
 
-## Migrating to Blood 0.0.29 (v0.17.0-preview release candidate)
+## Migrating to Blood 0.0.29 (v0.17.0-preview published)
 
-Blood 0.0.29 migration is locally verified for the **v0.17.0-preview release candidate**
-(prepared locally; not yet tagged or published) on submission branch `feat/voice-audio-0.17.0`
+Blood 0.0.29 migration is verified for the published **v0.17.0-preview** pre-release
+(released from branch `feat/voice-audio-0.17.0`)
 (based on `develop/0.17.0` at `8ce1147`, cleanly merged with `origin/main` at `4f0edd6`). Local
 rollback branch `rollback/develop-0.17.0-blood-0.0.28` preserves `8ce1147`. Core SDK, CLI,
 showcase, core benchmark and optional voice/audio/music package versions are aligned to `0.17.0`.

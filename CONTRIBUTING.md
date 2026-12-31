@@ -25,7 +25,7 @@ Thanks for helping improve Discord Blood. The SDK, examples and tests are Blood-
 
 Requirements:
 
-- [Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29) for the `v0.17.0-preview` release candidate and `feat/voice-audio-0.17.0` development tree (based on `develop/0.17.0` at `8ce1147`, `origin/main` merged at `4f0edd6`; published `v0.16.0-preview` remains on Blood 0.0.26; rollback branch `rollback/develop-0.17.0-blood-0.0.28` preserves the 0.0.28 baseline)
+- [Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29) for the published `v0.17.0-preview` release and `main` development tree (released from `feat/voice-audio-0.17.0`; based on `develop/0.17.0` at `8ce1147`, `origin/main` merged at `4f0edd6`; previous `v0.16.0-preview` remains on Blood 0.0.26; rollback branch `rollback/develop-0.17.0-blood-0.0.28` preserves the 0.0.28 baseline)
 - A native linker toolchain (Clang/lld on Linux, MSVC on Windows)
 - Git
 
@@ -98,7 +98,7 @@ Use the [pull request template](.github/PULL_REQUEST_TEMPLATE.md) and check that
 
 Release preparation is a separate, reviewed step:
 
-1. Update versions, `CHANGELOG.md`, release notes and current-facing documentation.
+1. Update versions, `CHANGELOG.md`, release notes and current-facing documentation. For Blood compiler version bumps, regenerate/check the README compiler badge with `node scripts/blood-badge.mjs` (CI runs `--check`).
 2. Run check, lint, the full native test suite, builds and documentation checks.
 3. Prepare source and platform archives, `PACKAGE-README.txt` and `SHA256SUMS`. Public source archives can be generated with `pwsh tools/package-public.ps1` (which enforces `.releaseignore`) or `git archive` (which honors `.gitattributes export-ignore`). Private development records and internal live tooling must remain outside the public repository, not merely excluded from archives.
 4. Verify fresh extraction, checksums, binaries, archive contents and credential hygiene.
