@@ -1,28 +1,24 @@
 # Minimal Discord Blood bot
 
-This folder is a **Blood 0.0.29** development template for an independent Blood project. It is a
-workspace member on the unreleased 0.17.0 tree, so its `package.blood` uses a local `.Path`
+This folder is a **Blood 0.0.29** template for an independent Blood project. It is a
+workspace member on the `v0.17.0-preview` release tree, so its `package.blood` uses a local `.Path`
 dependency and relies on `workspace.blood` grants; that workspace shape is why it can be checked
-in this repository. It is not compatible with the published `v0.16.0-preview` tag, which remains
-on Blood 0.0.26 and is documented separately in [docs/INSTALL.md](../../docs/INSTALL.md).
+in this repository. It is not compatible with the previous published `v0.16.0-preview` release,
+which remains on Blood 0.0.26 and is documented separately in [docs/INSTALL.md](../../docs/INSTALL.md).
 
 ## Independent project (Blood 0.0.29)
 
-No 0.17.0 tag or Blood 0.0.29-compatible published SDK package exists yet. Create a local
-snapshot tag from a local 0.17.0 checkout (local only; do not push or publish it):
+The Blood 0.0.29-compatible SDK package is published as `v0.17.0-preview`. Create a project and
+use the published tag:
 
 ```sh
-git clone <path-to-local-0.17.0-checkout> discord-blood-snapshot
-cd discord-blood-snapshot
-git tag local-0.17.0-snapshot
-cd ..
 blood new mybot
 cd mybot
+blood pkg add github:ayoubboto/discord-blood@v0.17.0-preview --path apps/bdiscord --dry-run
+blood pkg add github:ayoubboto/discord-blood@v0.17.0-preview --path apps/bdiscord
 ```
 
-Replace `<absolute-path-to-discord-blood-snapshot>` below with the forward-slash absolute path of
-your local snapshot, write this `package.blood`, copy `main.blood` from this folder, then lock,
-check, build and run:
+Write this `package.blood`, copy `main.blood` from this folder, then lock, check, build and run:
 
 ```blood
 Package {
@@ -34,7 +30,7 @@ Package {
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep {
             name: "bdiscord"
-            source: .Git { url: "file:///<absolute-path-to-discord-blood-snapshot>", tag: "local-0.17.0-snapshot", path: "apps/bdiscord" }
+            source: .Git { url: "https://github.com/ayoubboto/discord-blood.git", tag: "v0.17.0-preview", path: "apps/bdiscord" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
     ]
@@ -44,6 +40,10 @@ Package {
     ]
 }
 ```
+
+For local development snapshots of unreleased changes, replace the `.Git` source with a local
+`file://` snapshot URL/tag; local transitive `file://` consumers need `BLOOD_PKG_ALLOW_LOCAL=1`
+for Blood package commands (local testing only).
 
 ```sh
 blood pkg lock

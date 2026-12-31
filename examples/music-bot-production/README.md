@@ -57,7 +57,7 @@ No Discord connection or real network traffic is made.
 ## Non-authenticated offline preflight
 
 `preflight` never reads `DISCORD_BOT_TOKEN` or other credentials and makes no Discord network
-request. It checks Blood 0.0.29 compatibility, SDK package versions (`bdiscord` 0.16.0,
+request. It checks Blood 0.0.29 compatibility, SDK package versions (`bdiscord` 0.17.0,
 voice/production 0.17.0), an explicitly supplied expected commit (`M7_EXPECTED_SDK_COMMIT`),
 `blood check examples/music-bot-production`, required config schema using synthetic fixtures,
 generated synthetic audio, diagnostic redaction, emergency shutdown support, manifest format, and
@@ -295,7 +295,7 @@ first, and terminate only that verified process if it remains stuck. Never termi
 - The production example requires Node only for the offline native test fixture; live execution
   does not use Node.
 
-Verified offline on Windows x86-64 with Blood 0.0.29 (unreleased submission branch
+Verified offline on Windows x86-64 with Blood 0.0.29 (published v0.17.0-preview release
 `feat/voice-audio-0.17.0`; see [`docs/MIGRATION-0.0.29.md`](../../docs/MIGRATION-0.0.29.md)):
 production **27 pure + 1 native**, main pure lane **910/910** + explicit music-bot-core **10/10**
 + strict native **22/22** (**942** distinct), **87** benchmarks preserved, workload/poll-budget

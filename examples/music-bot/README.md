@@ -103,7 +103,7 @@ working encoder.
 
 ## Platform limits
 
-Verified offline on Windows x86-64 with Blood 0.0.29 on unreleased submission branch
+Verified offline on Windows x86-64 with Blood 0.0.29 for the published v0.17.0-preview pre-release
 `feat/voice-audio-0.17.0` (music-bot example **7/7** tests; full suite **942** distinct executions:
 **920** pure + **22** strict native; **87** benchmarks preserved; 0 lint findings; fresh consumers
 and 76-test bot pass). M7-B minimal live verification passed at `ac2734b` under **Blood 0.0.26**

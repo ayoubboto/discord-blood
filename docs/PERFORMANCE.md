@@ -2,7 +2,7 @@
 
 This document records reproducible native Blood measurements for the SDK hot paths. It is a baseline, not a cross-machine comparison. Re-run on the same machine and compiler before comparing changes.
 
-## 0.17.0 Blood 0.0.29 migration verification (v0.17.0-preview release candidate)
+## 0.17.0 Blood 0.0.29 migration verification (published v0.17.0-preview)
 
 Windows x86-64, Blood 0.0.29, offline. All **87** benchmarks remain present and pass (`ok=true`;
 **57** core + **30** voice/DAVE/audio/music) with raw files

@@ -1,6 +1,6 @@
-# Quickstart (v0.17.0-preview release candidate; v0.16.0-preview published; Blood 0.0.29)
+# Quickstart (published v0.17.0-preview; previous v0.16.0-preview; Blood 0.0.29)
 
-This guide shows the smallest useful Discord Blood bot and the main 0.14/0.15 developer-experience features plus the 0.16.0 M5.2/M6/M7-A/M7-B additions. Install the package first with [INSTALL.md](INSTALL.md). The **v0.17.0-preview release candidate** requires **Blood 0.0.29** and explicit `tls.Tls` provider wiring (`tls.Unaudited` in the snippet below); the published `v0.16.0-preview` release remains on Blood 0.0.26 and `v0.15.0-preview` used Blood 0.0.25. See [release-notes-0.17.0-preview.md](release-notes-0.17.0-preview.md), [release-notes-0.16.0-preview.md](release-notes-0.16.0-preview.md), [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md), [LIVE-VERIFICATION-0.16.0.md](LIVE-VERIFICATION-0.16.0.md), [THREAT-MODEL.md](THREAT-MODEL.md) and [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md).
+This guide shows the smallest useful Discord Blood bot and the main 0.14/0.15 developer-experience features plus the 0.16.0 M5.2/M6/M7-A/M7-B additions. Install the package first with [INSTALL.md](INSTALL.md). The published **v0.17.0-preview** pre-release requires **Blood 0.0.29** and explicit `tls.Tls` provider wiring (`tls.Unaudited` in the snippet below); the published `v0.16.0-preview` release remains on Blood 0.0.26 and `v0.15.0-preview` used Blood 0.0.25. See [release-notes-0.17.0-preview.md](release-notes-0.17.0-preview.md), [release-notes-0.16.0-preview.md](release-notes-0.16.0-preview.md), [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md), [LIVE-VERIFICATION-0.16.0.md](LIVE-VERIFICATION-0.16.0.md), [THREAT-MODEL.md](THREAT-MODEL.md) and [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md).
 
 ## 1. Minimal bot
 

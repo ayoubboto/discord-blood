@@ -1,6 +1,6 @@
 # Discord Blood v0.17.0-preview — Encrypted Voice, Audio Playback and Interactive Music Controls
 
-> **Status:** **release candidate prepared locally; not yet published.** Builds with **Blood 0.0.29** on Windows x86-64. The published `v0.16.0-preview` pre-release remains unchanged on Blood 0.0.26. No live Discord verification has been performed under Blood 0.0.29; historical live playback evidence was recorded under Blood 0.0.26 and Blood 0.0.28. Linux, macOS and hosted GitHub Actions remain unverified. See [Verification](#verification), [Historical live playback evidence](#historical-live-playback-evidence), [Release artifacts](#release-artifacts) and [Known limitations](#known-limitations).
+> **Status:** published as the `v0.17.0-preview` GitHub pre-release. Builds with **Blood 0.0.29** on Windows x86-64. The previous published `v0.16.0-preview` pre-release remains unchanged on Blood 0.0.26. No live Discord verification has been performed under Blood 0.0.29; historical live playback evidence was recorded under Blood 0.0.26 and Blood 0.0.28. Linux, macOS and hosted GitHub Actions remain unverified. See [Verification](#verification), [Historical live playback evidence](#historical-live-playback-evidence), [Release artifacts](#release-artifacts) and [Known limitations](#known-limitations).
 
 Discord Blood is a Discord SDK and bot CLI written entirely in Blood. Version 0.17.0-preview adds an optional voice, audio-playback and music-control stack while keeping the core SDK pure-Blood, dependency-light and source-compatible. Version 0.17.0-preview is additive for `v0.16.0-preview` applications except for the Blood 0.0.27+ requirement to wire an explicit `tls.Tls` provider. **Blood 0.0.29 is required.**
 
@@ -24,7 +24,7 @@ Discord Blood is a Discord SDK and bot CLI written entirely in Blood. Version 0.
 | Optional voice/audio/music packages and examples | **0.17.0** |
 | Compiler | **Blood 0.0.29** (Windows x86-64 archive SHA-256 `d171ec135ccffc0ef69a218c25bcb349578775ad614adc26799cbc832d1388bb`; Linux x86-64 CI pin `9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083`) |
 | TLS provider | Explicit `tls.Tls` required; pure-Blood `tls.Unaudited` default in CLI/tests/examples; optional official `tls.awslc`/`crypto.awslc` opt-in |
-| Published release | `v0.16.0-preview` remains the current published pre-release on Blood 0.0.26; `v0.17.0-preview` is a release candidate and is not yet tagged or published |
+| Published release | `v0.17.0-preview` is published as the current GitHub pre-release on Blood 0.0.29; the previous `v0.16.0-preview` pre-release remains on Blood 0.0.26 |
 
 - Existing REST, Gateway, command, deployment, voice/DAVE/audio/music, CLI and simulator public APIs remain source-compatible; new struct fields/defaults and optional packages are additive.
 - `source:` is required on root `Grant` entries; consumers naming `tls.Unaudited` need a direct `tls` dependency and must remove conflicting transitive TLS grants.
@@ -33,7 +33,7 @@ Discord Blood is a Discord SDK and bot CLI written entirely in Blood. Version 0.
 
 ## Installation
 
-`v0.17.0-preview` is a locally prepared release candidate and does not yet have a public Git tag or package. Install from a local snapshot of the candidate tree as documented in [INSTALL.md](INSTALL.md), or use the prepared source/Windows archives with checksums from the release-candidate directory. After publication, the install flow will use the `v0.17.0-preview` tag with Blood 0.0.29:
+Install using the published `v0.17.0-preview` tag with Blood 0.0.29:
 
 ```sh
 blood new mybot
@@ -43,7 +43,7 @@ blood pkg add github:ayoubboto/discord-blood@v0.17.0-preview --path apps/bdiscor
 blood pkg lock
 ```
 
-See [INSTALL.md](INSTALL.md) for the exact manifest, minimal bot, optional voice/music provider manifests and local snapshot instructions. Do not use the published `v0.16.0-preview` tag with Blood 0.0.29.
+See [INSTALL.md](INSTALL.md) for the exact manifest, minimal bot, local snapshot fallback, optional voice/music provider manifests and platform requirements. Do not use the older `v0.16.0-preview` tag with Blood 0.0.29.
 
 ### Optional native dependencies
 
@@ -81,7 +81,7 @@ Provider binaries are ignored local dependencies and are never committed. Strict
 - **942 distinct workspace tests:** the combined pure lane reported **910/910** because its multi-target selector omits `examples/music-bot-core` dependency-package tests (10); the explicit run passed **10/10**, giving **920 pure/offline**. Adding **22 strict native** tests (libdave 6, libopus 8, FFmpeg 1, interop 1, workload 5, production composition 1) gives **942**.
 - **749 extracted source-archive tests:** the fresh-extraction smoke command selected `apps/bdiscord` (732), `apps/bdiscord-cli` (0) and `apps/hello` (17) with `--skip-tag native`. The remaining 193 tests are optional voice/provider/example suites (171) and strict native tests (22), not selected in that smoke command; the archive contains all required public source, dependencies and examples.
 - One initial full-lane run hit a host-timing overrun in an existing wall-clock audio test; focused reruns passed 5/5 and the full-lane rerun passed 910/910 without weakening assertions.
-- Release-prep verification: version alignment (`core/CLI/showcase/benchmark 0.17.0`, voice/production 0.17.0), explicit `bdiscord` package capabilities for documented `blood pkg add` dry-run install, preflight positive/negative, fresh consumer installs, source/Windows archive extraction and binary smoke tests, checksums, documentation links, and license/hygiene checks were re-run for the release candidate.
+- Release verification: version alignment (`core/CLI/showcase/benchmark 0.17.0`, voice/production 0.17.0), explicit `bdiscord` package capabilities for documented `blood pkg add` dry-run install, preflight positive/negative, fresh consumer installs, source/Windows archive extraction and binary smoke tests, checksums, documentation links, and license/hygiene checks were verified for the release.
 
 </details>
 
@@ -105,7 +105,7 @@ Broader live controls, reconnect/RESUME, second-participant/authorization, moder
 
 ## Release artifacts
 
-Prepared locally in the release-candidate directory (not published):
+Published in the `v0.17.0-preview` GitHub pre-release:
 
 - `discord-blood-0.17.0-preview-source.zip` — public source tree from the candidate commit; no binaries, credentials or local stores.
 - `discord-blood-0.17.0-preview-source.tar.gz` — public source tree in tar.gz form.
@@ -145,4 +145,4 @@ Discord Blood is released under the MIT License. The source and Windows archives
 - **Core migration/fixes:** `package.lock`, `apps/bdiscord-voice/audio_stream.blood`, `apps/bdiscord/sync.blood`, `apps/bdiscord/m1_v014_tests.blood`, `apps/bdiscord/m3_v014_tests.blood`, `apps/bdiscord/main.blood`, product package manifests, `examples/music-bot-production/preflight*.blood`, `.github/workflows/ci.yml`.
 - **Voice/audio/music implementation:** `apps/bdiscord-voice/`, `apps/bdiscord-voice-dave/`, `apps/bdiscord-voice-opus/`, `apps/bdiscord-voice-ffmpeg/`, `examples/music-bot-core/`, `examples/music-bot/`, `examples/music-bot-production/`.
 - **Documentation/evidence:** `docs/MIGRATION-0.0.29.md`, `docs/TESTING.md`, `docs/PERFORMANCE.md`, `docs/VOICE.md`, `docs/MUSIC.md`, `docs/workload-0.17.0-0.0.29.json`, `docs/performance-baseline-0.17.0-0.0.29-*.json`, `docs/THREAT-MODEL.md`, `docs/PLATFORM-SUPPORT.md`.
-- **Publication gate:** release candidate commit must be approved and pushed to the PR branch before merge; tagging/publishing `v0.17.0-preview` requires separate explicit approval. Do not publish a release or create tags as part of PR review.
+- **Verification status:** published as a GitHub pre-release from the approved release-candidate tree; live Discord verification under Blood 0.0.29 remains outstanding.

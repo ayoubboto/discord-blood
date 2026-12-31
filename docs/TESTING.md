@@ -33,17 +33,18 @@ Live checks are optional and must use a dedicated test application, a dedicated 
 
 Internal live tooling and runbooks are kept outside the public repository; public source and platform archives contain only the public tree (`.releaseignore` is enforced by `tools/package-public.ps1`, and `.gitattributes export-ignore` omits non-distribution metadata from `git archive` packages).
 
-## Blood 0.0.29 compiler migration and v0.17.0-preview release-candidate verification (Windows x86-64, Blood 0.0.29, `feat/voice-audio-0.17.0`)
+## Blood 0.0.29 compiler migration and v0.17.0-preview release verification (Windows x86-64, Blood 0.0.29, `feat/voice-audio-0.17.0`)
 
-This is the **current v0.17.0-preview release-candidate verification record** on submission branch
+This is the **current v0.17.0-preview release verification record** on release branch
 `feat/voice-audio-0.17.0`, based on `develop/0.17.0` at `8ce1147deb8089b308d81c9fe77462048d684e0b` and
 cleanly merged with `origin/main` (`b346894aba08133944fa62a6eaaf44ca5bde6a47`) at `4f0edd6`.
 Release preparation aligns core SDK/CLI/showcase/core-benchmark and optional voice/audio/music
-package versions to `0.17.0`; `v0.17.0-preview` remains a locally prepared candidate (not yet
-tagged or published). Cross-reference: [release-notes-0.17.0-preview.md](release-notes-0.17.0-preview.md).
+package versions to `0.17.0`; `v0.17.0-preview` is published as the current GitHub pre-release.
+Cross-reference: [release-notes-0.17.0-preview.md](release-notes-0.17.0-preview.md).
 Local rollback branch `rollback/develop-0.17.0-blood-0.0.28` preserves `8ce1147`; `develop/0.17.0`
-remains at `8ce1147`. Published `v0.16.0-preview` remains the current public release on Blood
-0.0.26. Nothing was pushed, tagged or published; **no live Discord operation, credential access,
+remains at `8ce1147`. The previous `v0.16.0-preview` release remains on Blood
+0.0.26. The release candidate was published as the `v0.17.0-preview` GitHub pre-release;
+**no live Discord operation, credential access,
 component deployment/deletion or cleanup was performed under Blood 0.0.29**. Official Blood 0.0.29
 Windows x86-64 archive (SHA-256
 `d171ec135ccffc0ef69a218c25bcb349578775ad614adc26799cbc832d1388bb`) and official `UPGRADE.md`

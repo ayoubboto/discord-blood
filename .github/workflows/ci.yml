@@ -271,6 +271,15 @@ jobs:
           $ErrorActionPreference = "Stop"
           if ($code -ne 2) { throw "expected exit 2 without token, got $code" }
 
+  docs-badges:
+    name: README compiler badge (approved for-the-badge design)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check Blood compiler badge matches the approved template and CI pin
+        run: node scripts/blood-badge.mjs --check
+
   native-providers:
     name: strict native provider verification (Linux, trusted runs only)
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
