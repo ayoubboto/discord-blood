@@ -1,6 +1,6 @@
-# Quickstart (v0.16.0-preview published; unreleased 0.17.0 / Blood 0.0.28 migration tree)
+# Quickstart (v0.16.0-preview published; unreleased 0.17.0 / Blood 0.0.29 migration tree)
 
-This guide shows the smallest useful Discord Blood bot and the main 0.14/0.15 developer-experience features plus the 0.16.0 M5.2/M6/M7-A/M7-B additions. Install the package first with [INSTALL.md](INSTALL.md). The unreleased `migration/blood-0.0.28` tree requires **Blood 0.0.28** and explicit `tls.Tls` provider wiring (`tls.Unaudited` in the snippet below); the published `v0.16.0-preview` release remains on Blood 0.0.26 and `v0.15.0-preview` used Blood 0.0.25. See [release-notes-0.16.0-preview.md](release-notes-0.16.0-preview.md), [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md), [LIVE-VERIFICATION-0.16.0.md](LIVE-VERIFICATION-0.16.0.md), [THREAT-MODEL.md](THREAT-MODEL.md) and [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md).
+This guide shows the smallest useful Discord Blood bot and the main 0.14/0.15 developer-experience features plus the 0.16.0 M5.2/M6/M7-A/M7-B additions. Install the package first with [INSTALL.md](INSTALL.md). The unreleased `feat/voice-audio-0.17.0` tree requires **Blood 0.0.29** and explicit `tls.Tls` provider wiring (`tls.Unaudited` in the snippet below); the published `v0.16.0-preview` release remains on Blood 0.0.26 and `v0.15.0-preview` used Blood 0.0.25. See [release-notes-0.16.0-preview.md](release-notes-0.16.0-preview.md), [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md), [LIVE-VERIFICATION-0.16.0.md](LIVE-VERIFICATION-0.16.0.md), [THREAT-MODEL.md](THREAT-MODEL.md) and [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md).
 
 ## 1. Minimal bot
 
@@ -25,7 +25,7 @@ pub fn main() -> u8 {
 }
 ```
 
-On Blood 0.0.28 the package manifest also needs `Dep { name: "tls", source: .Blood, caps: [.Fs] }` when the source names `tls.Unaudited` (and `source:` on root `Grant` entries); see [INSTALL.md](INSTALL.md#blood-00028-migration-manifest-unreleased-0170-treesnapshot). `ClientConfig.default()` requests only the `GUILDS` intent. `ClientConfig.guild_bot()` adds guild messages and the privileged message-content intent.
+On Blood 0.0.29 the package manifest also needs `Dep { name: "tls", source: .Blood, caps: [.Fs] }` when the source names `tls.Unaudited` (and `source:` on root `Grant` entries); see [INSTALL.md](INSTALL.md). `ClientConfig.default()` requests only the `GUILDS` intent. `ClientConfig.guild_bot()` adds guild messages and the privileged message-content intent.
 
 ## 1b. Simplified command declarations (M5.2)
 

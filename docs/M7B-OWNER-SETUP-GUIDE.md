@@ -1,4 +1,4 @@
-> **Historical M7-B guide:** the M7-B live run used `MUSIC_BOT_INITIAL_VOLUME_PERCENT=25` and Blood 0.0.26. The integrated 0.17.0 candidate now defaults to 30% with a controlled 50% runtime ceiling and requires Blood 0.0.28; see the separate private `m7c-0028-owner` preparation and [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md). This historical record is otherwise preserved.
+> **Historical M7-B guide:** the M7-B live run used `MUSIC_BOT_INITIAL_VOLUME_PERCENT=25` and Blood 0.0.26. The unreleased 0.17.0 submission branch now defaults to 30% with a controlled 50% runtime ceiling and requires Blood 0.0.29 (the prior 0.0.28 checkpoint is preserved on rollback branch `rollback/develop-0.17.0-blood-0.0.28`); see [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md), the separate private `m7c-0028-owner` preparation and [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md). No live operation was performed under Blood 0.0.29 and M7-C Phase D is paused. This historical record is otherwise preserved.
 
 # M7-B Owner Setup Guide (beginner-friendly; M7-B minimal live verification passed)
 
@@ -16,13 +16,14 @@
 > quiet generated fixtures and explicitly separates missing functionality and second-participant
 > tests. No live operation in M7-C is authorized by this guide.
 >
-> **Blood 0.0.28 migration note:** M7-B/M7-C live evidence was recorded with Blood 0.0.26. The
-> locally integrated `develop/0.17.0` candidate requires Blood 0.0.28 and an explicit `tls.Tls`
-> provider (`tls.Unaudited` in CLI/tests/examples); no live operation has been performed under
-> Blood 0.0.28. For a future explicitly authorized live session, use the separate private
-> `m7c-0028-owner` preparation, point `M7_BLOOD_EXE` and the launcher at the verified Blood
-> 0.0.28 binary, and update the private expected commit after the final candidate commit is
-> approved for live work.
+> **Blood 0.0.28/0.0.29 migration note:** M7-B live evidence was recorded with Blood 0.0.26 and
+> the accepted M7-C Phase C smoke test with Blood 0.0.28. The unreleased submission branch
+> requires Blood 0.0.29 and an explicit `tls.Tls` provider (`tls.Unaudited` in
+> CLI/tests/examples); **no live operation has been performed under Blood 0.0.29**, and M7-C
+> Phase D is paused. For a future explicitly authorized live session, use the separate private
+> `m7c-0028-owner` preparation with the verified Blood 0.0.29 binary and update the private
+> expected commit after the final candidate commit is approved for live work; do not resume live
+> testing without fresh authorization.
 >
 > This guide does **not** authorize live Discord operations. Do not paste your Discord bot token
 > into any AI conversation, issue, pull request, screenshot, log, fixture or repository file.

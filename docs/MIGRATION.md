@@ -1,6 +1,23 @@
 # Migration guide
 
-## Migrating to Blood 0.0.28 (locally integrated into `develop/0.17.0`; unpublished)
+## Migrating to Blood 0.0.29 (unreleased preparation on `feat/voice-audio-0.17.0`)
+
+Blood 0.0.29 migration is locally verified on isolated submission branch `feat/voice-audio-0.17.0`
+(based on `develop/0.17.0` at `8ce1147`, cleanly merged with `origin/main` at `4f0edd6`). Local
+rollback branch `rollback/develop-0.17.0-blood-0.0.28` preserves `8ce1147`. Published
+`v0.16.0-preview` remains on Blood 0.0.26. No push, tag, release, pull request publication or live
+Discord operation occurred. Full assessment and verification: [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md).
+
+- **Toolchain:** use verified official Blood 0.0.29 (Windows x86-64 SHA-256 `d171ec135ccffc0ef69a218c25bcb349578775ad614adc26799cbc832d1388bb`; Linux x86-64 SHA-256 `9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083`). `blood rewrite` is unavailable on Windows; `UPGRADE.md` was reviewed manually.
+- **Lockfile:** `blood pkg update` moves `html`, `http`, `schedule`, `tls`, `tls.io`, `verify` from `c3b7430d145e` (`v0.0.28`) to `e81cbcb1b714` (`v0.0.29`). Existing `source:` grants, explicit `tls.Tls` provider wiring and legacy `Ffi` sections remain compatible.
+- **Pure voice file descriptors:** `apps/bdiscord-voice/audio_stream.blood` now stores owned `Option<std.os.Fd>` instead of raw `i32` descriptors, with linear cleanup on every open/read/seek/close/error path. No FFI/`std.os.Libc` was added to pure `bdiscord_voice`; consumers need no new dependency or capability.
+- **Command schema comparison:** `apps/bdiscord/sync.blood` compares numeric option bounds semantically (`0` equals `0.0`), fixing false `schema_diff` collisions observed in private M7-C Phase D preview evidence; a real changed bound still collides. No live deployment was performed.
+- **Logging test coverage:** added a `std.Log.Sim` regression verifying redacted credential fields, safe fields, level filtering and captured events for `LogRecord.emit()`/`Client.log_effectful`; existing logging APIs are unchanged.
+- **Preflight/CI:** `examples/music-bot-production -- preflight` now requires Blood 0.0.29 (rejects 0.0.28/0.26). CI pins 0.0.29 Linux/Windows archives and checksums; hosted GitHub Actions remains blocked by the existing billing restriction.
+- **Consumer local-snapshot testing:** local `file://` snapshot consumers with transitive local dependencies (voice/Opus/DAVE/FFmpeg) need `BLOOD_PKG_ALLOW_LOCAL=1` during package commands; this is a local testing convenience only.
+- **Verification:** full 36-package check ok, 0 lint findings, main pure/offline lane **910/910** + explicit music-bot-core **10/10** (**920** pure/offline) + strict native **22/22** (**942** distinct executions), **87** benchmarks preserved, workload/poll-budget `ok=true`, production **27 pure + 1 native**, voice **115/115**, music-bot **7/7**, fresh core/voice/Opus/DAVE/FFmpeg consumers and isolated 76-test bot pass. No live Discord operation occurred under Blood 0.0.29; historical M7-B (0.0.26) and M7-C Phase C (0.0.28) evidence and all private deployment artifacts are preserved; M7-C Phase D is paused and broader live checks remain UNVERIFIED.
+
+## Migrating to Blood 0.0.28 (historical checkpoint, locally integrated into `develop/0.17.0`; unpublished)
 
 Blood 0.0.28 was migrated on local branch `migration/blood-0.0.28` from `f0b8d80` and locally fast-forward integrated into `develop/0.17.0`; rollback branch `rollback/develop-0.17.0-blood-0.0.26` preserves `f0b8d80`. Published `v0.16.0-preview` remains on Blood 0.0.26. Full compatibility and provider assessment: [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md).
 

@@ -2,16 +2,16 @@
 
 Discord Blood has two separate installation paths:
 
-- **Unreleased 0.17.0 development tree (Blood 0.0.28):** the development tree in this repository requires **Blood 0.0.28**, explicit `tls.Tls` provider wiring and `source:` on root `Grant` entries. No 0.17.0 release tag or Blood 0.0.28-compatible published SDK package exists yet; install from a local snapshot of a 0.17.0 checkout. Do not use the published `v0.16.0-preview` tag with Blood 0.0.28.
-- **Published `v0.16.0-preview` release (Blood 0.0.26):** the current public pre-release, built with Blood 0.0.26. It remains available on GitHub and its historical manifest/steps are preserved later in this guide. It is not compatible with Blood 0.0.28.
+- **Unreleased 0.17.0 development tree (Blood 0.0.29):** the development tree in this repository requires **Blood 0.0.29**, explicit `tls.Tls` provider wiring and `source:` on root `Grant` entries. No 0.17.0 release tag or Blood 0.0.29-compatible published SDK package exists yet; install from a local snapshot of a 0.17.0 checkout. Do not use the published `v0.16.0-preview` tag with Blood 0.0.29.
+- **Published `v0.16.0-preview` release (Blood 0.0.26):** the current public pre-release, built with Blood 0.0.26. It remains available on GitHub and its historical manifest/steps are preserved later in this guide. It is not compatible with Blood 0.0.28/0.0.29.
 
-See [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md) for the complete compiler migration and TLS provider assessment, and [QUICKSTART.md](QUICKSTART.md) for the feature tour.
+See [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md) and [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md) for the compiler migrations and TLS provider assessment, and [QUICKSTART.md](QUICKSTART.md) for the feature tour.
 
-## Unreleased 0.17.0 development install (Blood 0.0.28)
+## Unreleased 0.17.0 development install (Blood 0.0.29)
 
 ### Requirements
 
-- [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) for this development tree.
+- [Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29) for this development tree.
 - A native linker toolchain (Clang/lld on Linux, MSVC on Windows).
 - Git (used to create and consume the local snapshot).
 
@@ -32,7 +32,7 @@ The local snapshot tag is a development convenience outside any publication work
 
 ### 2. Write `package.blood`
 
-Blood 0.0.28 requires `source:` on every root `Grant`, explicit `tls.Tls` provider wiring (`tls.Unaudited` is the pure-Blood default; optional official `tls.awslc` is opt-in), and a direct `tls` dependency in any consumer whose source names `tls.Unaudited`. Replace `<absolute-path-to-discord-blood-snapshot>` with the forward-slash absolute path of your local snapshot:
+Blood 0.0.29 requires `source:` on every root `Grant`, explicit `tls.Tls` provider wiring (`tls.Unaudited` is the pure-Blood default; optional official `tls.awslc` is opt-in), and a direct `tls` dependency in any consumer whose source names `tls.Unaudited`. Replace `<absolute-path-to-discord-blood-snapshot>` with the forward-slash absolute path of your local snapshot:
 
 ```blood
 Package {
@@ -67,7 +67,7 @@ Pin the resolved commit and content hashes:
 blood pkg lock
 ```
 
-`blood pkg lock` reports 6 verified dependencies for the core consumer manifest above. `Client.start`/`Client.run*`, `GatewayTransport.Live` and `VoiceTransport.Live` require `tls.Tls`; provide `tls.Unaudited` in the root block as shown below.
+`blood pkg lock` reports 6 verified dependencies for the core consumer manifest above. `Client.start`/`Client.run*`, `GatewayTransport.Live` and `VoiceTransport.Live` require `tls.Tls`; provide `tls.Unaudited` in the root block as shown below. For local `file://` snapshot consumers with transitive local dependencies (voice/Opus/DAVE/FFmpeg manifests), Blood 0.0.29 requires `BLOOD_PKG_ALLOW_LOCAL=1` while running package commands; this is local testing only and never a publication path.
 
 ### 3. Write the minimal bot
 
@@ -124,7 +124,7 @@ Notes for the 0.17.0 development manifest:
 
 ## Published `v0.16.0-preview` release install (Blood 0.0.26, historical/current public release)
 
-> **Release status:** `v0.16.0-preview` is the current published pre-release on GitHub and remains on Blood 0.0.26. `v0.15.0-preview` is the previous published pre-release; `v0.14.0-preview` the earlier one. See [release notes](release-notes-0.16.0-preview.md), [live verification](LIVE-VERIFICATION-0.16.0.md) and [platform support](PLATFORM-SUPPORT.md). The 0.0.28 development instructions above are separate and unreleased.
+> **Release status:** `v0.16.0-preview` is the current published pre-release on GitHub and remains on Blood 0.0.26. `v0.15.0-preview` is the previous published pre-release; `v0.14.0-preview` the earlier one. See [release notes](release-notes-0.16.0-preview.md), [live verification](LIVE-VERIFICATION-0.16.0.md) and [platform support](PLATFORM-SUPPORT.md). The 0.0.29 development instructions above are separate and unreleased.
 
 ### 1. Create a project
 
@@ -178,7 +178,7 @@ blood pkg lock
 
 ### 3. Write the minimal bot for Blood 0.0.26
 
-Replace `main.blood` with (the `v0.16.0-preview` release does not take the 0.0.28 `tls.Unaudited` provider or direct `tls` dependency):
+Replace `main.blood` with (the `v0.16.0-preview` release does not take the 0.0.28/0.0.29 `tls.Unaudited` provider or direct `tls` dependency):
 
 ```blood
 namespace mybot;
@@ -241,7 +241,9 @@ bots must not depend on voice, DAVE, Opus or FFmpeg packages. **Important:** the
 `examples/music-bot*`. Those optional packages exist only in the unreleased `0.17.0` tree, so
 their sources must point at the same local 0.17.0 snapshot Git revision/tag (or a workspace
 member `.Path`), never at the published `v0.16.0-preview` tag. These 0.17.0 manifests target
-Blood 0.0.28 and are separate from the published `v0.16.0-preview` install section above.
+Blood 0.0.29 and are separate from the published `v0.16.0-preview` install section above. Local
+`file://` snapshot consumers that depend on packages transitively need
+`BLOOD_PKG_ALLOW_LOCAL=1` for package commands (local testing only).
 
 ### 1. Normal bot (core only, no voice dependencies)
 
@@ -270,7 +272,7 @@ Package {
 }
 ```
 
-Use the 0.0.28 minimal `main.blood` above and provide `tls.Unaudited`, `http.ClientFetch` (or
+Use the 0.0.29 minimal `main.blood` above and provide `tls.Unaudited`, `http.ClientFetch` (or
 `http.Client.Live`/`http.Client.Reactor`), `std.sys` services and
 `std.tasks.Tasks = std.tasks.PoolTasks`. `blood pkg lock` reports 6 verified dependencies at the
 current checkpoint; `blood check`, `lint`, `test` and `build` pass without any native library or
@@ -326,9 +328,10 @@ FFI entry. For real audio playback, add the optional official providers below.
   (DAVE-encrypted audible generated tone, clean shutdown, guarded cleanup restored 14
   pre-existing commands). Dedicated resource setup/guardrails are in
   [M7B-OWNER-SETUP-GUIDE.md](M7B-OWNER-SETUP-GUIDE.md); the M7-C Phase C short encrypted playback
-  smoke test passed under Blood 0.0.28 at `3709e5f`, and the updated broader single-owner M7-C
-  control checklist is in [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md) and is
-  not executed/authorized. Live operations require separate explicit authorization.
+  smoke test passed under Blood 0.0.28 at `3709e5f`, no live Discord operation was performed under
+  Blood 0.0.29, and the updated broader single-owner M7-C control checklist is in
+  [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md) and is not executed/authorized
+  (Phase D paused). Live operations require separate explicit authorization.
 - **Local source catalog:** add `MusicCatalogEntry` values to `MusicBotConfig.catalog` using
   `AudioSourceSpec.wav_file(path)`, `AudioSourceSpec.ogg_opus_file(path)` or
   `AudioSourceSpec.OpusFrames` / `AudioSourceSpec.synthetic(...)` for local/generated audio.

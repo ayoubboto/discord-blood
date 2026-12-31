@@ -8,8 +8,16 @@
 > were cleaned with guarded cleanup restoring the 14 pre-existing commands. Details are recorded
 > in [TESTING.md](TESTING.md) and [M7B-OWNER-SETUP-GUIDE.md](M7B-OWNER-SETUP-GUIDE.md).
 >
+> **Blood 0.0.29 migration note:** the current unreleased submission branch
+> (`feat/voice-audio-0.17.0`, based on `develop/0.17.0` at `8ce1147`, `origin/main` merged at
+> `4f0edd6`) requires **Blood 0.0.29** and preflight now checks 0.0.29. **No live Discord
+> operation was performed under Blood 0.0.29.** M7-C Phase D is paused; broader M7-C controls,
+> reconnect/RESUME, second-participant/authorization, moderator/DJ, multi-guild and extended
+> live playback remain UNVERIFIED and unauthorized. The private Phase B manifest, 17 deployed
+> commands and 14 pre-existing commands were untouched.
+>
 > **Blood 0.0.28 note:** the M7-B live record above was produced under Blood 0.0.26. The Blood
-> 0.0.28 candidate is locally integrated into `develop/0.17.0`; preflight requires Blood 0.0.28
+> 0.0.28 candidate was locally integrated into `develop/0.17.0`; preflight required Blood 0.0.28
 > and root providers include explicit `tls.Unaudited` (or optional `tls.awslc`). The Phase C
 > short encrypted playback **smoke test passed under Blood 0.0.28** at `3709e5f` (audible
 > confirmed, DAVE protocol 1, equal 938 frames played/encrypted/sent, bounded clean shutdown;

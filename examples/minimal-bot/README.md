@@ -1,14 +1,14 @@
 # Minimal Discord Blood bot
 
-This folder is a **Blood 0.0.28** development template for an independent Blood project. It is a
+This folder is a **Blood 0.0.29** development template for an independent Blood project. It is a
 workspace member on the unreleased 0.17.0 tree, so its `package.blood` uses a local `.Path`
 dependency and relies on `workspace.blood` grants; that workspace shape is why it can be checked
 in this repository. It is not compatible with the published `v0.16.0-preview` tag, which remains
 on Blood 0.0.26 and is documented separately in [docs/INSTALL.md](../../docs/INSTALL.md).
 
-## Independent project (Blood 0.0.28)
+## Independent project (Blood 0.0.29)
 
-No 0.17.0 tag or Blood 0.0.28-compatible published SDK package exists yet. Create a local
+No 0.17.0 tag or Blood 0.0.29-compatible published SDK package exists yet. Create a local
 snapshot tag from a local 0.17.0 checkout (local only; do not push or publish it):
 
 ```sh
@@ -53,13 +53,13 @@ DISCORD_BOT_TOKEN=... ./mybot
 ```
 
 `main.blood` is the minimal `/ping` bot with explicit `tls.Unaudited` provider wiring required by
-Blood 0.0.28. Without `DISCORD_BOT_TOKEN`, the built program prints `Set DISCORD_BOT_TOKEN` and
+Blood 0.0.29. Without `DISCORD_BOT_TOKEN`, the built program prints `Set DISCORD_BOT_TOKEN` and
 exits with code 2. Full manifest/provider details are in [docs/INSTALL.md](../../docs/INSTALL.md)
-and [docs/MIGRATION-0.0.28.md](../../docs/MIGRATION-0.0.28.md).
+and [docs/MIGRATION-0.0.29.md](../../docs/MIGRATION-0.0.29.md).
 
 ## Inside the repository workspace
 
-From the repository root with Blood 0.0.28:
+From the repository root with Blood 0.0.29:
 
 ```sh
 blood check examples/minimal-bot

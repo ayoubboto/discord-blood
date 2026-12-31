@@ -55,6 +55,24 @@ JSON serialization and added persistent lifetime vs current-track counters. See
 [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md), [TESTING.md](TESTING.md) and the updated
 [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md).
 
+## Blood 0.0.29 migration status (unreleased `feat/voice-audio-0.17.0`)
+
+The unreleased 0.17.0 music/voice line is migrated to **Blood 0.0.29** on submission branch
+`feat/voice-audio-0.17.0` (based on `develop/0.17.0` at `8ce1147`, `origin/main` merged at
+`4f0edd6`; rollback branch `rollback/develop-0.17.0-blood-0.0.28` preserves `8ce1147`; published
+`v0.16.0-preview` remains on Blood 0.0.26). The migration updates pure voice stream descriptor
+ownership and keeps the music runtime/player/scheduling paths unchanged, so no new soak was run;
+the corrected 1800 s production-config soak remains historical Blood 0.0.28 evidence. Offline
+verification under Blood 0.0.29: music-bot **7/7**, music-bot-core **10/10**, production **27 pure
++ 1 native**, main pure lane **910/910** + explicit core **10/10** + strict native **22/22**
+(**942** distinct), **87** benchmarks preserved, workload/poll-budget `ok=true`, fresh consumers
+and 76-test bot pass, 0 lint findings. `examples/music-bot-production -- preflight` now requires
+Blood 0.0.29 and passed **11/11** positive with wrong-compiler fail-closed negative. **No live
+Discord operation was performed under Blood 0.0.29**; historical M7-B (0.0.26) and M7-C Phase C
+(0.0.28, `3709e5f`) remain the only live records, M7-C Phase D is paused and broader live
+controls/reconnect/multi-user/moderator-DJ/multi-guild/extended playback remain UNVERIFIED.
+See [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md) and [TESTING.md](TESTING.md).
+
 ## M6.1 review reconciliation and timing/fairness corrections (0.17.0)
 
 - **Audio timing correction:** `AudioPlayer` and `StreamingAudioPlayer` now capture original

@@ -25,7 +25,7 @@ Thanks for helping improve Discord Blood. The SDK, examples and tests are Blood-
 
 Requirements:
 
-- [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) for the unreleased `migration/blood-0.0.28` development tree (published `v0.16.0-preview` remains on Blood 0.0.26)
+- [Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29) for the unreleased `feat/voice-audio-0.17.0` development tree (based on `develop/0.17.0` at `8ce1147`, `origin/main` merged at `4f0edd6`; published `v0.16.0-preview` remains on Blood 0.0.26; rollback branch `rollback/develop-0.17.0-blood-0.0.28` preserves the 0.0.28 baseline)
 - A native linker toolchain (Clang/lld on Linux, MSVC on Windows)
 - Git
 
