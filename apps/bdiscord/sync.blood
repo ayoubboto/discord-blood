@@ -111,6 +111,7 @@ priv fn schema_choices_text(v: std.json.Value, key: str) -> str {
     }
 }
 
+@derive(Copy)
 priv struct SchemaNumber {
     kind: u64 = 0u64,
     value: f64 = 0.0f64,
