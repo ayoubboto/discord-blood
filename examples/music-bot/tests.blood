@@ -183,7 +183,16 @@ test "music bot policy enforces permissions ownership DJ cooldown limits confirm
             let stale = bdiscord.AppHandlers.component(music_component_ctx("10", "20", "1000", test_mod_perms(), gen + 1u64, "refresh", 1100u64))
             assert test_error_kind(stale) == bdiscord.CommandErrorKind.Guard
             let fresh = bdiscord.AppHandlers.component(music_component_ctx("10", "20", "1000", test_mod_perms(), gen, "refresh", 1400u64))
-            assert fresh is .Ok(_)
+            assert fresh is .Ok(r) && r.kind == 7u64 && r.data.contains("Music Player")
+            // Rapid second Refresh click is throttled with private ephemeral feedback (never an
+            // update payload that could replace the panel); stale generation is rejected too.
+            let rapid = bdiscord.AppHandlers.component(music_component_ctx("10", "20", "1000", test_mod_perms(), gen, "refresh", 1450u64))
+            match rapid {
+                .Ok(r) => assert r.kind == 4u64 && r.data.contains("throttled") && r.data.contains("\"flags\":64"),
+                .Err(_) => assert false,
+            }
+            let stale_after = bdiscord.AppHandlers.component(music_component_ctx("10", "20", "1000", test_mod_perms(), gen + 1u64, "refresh", 1460u64))
+            assert test_error_kind(stale_after) == bdiscord.CommandErrorKind.Guard
             // Presence updates are applied through the effectful event route.
             let voice_event = bdiscord.Event { kind: "VOICE_STATE_UPDATE", guild: "10", channel: "21", user_id: "2000" }
             let event_ctx = bdiscord.EventContext { event: voice_event, now_ms: 1500u64, cancel: .None, deadline_ms: 5_000u64 }
