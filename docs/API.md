@@ -1,6 +1,270 @@
-# API reference (v0.16.0-preview published)
+# API reference (v0.17.0-preview release candidate; v0.16.0-preview published)
 
-> **Packaging note:** the SDK is the `bdiscord` library package in `apps/bdiscord`; the `bdiscord` executable is built from the separate `apps/bdiscord-cli` package. Independent projects install the published library with `blood pkg add github:ayoubboto/discord-blood@v0.16.0-preview --path apps/bdiscord`; see [Installation](INSTALL.md). The public `bdiscord` namespace and API are additive from 0.12.1. Blood 0.0.26 is required for the current `v0.16.0-preview` release; the previous `v0.15.0-preview` release used Blood 0.0.25. See [QUICKSTART.md](QUICKSTART.md) for runnable examples. **Status:** `v0.16.0-preview` is the current published pre-release, integrated on Blood 0.0.26. Windows x86-64 offline verification completed with Blood 0.0.26 (**736** tests, **57** benchmarks); M7-B focused live verification executed on 2026-12-29 with live defects fixed and re-verified offline, followed by a focused guided retest against corrected implementation `e5cabf5` (supervised counters/latency captured for runtime-status, public/private echo and cooldown; remaining interactive steps confirmed in the earlier guided attempt), while focused live verification for v0.15.0-preview remains recorded on Blood 0.0.25. Linux and macOS remain unverified and GitHub Actions remains blocked by the existing billing restriction.
+> **Packaging note:** the SDK is the `bdiscord` library package in `apps/bdiscord`; the `bdiscord` executable is built from the separate `apps/bdiscord-cli` package. The published `v0.16.0-preview` library is installed with `blood pkg add github:ayoubboto/discord-blood@v0.16.0-preview --path apps/bdiscord` under Blood 0.0.26. The **v0.17.0-preview release candidate** (prepared locally; not yet tagged or published) targets Blood 0.0.29, aligns core SDK/CLI/showcase and optional voice/audio/music package versions to `0.17.0`, requires `source:` root grants and explicit `tls.Tls` wiring; install it from a local snapshot source as documented in [Installation](INSTALL.md) (do not use the published `v0.16.0-preview` tag with Blood 0.0.29). The public `bdiscord` namespace and API are additive from 0.12.1. See [release-notes-0.17.0-preview.md](release-notes-0.17.0-preview.md) and [QUICKSTART.md](QUICKSTART.md) for runnable examples. **Status:** `v0.17.0-preview` is a release candidate built on Blood 0.0.29 with **942** distinct offline test executions (**920** pure/offline + **22** strict native) and **87** benchmarks on Windows x86-64; no live Discord operation was performed under Blood 0.0.29. **`v0.16.0-preview` remains the current published pre-release on Blood 0.0.26** (**736** tests, **57** benchmarks), with focused live verification executed on 2026-12-29. Linux and macOS remain unverified and GitHub Actions remains blocked by the existing billing restriction.
+
+## Blood 0.0.29 compiler migration (v0.17.0-preview release candidate; published `v0.16.0-preview` unchanged)
+
+Blood 0.0.29 (v0.17.0-preview release candidate based on `develop/0.17.0` at `8ce1147`, `origin/main` merged at `4f0edd6`; rollback branch `rollback/develop-0.17.0-blood-0.0.28` preserves `8ce1147`) preserves the public API and optional-provider boundaries. The migration updates the six official `.Blood` lockfile packages to `e81cbcb1b714` (`v0.0.29`), aligns core SDK/CLI/showcase/core-benchmark package and `VERSION_TRIPLE` versions to `0.17.0`, stores owned stream file descriptors as `Option<std.os.Fd>` in pure `bdiscord_voice` with linear cleanup (no FFI/`std.os.Libc` added), compares numeric command-schema bounds semantically (`0` == `0.0`) in `apps/bdiscord/sync.blood` with a regression test, adds a `std.Log.Sim` redaction capture regression, and updates preflight/CI/docs to 0.0.29 and 0.17.0. Offline verification on Windows x86-64: full 36-package check ok, `0 lint findings`, main pure lane **910/910** + explicit music-bot-core **10/10** (**920** pure/offline) + strict native **22/22** (**942** distinct), **87** benchmarks preserved, production **27 pure + 1 native**, voice **115/115**, music-bot **7/7**, workload/poll-budget `ok=true`, fresh isolated consumers and 76-test bot pass. **No live Discord operation was performed under Blood 0.0.29**; historical M7-B (0.0.26) and M7-C Phase C (0.0.28) live evidence remains the only live record, M7-C Phase D is paused and broader live checks remain UNVERIFIED. See [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md), [release-notes-0.17.0-preview.md](release-notes-0.17.0-preview.md) and [TESTING.md](TESTING.md).
+
+## Blood 0.0.28 compiler migration (historical checkpoint, locally integrated into `develop/0.17.0`; unpublished)
+
+Blood 0.0.28 (with 0.0.27) requires explicit `tls.Tls` capabilities/providers and removes `http.ClientTls`, `tls.UnauditedStore`/`tls.UnauditedFromStore`, `http.ClientTls.Native`, and `http.Client.ReactorWithTls`. The SDK has no direct references to the removed services; the required source changes are capability/provider wiring and manifest updates:
+
+- `apps/bdiscord` and `apps/bdiscord-voice` now directly depend on `tls` (`Dep { name: "tls", source: .Blood, caps: [.Fs] }`) and their live layers/entry points add `needs { tls.Tls }`:
+  - `GatewayTransport.Live`, `VoiceTransport.Live`, `VoiceTransport.LiveLoopback` layers;
+  - `bdiscord.Client.start`, `Client.start_controlled`, `exec_words`, live `Client.run*`/`run_controlled*`/`run_report*`/`run_effectful*`/`gateway_run` entry points, and `run_production_live_until`/`run_production_live_main`;
+  - existing fake-transport/stub entry points continue without requiring TLS.
+- Callers must provide a `tls.Tls` layer at root (`tls.Unaudited` pure-Blood for development/tests, or optional official `tls.awslc` with `tls.awslc.Sys`; `tls.Disabled` fails closed) in the same `provide { ... }` as `http.ClientFetch`/`http.Client.Reactor`/`http.Client.Live` or live Gateway/Voice transports. Consumer packages that name a `tls` layer need a direct `tls` dependency and must remove the old transitive `Grant { via: ["bdiscord", "http", "tls"], ... }`.
+- Root `Grant` entries in `package.blood`/`workspace.blood` require `source:` (`.Blood` or matching `.Git { url, path? }`).
+- `package.lock` moves official `.Blood` packages (`http`, `html`, `schedule`, `tls`, `tls.io`, `verify`) from `v0.0.26` (`5e39bf1d`) to `v0.0.28` (`c3b7430d145e`).
+- Existing REST, Gateway, voice, DAVE, audio and music public APIs are otherwise preserved. `examples/music-bot-production/preflight` now requires Blood 0.0.28; historical M7-B live evidence and earlier M7-C offline records were produced under Blood 0.0.26. The accepted M7-C Phase C short encrypted playback smoke test passed under Blood 0.0.28 at `3709e5f`; broader M7-C controls remain not executed/authorized.
+- **Verification (final integrated offline checkpoint after Phase C corrections):** main pure/offline lane **908/908**, explicit music-bot-core pure **10/10** (**918** pure/offline), strict native **22/22** (**940** distinct executions), **87** benchmarks preserved, production **27 pure + 1 native**, voice **115/115**, music-bot **7/7**, workload/poll-budget `ok=true`, fresh consumers and 76-test bot pass, 0 lint findings, corrected 1800 s production-config offline soak recorded (`ok=true`, 0 underruns; synthetic in-process, see [TESTING.md](TESTING.md)). Migration/Phase C corrections include standalone example/CI/doc fixes, five TLS-provider/HTTPS regressions, M7-C production player config propagation, 30% default/50% test ceiling, deferred component panel preservation, corrected soak timing metrics, M7-D polling plan, strict full-record JSON diagnostics (fixed `timing` closing brace), current-track `timing` vs persistent `lifetime` counters with `MusicRuntime.lifetime_metrics`, and updated checklist. See [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md) and [TESTING.md](TESTING.md). Broader live controls were not performed under Blood 0.0.28; the accepted short smoke test is the only live record.
+
+## 0.17.0 M7-B minimal live verification and M7-C offline preparation (unreleased)
+
+M7-B minimal live verification passed at `ac2734b` on existing dedicated test resources under
+Blood 0.0.26: official libdave reached `dave_required=true`/`dave_ready=true`/protocol 1,
+encrypted outbound generated-tone media was transmitted (`frames_played=250`,
+`frames_encrypted=250`, `frames_sent=250`, `bytes_sent=71613`), the owner confirmed the tone was
+audible, shutdown was bounded/clean with zero active resources, and two CreateOnly manifests
+were cleaned with guarded cleanup restoring the 14 pre-existing commands.
+
+The accepted M7-C Phase C short encrypted playback smoke test passed under Blood 0.0.28 at
+`3709e5f`: DAVE protocol 1, transport mode `aead_aes256_gcm_rtpsize`, owner-confirmed audible
+synthetic Demo Tone, equal 938 frames played/encrypted/sent, `/stop`, `/nowplaying`, bounded clean
+shutdown with zero active resources. The 17 temporary guild commands remain deployed with the
+private manifest and 14 pre-existing commands preserved. Broader live controls remain unverified.
+
+M7-C offline preparation adds/fixes without unrelated rewrites:
+
+- **IPv6/UDP family:** bracketed IPv6 voice endpoint URL validation (`is_valid_ipv6_literal`),
+  bracketed Ready address handling and `VoiceUdp.open_for(address)` destination-family socket
+  opening (all repository `VoiceUdp` layers updated). Hostname/IPv4 behavior preserved.
+- **DAVE version validation:** Session Description validates the full `u64` before narrowing;
+  values >65535 return `transport_protocol` and valid values above supported/configured maximum
+  return `dave_unavailable`.
+- **Bounded multi-guild pump:** `VoiceManager.pump_at_with_dave` polls at most
+  `MAX_WS_POLL_SESSIONS_PER_PUMP = 4` WebSocket sessions per pump using round-robin rotation;
+  per-session event processing remains bounded at 64, timers/outbound/UDP still run for all
+  sessions. Production pump anchors to absolute `next_pump_ms` and defaults to
+  `max_frames_per_pump=4` (bounded catch-up burst).
+- **Recognized participant persistence (additive):**
+  `VoiceManager.replace_recognized_users`/`clear_recognized_users`/`recognized_user_count`,
+  `MusicRuntime.replace_recognized_users`/`clear_recognized_users`, and production
+  `ProductionSafety.channel_participants`. Recognized protocol users are remembered/re-seeded
+  across DAVE create/recreate/reconnect and cleared on leave/move/terminal failure/shutdown or
+  authoritative snapshot replacement; production authorization policy is unchanged and
+  independently fail-closed. General self identification prefers `gateway_user_id` when present.
+- **Default catalog fixtures:** `music_bot.default_music_catalog()` now has three quiet distinct
+  longer synthetic fixtures: `demo`/Demo Tone 440 Hz 30 s, `ambient`/Ambient Pad 330 Hz 40 s,
+  `pulse`/Pulse Loop 550 Hz 25 s.
+- **Verification:** **918** tests (**896** pure/offline + **22** strict `@tag("native")`), **87**
+  benchmarks preserved (57 core + 30 voice/DAVE/audio/music), production **26/26**, voice
+  **113/113**, music-bot **7/7**, workload/poll-budget `ok=true` (1/3/5/10/16/31 guilds: 0 missed
+  deadlines, 0 ms fairness spread, 21 ms max delivery gap, 1 ms max drift), 0 lint findings.
+  Historical Blood 0.0.26 offline-preparation counts are preserved above. The accepted Phase C
+  short smoke test under Blood 0.0.28 passed at `3709e5f`; M7-C broader single-owner live controls
+  remain prepared in [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md) and are
+  **not executed or authorized**. Published `v0.16.0-preview` remains the current release;
+  0.17.0 is unpublished development.
+
+## 0.17.0 M7-A offline live-verification preparation (historical checkpoint, unreleased)
+
+M7-A is additive and source-compatible; it preserves all 887 M6.1 tests, 87 benchmarks, public
+APIs, optional dependency boundaries, consumers and the 76-test standalone bot, and includes the
+final live-readiness corrections (total **908** tests at the correction commit `b46b3b1`). At the
+M7-A checkpoint no live Discord operation, authenticated REST request, command deployment or user
+audio occurred; M7-B later passed minimally as recorded above.
+
+- **SDK event snapshot (additive):** `bdiscord.Guild.voice_states: Vec<VoiceState>` (default `[]`)
+  is parsed from `GUILD_CREATE` `voice_states` payloads so production safety can know the initial
+  participant state from the initial guild snapshot.
+- **Lifetime playback metrics (additive):** `bdiscord_voice.PlaybackLifetimeMetrics` plus
+  `PlaybackLifetimeMetrics.from_metrics`/`.merge`/`.json`, `StreamingAudioPlayer.lifetime_metrics`,
+  `PlaybackSnapshot.lifetime`, `PlayerManager.lifetime_metrics`, and
+  `MusicRuntime.lifetime_metrics(guild_id)` (default empty). Lifetime delivery/timing counters
+  accumulate across track resets and are retained when players are destroyed/leave/shutdown for
+  final session diagnostics; per-track `PlaybackMetrics` reset semantics are unchanged. Soak
+  `frames_played` uses lifetime counters and asserts guild lifetime frames + cancellation probe
+  pushes equal total sink pushes. Production diagnostics expose current-track `timing` separately
+  from persistent session `lifetime` counters.
+- **Reusable music-bot composition (additive):** `music_bot.MusicBotState`,
+  `music_bot_state_new`/`music_bot_state_shutdown`, `music_bot_dispatch_slash`/
+  `music_bot_dispatch_component`/`music_bot_dispatch_event` allow production-specific wrappers to
+  guard the reusable handlers without changing `MusicBotApp`.
+- **Production deployment (`music_bot_production`):** `plan`/`deploy --preview` (read-only) and
+  `deploy --apply --mode create-only|update-only --manifest <path>` over existing SDK
+  `plan_guild_commands`/`deploy_guild_commands`; guild-scoped only, rejects global/empty guild,
+  never exposes replace/bulk-replace/prune, requires explicit apply + mode + manifest path.
+  `production_validate_manifest_destination` requires an absolute private path outside the
+  repository (no `..`/`.git`), existing writable parent directory and regular file if present.
+  Manifest JSON v2 (`ProductionDeploymentManifest`, v1 accepted) records baseline entries with
+  captured schemas, created/updated entries, `status`, per-operation `operations`
+  (`ProductionDeploymentOperation`) and `cleanup_status`/`cleanup_deleted`/`cleanup_error`; apply
+  persists an initial journal before mutation, writes durable/atomic updates via the
+  `ProductionManifestWriter` service (`ProductionManifestWriter.File` production, faulty test
+  layer), and reconciles interrupted/ambiguous operations without assuming success or deleting
+  unowned resources. `cleanup-plan --manifest <path> [--json]` is read-only and reports
+  run-owned deletions and baseline comparison; `cleanup-apply --apply --manifest <path>
+  --confirm-deletions <n> [--json]` performs guarded deletion only for confirmed run-created
+  commands absent from the baseline, persisting each confirmed deletion and never deleting
+  ambiguous/unowned/pre-existing commands. Preview table/JSON rows use
+  `ProductionDeploymentPreviewRow` (`NAME/TYPE/ACTION/EXISTING_ID/COLLISION/PRESERVATION/CLEANUP/
+  STATUS/RECOVERY`) and private operational JSON flags separate from sanitized diagnostics.
+  `UpdateOnly` never creates/deletes and cleanup never reverts updated pre-existing commands
+  (baseline schemas are captured for separate explicit restoration). Additive types/functions:
+  `ProductionDeployRequest`, `ProductionDeploymentManifest(Entry)`,
+  `ProductionDeploymentOperation`, `ProductionOperationUpdate`,
+  `ProductionDeploymentPreviewRow`, `ProductionCleanupItem`, `ProductionCleanupPlan`,
+  `ProductionCleanupPreview`, `ProductionCleanupApplyReport`, `ProductionManifestWriter`,
+  `ProductionManifestWriter.File`, `production_parse_deploy_request`,
+  `production_deployment_config`, `production_validate_manifest_destination`,
+  `production_write_manifest_file`, `production_command_deploy`,
+  `production_deployment_manifest(_parse)`, `production_deployment_preview_rows`,
+  `production_preview_table`, `production_deployment_preview_json`, `production_cleanup_plan`,
+  `production_baseline_matches`, `production_cleanup_preview`,
+  `production_cleanup_preview_rows`, `production_cleanup_preview_json`,
+  `production_cleanup_apply`, `production_cleanup_apply_json`.
+- **Production live safety (`music_bot_production`, kept outside general SDK):**
+  `ProductionSafetyConfig` (`MUSIC_BOT_VOICE_CHANNEL_ID`, `MUSIC_BOT_INTERACTION_CHANNEL_ID`,
+  `MUSIC_BOT_AUTHORIZED_USER_IDS`, `MUSIC_BOT_INITIAL_VOLUME_PERCENT` 1..50 default 25,
+  `MUSIC_BOT_MAX_SESSION_SECONDS` 1..3600 default 1800, synthetic-only), `ProductionSafety`
+  service/layer, `ProductionSafetyStatus`, `ProductionAppHandlers`, `production_is_authorized`,
+  `production_parse_authorized_ids`, `production_catalog_is_synthetic`, and
+  `ProductionConfig.validate_live`. Live requires explicit distinct dedicated channels, an
+  authorized human tester allowlist, synthetic-only catalog, exact least-privilege intents
+  `GUILDS|GUILD_VOICE_STATES` and bounded session duration; `GUILD_CREATE` initializes both
+  `ProductionSafety` and reusable `MusicPresence` from the initial voice-state snapshot;
+  pre-snapshot voice-state updates are ignored; playback is blocked when initial participant
+  state is unknown/unauthorized; unauthorized entry/wrong channel/authorized tester leaving trips
+  a sticky stop reason, stops playback, leaves voice safely and ends the run. The live pump also
+  calls `ProductionSafety.mark_participants_stale()` on voice `Reconnecting`/`Resuming`/
+  `AwaitingResumed`, clearing known presence and setting sticky
+  `stop_reason=participant_state_stale` so the run fails closed (stop/leave/end).
+- **Production preflight (`music_bot_production`):** `preflight` CLI and additive
+  `ProductionPreflightCheck`/`Report`, `production_preflight_*` checks (historical M7-A checked Blood 0.0.26; the Blood 0.0.28 checkpoint required `blood 0.0.28`; the current Blood 0.0.29 migration requires `blood 0.0.29`),
+  SDK package versions/expected commit (`M7_EXPECTED_SDK_COMMIT`), production check, synthetic
+  config schema, generated audio, diagnostic redaction, emergency shutdown support, manifest
+  format, and official libopus/libdave availability + integrity. Never reads Discord credentials
+  or makes network requests.
+- **Diagnostics (additive):** stable DAVE provider/manager error categories are retained in
+  `production_safe_failure` while unknown values still map to `other`; snapshot adds sanitized
+  `safety` fields/`stop_reason` allowlist (`production_safe_stop_reason`, including
+  `participant_state_stale`) and actual live-readiness fields: `transport_encryption_ready`,
+  `dave_provider_available`, `dave_provider_integrity_verified`, `dave_provider_library_loaded`,
+  `dave_provider_max_protocol_version`, allowlisted `dave_provider_error`, and `media`
+  (`frames_encrypted`, `frames_decrypted`, `encrypt_failures`, `frames_sent`, `frames_blocked`,
+  `send_failures`, `bytes_sent`). `native_logs_discarded` uses the libdave diagnostics counter
+  only (no double count); no counters are fabricated and unknown values redact.
+- **Verification:** **908** tests (**886** pure/offline + **22** strict native; 10 new production
+  deployment/cleanup tests and extended existing assertions at commit `b46b3b1`), **87** benchmarks preserved (57 core + 30 voice;
+  raw `performance-baseline-0.17.0-m7a-core.json` / `-voice.json`; no timing/benchmark path
+  changed in the correction pass), 0 lint findings, production tests **26/26**, targeted 12 s
+  wall-clock soak across track resets (`soak-0.17.0-m7a-short.json`, `ok=true`, frames_played 1803
+  = sink_pushes 1806 - cancel_ops 3, 6 tracks started/3 ended; not rerun because timing/playback
+  unchanged), fresh consumers/bot pass against snapshot `b46b3b1`, preflight 11/11 positive and
+  negative checks fail closed with actionable errors. See [TESTING.md](TESTING.md) and
+  [M7-LIVE-VERIFICATION-PLAN.md](M7-LIVE-VERIFICATION-PLAN.md). No live Discord operation,
+  authenticated REST/Gateway/voice, command deployment, publication, push, merge or tag.
+
+## 0.17.0 M6.1 review reconciliation and reliability corrections (unreleased)
+
+M6.1 is additive and preserves all M6 public APIs and literals. Changes:
+
+- **Audio timing metrics (`bdiscord_voice.PlaybackMetrics`, additive defaulted fields):**
+  `deadline_lateness_ms`, `max_deadline_lateness_ms`, `late_frames`, `missed_deadlines`,
+  `max_consecutive_late_frames`, `catch_up_bursts`, `max_catch_up_frames`,
+  `max_delivery_gap_ms`, `delayed_frames`. Existing `drift_ms`/`max_drift_ms` remain
+  post-recovery scheduling drift; original deadline lateness is tracked separately before any
+  overrun re-anchor. `AudioSink.push` receives the original expected deadline. `PlaybackMetrics.json`
+  includes the additive fields.
+- **Soak diagnostics:** `apps/bdiscord-voice-soak` now emits separate original-deadline and
+  post-recovery drift, per-guild timing, catch-up bursts, max catch-up frames, max delivery gap,
+  dropped/skipped/delayed frames, and bounded (16-entry) sanitized outlier diagnostics containing
+  guild slot, relative monotonic timestamp, expected deadline, actual execution time, lateness,
+  tick duration ms/us, sleep overshoot, recovery action and queue depths. Optional controlled
+  delay injection uses `BDISCORD_SOAK_INJECT_DELAY_MS` and `BDISCORD_SOAK_INJECT_EVERY_MS`.
+- **Native concurrency workload:** `bdiscord_voice_workload` adds `ConcurrencyReport`,
+  `ConcurrencyReport.json`, `run_concurrency_case`; `BDISCORD_WORKLOAD_ONLY=concurrency` runs
+  only that case. `wl_dave_config` now respects `BDISCORD_LIBDAVE_PATH`/`BDISCORD_LIBDAVE_SHA256`
+  alongside the existing libopus overrides. Scale report adds `fairness_window_ms` and measures
+  comparable active-interval progress deltas rather than paused-guild absolute positions.
+- **Production diagnostics (`music_bot_production`):** opt-in, disabled-by-default
+  `ProductionDiagnosticsConfig`, `production_diagnostics_config_from_env`,
+  `ProductionDiagnosticsSnapshot`/`.json`, `production_diagnostics_snapshot`,
+  `production_emit_diagnostics`, `production_safe_mode`, `production_safe_failure`,
+  `production_safe_label`. Environment: `MUSIC_BOT_DIAGNOSTICS=off|0|false|on|1|true|json`
+  (default off), `MUSIC_BOT_DIAGNOSTICS_INTERVAL_MS` 1000..600000 (default 10000). JSON lines are
+  prefixed `MUSIC_BOT_DIAGNOSTICS `. Only fixed status labels and numeric counters are emitted.
+  Every emitted record is strict JSON (current-track timing under `timing`, persistent session
+  counters under `lifetime`; `ProductionSafetyStatus.json` uses JSON string encoding). The
+  `production_diagnostics` tests parse complete records with `bdiscord.decode_json` across
+  periodic/final/startup-failure/shutdown-timeout and redaction paths.
+- **Production cooperative shutdown:** `production_signal_watch` watches SIGINT/SIGTERM and
+  requests cooperative `RunControl.stop()`; final diagnostics include `shutdown_duration_ms` and
+  `shutdown_bounded`. Emergency fallback requires verifying PID + executable path + recorded
+  process identity before any termination and is documented in the production README.
+- **Native provider synchronization (internal C shim):** libopus/libdave process-wide locks use
+  blocking `SRWLOCK` (Windows) / `pthread_mutex_t` (POSIX) instead of spin/sleep loops; libdave
+  native log counters use atomic increments/reads. No Blood provider API signature changed.
+- **Verification:** M6.1 checkpoint **887** tests (**865** pure/offline + **22** strict native;
+  all 881 M6 tests preserved + 6 M6.1), **87** benchmarks preserved (57 core + 30 voice;
+  M6.1 raw baseline files added), fresh consumers/bot re-verified against the M6.1 snapshot, and
+  corrected 30-minute wall-clock soak recorded in `soak-0.17.0-m6.1.json` while preserving the
+  original M6 soak as historical evidence. See [TESTING.md](TESTING.md),
+  [PERFORMANCE.md](PERFORMANCE.md) and [M7-LIVE-VERIFICATION-PLAN.md](M7-LIVE-VERIFICATION-PLAN.md).
+
+## 0.17.0 M6 reliability/performance/resource-management additions (unreleased)
+
+M6 is additive and preserves all existing public APIs, literals, consumers and 873 prior tests.
+No core `bdiscord` public API changed. Optional-package additions:
+
+- **`bdiscord_voice_workload` (new optional app package):** offline real-provider workload and
+  measurement runner (`apps/bdiscord-voice-workload`) with public report types/functions
+  `WorkloadNativeReport.json`, `ScaleCaseReport.json`, `CapacityReport.json`,
+  `ResourceStressReport.json`, `run_native_workload`, `run_scale_case`,
+  `run_capacity_case`, `run_resource_stress_case`; uses official libopus/libdave, synthetic
+  audio and controlled fake transports only (no Discord connection).
+- **Native shims (internal synchronization):** `apps/bdiscord-voice-opus/shim.c` and
+  `apps/bdiscord-voice-dave/shim.c` serialize process-global native tables with a process-wide
+  lock while exported Blood provider layers keep their `Shared` mutex; no Blood API signature
+  changed.
+- **Soak instrumentation:** `apps/bdiscord-voice-soak` output adds drift histogram fields
+  (`drift_samples`, `drift_median_ms`, `drift_p95_ms`, `drift_p99_ms`, `drift_max_ms`),
+  `late_frames`, `missed_deadlines`, `max_consecutive_late_frames`, `cadence_samples`,
+  `cadence_avg_ms`, `cadence_max_gap_ms`; `scripts/run-soak.ps1` also samples private memory,
+  handles and threads. `scripts/run-workload.ps1` builds/runs the workload and records process
+  working set/private memory/handles/threads/CPU alongside workload JSON.
+- **Tests/benchmarks:** added 3 deterministic M6.4 voice resilience regressions, 1 M6.6 music-bot
+  permission/concurrency/graceful-shutdown regression, 4 native workload/scale/capacity/stress
+  tests (**881** total: **860** pure/offline + **21** strict native) and 4 additive reliability
+  benchmarks in `apps/bdiscord-voice-bench` (**87** total: 57 core + 30 voice/DAVE/audio/music;
+  all 83 existing preserved). Raw evidence:
+  [workload-0.17.0-m6.json](workload-0.17.0-m6.json),
+  [drift-0.17.0-m6.json](drift-0.17.0-m6.json),
+  [soak-0.17.0-m6.json](soak-0.17.0-m6.json),
+  [performance-baseline-0.17.0-m6-core.json](performance-baseline-0.17.0-m6-core.json),
+  [performance-baseline-0.17.0-m6-voice.json](performance-baseline-0.17.0-m6-voice.json).
+- **Streaming Ogg partial-boundary conversion:** preserved fail-closed `UnsupportedFormat`/
+  `TrackFailed`; exact limitation documented in MUSIC/VOICE/COMPATIBILITY/TESTING.
+- **Setup documentation:** simplest supported normal-bot, voice-bot and local-source music-bot
+  setups are documented in [INSTALL.md](INSTALL.md#supported-0170-setups-normal-bot-voice-bot-music-bot-with-local-sources).
+- **M7 plan:** proposed live Discord verification plan is documented in
+  [M7-LIVE-VERIFICATION-PLAN.md](M7-LIVE-VERIFICATION-PLAN.md) and was not executed.
+
+## 0.17.0 M4.1 + M5 optional music/audio additions (unreleased)
+
+These APIs are additive to the published `bdiscord` API and live in optional packages:
+
+- **`bdiscord_voice`:** `VoiceManager`, `AudioSource`, `AudioTrack`, `AudioPlayer`, `PlaybackState`, `PlaybackError`, `PlaybackMetrics`, `MediaTransport`, `AudioEncoder`/`AudioCodecContexts`/`AudioSink` seams; M4.1 bounded streaming `AudioStreamProvider.Builtin` and `StreamingAudioPlayer` (local WAV/Ogg/synthetic/Opus sources, variable durations, seek, cancellation, wall-clock loop); M5 `MusicTrack`, `MusicQueue`, `QueuePage`, `MusicPlayer`, `MusicPlayerConfig`, `PlaybackSnapshot`, `RepeatMode`, `PlayerEvent`, `PlayerError`, `PlayerManager`, `MusicPolicy`/`MusicActor`/`MusicAction`, `MusicRuntime`/`MusicRuntimeConfig`/`MusicRuntimeDiagnostics`. M5.6 adds explicit `AudioCodecContexts`, `decode_ogg_opus_pcm`/`decode_ogg_opus_file_pcm`, `AudioTrack.apply_volume_with_context`, `AudioTrack.metadata_only_trim`/`frame_trim_starts`/`frame_trim_ends`/`leading_frames`, `OpusFrame.trimmed`, `AudioPlayer.pause_voice`/`stop_voice`/`cancel_voice`/`destroy_voice`/`destroy`, `move_track_checked`/`upcoming_at` through queue/player/manager/runtime, and `examples/music-bot` explicit `live`/`plan` subcommands with `MusicBotConfig.validate`/handler config. M5.7 adds `AudioCodecContexts.contexts_capacity()`, `AudioPlayerConfig.recovery_timeout_ms`, `MAX_STREAM_PROVIDER_SLOTS` (63), `StreamingAudioPlayer.pause_voice`/`stop_voice`/`cancel_voice`/`destroy_voice`, `MusicRuntimeConfig.validate`, `music_effective_max_players`, `MusicPlayer.restore_voice_readiness`/`PlayerManager.restore_voice_readiness`, automatic reconnect/session-replacement readiness restoration, bounded `pump_voice` transient/permanent recovery, generation-safe `MusicPlayer.tick_voice` ordering and provider-aware capacity (libopus 63 explicit contexts -> effective max 31 players; `BufferFull`/`Capacity` predictable errors).
+- **`bdiscord_voice_dave`:** `DaveProvider`/`LibDave.Live`, media prepare/encrypt/decrypt; offline two-session MLS/frame interoperability with the official v1.3.0 provider.
+- **`bdiscord_voice_opus`:** `LibOpus.Live` implementing `AudioEncoder`/`AudioCodecContexts` (official libopus 1.6.1, bounded isolated explicit contexts with stale-token rejection).
+- **`bdiscord_voice_ffmpeg`:** optional local-file CLI bridge with protocol whitelist, safe arguments, bounded output/timeout and cancellation cleanup.
+- **`examples/music-bot-core` / `examples/music-bot` / `examples/music-bot-production`:** `music-bot-core` (package `music_bot`) holds the reusable config/commands/panel/effectful `MusicBotApp`; `examples/music-bot` is the offline simulator/integration example with read-only `plan` (demo `live` fails closed); `examples/music-bot-production` is the optional official `LibOpus.Live`/`LibDave.Live` composition with config/env validation, `/users/@me` self-user resolution, periodic pumping, cooperative cancellation, graceful shutdown and an offline native composition test.
+- **Core additive change:** interaction `Event.member_data` is now populated from the interaction `member` payload so examples/policies can evaluate role-based checks such as DJ roles; existing event fields and behavior are unchanged.
+
+See [MUSIC.md](MUSIC.md) for the full music API, commands, queue semantics, panel, native dependency and platform guide; [VOICE.md](VOICE.md) for M4.1/M5 details, provider installation/licensing and offline verification limits. Core `bdiscord` consumers remain unchanged and need no native library or FFI.
+
 
 ## 0.16.0 M7-A/M7-B additions (in v0.16.0-preview)
 
@@ -193,7 +457,7 @@ All additions are additive; existing public APIs and the 507 v0.13.2 baseline te
 - **Effectful logging layers:** `Log.File(config: LogFileConfig)` and `Log.Stdio(min_level: LogLevel)` implement Blood's `std.Log` service plus `LogControl` (`flush`, `written`, `dropped`, `rotated`, `last_error`). `LogFileConfig` (`path`, `max_bytes`, `max_files`, `min_level`), `LogFileConfig.new`, `LogFileConfig.validate`, `LOG_FILE_MIN_BYTES`, `LOG_FILE_MAX_BYTES_LIMIT`, `LOG_FILE_MAX_FILES_LIMIT`.
 - **Bounded JSON Lines file logging:** synchronous writes serialized by a short mutex; active file rotates at `max_bytes`; at most `max_files` files (active + `path.1` ... `path.(max_files-1)`) are retained; invalid configuration, oversized records, malformed existing files and filesystem failures drop the record and report a short error code without crashing or truncating.
 - **Stdio logging:** `Log.Stdio` writes redacted JSON Lines to stderr and reports write failures through `LogControl`.
-- **Effectful helpers:** `LogRecord.emit()` and `Client.log_effectful(...)` emit redacted records through `std.Log`; without a provided layer the standard `std.Log.Null` default keeps existing silent behaviour. Existing pure `Logger`, `LogRecord`, `Client.log`, `Client.on_log` and `Client.diagnostics` APIs are unchanged. Caller-provided message text is not auto-sanitized (same contract as `LogRecord.redacted`); credential-like field keys are redacted.
+- **Effectful helpers:** `LogRecord.emit()` and `Client.log_effectful(...)` emit redacted records through `std.Log`; without a provided layer the standard `std.Log.Null` default keeps existing silent behaviour. Existing pure `Logger`, `LogRecord`, `Client.log`, `Client.on_log` and `Client.diagnostics` APIs are unchanged. Caller-provided message text is not auto-sanitized (same contract as `LogRecord.redacted`); credential-like field keys are redacted. With Blood 0.0.29, tests can provide `std.Log.Sim` and inspect `std.sim.Log.events()` to verify redacted capture without file I/O; see the `std.Log.Sim` regression in `apps/bdiscord/m3_v014_tests.blood`.
 - **M5 integration note:** `Log.File` writes synchronously and holds its layer mutex during file I/O. Do not call it from Gateway heartbeat or acknowledgement paths; use the bounded `Log.AsyncFile` layer (with `LogControl.queued()`/`capacity()` diagnostics) or another non-blocking sink so filesystem latency cannot delay heartbeats or acknowledgements.
 
 ### M4
@@ -900,7 +1164,7 @@ The public API is the set of Blood functions and types another app imports from 
 
 ## First run
 
-Open the directory containing workspace.blood. Install Blood 0.0.26 and a compatible native linker. Start with apps/hello/package.blood for the dependency declaration and apps/hello/main.blood for the providers required by Client.start. Build the example using the README commands. Run the offline demo before using credentials.
+Open the directory containing workspace.blood. Install Blood 0.0.29 for the v0.17.0-preview release candidate (published `v0.16.0-preview` remains on Blood 0.0.26) and a compatible native linker. Start with apps/hello/package.blood for the dependency declaration (including direct `tls` and `source:` grants) and apps/hello/main.blood for the providers required by Client.start (including `tls.Unaudited`). Build the example using the README commands. Run the offline demo before using credentials.
 
 ## Add a typed command
 
@@ -938,7 +1202,7 @@ This preview has no hosted API, full object model, or guarantee of feature parit
 
 ## Preview features and live modes
 
-All SDK, application and test sources are Blood. Run from the workspace root with Blood 0.0.26 and a native linker. No external service is required for offline checks. See TESTING.md.
+All SDK, application and test sources are Blood. Run from the workspace root with Blood 0.0.29 (v0.17.0-preview release candidate; published v0.16.0-preview remains on Blood 0.0.26) and a native linker. No external service is required for offline checks. See TESTING.md.
 
 ## Run the example
 

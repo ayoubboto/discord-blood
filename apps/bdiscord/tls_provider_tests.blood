@@ -1,0 +1,333 @@
+namespace bdiscord;
+
+/// Blood 0.0.28 requires an explicit `tls.Tls` provider for HTTP/WebSocket transports.
+/// These regressions verify the pure-Blood Unaudited provider works with the standard client
+/// layer, a controlled localhost HTTPS exchange with synthetic test certificates and isolated
+/// in-process trust, hostname/untrusted-certificate rejection, Disabled fail-closed behavior,
+/// error cleanup and provider reusability across fresh scopes. No system trust store or external
+/// network service is used.
+priv layer TlsTestRoots(der: Vec<u8>): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        .Der { certs: [der.clone()] }
+    }
+}
+
+priv layer TlsTestLocalhostLookup: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if host == "localhost" || host == "127.0.0.1" {
+            ["127.0.0.1"]
+        } else {
+            Vec.new()
+        }
+    }
+}
+
+priv enum TlsTestOutcome {
+    Ok { body: str },
+    Tls { kind: http.TlsErrorKind },
+    Other,
+}
+
+priv fn tls_test_key(tag: u8) -> [u8; 32] {
+    let key: [u8; 32] = [0u8; 32]
+    key[0] = tag
+    key[31] = tag
+    key
+}
+
+priv fn tls_test_serial(tag: u8) -> [u8; 16] {
+    let serial: [u8; 16] = [0u8; 16]
+    serial[0] = 0x80u8
+    serial[15] = tag
+    serial
+}
+
+priv fn tls_test_validity() -> tls.CertValidity {
+    tls.CertValidity {
+        not_before: std.time.Timestamp { ns: 1_600_000_000i64 * 1_000_000_000i64 },
+        not_after: std.time.Timestamp { ns: 2_000_000_000i64 * 1_000_000_000i64 },
+    }
+}
+
+priv fn tls_test_root(tag: u8) -> Result<Vec<u8>, str> {
+    let res: Result<Vec<u8>, tls.CertWriteError> = try {
+        .Ok(tls.cert_ca_p256(tls.CertAuthority {
+            common_name: if tag == 1u8 { "bdiscord tls test root one" } else { "bdiscord tls test root two" },
+            key: tls_test_key(tag),
+            serial: tls_test_serial(tag),
+            validity: tls_test_validity(),
+        })?)
+    } catch { _ => .Err(tls.CertWriteError.BadKey) }
+    match move res {
+        .Ok(der) => .Ok(der),
+        .Err(_) => .Err("cert"),
+    }
+}
+
+priv fn tls_test_server_new(san: str, root_tag: u8, leaf_tag: u8) -> Result<tls.Server, str> needs { tls.Tls } {
+    let root_res = tls_test_root(root_tag)
+    let .Ok(root_der) = root_res else { return .Err("root") }
+    let setup: Result<tls.Server, str> = try {
+        let leaf = tls.cert_leaf_p256(
+            san,
+            tls_test_validity(),
+            root_der.view_of(),
+            tls_test_key(root_tag),
+            tls_test_key(leaf_tag),
+            tls_test_serial(leaf_tag),
+        )?
+        let chain = tls.cert_pem(leaf.view_of())
+        let root_pem = tls.cert_pem(root_der.view_of())
+        chain.push_bytes(root_pem.view_of())
+        let key_pem = tls.p256_pkcs8_pem(tls_test_key(leaf_tag))?
+        defer { std.crypto.Wipe.wipe_in_place(mut key_pem) }
+        let identity = tls.ServerIdentity.from_pem(chain.view_of(), key_pem.view_of(), [san.clone()])?
+        let server = tls.Tls.open_server(tls.ServerConfig {
+            identities: [identity],
+            alpn: ["http/1.1"],
+        })?
+        .Ok(server)
+    } catch {
+        _ => .Err("server"),
+    }
+    setup
+}
+
+priv fn tls_test_serve_https(listener: std.os.Fd, server: tls.Server, expected: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let handled = 0u64
+    for i in 0u64..expected {
+        let acc_res: Result<std.os.Fd, str> = try {
+            .Ok(std.sys.Net.accept(listener)?)
+        } catch { _ => .Err("accept") }
+        let .Ok(fd) = acc_res else { break }
+        let served: bool = try {
+            let seed = tls_test_key(50u8 + i.to_u8())
+            let hs = tls.io.Handshake.server_manual(server, move fd, seed)?
+            let dl = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+            let sock = http.Socket.handshake(move hs, dl)?
+            defer sock.close_before(dl)
+            loop {
+                let line = sock.read_line_str(4_096u64, dl)?
+                match line {
+                    .Some(text) => { if text.is_empty() { break } },
+                    .None => break,
+                }
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello-https", dl)?
+            sock.flush(dl)?
+            true
+        } catch {
+            std.sys.IoError { .. } | std.io.TooLong { .. } | std.Malformed { .. }
+            | tls.Error.Protocol { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. }
+            | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => false,
+        }
+        if served { handled += 1u64 }
+    }
+    handled
+}
+
+priv fn tls_test_serve_https_fork(
+    listener: std.os.Fd,
+    san: str,
+    root_tag: u8,
+    leaf_tag: u8,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let srv_res = tls_test_server_new(san, root_tag, leaf_tag)
+    match srv_res {
+        .Ok(server) => {
+            let handled = tls_test_serve_https(listener, server, 1u64)
+            tls.Tls.close_server(move server)
+            handled
+        },
+        .Err(_) => 0u64,
+    }
+}
+
+priv fn tls_test_https_call(
+    url_host: str,
+    san: str,
+    server_root_tag: u8,
+    leaf_tag: u8,
+) -> TlsTestOutcome
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.tasks.Tasks, tls.Tls, http.Client, http.ClientFetchCtrl,
+    } {
+    let listener_res: Result<std.os.Fd, str> = try {
+        .Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?)
+    } catch { _ => .Err("listen") }
+    let .Ok(listener) = listener_res else { return TlsTestOutcome.Other }
+    defer std.sys.Net.close_quiet(move listener)
+    let port_res: Result<u16, str> = try {
+        .Ok(std.sys.Net.local_port(listener)?)
+    } catch { _ => .Err("port") }
+    let .Ok(port) = port_res else { return TlsTestOutcome.Other }
+    scope {
+        let server_task = fork { tls_test_serve_https_fork(listener, san, server_root_tag, leaf_tag) }
+        defer { let _ = std.tasks.Task.join<u64, std.tasks.NoError>(move server_task) }
+        let url = "https://${url_host}:${port}/ok"
+        let res: Result<http.ClientResponse, http.ClientError> = try {
+            .Ok(http.Client.get(url)?)
+        } catch { err => .Err(move err) }
+        if http.ClientFetchCtrl.open_body_count() != 0u64 { return TlsTestOutcome.Other }
+        match move res {
+            .Ok(response) => {
+                let body = std.text.from_utf8_lossy(response.body.view_of())
+                if response.status == 200u16 && body == "hello-https" {
+                    TlsTestOutcome.Ok { body }
+                } else {
+                    TlsTestOutcome.Other
+                }
+            },
+            .Err(err) => match err {
+                http.ClientError.Request { kind: http.RequestError.Tls { kind, .. }, .. } => {
+                    TlsTestOutcome.Tls { kind }
+                },
+                _ => TlsTestOutcome.Other,
+            },
+        }
+    }
+}
+
+test "Blood 0.0.28 explicit TLS providers wire ClientFetch and Disabled fails closed" {
+    // Disabled provider: TCP peer is reachable, but the TLS handshake must fail closed.
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, tls.Disabled, http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_private_ips: true }),
+    } {
+        let listen_res: Result<std.os.Fd, str> = try {
+            .Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?)
+        } catch { e => { let _ = e; .Err("listen failed") } }
+        let .Ok(listener) = listen_res else { assert false; return }
+        defer std.sys.Net.close_quiet(move listener)
+        let port_res: Result<u16, str> = try { .Ok(std.sys.Net.local_port(listener)?) } catch { e => { let _ = e; .Err("port failed") } }
+        let .Ok(port) = port_res else { assert false; return }
+        let saw_disabled = try {
+            let _ = http.Client.get("https://127.0.0.1:${port}/")?
+            false
+        } catch {
+            http.ClientError.Request { kind: http.RequestError.Tls { kind: http.TlsErrorKind.Disabled, .. }, .. } => true,
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => false,
+        }
+        assert saw_disabled
+        assert http.ClientFetchCtrl.open_body_count() == 0u64
+    }
+
+    // Unaudited pure-Blood provider: standard ClientFetch layer completes a local request.
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, tls.Unaudited, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let listen_res: Result<std.os.Fd, str> = try {
+            .Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?)
+        } catch { e => { let _ = e; .Err("listen failed") } }
+        let .Ok(listener) = listen_res else { assert false; return }
+        defer std.sys.Net.close_quiet(move listener)
+        let port_res: Result<u16, str> = try { .Ok(std.sys.Net.local_port(listener)?) } catch { e => { let _ = e; .Err("port failed") } }
+        let .Ok(port) = port_res else { assert false; return }
+        let ok = scope {
+            let server = fork {
+                let ok = try {
+                    let conn = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move conn)
+                    let buf = std.bytes.Bytes.new()
+                    let header_done = false
+                    while !header_done {
+                        let n = std.sys.Net.recv_upto(conn, mut buf, 4096u64)?
+                        if n == 0u64 { break }
+                        if std.bytes.rfind(buf.view_of(), b"\r\n\r\n") is .Some(_) { header_done = true }
+                    }
+                    let response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    std.sys.Net.send(conn, std.bytes.of_str(response))? 
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                ok
+            }
+            defer { let _ = std.tasks.Task.join(move server) }
+            let r = http.Client.get("http://127.0.0.1:${port}/")?
+            r.status == 200u16 && std.text.from_utf8_lossy(r.body.view_of()) == "ok"
+        }
+        assert ok
+        assert http.ClientFetchCtrl.open_body_count() == 0u64
+    }
+}
+
+test "Blood 0.0.28 localhost HTTPS succeeds with synthetic isolated trust and hostname" {
+    let root_res = tls_test_root(1u8)
+    let .Ok(trust_der) = root_res else { assert false; return }
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+        TlsTestRoots(trust_der), TlsTestLocalhostLookup, tls.Unaudited,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.ClientFetch(http.ClientFetchConfig { allow_private_ips: true }),
+    } {
+        match tls_test_https_call("localhost", "localhost", 1u8, 2u8) {
+            TlsTestOutcome.Ok { body } => assert body == "hello-https",
+            _ => assert false,
+        }
+    }
+}
+
+test "Blood 0.0.28 localhost HTTPS rejects wrong hostname without weakening validation" {
+    let root_res = tls_test_root(1u8)
+    let .Ok(trust_der) = root_res else { assert false; return }
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+        TlsTestRoots(trust_der), TlsTestLocalhostLookup, tls.Unaudited,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.ClientFetch(http.ClientFetchConfig { allow_private_ips: true }),
+    } {
+        match tls_test_https_call("127.0.0.1", "localhost", 1u8, 2u8) {
+            TlsTestOutcome.Tls { kind } => assert kind == http.TlsErrorKind.HostnameMismatch,
+            _ => assert false,
+        }
+    }
+}
+
+test "Blood 0.0.28 localhost HTTPS rejects untrusted certificate" {
+    let root_res = tls_test_root(1u8)
+    let .Ok(trust_der) = root_res else { assert false; return }
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+        TlsTestRoots(trust_der), TlsTestLocalhostLookup, tls.Unaudited,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.ClientFetch(http.ClientFetchConfig { allow_private_ips: true }),
+    } {
+        match tls_test_https_call("localhost", "localhost", 2u8, 3u8) {
+            TlsTestOutcome.Tls { kind } => assert kind == http.TlsErrorKind.UnknownCa,
+            _ => assert false,
+        }
+    }
+}
+
+test "Blood 0.0.28 localhost HTTPS failures clean up resources and keep provider reusable" {
+    for round in 0u64..2u64 {
+        let root_res = tls_test_root(1u8)
+        let .Ok(trust_der) = root_res else { assert false; break }
+        provide {
+            std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+            TlsTestRoots(trust_der), TlsTestLocalhostLookup, tls.Unaudited,
+            std.tasks.Tasks = std.tasks.PoolTasks,
+            http.ClientFetch(http.ClientFetchConfig { allow_private_ips: true }),
+        } {
+            match tls_test_https_call("localhost", "localhost", 1u8, 2u8) {
+                TlsTestOutcome.Ok { body } => assert body == "hello-https",
+                _ => assert false,
+            }
+            match tls_test_https_call("127.0.0.1", "localhost", 1u8, 2u8) {
+                TlsTestOutcome.Tls { kind } => assert kind == http.TlsErrorKind.HostnameMismatch,
+                _ => assert false,
+            }
+            match tls_test_https_call("localhost", "localhost", 2u8, 3u8) {
+                TlsTestOutcome.Tls { kind } => assert kind == http.TlsErrorKind.UnknownCa,
+                _ => assert false,
+            }
+            let _ = round
+        }
+    }
+}

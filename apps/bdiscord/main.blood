@@ -2,7 +2,7 @@
 /// and a gateway WebSocket loop that identifies, heartbeats and answers messages.
 namespace bdiscord;
 
-pub const VERSION_TRIPLE: str = "0.16.0"
+pub const VERSION_TRIPLE: str = "0.17.0"
 priv const BDISCORD_VERSION: str = "bdiscord ${VERSION_TRIPLE}"
 
 /// `bdiscord`: control a Discord bot from the command line.
@@ -273,7 +273,7 @@ pub fn showcase_embed_payload() -> str {
 /// Testable CLI entry seam taking argv words (excluding `argv[0]`).
 pub fn exec_words(words: Vec<str>) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, http.Client
+    std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, http.Client, tls.Tls
 } {
     if words.len() > 0u64 && (words[0] == "try" || words[0] == "inspect" || words[0] == "doctor") {
         return simulator_exec_words(words, simulator_demo_client)

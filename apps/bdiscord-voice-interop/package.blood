@@ -1,0 +1,35 @@
+/// `bdiscord_voice_interop`: offline integration tests combining the optional official libdave
+/// and libopus providers with pure-Blood media transport and real localhost UDP.
+Package {
+    name: "bdiscord_voice_interop"
+    version: "0.17.0"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep {
+            name: "bdiscord"
+            source: .Path { path: "../bdiscord" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "bdiscord_voice"
+            source: .Path { path: "../bdiscord-voice" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "bdiscord_voice_dave"
+            source: .Path { path: "../bdiscord-voice-dave" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+            allow_ffi: true
+        }
+        Dep {
+            name: "bdiscord_voice_opus"
+            source: .Path { path: "../bdiscord-voice-opus" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+            allow_ffi: true
+        }
+    ]
+    ffi: Ffi {
+        symbols: ["bdave_*", "bopus_*"]
+    }
+}

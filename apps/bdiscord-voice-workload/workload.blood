@@ -1,0 +1,352 @@
+/// Real native-provider offline workload: official libopus encode/decode + official libdave
+/// frame encryption/decryption + MediaTransport + generated synthetic audio + PlayerManager
+/// queue/pause/resume/cancel/cleanup. No Discord connection or real network traffic.
+namespace bdiscord_voice_workload;
+
+priv fn wl_hex_value(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 { return b - 48u8 }
+    if b >= 97u8 && b <= 102u8 { return b - 97u8 + 10u8 }
+    if b >= 65u8 && b <= 70u8 { return b - 65u8 + 10u8 }
+    255u8
+}
+
+priv fn wl_hex_encode(bytes: [u8]) -> str {
+    let out = std.text.with_capacity(bytes.len() * 2u64)
+    for i in 0..bytes.len() {
+        let v = bytes[i]
+        let hi = (v >> 4u8) & 0x0fu8
+        let lo = v & 0x0fu8
+        out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+        out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+    }
+    out
+}
+
+priv fn wl_hex_decode(text: str) -> Option<Vec<u8>> {
+    if text.len() == 0u64 || text.len() % 2u64 != 0u64 { return .None }
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < text.len() {
+        let hi = wl_hex_value(text.byte(i))
+        let lo = wl_hex_value(text.byte(i + 1u64))
+        if hi == 255u8 || lo == 255u8 { return .None }
+        out.push_byte((hi << 4u8) | lo)
+        i += 2u64
+    }
+    .Some(out)
+}
+
+priv fn wl_fixture_run(args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.command("node")
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = 10_000_000_000u64
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    if out.timed_out { return .None }
+    if out.status is .Code { code: 0 } { .Some(out) } else { .None }
+}
+
+priv fn wl_fixture_field(out: std.sys.Output, key: str) -> Option<str> {
+    let prefix = "${key}="
+    for line in out.stdout.lines() {
+        if line.starts_with(prefix) { return .Some(line[prefix.len()..].clone()) }
+    }
+    .None
+}
+
+priv fn wl_setup_dave_group(group_id: u64, user_a: str, user_b: str) -> Option<(u64, u64)> needs { bdiscord_voice.DaveProvider, std.sys.Process } {
+    let .Ok(bot) = bdiscord_voice.DaveProvider.create_session(group_id, 1u16, user_a, .None) else { return .None }
+    let .Ok(peer) = bdiscord_voice.DaveProvider.create_session(group_id, 1u16, user_b, .None) else { return .None }
+    let .Ok(kp_peer) = bdiscord_voice.DaveProvider.key_package(peer) else { return .None }
+    let add_args: Vec<str> = ["scripts/libdave-interop-fixture.mjs", "add", "${group_id}", wl_hex_encode(kp_peer.view_of())]
+    let .Some(add_out) = wl_fixture_run(add_args) else { return .None }
+    let .Some(ext_hex) = wl_fixture_field(add_out, "external_sender") else { return .None }
+    let .Some(prop_hex) = wl_fixture_field(add_out, "proposal") else { return .None }
+    let .Some(ext) = wl_hex_decode(ext_hex) else { return .None }
+    let .Some(prop) = wl_hex_decode(prop_hex) else { return .None }
+    if bdiscord_voice.DaveProvider.set_external_sender(bot, ext.view_of()) is .Err(_) { return .None }
+    if bdiscord_voice.DaveProvider.set_external_sender(peer, ext.view_of()) is .Err(_) { return .None }
+    if bdiscord_voice.DaveProvider.add_recognized_user(bot, user_b) is .Err(_) { return .None }
+    if bdiscord_voice.DaveProvider.add_recognized_user(peer, user_a) is .Err(_) { return .None }
+    let .Ok(.Some(commit_welcome)) = bdiscord_voice.DaveProvider.process_proposals(bot, prop.view_of()) else { return .None }
+    let split_args: Vec<str> = ["scripts/libdave-interop-fixture.mjs", "split", wl_hex_encode(commit_welcome.view_of())]
+    let .Some(split_out) = wl_fixture_run(split_args) else { return .None }
+    let .Some(commit_hex) = wl_fixture_field(split_out, "commit") else { return .None }
+    let .Some(welcome_hex) = wl_fixture_field(split_out, "welcome") else { return .None }
+    let .Some(commit) = wl_hex_decode(commit_hex) else { return .None }
+    let .Some(welcome) = wl_hex_decode(welcome_hex) else { return .None }
+    if !(bdiscord_voice.DaveProvider.process_commit(bot, commit.view_of()) is .Ok(bdiscord_voice.DaveCommitOutcome.Applied)) { return .None }
+    if !(bdiscord_voice.DaveProvider.process_welcome(peer, welcome.view_of()) is .Ok(bdiscord_voice.DaveWelcomeOutcome.Joined)) { return .None }
+    if bdiscord_voice.DaveProvider.prepare_media(bot, user_a) is .Err(_) { return .None }
+    if bdiscord_voice.DaveProvider.prepare_media(peer, user_b) is .Err(_) { return .None }
+    .Some((bot, peer))
+}
+
+@derive(Eq, Show)
+pub struct WorkloadNativeReport {
+    pub ok: bool = false,
+    pub guilds: u64 = 0u64,
+    pub tracks_started: u64 = 0u64,
+    pub tracks_ended: u64 = 0u64,
+    pub tracks_failed: u64 = 0u64,
+    pub queue_finished: u64 = 0u64,
+    pub frames_verified: u64 = 0u64,
+    pub dave_frames_encrypted: u64 = 0u64,
+    pub dave_frames_decrypted: u64 = 0u64,
+    pub opus_frames_decoded: u64 = 0u64,
+    pub contexts_opened: u64 = 0u64,
+    pub contexts_closed: u64 = 0u64,
+    pub contexts_active_final: u64 = 0u64,
+    pub dave_sessions_created: u64 = 0u64,
+    pub dave_sessions_destroyed: u64 = 0u64,
+    pub dave_active_sessions_final: u64 = 0u64,
+    pub pause_isolated: bool = false,
+    pub queue_progressed: bool = false,
+    pub cancel_ok: bool = false,
+    pub elapsed_ms: u64 = 0u64,
+    pub rss_start_bytes: u64 = 0u64,
+    pub rss_peak_bytes: u64 = 0u64,
+    pub rss_end_bytes: u64 = 0u64,
+}
+
+pub fn WorkloadNativeReport.json(r: WorkloadNativeReport) -> str {
+    "{\"ok\":${if r.ok { "true" } else { "false" }},\"guilds\":${r.guilds},\"tracks_started\":${r.tracks_started},\"tracks_ended\":${r.tracks_ended},\"tracks_failed\":${r.tracks_failed},\"queue_finished\":${r.queue_finished},\"frames_verified\":${r.frames_verified},\"dave_frames_encrypted\":${r.dave_frames_encrypted},\"dave_frames_decrypted\":${r.dave_frames_decrypted},\"opus_frames_decoded\":${r.opus_frames_decoded},\"contexts_opened\":${r.contexts_opened},\"contexts_closed\":${r.contexts_closed},\"contexts_active_final\":${r.contexts_active_final},\"dave_sessions_created\":${r.dave_sessions_created},\"dave_sessions_destroyed\":${r.dave_sessions_destroyed},\"dave_active_sessions_final\":${r.dave_active_sessions_final},\"pause_isolated\":${if r.pause_isolated { "true" } else { "false" }},\"queue_progressed\":${if r.queue_progressed { "true" } else { "false" }},\"cancel_ok\":${if r.cancel_ok { "true" } else { "false" }},\"elapsed_ms\":${r.elapsed_ms},\"rss_start_bytes\":${r.rss_start_bytes},\"rss_peak_bytes\":${r.rss_peak_bytes},\"rss_end_bytes\":${r.rss_end_bytes}}"
+}
+
+@derive(Copy, Eq, Show)
+pub struct WorkloadSinkStats {
+    pub frames_verified: u64 = 0u64,
+    pub errors: u64 = 0u64,
+    pub bytes: u64 = 0u64,
+    pub state_changes: u64 = 0u64,
+}
+
+priv struct WorkloadSession {
+    guild_id: str = "",
+    bot: u64 = 0u64,
+    peer: u64 = 0u64,
+    user_id: str = "",
+    ssrc: u32 = 0u32,
+    seq: u16 = 0u16,
+    ts: u32 = 0u32,
+    frames: u64 = 0u64,
+}
+
+priv struct WorkloadSinkState {
+    sessions: Vec<WorkloadSession> = [],
+    stats: WorkloadSinkStats = WorkloadSinkStats {},
+}
+
+priv fn wl_sink_shutdown(move state: std.sync.Mutex<WorkloadSinkState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv service WorkloadSinkCtl {
+    fn reset();
+    fn register_session(guild_id: str, bot: u64, peer: u64, user_id: str, ssrc: u32);
+    fn stats() -> WorkloadSinkStats;
+    fn guild_frames(guild_id: str) -> u64;
+}
+
+priv layer WorkloadSink: bdiscord_voice.AudioSink, WorkloadSinkCtl needs { bdiscord_voice.DaveProvider, bdiscord_voice.AudioEncoder } {
+    let state: std.sync.Mutex<WorkloadSinkState> = std.sync.Mutex.new(WorkloadSinkState {})
+    defer wl_sink_shutdown(move state)
+
+    fn push(guild_id: str, frame: [u8], samples: u32, due_ms: u64) -> bdiscord_voice.SinkResult {
+        let _ = due_ms
+        std.sync.Mutex.with<WorkloadSinkState, bdiscord_voice.SinkResult>(state, |mut s: WorkloadSinkState| -> bdiscord_voice.SinkResult {
+            let idx = 0u64
+            let found = for i in 0..s.sessions.len() {
+                if s.sessions[i].guild_id == guild_id {
+                    idx = i
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                s.stats.errors += 1u64
+                return .Failed
+            }
+            let bot = s.sessions[idx].bot
+            let peer = s.sessions[idx].peer
+            let user_id = s.sessions[idx].user_id.clone()
+            let ssrc = s.sessions[idx].ssrc
+            let seq = s.sessions[idx].seq
+            let ts = s.sessions[idx].ts
+            let ciphertext = match bdiscord_voice.DaveProvider.encrypt_media(bot, ssrc, frame) {
+                .Ok(v) => v,
+                .Err(_) => { s.stats.errors += 1u64; return .Failed },
+            }
+            let key: [u8; 32] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8]
+            let .Ok(sender) = bdiscord_voice.MediaTransport.new("aead_aes256_gcm_rtpsize", key, ssrc, seq, ts) else { s.stats.errors += 1u64; return .Failed }
+            let .Ok(packet) = sender.seal_opus(ciphertext.view_of(), samples) else { s.stats.errors += 1u64; return .Failed }
+            let .Ok(receiver) = bdiscord_voice.MediaTransport.new("aead_aes256_gcm_rtpsize", key, ssrc, seq, ts) else { s.stats.errors += 1u64; return .Failed }
+            let .Ok(opened) = receiver.open_packet(packet.view_of()) else { s.stats.errors += 1u64; return .Failed }
+            let .Ok(opus_frame) = bdiscord_voice.DaveProvider.decrypt_media(peer, user_id, opened.payload.view_of()) else { s.stats.errors += 1u64; return .Failed }
+            let .Ok(pcm) = bdiscord_voice.AudioEncoder.decode_opus_48k_stereo(opus_frame.view_of(), samples) else { s.stats.errors += 1u64; return .Failed }
+            if pcm.len() != samples.to_u64() * 2u64 { s.stats.errors += 1u64; return .Failed }
+            let energy = 0u64
+            for v in pcm.view_of() {
+                let x = v.to_i32()
+                energy += if x < 0i32 { (-x).to_u64() } else { x.to_u64() }
+            }
+            if energy == 0u64 { s.stats.errors += 1u64; return .Failed }
+            s.sessions[idx].seq = seq.wrapping_add(1u16)
+            s.sessions[idx].ts = ts.wrapping_add(samples)
+            s.sessions[idx].frames += 1u64
+            s.stats.frames_verified += 1u64
+            s.stats.bytes += packet.len()
+            .Accepted
+        })
+    }
+    fn state_changed(guild_id: str, st: bdiscord_voice.PlaybackState, metrics: bdiscord_voice.PlaybackMetrics) {
+        let _ = guild_id
+        let _ = st
+        let _ = metrics
+        std.sync.Mutex.with<WorkloadSinkState, ()>(state, |mut s: WorkloadSinkState| { s.stats.state_changes += 1u64 })
+    }
+    fn reset() {
+        std.sync.Mutex.with<WorkloadSinkState, ()>(state, |mut s: WorkloadSinkState| {
+            s.sessions.clear()
+            s.stats = WorkloadSinkStats {}
+        })
+    }
+    fn register_session(guild_id: str, bot: u64, peer: u64, user_id: str, ssrc: u32) {
+        std.sync.Mutex.with<WorkloadSinkState, ()>(state, |mut s: WorkloadSinkState| {
+            s.sessions.push(WorkloadSession { guild_id: guild_id.clone(), bot, peer, user_id: user_id.clone(), ssrc })
+        })
+    }
+    fn stats() -> WorkloadSinkStats {
+        std.sync.Mutex.with<WorkloadSinkState, WorkloadSinkStats>(state, |mut s: WorkloadSinkState| -> WorkloadSinkStats { s.stats })
+    }
+    fn guild_frames(guild_id: str) -> u64 {
+        std.sync.Mutex.with<WorkloadSinkState, u64>(state, |mut s: WorkloadSinkState| -> u64 {
+            for i in 0..s.sessions.len() {
+                if s.sessions[i].guild_id == guild_id { return s.sessions[i].frames }
+            }
+            0u64
+        })
+    }
+}
+
+pub fn run_native_workload() -> WorkloadNativeReport needs {
+    bdiscord_voice.AudioStreamProvider, bdiscord_voice.AudioCodecContexts,
+    bdiscord_voice.DaveProvider, bdiscord_voice.AudioSink,
+    bdiscord_voice_opus.LibOpusDiagnostics, WorkloadSinkCtl, std.sys.Process, std.sys.Clock, std.tasks.Tasks,
+} {
+    let report = WorkloadNativeReport { ok: true }
+    let rss_start = std.perf.rss_bytes() ?? 0u64
+    let rss_peak = rss_start
+    let start_ns = std.sys.Clock.now()
+    WorkloadSinkCtl.reset()
+    let guilds: Vec<str> = ["9101", "9102", "9103"]
+    let bots: Vec<u64> = []
+    let peers: Vec<u64> = []
+    for i in 0..guilds.len() {
+        let user_a = "11112222333344${10u64 + i}"
+        let user_b = "55556666777788${10u64 + i}"
+        let .Some((bot, peer)) = wl_setup_dave_group(9101u64 + i, user_a, user_b) else {
+            report.ok = false
+            return report
+        }
+        bots.push(bot)
+        peers.push(peer)
+        WorkloadSinkCtl.register_session(guilds[i], bot, peer, user_a, (100u32 + i.to_u32()))
+    }
+    report.guilds = guilds.len()
+    let pm = bdiscord_voice.PlayerManager.new(bdiscord_voice.MusicPlayerConfig {
+        volume: 0.8f32,
+        audio: bdiscord_voice.AudioPlayerConfig {
+            buffer_capacity_frames: 25u64,
+            initial_buffer_frames: 2u64,
+            max_frames_per_pump: 4u64,
+            max_catchup_ms: 200u64,
+        },
+        auto_disconnect_idle: false,
+    })
+    for i in 0..guilds.len() {
+        let g = guilds[i]
+        let t1 = bdiscord_voice.MusicTrack.synthetic("wl-${g}-a", 19200u64, 440u32 + i.to_u32() * 100u32, 6000i16)
+        if pm.play(g, move t1, 0u64) is .Err(_) { report.ok = false }
+        let t2 = bdiscord_voice.MusicTrack.synthetic("wl-${g}-b", 19200u64, 660u32 + i.to_u32() * 100u32, 6000i16)
+        if pm.enqueue(g, move t2) is .Err(_) { report.ok = false }
+    }
+    let now = 0u64
+    for _ in 0..8u64 {
+        pm.tick(now)
+        now += 20u64
+        let rss = std.perf.rss_bytes() ?? 0u64
+        if rss > rss_peak { rss_peak = rss }
+    }
+    let paused_guild = guilds[0]
+    let other_guild = guilds[1]
+    let paused_before = WorkloadSinkCtl.guild_frames(paused_guild)
+    let other_before = WorkloadSinkCtl.guild_frames(other_guild)
+    if pm.pause(paused_guild, now) is .Ok(_) {
+        for _ in 0..4u64 {
+            pm.tick(now)
+            now += 20u64
+        }
+        let paused_after = WorkloadSinkCtl.guild_frames(paused_guild)
+        let other_after = WorkloadSinkCtl.guild_frames(other_guild)
+        report.pause_isolated = paused_after == paused_before && other_after > other_before
+        if pm.resume(paused_guild, now) is .Err(_) { report.ok = false }
+    } else {
+        report.ok = false
+    }
+    for _ in 0..90u64 {
+        pm.tick(now)
+        now += 20u64
+        let rss = std.perf.rss_bytes() ?? 0u64
+        if rss > rss_peak { rss_peak = rss }
+    }
+    let d = pm.diagnostics()
+    report.tracks_started = d.tracks_started
+    report.tracks_ended = d.tracks_ended
+    report.tracks_failed = d.tracks_failed
+    report.queue_finished = d.queue_finished
+    report.queue_progressed = d.tracks_started == 6u64 && d.tracks_ended == 6u64 && d.queue_finished == 3u64 && d.tracks_failed == 0u64
+
+    // Cancellation during active playback through the same real-provider sink.
+    let sp = bdiscord_voice.StreamingAudioPlayer.new(bdiscord_voice.AudioPlayerConfig { volume: 0.8f32, max_frames_per_pump: 1u64 })
+    sp.bind_guild(guilds[0])
+    if sp.load_source(bdiscord_voice.AudioSourceSpec.synthetic(3840u64, 520u32, 6000i16)) is .Ok(_) && sp.play(now) is .Ok(_) {
+        let first = sp.pump(now, .None)
+        let src = std.tasks.CancelSource.new()
+        let tok = src.token()
+        src.cancel()
+        let cancelled = sp.pump(now + 20u64, .Some(tok))
+        std.tasks.CancelSource.close(move src)
+        report.cancel_ok = first.frames_sent == 1u64 && cancelled.state == bdiscord_voice.PlaybackState.Stopped && cancelled.frames_sent == 0u64 && !sp.loaded()
+        sp.destroy()
+    } else {
+        report.ok = false
+    }
+
+    pm.shutdown(now + 40u64)
+    if pm.player_count() != 0u64 { report.ok = false }
+    let stats = WorkloadSinkCtl.stats()
+    report.frames_verified = stats.frames_verified
+    let dave_diag_before = bdiscord_voice.DaveProvider.diagnostics()
+    report.dave_frames_encrypted = dave_diag_before.media_frames_encrypted
+    report.dave_frames_decrypted = dave_diag_before.media_frames_decrypted
+    report.opus_frames_decoded = report.frames_verified
+    for i in 0..bots.len() {
+        let _ = bdiscord_voice.DaveProvider.destroy_session(bots[i])
+        let _ = bdiscord_voice.DaveProvider.destroy_session(peers[i])
+    }
+    let dave_diag = bdiscord_voice.DaveProvider.diagnostics()
+    report.dave_sessions_created = dave_diag.sessions_created
+    report.dave_sessions_destroyed = dave_diag.sessions_destroyed
+    report.dave_active_sessions_final = dave_diag.active_sessions
+    let opus_info = bdiscord_voice_opus.LibOpusDiagnostics.info()
+    report.contexts_opened = opus_info.contexts_opened
+    report.contexts_closed = opus_info.contexts_closed
+    report.contexts_active_final = opus_info.active_contexts
+    report.rss_start_bytes = rss_start
+    report.rss_peak_bytes = rss_peak
+    report.rss_end_bytes = std.perf.rss_bytes() ?? 0u64
+    report.elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000u64
+    report.ok = report.ok && report.pause_isolated && report.queue_progressed && report.cancel_ok && stats.errors == 0u64 && report.frames_verified > 0u64 && report.dave_frames_encrypted >= report.frames_verified && report.dave_frames_decrypted >= report.frames_verified && report.contexts_active_final == 0u64 && report.contexts_opened == report.contexts_closed && report.dave_active_sessions_final == 0u64
+    report
+}

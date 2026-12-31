@@ -1,6 +1,6 @@
-# Threat model (0.16.0-preview)
+# Threat model (v0.16.0-preview published; unreleased 0.17.0 / Blood 0.0.29 migration)
 
-This is a concise engineering threat model for the `v0.16.0-preview` release. It is not an independent security audit. Blood's `pkg/tls` and crypto packages remain unaudited.
+This is a concise engineering threat model for the `v0.16.0-preview` release (Blood 0.0.26) and the unreleased 0.17.0 submission branch `feat/voice-audio-0.17.0` migrated to Blood 0.0.29. Offline verification under Blood 0.0.29 is complete (**942** distinct executions, **87** benchmarks, 0 lint findings). The accepted M7-C Phase C short encrypted playback smoke test passed under Blood 0.0.28 at `3709e5f`; **no live Discord operation was performed under Blood 0.0.29**, M7-C Phase D is paused and broader M7-C controls remain unexecuted/unauthorized. It is not an independent security audit. Blood's `pkg/tls` and crypto packages remain unaudited.
 
 ## Assets and trust boundaries
 
@@ -13,6 +13,7 @@ This is a concise engineering threat model for the `v0.16.0-preview` release. It
 | Guild/channel/user data | Discord API -> models/cache/state | Bounded caches/collectors/rate books; partial update merge; private storage mode helpers; no automatic mention parsing in built-in builders | Caller-owned durable state and raw payloads need their own access controls |
 | Stored state and logs | Process -> filesystem | Bounded file/journal formats, checksum validation, fail-closed corruption handling, advisory lock, owner-only POSIX `0600` mode, redacted structured fields | Windows has no POSIX mode bits; cross-process coordination is advisory and not a distributed lock; log `message` text is unsanitized |
 | Command deployment | Bot configuration -> Discord command API | Read-only planning by default; writes require explicit `apply` and non-plan mode; prune/bulk replace require explicit opt-ins; Bearer required for permission edits; generated commands use the same typed path | An operator who explicitly enables writes/prune/bulk replace can still mutate remote commands; no automatic deployment occurs at startup |
+| Voice credentials / media / music (unreleased 0.17.0 M1-M5) | Gateway `VOICE_SERVER_UPDATE` -> in-process `GatewayBridge` -> optional `bdiscord_voice`; optional `bdiscord_voice_dave`/`bdiscord_voice_opus` native providers and optional `bdiscord_voice_ffmpeg` CLI bridge; music commands/panel through `AppHandlers` -> `MusicRuntime` | Bridge is opt-in and consumes a linear handle; voice token/session id never enter `Event`, status, diagnostics, logs or `Show`; bounded bridge/session/command/audio/music queues; DAVE-required sessions fail closed when provider is unavailable/incompatible/failed; transport encryption uses maintained `std.crypto` AES-256-GCM, and XChaCha20-Poly1305 composed from maintained `std.crypto` ChaCha20/Poly1305 plus a repository-local HChaCha20 key derivation (standard construction, not independently audited), plus official libdave frame crypto; media transmission is opt-in (`media_transport_enabled=false` default), readiness separates transport/DAVE/audio/playback with fail-closed defaults, legacy `send_audio` always refuses; Speaking is flushed before the first UDP frame and cleared on cleanup; providers verify library SHA-256/version, install discard-only native log sinks where applicable, keep libdave key ratchets alive through encryptor/decryptor destruction per upstream ownership rules, isolate per-layer libopus codec contexts, own native resources explicitly and keep keys/raw frames/user IDs out of diagnostics; session cleanup wipes media key state; FFmpeg invokes a user-installed executable with local-path-only protocol whitelist, safe arguments, no shell evaluation, bounded timeout/output and cancellable cleanup; music queues/history/events/players and aggregate source bytes are bounded, streaming sources are chunked, policy re-checks permissions/voice/ownership/DJ/cooldown/limits/confirmation and panel generation server-side (component ids never authorize), and panel refresh is throttled | Core memory and the host process remain trusted; live Discord voice/audio transmission/reception and real encrypted Discord media remain unverified; the local HChaCha20/XChaCha20 composition and Blood `std.crypto` remain unaudited; optional provider binaries/FFmpeg are user-installed and gitignored (non-Windows libopus requires an explicit verified SHA-256; no fabricated hashes are pinned); FFmpeg is an external process with its own sandbox/trust requirements; example catalog is local/synthetic and external source providers are application-owned |
 
 ## Storage
 
@@ -27,7 +28,8 @@ This is a concise engineering threat model for the `v0.16.0-preview` release. It
 - REST paths reject raw and percent-encoded traversal/separators, double slashes, backslashes, control characters and invalid methods. Webhook token paths are syntax-validated and never cached.
 - Gateway live transport accepts only trusted Discord `wss://` gateway URLs; non-Discord URLs fail closed. WebSocket compression is unsupported because `http.WsConn` exposes no negotiation.
 - REST requests have bounded connect/header/total/idle timeouts; interaction callbacks use a tighter deadline. Rate-limit reservations are atomic, bounded and isolate bot/interaction/webhook books.
-- HTTP and TLS implementation is supplied by Blood. The SDK does not claim audited TLS/crypto or live Linux networking verification.
+- HTTP and TLS implementation is supplied by Blood. Blood 0.0.27/0.0.28 removed `http.ClientTls`, `tls.UnauditedStore`, `http.ClientTls.Native` and `http.Client.ReactorWithTls`; on the unreleased Blood 0.0.29 migration branch, live HTTP/Gateway/Voice transports require an explicit root `tls.Tls` provider. CLI/tests/examples use pure-Blood `tls.Unaudited`; official `tls.awslc`/`crypto.awslc` are optional opt-in providers with pinned static archives, and `tls.Disabled` fails closed. The SDK does not weaken certificate validation/hostname verification/encryption, does not add custom cryptography, and does not claim audited TLS/crypto or live Linux networking verification. No live Discord operation was performed under Blood 0.0.29; M7-B (Blood 0.0.26) and accepted M7-C Phase C (Blood 0.0.28) records remain historical live evidence.
+- The optional 0.17.0 voice package validates voice endpoints (`host[:port]` only, no scheme/path/query/userinfo), requires `wss://`, bounds bridge/session/command/audio queues and aggregate in-memory source bytes, validates gateway payloads and fails closed on invalid endpoints, deprecated encryption modes, `4017` DAVE-required closes, invalid DAVE opcodes and incomplete media readiness. The optional `bdiscord_voice_dave` provider uses only the official libdave library for protected DAVE operations, verifies the installed library's SHA-256 and supported protocol version, discards native log text (counters only), owns native session tokens explicitly, respects libdave's non-ownership of key ratchets (the shim keeps each ratchet alive until the encryptor/decryptor is destroyed) and fails closed on unavailable/incompatible/cancelled initialization. M4 media transport uses maintained `std.crypto` AES-256-GCM and `std.crypto` ChaCha20/Poly1305 with a local standard HChaCha20 construction for XChaCha20-Poly1305 (not an independent security audit), and requires opt-in `media_transport_enabled`; the legacy `send_audio` path still always refuses. The optional `bdiscord_voice_opus` provider uses only official libopus encode/decode after SHA-256/version verification and creates bounded isolated explicit codec contexts (plus the legacy convenience context) with stale-token rejection and full layer-shutdown cleanup; players and stream-provider slots own and close their contexts on lifecycle boundaries. Ogg Opus accurate PCM decode requires an explicit codec context; in-memory partial-trim Ogg volume changes repack exact playable PCM, while streaming partial-trim volume conversion fails closed with `UnsupportedFormat` (and `MusicPlayer` surfaces `TrackFailed` with no incorrect output; full streaming repacker deferred). M5.7 bounds stream slots and codec contexts (63), accounts for worst-case two contexts per active player in `MusicRuntime`, preserves pending frames during bounded transient recovery and fails permanently without transmitting when prerequisites are removed. Provider extern shim bindings are shareable so a cooperative pump task can use the provider, while each provider layer serializes native calls through its `Shared` mutex; no native library is linked into core or pure voice packages. The optional `examples/music-bot-production` validates configuration/providers, resolves the self user through `/users/@me`, uses official libopus/libdave and fails closed when providers are missing; the offline demo's `live` path is disabled. The optional `bdiscord_voice_ffmpeg` bridge invokes a user-installed FFmpeg process with bounded timeout/output. Audio receive/recording is not implemented; transport, DAVE, audio source and playback readiness are tracked separately. Native-provider tests are tagged `native`; the strict lane (`scripts/test-native-providers.*`) fails when a required provider is missing instead of returning early as a pass. CI installs/executes native providers only on trusted `push` to `main` or manual `workflow_dispatch`; untrusted `pull_request` runs execute the pure/offline lane only, with `permissions: contents: read`, pinned actions and no `pull_request_target`. The real >=10-minute soak uses synthetic audio, an in-process deterministic codec/sink and local stream provider only; simulated benchmarks remain separate.
 
 ## Credentials and logging
 
@@ -59,9 +61,71 @@ This is a concise engineering threat model for the `v0.16.0-preview` release. It
 - Async file logging uses a bounded queue; saturation increments explicit drop counters; `flush`/`shutdown` are explicit barriers and must not be called from Gateway/acknowledgement paths.
 - Terminal output strips control/bidi/zero-width characters and normalizes invalid UTF-8.
 
+## M6 reliability, performance and resource-management review (unreleased 0.17.0)
+
+- **Native provider concurrency:** process-wide libopus and libdave shim tables are now serialized
+  by a process-wide lock in `apps/bdiscord-voice-opus/shim.c` and
+  `apps/bdiscord-voice-dave/shim.c`, in addition to each provider layer's `Shared` mutex. This
+  protects multiple layers or worker threads sharing one loaded native library from table races.
+  Native library integrity/hash verification, fail-closed unavailable paths, discard-only native
+  logs and explicit session/context ownership are unchanged.
+- **Offline workload/soak scope:** the new `apps/bdiscord-voice-workload` runner and enhanced
+  `apps/bdiscord-voice-soak` use synthetic generated audio, official providers and controlled
+  fake transports only. They make no Discord connection, open no live network service, require
+  no credentials and process no user audio. The workload app's process/fs/stdio capabilities are
+  confined to the optional test runner; core/voice libraries gain no new capabilities.
+- **Fail-closed media/music behavior:** deterministic M6 tests verify delayed heartbeat ACKs,
+  reconnect/resume/failed-resume/full-reconnect, cancellation during reconnect, shutdown during
+  recovery, bounded retry exhaustion, no duplicate loops/obsolete events/false readiness, and
+  media fail-closed while unready. Media transport tests verify loss/reorder/delayed/duplicate
+  packet handling and rejection of tampered or wrong-key packets. Streaming Ogg partial-boundary
+  volume conversion remains fail-closed (`UnsupportedFormat`/`TrackFailed`) rather than buffering
+  unbounded/lookahead state; in-memory exact repack remains supported.
+- **Resource cleanup:** bounded stress and real wall-clock soak verify contexts, sessions,
+  players, transport/UDP handles and process memory/threads/handles return to baseline or stay
+  bounded; cumulative heap counters are explicitly distinguished from live RSS/private memory.
+- **Live verification boundary:** M7-B minimal live verification **passed at `ac2734b`** on
+  existing dedicated least-privilege test resources with process-scoped environment credentials,
+  generated-only synthetic audio, explicit stop conditions and guarded cleanup restoring 14
+  pre-existing commands: official libdave DAVE was ready (protocol 1), encrypted outbound
+  generated-tone media was transmitted and owner-confirmed audible, and shutdown/cleanup were
+  clean with zero active resources. Under Blood 0.0.28 the accepted **M7-C Phase C short
+  encrypted playback smoke test** passed at `3709e5f` with owner-confirmed audible synthetic
+  Demo Tone, DAVE protocol 1, `aead_aes256_gcm_rtpsize`, equal 938 frames played/encrypted/sent,
+  and bounded clean shutdown; 17 temporary commands remain deployed and 14 pre-existing commands
+  preserved. **M7-C broader single-owner controls** are prepared in
+  [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md) but **not executed or
+  authorized**; reconnect/RESUME, second-participant/authorization transitions, moderator/DJ
+  roles, multi-guild live operation, audio receive/recording and Linux/macOS execution remain
+  unverified. No Discord credentials were read by the agent; only the owner-operated smoke test
+  ran live, and protocol participant recognition remains separate from fail-closed production
+  authorization.
+
+## M6.1 review reconciliation (unreleased 0.17.0)
+
+- **Production diagnostics safety:** `examples/music-bot-production/diagnostics.blood` is
+  disabled by default, opt-in via environment, bounded and emits only fixed allowlisted status
+  labels plus numeric counters. Unknown labels become `unknown`/`other`; tokens, session
+  credentials, encryption keys, raw authenticated payloads, private server/channel/user ids,
+  personal filesystem paths and user audio are never accepted or emitted. Deterministic tests
+  cover invalid config, unknown-label redaction, output framing and capture.
+- **Cooperative shutdown:** SIGINT/SIGTERM request `RunControl.stop()` through a bounded watcher
+  that stays open until cleanup completes, preventing a repeated signal from terminating before
+  diagnostics flush. Emergency termination documentation requires verifying PID + executable path
+  + recorded process identity before any termination; unrelated processes are never terminated.
+- **Native synchronization:** libopus/libdave shim process-wide locks now block efficiently
+  (`SRWLOCK`/`pthread_mutex_t`) and libdave log counters use atomics; official provider
+  integrity/hash checks, fail-closed behavior and discard-only logs are unchanged.
+- **M7 DAVE gate:** the proposed M7 plan requires successful DAVE negotiation and encrypted-media
+  evidence as explicit acceptance gates for DAVE-required live scenarios; transport readiness
+  alone is not proof. Unavailable live evidence is classified `UNVERIFIED`; no custom
+  cryptography, plaintext fallback or encryption bypass is permitted. No live Discord connection
+outside the accepted owner-operated Phase C smoke test
+  was made during M6.1.
+
 ## Out of scope and known limitations
 
-- No independent security audit, audited TLS/crypto, HTTP interaction signature verification or voice/DAVE support. Per-command guild application-command permission REST endpoints are implemented and offline-tested; the PUT requires a caller-supplied Bearer token with documented `applications.commands.permissions.update` scope. OAuth2 authorization flows, token acquisition/refresh and local scope verification are not implemented; the batch edit-permissions endpoint is disabled by Discord and not implemented; no live verification was performed.
+- No independent security audit, audited TLS/crypto or HTTP interaction signature verification is claimed, and audio receive/recording is not implemented. The local HChaCha20/XChaCha20 composition over Blood `std.crypto` primitives is not independently audited; `std.crypto` and Blood's TLS packages remain unaudited. The unreleased 0.17.0 M1-M7-C preparation line covers optional connection lifecycle, transport/session management, verified official libdave provider (including offline two-session MLS/frame interoperability), offline-verified RTP/transport crypto, bounded streaming audio pipeline/player, bounded music queue/player/manager/policy/runtime, music-bot example and optional official libopus/FFmpeg bridges. **M7-B minimal live verification passed at `ac2734b`** on existing dedicated test resources (official libdave DAVE ready/protocol 1, encrypted outbound generated-tone media owner-confirmed audible, clean bounded shutdown/cleanup, guarded cleanup restored 14 pre-existing commands); **M7-C broader single-owner controls are prepared but not executed/authorized**, and broader live controls/reconnect/second-participant/multi-guild/Linux/macOS/GitHub Actions remain unverified. Per-command guild application-command permission REST endpoints are implemented and offline-tested; the PUT requires a caller-supplied Bearer token with documented `applications.commands.permissions.update` scope. OAuth2 authorization flows, token acquisition/refresh and local scope verification are not implemented; the batch edit-permissions endpoint is disabled by Discord and not implemented.
 - No cross-process shard coordination, leader election, shared IDENTIFY budget or exactly-once scheduled jobs.
 - No live Linux/macOS verification; GitHub Actions remains blocked by the existing billing restriction.
 - No production credentials or production guilds should be used with this pre-release.

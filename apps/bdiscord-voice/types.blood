@@ -1,0 +1,357 @@
+﻿/// Public types, lifecycle states, errors and diagnostics for the optional voice package.
+namespace bdiscord_voice;
+
+pub const INTENT_GUILD_VOICE_STATES: u64 = 1u64 << 7;
+pub const PERMISSION_CONNECT: u64 = 1u64 << 20;
+pub const PERMISSION_SPEAK: u64 = 1u64 << 21;
+pub const VOICE_GATEWAY_VERSION: u16 = 8u16;
+pub const MAX_DAVE_PROTOCOL_VERSION: u16 = 1u16;
+pub const MAX_SESSIONS: u64 = 64u64;
+
+/// Credential-safe voice errors. Messages contain no tokens, session IDs, endpoints or keys.
+@derive(Copy, Eq, Show)
+pub enum VoiceError {
+    InvalidGuild,
+    InvalidChannel,
+    InvalidEndpoint,
+    InvalidUserId,
+    MissingVoiceIntent,
+    MissingPermission,
+    AlreadyInVoice,
+    NotInVoice,
+    ConnectionTimeout,
+    DiscoveryTimeout,
+    HeartbeatTimeout,
+    TransportUnavailable,
+    TransportProtocol,
+    UnsupportedEncryptionMode,
+    DAVEUnavailable,
+    ReconnectExhausted,
+    GatewayUnavailable,
+    Cancelled,
+    QueueFull,
+    NotReady,
+    MediaNotReady,
+    ProtocolError,
+    SessionLimit,
+    Internal,
+}
+
+pub fn VoiceError.name(e: VoiceError) -> str {
+    match e {
+        .InvalidGuild => "invalid_guild",
+        .InvalidChannel => "invalid_channel",
+        .InvalidEndpoint => "invalid_endpoint",
+        .InvalidUserId => "invalid_user_id",
+        .MissingVoiceIntent => "missing_voice_intent",
+        .MissingPermission => "missing_permission",
+        .AlreadyInVoice => "already_in_voice",
+        .NotInVoice => "not_in_voice",
+        .ConnectionTimeout => "connection_timeout",
+        .DiscoveryTimeout => "discovery_timeout",
+        .HeartbeatTimeout => "heartbeat_timeout",
+        .TransportUnavailable => "transport_unavailable",
+        .TransportProtocol => "transport_protocol",
+        .UnsupportedEncryptionMode => "unsupported_encryption_mode",
+        .DAVEUnavailable => "dave_unavailable",
+        .ReconnectExhausted => "reconnect_exhausted",
+        .GatewayUnavailable => "gateway_unavailable",
+        .Cancelled => "cancelled",
+        .QueueFull => "queue_full",
+        .NotReady => "not_ready",
+        .MediaNotReady => "media_not_ready",
+        .ProtocolError => "protocol_error",
+        .SessionLimit => "session_limit",
+        .Internal => "internal",
+    }
+}
+
+pub fn VoiceError.message(e: VoiceError) -> str {
+    match e {
+        .InvalidGuild => "guild id must be a valid numeric snowflake",
+        .InvalidChannel => "channel id must be a valid numeric snowflake",
+        .InvalidEndpoint => "voice server endpoint is invalid",
+        .InvalidUserId => "voice user id is invalid",
+        .MissingVoiceIntent => "GUILD_VOICE_STATES intent is required for voice connections",
+        .MissingPermission => "CONNECT permission is required to join a voice channel",
+        .AlreadyInVoice => "a voice connection already exists for this guild",
+        .NotInVoice => "no voice connection exists for this guild",
+        .ConnectionTimeout => "voice connection timed out before transport readiness",
+        .DiscoveryTimeout => "UDP IP discovery timed out",
+        .HeartbeatTimeout => "voice heartbeat acknowledgement timed out",
+        .TransportUnavailable => "voice transport is unavailable",
+        .TransportProtocol => "voice transport protocol error",
+        .UnsupportedEncryptionMode => "voice server offered no supported transport encryption mode",
+        .DAVEUnavailable => "DAVE encryption is required but not available; refusing media",
+        .ReconnectExhausted => "voice reconnect attempts exhausted",
+        .GatewayUnavailable => "Discord Gateway bridge is not attached",
+        .Cancelled => "voice connection was cancelled",
+        .QueueFull => "voice outbound queue is full",
+        .NotReady => "voice connection is not transport-ready",
+        .MediaNotReady => "voice media is not ready (DAVE/audio prerequisites are incomplete)",
+        .ProtocolError => "voice gateway protocol error",
+        .SessionLimit => "maximum concurrent voice sessions reached",
+        .Internal => "internal voice error",
+    }
+}
+
+pub fn VoiceError.is_retryable(e: VoiceError) -> bool {
+    match e {
+        .ConnectionTimeout | .TransportUnavailable | .TransportProtocol | .HeartbeatTimeout | .GatewayUnavailable | .ReconnectExhausted => true,
+        _ => false,
+    }
+}
+
+/// Explicit lifecycle state. `Ready` means transport handshake completed; it does **not** mean
+/// encrypted media is ready.
+@derive(Copy, Eq, Show)
+pub enum ConnectionPhase {
+    Idle,
+    AwaitingGateway,
+    Connecting,
+    AwaitingHello,
+    AwaitingReady,
+    AwaitingDiscovery,
+    AwaitingSession,
+    Ready,
+    Resuming,
+    AwaitingResumed,
+    Reconnecting,
+    Closing,
+    Closed,
+    Failed,
+}
+
+pub fn ConnectionPhase.is_active(p: ConnectionPhase) -> bool {
+    !(p is .Idle || p is .Closed || p is .Failed)
+}
+
+pub fn ConnectionPhase.is_transport_ready(p: ConnectionPhase) -> bool {
+    p is .Ready
+}
+
+/// Stable, credential-free phase name for status replies and diagnostics.
+pub fn ConnectionPhase.name(p: ConnectionPhase) -> str {
+    match p {
+        .Idle => "idle",
+        .AwaitingGateway => "awaiting_gateway",
+        .Connecting => "connecting",
+        .AwaitingHello => "awaiting_hello",
+        .AwaitingReady => "awaiting_ready",
+        .AwaitingDiscovery => "awaiting_discovery",
+        .AwaitingSession => "awaiting_session",
+        .Ready => "ready",
+        .Resuming => "resuming",
+        .AwaitingResumed => "awaiting_resumed",
+        .Reconnecting => "reconnecting",
+        .Closing => "closing",
+        .Closed => "closed",
+        .Failed => "failed",
+    }
+}
+
+/// Transport/media readiness split. M2 never sets `dave_ready` or `audio_ready`; media cannot be
+/// sent until M3 DAVE and M4 audio prerequisites are both satisfied.
+@derive(Copy, Eq, Show)
+pub struct MediaReadiness {
+    pub transport_ready: bool = false,
+    pub dave_required: bool = false,
+    pub dave_ready: bool = false,
+    pub audio_ready: bool = false,
+    pub playback_ready: bool = false,
+    pub media_transport_enabled: bool = false,
+    pub media_ready: bool = false,
+}
+
+pub fn MediaReadiness.blocked() -> MediaReadiness { MediaReadiness {} }
+
+pub fn MediaReadiness.transport_only() -> MediaReadiness {
+    MediaReadiness { transport_ready: true }
+}
+
+@derive(Copy, Eq, Show)
+pub struct MediaPrerequisites {
+    pub transport_ready: bool = false,
+    pub dave_required: bool = false,
+    pub dave_ready: bool = false,
+    pub audio_ready: bool = false,
+    /// Fail-closed defaults: callers must opt in to playback readiness and media transport
+    /// explicitly (VoiceManager supplies both from its session/config state).
+    pub playback_ready: bool = false,
+    pub media_transport_enabled: bool = false,
+}
+
+pub fn MediaReadiness.evaluate(p: MediaPrerequisites) -> MediaReadiness {
+    let media_ready = p.transport_ready && p.audio_ready && p.playback_ready && p.media_transport_enabled && (!p.dave_required || p.dave_ready)
+    MediaReadiness {
+        transport_ready: p.transport_ready, dave_required: p.dave_required, dave_ready: p.dave_ready,
+        audio_ready: p.audio_ready, playback_ready: p.playback_ready,
+        media_transport_enabled: p.media_transport_enabled, media_ready,
+    }
+}
+
+/// Voice manager configuration. `intents` must include `GUILD_VOICE_STATES` unless a per-join
+/// override supplies it. Timeouts and queue bounds are explicit and bounded.
+@derive(Eq, Show)
+pub struct VoiceConfig {
+    pub intents: u64 = INTENT_GUILD_VOICE_STATES,
+    /// Optional self user id used to filter `VOICE_STATE_UPDATE` events. Empty accepts a state
+    /// update only when its channel matches the requested channel.
+    pub self_user_id: str = "",
+    pub connect_timeout_ms: u64 = 15_000u64,
+    pub discovery_timeout_ms: u64 = 5_000u64,
+    pub heartbeat_timeout_factor: u64 = 2u64,
+    pub max_reconnect_attempts: u64 = 5u64,
+    pub reconnect_base_ms: u64 = 1_000u64,
+    pub reconnect_max_ms: u64 = 10_000u64,
+    pub outbound_queue_capacity: u64 = 64u64,
+    pub max_sessions: u64 = MAX_SESSIONS,
+    pub max_dave_protocol_version: u16 = MAX_DAVE_PROTOCOL_VERSION,
+    pub require_voice_intent: bool = true,
+    /// Explicit opt-in for the M4 offline-verified media transport path. Default false keeps live
+    /// media transmission disabled unless the application opts in.
+    pub media_transport_enabled: bool = false,
+}
+
+pub fn VoiceConfig.default() -> VoiceConfig { VoiceConfig {} }
+
+pub fn VoiceConfig.validate(c: VoiceConfig) -> Result<(), VoiceError> {
+    if c.connect_timeout_ms == 0u64 || c.connect_timeout_ms > 300_000u64 { return .Err(.Internal) }
+    if c.discovery_timeout_ms == 0u64 || c.discovery_timeout_ms > 60_000u64 { return .Err(.Internal) }
+    if c.heartbeat_timeout_factor < 1u64 || c.heartbeat_timeout_factor > 10u64 { return .Err(.Internal) }
+    if c.max_reconnect_attempts > 20u64 { return .Err(.Internal) }
+    if c.reconnect_base_ms == 0u64 || c.reconnect_base_ms > 60_000u64 { return .Err(.Internal) }
+    if c.reconnect_max_ms < c.reconnect_base_ms || c.reconnect_max_ms > 120_000u64 { return .Err(.Internal) }
+    if c.outbound_queue_capacity == 0u64 || c.outbound_queue_capacity > 1024u64 { return .Err(.Internal) }
+    if c.max_sessions == 0u64 || c.max_sessions > 1024u64 { return .Err(.Internal) }
+    if c.max_dave_protocol_version > MAX_DAVE_PROTOCOL_VERSION { return .Err(.DAVEUnavailable) }
+    if c.self_user_id.len() > 0u64 && !bdiscord.valid_id(c.self_user_id) { return .Err(.InvalidUserId) }
+    .Ok(())
+}
+
+@derive(Eq, Show)
+pub struct JoinOptions {
+    pub self_mute: bool = false,
+    pub self_deaf: bool = false,
+    /// Caller-known effective permissions for the bot in the target channel. When supplied,
+    /// `CONNECT` is required. `.None` means permissions are not available to this layer.
+    pub permissions: Option<u64> = .None,
+    /// Optional per-join intent override; `.None` uses `VoiceConfig.intents`.
+    pub intents: Option<u64> = .None,
+    /// Optional per-join self user id override.
+    pub self_user_id: str = "",
+}
+
+/// Snapshot returned by join/move/status. Contains no credentials.
+pub struct VoiceStatus {
+    pub guild_id: str = "",
+    pub channel_id: str = "",
+    pub phase: ConnectionPhase = .Idle,
+    pub readiness: MediaReadiness = MediaReadiness {},
+    pub self_mute: bool = false,
+    pub self_deaf: bool = false,
+    pub selected_mode: str = "",
+    pub dave_protocol_version: u16 = 0u16,
+    pub ssrc: u32 = 0u32,
+    pub generation: u64 = 0u64,
+    pub reconnect_attempts: u64 = 0u64,
+    pub last_close_code: u16 = 0u16,
+    pub last_error: str = "",
+    pub queue_len: u64 = 0u64,
+    pub dave_error: str = "",
+    pub dave_external_sender_seen: bool = false,
+    pub dave_recognized_users: u64 = 0u64,
+}
+
+pub fn VoiceStatus.transport_ready(s: VoiceStatus) -> bool { s.readiness.transport_ready }
+pub fn VoiceStatus.media_ready(s: VoiceStatus) -> bool { s.readiness.media_ready }
+
+/// Identifier-free diagnostics for logs, stress tests and status panels. No credentials,
+/// guild/channel/user identifiers or payload bytes are included.
+@derive(Eq, Show)
+pub struct VoiceDiagnostics {
+    pub joins: u64 = 0u64,
+    pub moves: u64 = 0u64,
+    pub leaves: u64 = 0u64,
+    pub failures: u64 = 0u64,
+    pub timeouts: u64 = 0u64,
+    pub heartbeats_sent: u64 = 0u64,
+    pub heartbeats_acked: u64 = 0u64,
+    pub resumes_sent: u64 = 0u64,
+    pub resumes_succeeded: u64 = 0u64,
+    pub reconnects: u64 = 0u64,
+    pub close_frames: u64 = 0u64,
+    pub aborted_sockets: u64 = 0u64,
+    pub gateway_requests: u64 = 0u64,
+    pub events_ignored: u64 = 0u64,
+    pub events_stale: u64 = 0u64,
+    pub outbound_dropped: u64 = 0u64,
+    pub backpressure_events: u64 = 0u64,
+    pub media_sends_blocked: u64 = 0u64,
+    pub media_frames_sent: u64 = 0u64,
+    pub media_bytes_sent: u64 = 0u64,
+    pub media_send_failures: u64 = 0u64,
+    pub active_sessions: u64 = 0u64,
+    pub open_ws: u64 = 0u64,
+    pub open_udp: u64 = 0u64,
+    pub queued_outbound: u64 = 0u64,
+    pub dave_sessions_created: u64 = 0u64,
+    pub dave_sessions_destroyed: u64 = 0u64,
+    pub dave_init_failures: u64 = 0u64,
+    pub dave_key_packages_sent: u64 = 0u64,
+    pub dave_external_senders: u64 = 0u64,
+    pub dave_proposals_sent: u64 = 0u64,
+    pub dave_commits_processed: u64 = 0u64,
+    pub dave_welcomes_processed: u64 = 0u64,
+    pub dave_transition_ready_sent: u64 = 0u64,
+    pub dave_invalid_commit_welcome_sent: u64 = 0u64,
+    pub dave_execute_transitions: u64 = 0u64,
+    pub dave_ready_events: u64 = 0u64,
+    pub dave_failures: u64 = 0u64,
+    pub dave_passthrough_downgrades: u64 = 0u64,
+}
+
+pub fn VoiceDiagnostics.json(d: VoiceDiagnostics) -> str {
+    let out = std.text.with_capacity(512u64)
+    out.push("{\"joins\":${d.joins},\"moves\":${d.moves},\"leaves\":${d.leaves},\"failures\":${d.failures},\"timeouts\":${d.timeouts}")
+    out.push(",\"heartbeats_sent\":${d.heartbeats_sent},\"heartbeats_acked\":${d.heartbeats_acked},\"resumes_sent\":${d.resumes_sent},\"resumes_succeeded\":${d.resumes_succeeded}")
+    out.push(",\"reconnects\":${d.reconnects},\"close_frames\":${d.close_frames},\"aborted_sockets\":${d.aborted_sockets},\"gateway_requests\":${d.gateway_requests}")
+    out.push(",\"events_ignored\":${d.events_ignored},\"events_stale\":${d.events_stale},\"outbound_dropped\":${d.outbound_dropped},\"backpressure_events\":${d.backpressure_events}")
+    out.push(",\"media_sends_blocked\":${d.media_sends_blocked},\"media_frames_sent\":${d.media_frames_sent},\"media_bytes_sent\":${d.media_bytes_sent},\"media_send_failures\":${d.media_send_failures},\"active_sessions\":${d.active_sessions},\"open_ws\":${d.open_ws},\"open_udp\":${d.open_udp},\"queued_outbound\":${d.queued_outbound}")
+    out.push(",\"dave_sessions_created\":${d.dave_sessions_created},\"dave_sessions_destroyed\":${d.dave_sessions_destroyed},\"dave_init_failures\":${d.dave_init_failures}")
+    out.push(",\"dave_key_packages_sent\":${d.dave_key_packages_sent},\"dave_external_senders\":${d.dave_external_senders},\"dave_proposals_sent\":${d.dave_proposals_sent}")
+    out.push(",\"dave_commits_processed\":${d.dave_commits_processed},\"dave_welcomes_processed\":${d.dave_welcomes_processed},\"dave_transition_ready_sent\":${d.dave_transition_ready_sent}")
+    out.push(",\"dave_invalid_commit_welcome_sent\":${d.dave_invalid_commit_welcome_sent},\"dave_execute_transitions\":${d.dave_execute_transitions},\"dave_ready_events\":${d.dave_ready_events}")
+    out.push(",\"dave_failures\":${d.dave_failures},\"dave_passthrough_downgrades\":${d.dave_passthrough_downgrades}}")
+    out
+}
+
+/// Redacted structured log record for the voice package. Callers may forward it to bdiscord's
+/// logging pipeline; no credential values are ever present.
+@derive(Eq, Show)
+pub struct VoiceLogRecord {
+    pub level: str = "info",
+    pub event: str = "",
+    pub guild_id: str = "",
+    pub phase: str = "",
+    pub code: str = "",
+    pub detail: str = "",
+}
+
+pub fn VoiceLogRecord.redacted(r: VoiceLogRecord) -> VoiceLogRecord {
+    // Only fixed, caller-supplied lifecycle codes are retained; detail is sanitized and bounded.
+    let safe_detail = bdiscord.sanitize_terminal(r.detail)
+    let bounded = if safe_detail.len() > 160u64 { safe_detail[0..160u64].clone() } else { safe_detail }
+    VoiceLogRecord { level: r.level.clone(), event: r.event.clone(), guild_id: r.guild_id.clone(), phase: r.phase.clone(), code: r.code.clone(), detail: bounded }
+}
+
+pub fn VoiceLogRecord.json(r: VoiceLogRecord) -> str {
+    let safe = r.redacted()
+    "{\"level\":${bdiscord.json_string(safe.level)},\"event\":${bdiscord.json_string(safe.event)},\"guild_id\":${bdiscord.json_string(safe.guild_id)},\"phase\":${bdiscord.json_string(safe.phase)},\"code\":${bdiscord.json_string(safe.code)},\"detail\":${bdiscord.json_string(safe.detail)}}"
+}
+
+/// Public channel-id validation helper for command adapters.
+pub fn validate_channel_id(channel_id: str) -> Result<str, VoiceError> {
+    if !bdiscord.valid_id(channel_id) { return .Err(.InvalidChannel) }
+    .Ok(channel_id.clone())
+}

@@ -193,6 +193,38 @@ test "effectful log record and client helpers route through std.Log" {
     }
 }
 
+test "std.Log.Sim captures redacted effectful log records without file IO" {
+    provide { std.Log.Sim } {
+        std.sim.Log.clear()
+        let record = LogRecord {
+            level: LogLevel.Warn,
+            target: "sdk.sim",
+            message: "redaction",
+            fields: [("authorization", "Bearer secret-sim"), ("token", "secret-sim-2"), ("safe", "ok")],
+        }
+        assert record.emit()
+        let bot = Client { log_level: LogLevel.Info }
+        assert bot.log_effectful(LogLevel.Info, "sdk.client", "client message", [("webhook", "https://secret-sim"), ("safe2", "ok2")])
+        assert !bot.log_effectful(LogLevel.Debug, "sdk.client", "hidden", [])
+        let events = std.sim.Log.events()
+        assert events.len() == 2u64
+        let first = events[0]
+        assert first.target == "sdk.sim" && first.msg == "redaction" && first.level is std.log.Level.Warn
+        assert first.fields.len() == 3u64
+        let first_auth = match first.fields[0].value { .Str(v) => v, _ => "" }
+        let first_token = match first.fields[1].value { .Str(v) => v, _ => "" }
+        let first_safe = match first.fields[2].value { .Str(v) => v, _ => "" }
+        assert first_auth == "[redacted]" && first_token == "[redacted]" && first_safe == "ok"
+        assert !first.msg.contains("secret-sim")
+        let second = events[1]
+        assert second.target == "sdk.client" && second.msg == "client message"
+        let second_hook = match second.fields[0].value { .Str(v) => v, _ => "" }
+        let second_safe = match second.fields[1].value { .Str(v) => v, _ => "" }
+        assert second_hook == "[redacted]" && second_safe == "ok2"
+        assert std.sim.Log.len() == 2u64
+    }
+}
+
 test "effectful log record keeps silent default with std.Log.Null" {
     provide { std.Log.Null } {
         let record = LogRecord { level: LogLevel.Info, message: "silent" }

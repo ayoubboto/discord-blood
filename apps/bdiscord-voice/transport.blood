@@ -1,0 +1,472 @@
+﻿/// Injectable voice WebSocket transport, endpoint validation and bounded outbound queue.
+namespace bdiscord_voice;
+
+/// One event from the voice WebSocket transport. Binary frames are carried intact for the M3
+/// DAVE boundary.
+@derive(Eq, Show)
+pub enum VoiceEvent {
+    Text { text: str },
+    Binary { bytes: Vec<u8> },
+    Closed { code: u16 },
+    Other,
+}
+
+@derive(Copy, Eq, Show)
+pub enum VoiceTransportErrorKind { Timeout, Closed, Transport, Protocol, Fatal }
+
+/// Redacted transport failure. Detail is fixed text; no token, URL or frame is stored.
+@derive(Eq, Show)
+pub struct VoiceTransportError {
+    pub kind: VoiceTransportErrorKind = VoiceTransportErrorKind.Transport,
+    pub detail: str = "",
+}
+
+pub fn VoiceTransportError.is_timeout(e: VoiceTransportError) -> bool { e.kind is .Timeout }
+pub fn VoiceTransportError.is_closed(e: VoiceTransportError) -> bool { e.kind is .Closed }
+pub fn VoiceTransportError.is_protocol(e: VoiceTransportError) -> bool { e.kind is .Protocol }
+pub fn VoiceTransportError.is_fatal(e: VoiceTransportError) -> bool { e.kind is .Fatal }
+
+/// Voice WebSocket seam. `id` is returned by `connect` and consumed by `close`/`abort`.
+pub service VoiceTransport {
+    fn connect(url: str, now_ms: u64) -> Result<u64, VoiceTransportError>;
+    fn send_text(id: u64, text: str, deadline_ms: u64) -> Result<(), VoiceTransportError>;
+    fn send_binary(id: u64, bytes: [u8], deadline_ms: u64) -> Result<(), VoiceTransportError>;
+    fn next_event(id: u64, deadline_ms: u64) -> Result<Option<VoiceEvent>, VoiceTransportError>;
+    fn close(id: u64, code: u16, timeout_ms: u64);
+    fn abort(id: u64);
+}
+
+priv fn valid_endpoint_port_text(endpoint: str, start: u64) -> bool {
+    if start >= endpoint.len() { return false }
+    let port = 0u64
+    for i in start..endpoint.len() {
+        let b = endpoint.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+        port = port * 10u64 + (b - 48u8).to_u64()
+        if port > 65535u64 { return false }
+    }
+    port > 0u64
+}
+
+pub fn is_valid_ipv6_literal(address: str) -> bool {
+    if address.len() == 0u64 || address.len() > 45u64 { return false }
+    try {
+        let parsed = std.sys.IpAddr.parse(address)?
+        match parsed {
+            .V6(_) => true,
+            .V4(_) => false,
+        }
+    } catch { std.Malformed { .. } => false }
+}
+
+/// Validate a `VOICE_SERVER_UPDATE.endpoint` value (hostname/IPv4 host[:port] or bracketed
+/// IPv6 [address][:port], no scheme/path/query). Brackets are required for IPv6 literals so
+/// the optional port separator remains unambiguous.
+pub fn is_valid_voice_endpoint(endpoint: str) -> bool {
+    if endpoint.len() == 0u64 || endpoint.len() > 255u64 { return false }
+    for i in 0..endpoint.len() {
+        let b = endpoint.byte(i)
+        if b <= 32u8 || b >= 127u8 { return false }
+        if b == 47u8 || b == 92u8 || b == 63u8 || b == 35u8 || b == 64u8 { return false }
+    }
+    if endpoint.byte(0u64) == 91u8 {
+        // Bracketed IPv6 literal, optionally followed by :port.
+        let close: i64 = -1i64
+        for i in 1..endpoint.len() {
+            let b = endpoint.byte(i)
+            if b == 91u8 { return false }
+            if b == 93u8 {
+                if close >= 0i64 { return false }
+                close = i.to_i64()
+                break
+            }
+        }
+        if close <= 1i64 { return false }
+        let close_at = close.to_u64()
+        let address = endpoint[1u64..close_at]
+        if !is_valid_ipv6_literal(address) { return false }
+        if close_at + 1u64 == endpoint.len() { return true }
+        if endpoint.byte(close_at + 1u64) != 58u8 { return false }
+        return valid_endpoint_port_text(endpoint, close_at + 2u64)
+    }
+    let colon_count = 0u64
+    let host_len = endpoint.len()
+    for i in 0..endpoint.len() {
+        let b = endpoint.byte(i)
+        if b == 91u8 || b == 93u8 { return false }
+        if b == 58u8 {
+            colon_count += 1u64
+            if colon_count > 1u64 { return false }
+            if i == 0u64 { return false }
+            host_len = i
+        } else if b == 46u8 || b == 45u8 || (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) {
+            // allowed hostname/IPv4 character
+        } else {
+            return false
+        }
+    }
+    if host_len == 0u64 { return false }
+    if colon_count == 1u64 {
+        if !valid_endpoint_port_text(endpoint, host_len + 1u64) { return false }
+    }
+    true
+}
+
+/// Build the versioned voice WebSocket URL. Endpoints are never accepted with a scheme or path.
+pub fn voice_ws_url(endpoint: str) -> Result<str, VoiceError> {
+    if !is_valid_voice_endpoint(endpoint) { return .Err(.InvalidEndpoint) }
+    .Ok("wss://${endpoint}/?v=${VOICE_GATEWAY_VERSION}")
+}
+
+/// Validate an IP address string used by Ready/IP discovery. IPv4 and IPv6 literals are accepted.
+pub fn is_valid_ip_literal(address: str) -> bool {
+    if address.len() == 0u64 || address.len() > 45u64 { return false }
+    try { let _ = std.sys.IpAddr.parse(address)?; true } catch { std.Malformed { .. } => false }
+}
+
+priv fn live_slot(id: u64, ids: Vec<u64>) -> Option<u64> {
+    for i in 0..ids.len() {
+        if ids[i] == id { return .Some(i) }
+    }
+    .None
+}
+
+priv struct LiveVoiceTransportState {
+    next_id: u64 = 1u64,
+    conns: Vec<Option<http.WsConn>> = [],
+    ids: Vec<u64> = [],
+}
+
+priv fn live_voice_shutdown(move state: std.sync.Mutex<LiveVoiceTransportState>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let inner = std.sync.Mutex.into_inner(move state)
+    let LiveVoiceTransportState { next_id, conns, ids } = inner
+    let _ = next_id
+    let _ = ids
+    for slot in move conns {
+        match move slot {
+            .Some(conn) => http.WsConn.abort(conn),
+            .None => (),
+        }
+    }
+}
+
+priv fn live_voice_error(err: http.WsConnError, read: bool) -> VoiceTransportError {
+    match err {
+        http.WsConnError.Protocol(_) => VoiceTransportError { kind: .Protocol, detail: "voice websocket protocol error" },
+        http.WsConnError.Transport(http.FetchError.Timeout { .. }) => {
+            if read { VoiceTransportError { kind: .Timeout, detail: "voice websocket read timeout" } }
+            else { VoiceTransportError { kind: .Transport, detail: "voice websocket transport timeout" } }
+        },
+        http.WsConnError.Transport(http.FetchError.Cancelled { .. }) => VoiceTransportError { kind: .Closed, detail: "voice websocket closed" },
+        http.WsConnError.Transport(_) => VoiceTransportError { kind: .Transport, detail: "voice websocket transport error" },
+    }
+}
+
+/// Test-only loopback guard: cleartext ws:// is accepted only for literal loopback hosts.
+priv fn is_loopback_ws_url(url: str) -> bool {
+    url.starts_with("ws://127.0.0.1:") || url.starts_with("ws://localhost:") || url.starts_with("ws://[::1]:")
+}
+
+priv fn live_voice_connect(
+    state: std.sync.Mutex<LiveVoiceTransportState>,
+    allow_insecure_loopback: bool,
+    url: str,
+    now_ms: u64,
+) -> Result<u64, VoiceTransportError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let _ = now_ms
+    if allow_insecure_loopback {
+        if !is_loopback_ws_url(url) {
+            return .Err(VoiceTransportError { kind: .Protocol, detail: "loopback websocket requires ws on loopback" })
+        }
+    } else if !url.starts_with("wss://") {
+        return .Err(VoiceTransportError { kind: .Protocol, detail: "voice websocket requires wss" })
+    }
+    let cfg: http.WsDialConfig = if allow_insecure_loopback {
+        http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 5_000u64 }
+    } else {
+        http.WsDialConfig {}
+    }
+    let dial: Result<http.WsConn, VoiceTransportError> = try {
+        .Ok(http.WsConn.connect(url, [], Option.None, cfg)?)
+    } catch {
+        e => .Err(live_voice_error(e, false)),
+    }
+    match dial {
+        .Ok(conn) => {
+            let id = std.sync.Mutex.with<LiveVoiceTransportState, u64>(state, |mut s: LiveVoiceTransportState| -> u64 {
+                let next = s.next_id
+                s.next_id += 1u64
+                s.conns.push(Option.Some(conn))
+                s.ids.push(next)
+                next
+            })
+            .Ok(id)
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn live_voice_send_text(state: std.sync.Mutex<LiveVoiceTransportState>, id: u64, text: str, deadline_ms: u64) -> Result<(), VoiceTransportError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let slot: Option<http.WsConn> = std.sync.Mutex.with<LiveVoiceTransportState, Option<http.WsConn>>(state, |mut s: LiveVoiceTransportState| -> Option<http.WsConn> {
+        let .Some(idx) = live_slot(id, s.ids) else { return Option.None }
+        std.mem.take(mut s.conns[idx])
+    })
+    match move slot {
+        .Some(conn) => {
+            let result: Result<(), VoiceTransportError> = try {
+                let deadline_ns = std.sys.Clock.now() + deadline_ms * 1_000_000u64
+                conn.send_text(text, deadline_ns)?
+                .Ok(())
+            } catch {
+                e => .Err(live_voice_error(e, false)),
+            }
+            std.sync.Mutex.with<LiveVoiceTransportState, ()>(state, |mut s: LiveVoiceTransportState| {
+                if live_slot(id, s.ids) is .Some(idx) {
+                    let old = std.mem.replace(mut s.conns[idx], Option.Some(conn))
+                    match move old { .Some(prev) => http.WsConn.abort(prev), .None => () }
+                } else { http.WsConn.abort(conn) }
+            })
+            result
+        },
+        .None => .Err(VoiceTransportError { kind: .Closed, detail: "voice websocket is closed" }),
+    }
+}
+
+priv fn live_voice_send_binary(state: std.sync.Mutex<LiveVoiceTransportState>, id: u64, bytes: [u8], deadline_ms: u64) -> Result<(), VoiceTransportError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let slot: Option<http.WsConn> = std.sync.Mutex.with<LiveVoiceTransportState, Option<http.WsConn>>(state, |mut s: LiveVoiceTransportState| -> Option<http.WsConn> {
+        let .Some(idx) = live_slot(id, s.ids) else { return Option.None }
+        std.mem.take(mut s.conns[idx])
+    })
+    match move slot {
+        .Some(conn) => {
+            let result: Result<(), VoiceTransportError> = try {
+                let deadline_ns = std.sys.Clock.now() + deadline_ms * 1_000_000u64
+                conn.send_binary(bytes, deadline_ns)?
+                .Ok(())
+            } catch {
+                e => .Err(live_voice_error(e, false)),
+            }
+            std.sync.Mutex.with<LiveVoiceTransportState, ()>(state, |mut s: LiveVoiceTransportState| {
+                if live_slot(id, s.ids) is .Some(idx) {
+                    let old = std.mem.replace(mut s.conns[idx], Option.Some(conn))
+                    match move old { .Some(prev) => http.WsConn.abort(prev), .None => () }
+                } else { http.WsConn.abort(conn) }
+            })
+            result
+        },
+        .None => .Err(VoiceTransportError { kind: .Closed, detail: "voice websocket is closed" }),
+    }
+}
+
+priv fn live_voice_next_event(state: std.sync.Mutex<LiveVoiceTransportState>, id: u64, deadline_ms: u64) -> Result<Option<VoiceEvent>, VoiceTransportError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let slot: Option<http.WsConn> = std.sync.Mutex.with<LiveVoiceTransportState, Option<http.WsConn>>(state, |mut s: LiveVoiceTransportState| -> Option<http.WsConn> {
+        let .Some(idx) = live_slot(id, s.ids) else { return Option.None }
+        std.mem.take(mut s.conns[idx])
+    })
+    match move slot {
+        .Some(conn) => {
+            let result: Result<Option<VoiceEvent>, VoiceTransportError> = try {
+                // Manager polls with deadline 0 each pump; a literal zero deadline is already
+                // expired for http.WsConn and would return Timeout without reading. Use a short
+                // bounded poll so queued voice frames (Hello/Ready/DAVE) are actually drained.
+                let effective_ms = if deadline_ms == 0u64 { 1u64 } else { deadline_ms }
+                let deadline_ns = std.sys.Clock.now() + effective_ms * 1_000_000u64
+                let event = conn.next_event(deadline_ns)?
+                let mapped: Option<VoiceEvent> = match event {
+                    Option.Some(http.WsEvent.Message(http.WsMessage.Text(text))) => Option.Some(VoiceEvent.Text { text: text }),
+                    Option.Some(http.WsEvent.Message(http.WsMessage.Binary(bytes))) => Option.Some(VoiceEvent.Binary { bytes: bytes }),
+                    Option.Some(http.WsEvent.Closed(closed)) => Option.Some(VoiceEvent.Closed { code: bdiscord.close_code(closed) }),
+                    Option.Some(_) => Option.Some(VoiceEvent.Other),
+                    Option.None => Option.None,
+                }
+                .Ok(mapped)
+            } catch {
+                e => .Err(live_voice_error(e, true)),
+            }
+            std.sync.Mutex.with<LiveVoiceTransportState, ()>(state, |mut s: LiveVoiceTransportState| {
+                if live_slot(id, s.ids) is .Some(idx) {
+                    let old = std.mem.replace(mut s.conns[idx], Option.Some(conn))
+                    match move old { .Some(prev) => http.WsConn.abort(prev), .None => () }
+                } else { http.WsConn.abort(conn) }
+            })
+            result
+        },
+        .None => .Err(VoiceTransportError { kind: .Closed, detail: "voice websocket is closed" }),
+    }
+}
+
+priv fn live_voice_close(state: std.sync.Mutex<LiveVoiceTransportState>, id: u64, code: u16, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let slot: Option<http.WsConn> = std.sync.Mutex.with<LiveVoiceTransportState, Option<http.WsConn>>(state, |mut s: LiveVoiceTransportState| -> Option<http.WsConn> {
+        let .Some(idx) = live_slot(id, s.ids) else { return Option.None }
+        let conn = std.mem.take(mut s.conns[idx])
+        let old_conns = move s.conns
+        let old_ids = move s.ids
+        let kept_conns: Vec<Option<http.WsConn>> = []
+        let kept_ids: Vec<u64> = []
+        let i = 0u64
+        for entry in move old_conns {
+            if i != idx { kept_conns.push(entry) } else { match move entry { .Some(conn) => http.WsConn.abort(conn), .None => () } }
+            i += 1u64
+        }
+        let j = 0u64
+        for entry in move old_ids {
+            if j != idx { kept_ids.push(entry) }
+            j += 1u64
+        }
+        s.conns = kept_conns
+        s.ids = kept_ids
+        conn
+    })
+    match move slot {
+        .Some(conn) => {
+            let close = if code == 1000u16 { http.WsClose.normal() } else { http.WsClose.Status { code: code, reason: "" } }
+            http.WsConn.close(conn, close, timeout_ms)
+        },
+        .None => (),
+    }
+}
+
+priv fn live_voice_abort(state: std.sync.Mutex<LiveVoiceTransportState>, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let slot: Option<http.WsConn> = std.sync.Mutex.with<LiveVoiceTransportState, Option<http.WsConn>>(state, |mut s: LiveVoiceTransportState| -> Option<http.WsConn> {
+        let .Some(idx) = live_slot(id, s.ids) else { return Option.None }
+        let conn = std.mem.take(mut s.conns[idx])
+        let old_conns = move s.conns
+        let old_ids = move s.ids
+        let kept_conns: Vec<Option<http.WsConn>> = []
+        let kept_ids: Vec<u64> = []
+        let i = 0u64
+        for entry in move old_conns {
+            if i != idx { kept_conns.push(entry) } else { match move entry { .Some(conn) => http.WsConn.abort(conn), .None => () } }
+            i += 1u64
+        }
+        let j = 0u64
+        for entry in move old_ids {
+            if j != idx { kept_ids.push(entry) }
+            j += 1u64
+        }
+        s.conns = kept_conns
+        s.ids = kept_ids
+        conn
+    })
+    match move slot {
+        .Some(conn) => http.WsConn.abort(conn),
+        .None => (),
+    }
+}
+
+/// Production voice WebSocket transport backed by maintained `http.WsConn`. It is a thin I/O
+/// adapter; all protocol state lives in the voice session state machine. Production requires
+/// `wss://`; it never accepts cleartext WebSocket URLs.
+pub layer VoiceTransport.Live: VoiceTransport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let state: std.sync.Mutex<LiveVoiceTransportState> = std.sync.Mutex.new(LiveVoiceTransportState {})
+    defer live_voice_shutdown(move state)
+
+    fn connect(url: str, now_ms: u64) -> Result<u64, VoiceTransportError> {
+        live_voice_connect(state, false, url, now_ms)
+    }
+    fn send_text(id: u64, text: str, deadline_ms: u64) -> Result<(), VoiceTransportError> {
+        live_voice_send_text(state, id, text, deadline_ms)
+    }
+    fn send_binary(id: u64, bytes: [u8], deadline_ms: u64) -> Result<(), VoiceTransportError> {
+        live_voice_send_binary(state, id, bytes, deadline_ms)
+    }
+    fn next_event(id: u64, deadline_ms: u64) -> Result<Option<VoiceEvent>, VoiceTransportError> {
+        live_voice_next_event(state, id, deadline_ms)
+    }
+    fn close(id: u64, code: u16, timeout_ms: u64) {
+        live_voice_close(state, id, code, timeout_ms)
+    }
+    fn abort(id: u64) {
+        live_voice_abort(state, id)
+    }
+}
+
+/// Test-only loopback adapter using the same live `http.WsConn` code path. It accepts only
+/// cleartext `ws://` URLs on literal loopback hosts and is never used by `VoiceManager` in
+/// production; `VoiceTransport.Live` remains wss-only.
+pub layer VoiceTransport.LiveLoopback: VoiceTransport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let state: std.sync.Mutex<LiveVoiceTransportState> = std.sync.Mutex.new(LiveVoiceTransportState {})
+    defer live_voice_shutdown(move state)
+
+    fn connect(url: str, now_ms: u64) -> Result<u64, VoiceTransportError> {
+        live_voice_connect(state, true, url, now_ms)
+    }
+    fn send_text(id: u64, text: str, deadline_ms: u64) -> Result<(), VoiceTransportError> {
+        live_voice_send_text(state, id, text, deadline_ms)
+    }
+    fn send_binary(id: u64, bytes: [u8], deadline_ms: u64) -> Result<(), VoiceTransportError> {
+        live_voice_send_binary(state, id, bytes, deadline_ms)
+    }
+    fn next_event(id: u64, deadline_ms: u64) -> Result<Option<VoiceEvent>, VoiceTransportError> {
+        live_voice_next_event(state, id, deadline_ms)
+    }
+    fn close(id: u64, code: u16, timeout_ms: u64) {
+        live_voice_close(state, id, code, timeout_ms)
+    }
+    fn abort(id: u64) {
+        live_voice_abort(state, id)
+    }
+}
+
+/// One queued voice gateway frame. `Show` redacts payloads because Identify carries the voice
+/// token and Resume carries session credentials.
+pub enum VoiceOutboundFrame {
+    Text { text: str },
+    Binary { bytes: Vec<u8> },
+}
+
+impl std.Show for VoiceOutboundFrame {
+    fn show(x: VoiceOutboundFrame, mut s: str) {
+        match x {
+            .Text { text } => s.push("VoiceOutboundFrame.Text { len: ${text.len()}, payload: <redacted> }"),
+            .Binary { bytes } => s.push("VoiceOutboundFrame.Binary { len: ${bytes.len()}, payload: <redacted> }"),
+        }
+    }
+}
+
+/// Bounded per-session outbound queue with explicit backpressure counters. Pushing into a full
+/// queue is refused and counted; no frame is silently overwritten.
+pub struct VoiceOutboundQueue {
+    capacity: u64,
+    frames: Vec<VoiceOutboundFrame>,
+    dropped: u64,
+    backpressure: u64,
+    total_pushed: u64,
+}
+
+pub fn VoiceOutboundQueue.new(capacity: u64) -> VoiceOutboundQueue {
+    let cap = if capacity == 0u64 { 1u64 } else { capacity }
+    VoiceOutboundQueue { capacity: cap, frames: [], dropped: 0u64, backpressure: 0u64, total_pushed: 0u64 }
+}
+
+pub fn VoiceOutboundQueue.push_text(mut q: VoiceOutboundQueue, text: str) -> bool {
+    if q.frames.len() >= q.capacity {
+        q.backpressure += 1u64
+        return false
+    }
+    q.frames.push(VoiceOutboundFrame.Text { text: text.clone() })
+    q.total_pushed += 1u64
+    true
+}
+
+pub fn VoiceOutboundQueue.push_binary(mut q: VoiceOutboundQueue, bytes: Vec<u8>) -> bool {
+    if q.frames.len() >= q.capacity {
+        q.backpressure += 1u64
+        return false
+    }
+    q.frames.push(VoiceOutboundFrame.Binary { bytes: bytes.clone() })
+    q.total_pushed += 1u64
+    true
+}
+
+pub fn VoiceOutboundQueue.pop(mut q: VoiceOutboundQueue) -> Option<VoiceOutboundFrame> {
+    let .Some(frame) = q.frames.try_remove(0u64) else { return .None }
+    .Some(frame)
+}
+
+pub fn VoiceOutboundQueue.len(q: VoiceOutboundQueue) -> u64 { q.frames.len() }
+pub fn VoiceOutboundQueue.capacity(q: VoiceOutboundQueue) -> u64 { q.capacity }
+pub fn VoiceOutboundQueue.backpressure(q: VoiceOutboundQueue) -> u64 { q.backpressure }
+pub fn VoiceOutboundQueue.dropped(q: VoiceOutboundQueue) -> u64 { q.dropped }
+pub fn VoiceOutboundQueue.total_pushed(q: VoiceOutboundQueue) -> u64 { q.total_pushed }
+pub fn VoiceOutboundQueue.clear(mut q: VoiceOutboundQueue) { q.frames.clear() }

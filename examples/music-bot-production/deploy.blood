@@ -1,0 +1,1719 @@
+/// Safe guild-scoped production command deployment over the existing SDK deployment planner.
+/// Preview is read-only. Mutation requires an explicit `--apply` plus an explicit conservative
+/// `--mode create-only` or `--mode update-only`; global deployment, bulk replacement, pruning and
+/// deletion of unrelated commands are never exposed here. Apply validates the private manifest
+/// destination before any mutation, captures the original remote baseline, persists an initial
+/// journal, updates it durably/atomically per confirmed change, and reconciles interrupted or
+/// ambiguous operations instead of assuming their outcome.
+namespace music_bot_production;
+
+@derive(Eq, Show)
+pub struct ProductionDeployRequest {
+    pub apply: bool = false,
+    pub mode: str = "create-only",
+    pub manifest_path: str = "",
+    pub json: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct ProductionDeploymentManifestEntry {
+    pub name: str = "",
+    pub kind: str = "",
+    pub id: str = "",
+    /// Captured pre-existing command schema (JSON) for baseline comparison / separate restoration.
+    pub schema: str = "",
+}
+
+@derive(Eq, Show)
+pub struct ProductionDeploymentOperation {
+    pub name: str = "",
+    pub kind: str = "",
+    pub action: str = "",
+    pub remote_id: str = "",
+    pub status: str = "",
+    pub reason: str = "",
+    pub error: str = "",
+    pub cleanup_eligible: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct ProductionOperationUpdate {
+    pub name: str = "",
+    pub kind: str = "",
+    pub action: str = "",
+    pub status: str = "",
+    pub remote_id: str = "",
+    pub reason: str = "",
+    pub error: str = "",
+    pub cleanup_eligible: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct ProductionDeploymentManifest {
+    pub application_id: str = "",
+    pub guild_id: str = "",
+    pub mode: str = "",
+    pub status: str = "prepared",
+    pub created: Vec<ProductionDeploymentManifestEntry> = [],
+    pub updated: Vec<ProductionDeploymentManifestEntry> = [],
+    pub baseline: Vec<ProductionDeploymentManifestEntry> = [],
+    pub operations: Vec<ProductionDeploymentOperation> = [],
+    pub cleanup_status: str = "none",
+    pub cleanup_deleted: Vec<ProductionDeploymentManifestEntry> = [],
+    pub cleanup_error: str = "",
+}
+
+@derive(Eq, Show)
+pub struct ProductionCleanupItem {
+    pub name: str = "",
+    pub kind: str = "",
+    pub id: str = "",
+    pub action: str = "",
+    pub reason: str = "",
+}
+
+@derive(Eq, Show)
+pub struct ProductionCleanupPlan {
+    pub deletions: Vec<ProductionCleanupItem> = [],
+    pub preserved: Vec<ProductionCleanupItem> = [],
+}
+
+@derive(Eq, Show)
+pub struct ProductionCleanupPreview {
+    pub deletions: Vec<ProductionCleanupItem> = [],
+    pub preserved: Vec<ProductionCleanupItem> = [],
+    pub baseline_matches_before: bool = false,
+    pub baseline_matches_after: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct ProductionDeploymentPreviewRow {
+    pub name: str = "",
+    pub kind: str = "",
+    pub action: str = "",
+    pub existing_id: str = "-",
+    pub collision_reason: str = "-",
+    pub preservation: str = "-",
+    pub cleanup_eligibility: str = "-",
+    pub status: str = "-",
+    pub recovery_status: str = "-",
+}
+
+@derive(Eq, Show)
+pub struct ProductionCleanupApplyReport {
+    pub ok: bool = false,
+    pub manifest: ProductionDeploymentManifest = ProductionDeploymentManifest {},
+    pub preview: ProductionCleanupPreview = ProductionCleanupPreview {},
+    pub attempted: u64 = 0u64,
+    pub confirmed: u64 = 0u64,
+    pub failed: u64 = 0u64,
+    pub ambiguous: u64 = 0u64,
+    pub baseline_matches_after: bool = false,
+    pub error: str = "",
+}
+
+/// Durable manifest writer seam. Production uses [[ProductionManifestWriter.File]] (atomic durable
+/// write + owner-only POSIX mode); tests can inject a failing writer to simulate manifest write
+/// failure without touching the network.
+pub service ProductionManifestWriter {
+    fn write(path: str, manifest: ProductionDeploymentManifest) -> Result<(), str>;
+}
+
+pub fn production_write_manifest_file(path: str, manifest: ProductionDeploymentManifest) -> Result<(), str> needs { std.sys.Fs } {
+    let body = manifest.json()
+    let wrote = try {
+        std.sys.Fs.write_durable(path, std.bytes.of_str(body), .Stable)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote { return .Err("manifest_write_failed") }
+    if !bdiscord.secure_existing_file(path) { return .Err("manifest_permission_failed") }
+    .Ok(())
+}
+
+pub layer ProductionManifestWriter.File: ProductionManifestWriter needs { std.sys.Fs } {
+    fn write(path: str, manifest: ProductionDeploymentManifest) -> Result<(), str> {
+        production_write_manifest_file(path, manifest)
+    }
+}
+
+pub fn production_deploy_mode_name(raw: str) -> str {
+    if raw == "create-only" || raw == "update-only" { return raw.clone() }
+    ""
+}
+
+/// Parse `plan` / `deploy` arguments. `plan` is always a read-only preview. `deploy` requires
+/// either `--preview` (read-only) or `--apply` (explicit mutation). Apply requires an explicit
+/// `--mode create-only` or `--mode update-only`; there is no replace/global/prune option.
+pub fn production_parse_deploy_request(words: Vec<str>) -> Result<ProductionDeployRequest, str> {
+    if words.len() == 0u64 { return .Err("missing command: use plan or deploy") }
+    let command = words[0u64].clone()
+    if command != "plan" && command != "deploy" {
+        return .Err("unknown deployment subcommand: use plan or deploy")
+    }
+    let apply = false
+    let preview = command == "plan"
+    let mode = ""
+    let manifest_path = ""
+    let json_out = false
+    let i = 1u64
+    while i < words.len() {
+        let w = words[i].clone()
+        if w == "--preview" {
+            if command != "deploy" { return .Err("--preview is only valid with deploy") }
+            if apply { return .Err("deploy cannot combine --apply and --preview") }
+            preview = true
+        } else if w == "--apply" {
+            if command != "deploy" { return .Err("--apply is only valid with deploy") }
+            if preview { return .Err("deploy cannot combine --apply and --preview") }
+            apply = true
+        } else if w == "--json" {
+            json_out = true
+        } else if w == "--mode" {
+            i += 1u64
+            if i >= words.len() { return .Err("--mode requires create-only or update-only") }
+            let candidate = words[i].clone()
+            let normalized = production_deploy_mode_name(candidate)
+            if normalized.len() == 0u64 { return .Err("--mode must be create-only or update-only") }
+            if mode.len() > 0u64 { return .Err("--mode specified more than once") }
+            mode = normalized
+        } else if w == "--manifest" {
+            i += 1u64
+            if i >= words.len() { return .Err("--manifest requires a local path") }
+            if manifest_path.len() > 0u64 { return .Err("--manifest specified more than once") }
+            manifest_path = words[i].clone()
+        } else {
+            return .Err("unknown deployment argument: ${w}")
+        }
+        i += 1u64
+    }
+    if command == "deploy" {
+        if !apply && !preview { return .Err("deploy requires --preview (read-only) or --apply (mutation)") }
+        if apply && mode.len() == 0u64 { return .Err("deploy --apply requires explicit --mode create-only or --mode update-only") }
+    }
+    if mode.len() == 0u64 { mode = "create-only" }
+    .Ok(ProductionDeployRequest { apply, mode, manifest_path, json: json_out })
+}
+
+/// Build the SDK deployment config. Preview never sets apply. Mutation always uses the
+/// conservative CreateOnly/UpdateOnly modes with prune/bulk_replace disabled.
+pub fn production_deployment_config(request: ProductionDeployRequest) -> Result<bdiscord.CommandDeploymentConfig, str> {
+    let mode_name = production_deploy_mode_name(request.mode)
+    if mode_name.len() == 0u64 { return .Err("deployment mode must be create-only or update-only") }
+    let mode = if mode_name == "update-only" { bdiscord.CommandDeploymentMode.UpdateOnly } else { bdiscord.CommandDeploymentMode.CreateOnly }
+    if request.apply {
+        if mode_name != "create-only" && mode_name != "update-only" {
+            return .Err("apply mode must be explicitly create-only or update-only")
+        }
+    }
+    .Ok(bdiscord.CommandDeploymentConfig {
+        mode,
+        apply: request.apply,
+        prune: false,
+        prune_names: [],
+        bulk_replace: false,
+    })
+}
+
+priv fn prod_is_abs_path(path: str) -> bool {
+    if path.starts_with("/") { return true }
+    if path.len() >= 3u64 && path.byte(1u64) == 58u8 && (path.byte(2u64) == 47u8 || path.byte(2u64) == 92u8) { return true }
+    if path.len() >= 2u64 && path.byte(0u64) == 92u8 && path.byte(1u64) == 92u8 { return true }
+    false
+}
+
+priv fn prod_path_has_segment(path: str, segment: str) -> bool {
+    let normalized = path.replace("\\", "/")
+    for part in normalized.split("/") {
+        if part == segment { return true }
+    }
+    false
+}
+
+/// Validate a private manifest destination before any remote mutation. Requires an absolute path
+/// outside the repository, no parent/`.git` segments, an existing parent directory, a regular-file
+/// destination if it already exists, and a writable parent directory (probed with a unique file).
+pub fn production_validate_manifest_destination(path: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    if path.len() == 0u64 || path.len() > 1024u64 { return .Err("manifest path must be non-empty and at most 1024 bytes") }
+    if path != path.trim() { return .Err("manifest path must not have leading or trailing whitespace") }
+    if !prod_is_abs_path(path) { return .Err("manifest path must be an absolute path outside the repository") }
+    if prod_path_has_segment(path, "..") { return .Err("manifest path must not contain parent-directory segments") }
+    if prod_path_has_segment(path, ".git") { return .Err("manifest path must not target .git") }
+    // std.path.parent/file_name on Windows only split on '/', so normalize backslash paths
+    // before querying path components; the resolved result is still a native host path.
+    let normalized = path.replace("\\", "/")
+    let raw_parent = try {
+        std.path.parent(normalized)?
+    } catch {
+        std.NotFound { .. } => return .Err("manifest path must include an existing parent directory"),
+    }
+    let raw_name = try {
+        std.path.file_name(normalized)?
+    } catch {
+        std.NotFound { .. } => return .Err("manifest path must include a file name"),
+    }
+    if raw_name.len() == 0u64 || raw_name == "." || raw_name == ".." { return .Err("manifest path must include a valid file name") }
+    let parent = try {
+        std.path.resolve(raw_parent)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("manifest parent directory cannot be resolved"),
+    }
+    let root = try {
+        std.path.resolve(".")?
+    } catch {
+        std.sys.IoError { .. } => return .Err("repository root cannot be resolved"),
+    }
+    if parent == root || std.path.is_under_in(std.path.host_flavor(), parent, root) {
+        return .Err("manifest path must be outside the repository")
+    }
+    let resolved = std.path.join(parent, raw_name)
+    if prod_path_has_segment(resolved, ".git") { return .Err("manifest path must not target .git") }
+    let parent_stat = try {
+        std.sys.Fs.stat(parent)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("manifest parent directory does not exist or is not accessible"),
+    }
+    if !(parent_stat.kind is .Dir) { return .Err("manifest parent path is not a directory") }
+    let exists = try {
+        std.sys.Fs.exists(resolved)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("manifest destination cannot be checked"),
+    }
+    if exists {
+        let dest_stat = try {
+            std.sys.Fs.stat(resolved)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("manifest destination cannot be checked"),
+        }
+        if !(dest_stat.kind is .File) { return .Err("manifest destination must be a regular file") }
+    }
+    let pid = std.sys.Process.pid()
+    let probe = "${resolved}.probe-${pid}"
+    let wrote = try {
+        std.sys.Fs.write_durable(probe, std.bytes.of_str("probe"), .Stable)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = try { std.sys.Fs.remove(probe)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote { return .Err("manifest parent directory is not writable") }
+    .Ok(resolved)
+}
+
+priv fn prod_fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn prod_error_text(e: bdiscord.ApiError) -> str {
+    if e.kind == "http" { return "http ${e.status}" }
+    if e.kind == "rate_limit" { return "http_429" }
+    e.kind.clone()
+}
+
+priv fn prod_error_definite_failure(e: bdiscord.ApiError) -> bool {
+    if e.kind == "validation" || e.kind == "rate_limit" { return true }
+    if e.kind == "http" && e.status >= 400u16 && e.status < 500u16 { return true }
+    false
+}
+
+priv fn prod_manifest_kind_name(kind: u64) -> str {
+    if kind == bdiscord.COMMAND_TYPE_CHAT_INPUT { return "slash" }
+    if kind == bdiscord.COMMAND_TYPE_USER { return "user_command" }
+    if kind == bdiscord.COMMAND_TYPE_MESSAGE { return "message_command" }
+    if kind == bdiscord.COMMAND_TYPE_PRIMARY_ENTRY_POINT { return "primary_entry_point" }
+    "unknown"
+}
+
+priv fn prod_manifest_push_entry(mut out: Vec<ProductionDeploymentManifestEntry>, entry: ProductionDeploymentManifestEntry) {
+    for i in 0..out.len() {
+        if out[i].id == entry.id && out[i].id.len() > 0u64 {
+            if out[i].schema.len() == 0u64 && entry.schema.len() > 0u64 { out[i].schema = entry.schema.clone() }
+            return
+        }
+        if out[i].name == entry.name && out[i].kind == entry.kind {
+            return
+        }
+    }
+    out.push(entry.clone())
+}
+
+priv fn prod_manifest_has_baseline_id(m: ProductionDeploymentManifest, id: str) -> bool {
+    for i in 0..m.baseline.len() {
+        if m.baseline[i].id == id { return true }
+    }
+    false
+}
+
+priv fn prod_manifest_created_id(m: ProductionDeploymentManifest, id: str) -> bool {
+    for i in 0..m.created.len() {
+        if m.created[i].id == id { return true }
+    }
+    false
+}
+
+priv fn prod_manifest_entry_from_command(cmd: bdiscord.ApplicationCommand) -> ProductionDeploymentManifestEntry {
+    let schema = match bdiscord.ApplicationCommandSpec.build(cmd.to_spec()) { .Ok(s) => s, .Err(_) => "" }
+    ProductionDeploymentManifestEntry {
+        name: cmd.name.clone(),
+        kind: prod_manifest_kind_name(cmd.kind),
+        id: cmd.id.clone(),
+        schema,
+    }
+}
+
+pub fn production_deployment_manifest(
+    application_id: str,
+    guild_id: str,
+    mode: str,
+    report: bdiscord.CommandDeploymentReport,
+) -> ProductionDeploymentManifest {
+    let created: Vec<ProductionDeploymentManifestEntry> = []
+    for i in 0..report.created.len() {
+        let item = report.created[i]
+        if item.status == "confirmed" && bdiscord.valid_id(item.remote_id) {
+            prod_manifest_push_entry(mut created, ProductionDeploymentManifestEntry { name: item.name.clone(), kind: item.kind.clone(), id: item.remote_id.clone() })
+        }
+    }
+    let updated: Vec<ProductionDeploymentManifestEntry> = []
+    for i in 0..report.updated.len() {
+        let item = report.updated[i]
+        if item.status == "confirmed" && bdiscord.valid_id(item.remote_id) {
+            prod_manifest_push_entry(mut updated, ProductionDeploymentManifestEntry { name: item.name.clone(), kind: item.kind.clone(), id: item.remote_id.clone() })
+        }
+    }
+    let baseline: Vec<ProductionDeploymentManifestEntry> = []
+    for i in 0..report.unchanged.len() {
+        let item = report.unchanged[i]
+        if bdiscord.valid_id(item.remote_id) {
+            prod_manifest_push_entry(mut baseline, ProductionDeploymentManifestEntry { name: item.name.clone(), kind: item.kind.clone(), id: item.remote_id.clone() })
+        }
+    }
+    for i in 0..report.updated.len() {
+        let item = report.updated[i]
+        if bdiscord.valid_id(item.remote_id) {
+            prod_manifest_push_entry(mut baseline, ProductionDeploymentManifestEntry { name: item.name.clone(), kind: item.kind.clone(), id: item.remote_id.clone() })
+        }
+    }
+    for i in 0..report.preserved.len() {
+        let item = report.preserved[i]
+        if bdiscord.valid_id(item.remote_id) {
+            prod_manifest_push_entry(mut baseline, ProductionDeploymentManifestEntry { name: item.name.clone(), kind: item.kind.clone(), id: item.remote_id.clone() })
+        }
+    }
+    for i in 0..report.collisions.len() {
+        let c = report.collisions[i]
+        if bdiscord.valid_id(c.remote_id) {
+            prod_manifest_push_entry(mut baseline, ProductionDeploymentManifestEntry { name: c.name.clone(), kind: c.kind.clone(), id: c.remote_id.clone() })
+        }
+    }
+    ProductionDeploymentManifest {
+        application_id: application_id.clone(),
+        guild_id: guild_id.clone(),
+        mode: mode.clone(),
+        status: if report.ok() { "completed" } else { "partial" },
+        created,
+        updated,
+        baseline,
+    }
+}
+
+priv fn prod_manifest_entries_json(entries: Vec<ProductionDeploymentManifestEntry>) -> str {
+    let out = std.text.with_capacity(entries.len() * 160u64 + 8u64)
+    out.push("[")
+    for i in 0..entries.len() {
+        if i > 0u64 { out.push(",") }
+        let e = entries[i]
+        out.push("{\"name\":${bdiscord.json_string(e.name)},\"kind\":${bdiscord.json_string(e.kind)},\"id\":${bdiscord.json_string(e.id)},\"schema\":${bdiscord.json_string(e.schema)}}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn prod_manifest_operations_json(ops: Vec<ProductionDeploymentOperation>) -> str {
+    let out = std.text.with_capacity(ops.len() * 192u64 + 8u64)
+    out.push("[")
+    for i in 0..ops.len() {
+        if i > 0u64 { out.push(",") }
+        let op = ops[i]
+        out.push("{\"name\":${bdiscord.json_string(op.name)},\"kind\":${bdiscord.json_string(op.kind)},\"action\":${bdiscord.json_string(op.action)},\"remote_id\":${bdiscord.json_string(op.remote_id)},\"status\":${bdiscord.json_string(op.status)},\"reason\":${bdiscord.json_string(op.reason)},\"error\":${bdiscord.json_string(op.error)},\"cleanup_eligible\":${if op.cleanup_eligible { "true" } else { "false" }}}")
+    }
+    out.push("]")
+    out
+}
+
+pub fn ProductionDeploymentManifest.json(m: ProductionDeploymentManifest) -> str {
+    let out = std.text.with_capacity(2048u64)
+    out.push("{\"format_version\":2")
+    out.push(",\"application_id\":${bdiscord.json_string(m.application_id)}")
+    out.push(",\"guild_id\":${bdiscord.json_string(m.guild_id)}")
+    out.push(",\"mode\":${bdiscord.json_string(m.mode)}")
+    out.push(",\"status\":${bdiscord.json_string(m.status)}")
+    out.push(",\"created\":${prod_manifest_entries_json(m.created)}")
+    out.push(",\"updated\":${prod_manifest_entries_json(m.updated)}")
+    out.push(",\"baseline\":${prod_manifest_entries_json(m.baseline)}")
+    out.push(",\"operations\":${prod_manifest_operations_json(m.operations)}")
+    out.push(",\"cleanup_status\":${bdiscord.json_string(m.cleanup_status)}")
+    out.push(",\"cleanup_deleted\":${prod_manifest_entries_json(m.cleanup_deleted)}")
+    out.push(",\"cleanup_error\":${bdiscord.json_string(m.cleanup_error)}}")
+    out
+}
+
+priv fn prod_manifest_parse_entries(v: std.json.Value, key: str) -> Option<Vec<ProductionDeploymentManifestEntry>> {
+    match bdiscord.json_field(v, key) {
+        .None => .Some([]),
+        .Some(x) => {
+            if x is .Null { return .Some([]) }
+            let .List { items } = x else { return .None }
+            let out: Vec<ProductionDeploymentManifestEntry> = []
+            for i in 0..items.len() {
+                let item = items.get(i).clone()
+                let name = bdiscord.json_str(item, "name")
+                let kind = bdiscord.json_str(item, "kind")
+                let id = bdiscord.json_str(item, "id")
+                let schema = bdiscord.json_str(item, "schema")
+                if name.len() == 0u64 || name.len() > 200u64 || kind.len() == 0u64 || kind.len() > 40u64 || !bdiscord.valid_id(id) { return .None }
+                if schema.len() > 65_536u64 { return .None }
+                out.push(ProductionDeploymentManifestEntry { name, kind, id, schema })
+            }
+            .Some(out)
+        },
+    }
+}
+
+priv fn prod_manifest_parse_operations(v: std.json.Value) -> Option<Vec<ProductionDeploymentOperation>> {
+    match bdiscord.json_field(v, "operations") {
+        .None => .Some([]),
+        .Some(x) => {
+            if x is .Null { return .Some([]) }
+            let .List { items } = x else { return .None }
+            let out: Vec<ProductionDeploymentOperation> = []
+            for i in 0..items.len() {
+                let item = items.get(i).clone()
+                let name = bdiscord.json_str(item, "name")
+                let kind = bdiscord.json_str(item, "kind")
+                let action = bdiscord.json_str(item, "action")
+                let remote_id = bdiscord.json_str(item, "remote_id")
+                let status = bdiscord.json_str(item, "status")
+                let reason = bdiscord.json_str(item, "reason")
+                let error = bdiscord.json_str(item, "error")
+                let cleanup_eligible = match bdiscord.json_field(item, "cleanup_eligible") {
+                    .Some(std.json.Value.Bool { value }) => value,
+                    _ => false,
+                }
+                if name.len() == 0u64 || name.len() > 200u64 || kind.len() == 0u64 || action.len() == 0u64 || status.len() == 0u64 { return .None }
+                if remote_id.len() > 0u64 && !bdiscord.valid_id(remote_id) { return .None }
+                if reason.len() > 256u64 || error.len() > 256u64 { return .None }
+                out.push(ProductionDeploymentOperation { name, kind, action, remote_id, status, reason, error, cleanup_eligible })
+            }
+            .Some(out)
+        },
+    }
+}
+
+pub fn production_deployment_manifest_parse(text: str) -> Result<ProductionDeploymentManifest, str> {
+    let v = match bdiscord.decode_json(text) {
+        .Ok(x) => x,
+        .Err(_) => return .Err("manifest is not valid JSON"),
+    }
+    if !(v is .Object) { return .Err("manifest must be a JSON object") }
+    let format_version = match bdiscord.json_field(v, "format_version") {
+        .Some(std.json.Value.Number { value }) => std.num.parse_u64(value.text) ?? 0u64,
+        _ => 0u64,
+    }
+    if format_version != 1u64 && format_version != 2u64 { return .Err("manifest format_version must be 1 or 2") }
+    let application_id = bdiscord.json_str(v, "application_id")
+    let guild_id = bdiscord.json_str(v, "guild_id")
+    let mode = bdiscord.json_str(v, "mode")
+    if !bdiscord.valid_id(application_id) || !bdiscord.valid_id(guild_id) {
+        return .Err("manifest application_id and guild_id must be valid snowflake ids")
+    }
+    if mode != "create-only" && mode != "update-only" {
+        return .Err("manifest mode must be create-only or update-only")
+    }
+    let created = match prod_manifest_parse_entries(v, "created") {
+        .Some(x) => x,
+        .None => return .Err("manifest created entries are invalid"),
+    }
+    let updated = match prod_manifest_parse_entries(v, "updated") {
+        .Some(x) => x,
+        .None => return .Err("manifest updated entries are invalid"),
+    }
+    let baseline = match prod_manifest_parse_entries(v, "baseline") {
+        .Some(x) => x,
+        .None => return .Err("manifest baseline entries are invalid"),
+    }
+    let operations = match prod_manifest_parse_operations(v) {
+        .Some(x) => x,
+        .None => return .Err("manifest operations entries are invalid"),
+    }
+    let status = if format_version == 1u64 {
+        "legacy_v1"
+    } else {
+        let raw = bdiscord.json_str(v, "status")
+        if raw.len() == 0u64 { "prepared" } else { raw }
+    }
+    let cleanup_status = bdiscord.json_str(v, "cleanup_status")
+    let cleanup_error = bdiscord.json_str(v, "cleanup_error")
+    let cleanup_deleted = match prod_manifest_parse_entries(v, "cleanup_deleted") {
+        .Some(x) => x,
+        .None => return .Err("manifest cleanup_deleted entries are invalid"),
+    }
+    .Ok(ProductionDeploymentManifest { application_id, guild_id, mode, status, created, updated, baseline, operations, cleanup_status, cleanup_deleted, cleanup_error })
+}
+
+/// Compute a conservative cleanup plan: delete only remote commands whose id was created by this
+/// run, whose name/kind still match the manifest, and whose id was not present in the baseline.
+/// Ambiguous/unowned, identity-mismatched and pre-existing commands are preserved.
+pub fn production_cleanup_plan(manifest: ProductionDeploymentManifest, remote: Vec<bdiscord.ApplicationCommand>) -> ProductionCleanupPlan {
+    let plan = ProductionCleanupPlan {}
+    for i in 0..remote.len() {
+        let cmd = remote[i]
+        let kind_name = prod_manifest_kind_name(cmd.kind)
+        let created_idx = -1i64
+        for j in 0..manifest.created.len() {
+            if manifest.created[j].id == cmd.id {
+                created_idx = j.to_i64()
+                break
+            }
+        }
+        let baseline_id = prod_manifest_has_baseline_id(manifest, cmd.id)
+        if created_idx >= 0i64 && !baseline_id {
+            let e = manifest.created[created_idx.to_u64()]
+            if e.name == cmd.name && e.kind == kind_name {
+                plan.deletions.push(ProductionCleanupItem { name: cmd.name.clone(), kind: kind_name.clone(), id: cmd.id.clone(), action: "delete", reason: "owned_created" })
+            } else {
+                plan.preserved.push(ProductionCleanupItem { name: cmd.name.clone(), kind: kind_name.clone(), id: cmd.id.clone(), action: "preserve", reason: "identity_mismatch" })
+            }
+            continue
+        }
+        if baseline_id {
+            plan.preserved.push(ProductionCleanupItem { name: cmd.name.clone(), kind: kind_name.clone(), id: cmd.id.clone(), action: "preserve", reason: "baseline_protected" })
+            continue
+        }
+        let ambiguous = for j in 0..manifest.operations.len() {
+            let op = manifest.operations[j]
+            if op.name == cmd.name && op.kind == kind_name && (op.status.contains("ambiguous") || op.status == "in_flight" || op.status == "concurrent_upsert") { break true }
+        } else { false }
+        if ambiguous {
+            plan.preserved.push(ProductionCleanupItem { name: cmd.name.clone(), kind: kind_name.clone(), id: cmd.id.clone(), action: "preserve", reason: "ambiguous_or_unowned" })
+        } else {
+            plan.preserved.push(ProductionCleanupItem { name: cmd.name.clone(), kind: kind_name.clone(), id: cmd.id.clone(), action: "preserve", reason: "preexisting_or_unowned" })
+        }
+    }
+    plan
+}
+
+/// Post-cleanup baseline comparison: the remote command set must exactly match the recorded
+/// baseline ids/names/kinds and must contain none of the run-created commands.
+pub fn production_baseline_matches(manifest: ProductionDeploymentManifest, remote: Vec<bdiscord.ApplicationCommand>) -> bool {
+    if remote.len() != manifest.baseline.len() { return false }
+    for i in 0..manifest.baseline.len() {
+        let b = manifest.baseline[i]
+        let found = for j in 0..remote.len() {
+            let cmd = remote[j]
+            if cmd.id == b.id && cmd.name == b.name && prod_manifest_kind_name(cmd.kind) == b.kind { break true }
+        } else { false }
+        if !found { return false }
+        if prod_manifest_created_id(manifest, b.id) { return false }
+    }
+    true
+}
+
+pub fn production_cleanup_preview(manifest: ProductionDeploymentManifest, remote: Vec<bdiscord.ApplicationCommand>) -> ProductionCleanupPreview {
+    let plan = production_cleanup_plan(manifest, remote)
+    let remaining: Vec<bdiscord.ApplicationCommand> = []
+    for i in 0..remote.len() {
+        let cmd = remote[i]
+        let deleted = for j in 0..plan.deletions.len() {
+            if plan.deletions[j].id == cmd.id { break true }
+        } else { false }
+        if !deleted { remaining.push(cmd.clone()) }
+    }
+    ProductionCleanupPreview {
+        deletions: plan.deletions,
+        preserved: plan.preserved,
+        baseline_matches_before: production_baseline_matches(manifest, remote),
+        baseline_matches_after: production_baseline_matches(manifest, remaining),
+    }
+}
+
+priv fn prod_recovery_status(status: str) -> str {
+    if status == "confirmed" { return "none" }
+    if status == "failed" { return "retry_after_review" }
+    if status == "ambiguous" || status == "in_flight" { return "reconcile_required" }
+    if status == "ambiguous_present_unowned" { return "reconcile_ownership_manual_cleanup" }
+    if status == "ambiguous_present_mismatch" { return "manual_conflict_review" }
+    if status == "concurrent_upsert" { return "reconcile_ownership" }
+    if status == "unattempted" { return "not_attempted" }
+    if status == "planned" { return "awaiting_apply" }
+    if status == "collision" { return "requires_manual_decision" }
+    if status == "reconciled_confirmed" { return "reconciled_confirmed" }
+    if status == "failed_not_applied" { return "safe_to_retry_after_apply" }
+    if status == "reconciled_pending_retry" { return "retry_after_apply" }
+    "none"
+}
+
+pub fn production_deployment_preview_rows(report: bdiscord.CommandDeploymentReport) -> Vec<ProductionDeploymentPreviewRow> {
+    let rows: Vec<ProductionDeploymentPreviewRow> = []
+    for i in 0..report.created.len() {
+        let item = report.created[i]
+        rows.push(ProductionDeploymentPreviewRow {
+            name: item.name.clone(), kind: item.kind.clone(), action: "create", existing_id: "-",
+            collision_reason: "-", preservation: "not_applicable",
+            cleanup_eligibility: "eligible_after_explicit_cleanup_apply",
+            status: item.status.clone(), recovery_status: prod_recovery_status(item.status),
+        })
+    }
+    for i in 0..report.updated.len() {
+        let item = report.updated[i]
+        rows.push(ProductionDeploymentPreviewRow {
+            name: item.name.clone(), kind: item.kind.clone(), action: "update",
+            existing_id: if item.remote_id.len() > 0u64 { item.remote_id.clone() } else { "-" },
+            collision_reason: "-", preservation: "preexisting_preserved",
+            cleanup_eligibility: "not_eligible_update_requires_separate_restoration",
+            status: item.status.clone(), recovery_status: prod_recovery_status(item.status),
+        })
+    }
+    for i in 0..report.unchanged.len() {
+        let item = report.unchanged[i]
+        rows.push(ProductionDeploymentPreviewRow {
+            name: item.name.clone(), kind: item.kind.clone(), action: "unchanged",
+            existing_id: if item.remote_id.len() > 0u64 { item.remote_id.clone() } else { "-" },
+            collision_reason: "-", preservation: "preexisting_preserved",
+            cleanup_eligibility: "not_eligible_preexisting",
+            status: item.status.clone(), recovery_status: prod_recovery_status(item.status),
+        })
+    }
+    for i in 0..report.collisions.len() {
+        let c = report.collisions[i]
+        rows.push(ProductionDeploymentPreviewRow {
+            name: c.name.clone(), kind: c.kind.clone(), action: "collision",
+            existing_id: if c.remote_id.len() > 0u64 { c.remote_id.clone() } else { "-" },
+            collision_reason: c.reason.clone(), preservation: "preexisting_preserved",
+            cleanup_eligibility: "not_eligible",
+            status: "collision", recovery_status: "requires_manual_decision",
+        })
+    }
+    for i in 0..report.preserved.len() {
+        let item = report.preserved[i]
+        rows.push(ProductionDeploymentPreviewRow {
+            name: item.name.clone(), kind: item.kind.clone(), action: "preserve",
+            existing_id: if item.remote_id.len() > 0u64 { item.remote_id.clone() } else { "-" },
+            collision_reason: "-", preservation: "preexisting_preserved",
+            cleanup_eligibility: "not_eligible_preexisting",
+            status: "preserved", recovery_status: "none",
+        })
+    }
+    rows
+}
+
+pub fn production_cleanup_preview_rows(preview: ProductionCleanupPreview) -> Vec<ProductionDeploymentPreviewRow> {
+    let rows: Vec<ProductionDeploymentPreviewRow> = []
+    for i in 0..preview.deletions.len() {
+        let item = preview.deletions[i]
+        rows.push(ProductionDeploymentPreviewRow {
+            name: item.name.clone(), kind: item.kind.clone(), action: "delete", existing_id: item.id.clone(),
+            collision_reason: item.reason.clone(), preservation: "owned_created",
+            cleanup_eligibility: "eligible_owned_created",
+            status: "planned_delete", recovery_status: "requires_explicit_cleanup_apply",
+        })
+    }
+    for i in 0..preview.preserved.len() {
+        let item = preview.preserved[i]
+        rows.push(ProductionDeploymentPreviewRow {
+            name: item.name.clone(), kind: item.kind.clone(), action: "preserve", existing_id: item.id.clone(),
+            collision_reason: item.reason.clone(), preservation: "preserved",
+            cleanup_eligibility: "not_eligible_${item.reason}",
+            status: "preserved", recovery_status: "none",
+        })
+    }
+    rows
+}
+
+priv fn prod_row_values(row: ProductionDeploymentPreviewRow) -> Vec<str> {
+    [row.name.clone(), row.kind.clone(), row.action.clone(), row.existing_id.clone(), row.collision_reason.clone(), row.preservation.clone(), row.cleanup_eligibility.clone(), row.status.clone(), row.recovery_status.clone()]
+}
+
+priv fn prod_update_widths(mut widths: Vec<u64>, values: Vec<str>) {
+    for i in 0..values.len() {
+        let n = values[i].len()
+        if i < widths.len() && n > widths[i] { widths[i] = n }
+    }
+}
+
+priv fn prod_table_line(values: Vec<str>, widths: Vec<u64>) -> str {
+    let out = std.text.with_capacity(256u64)
+    out.push("|")
+    for i in 0..widths.len() {
+        let v = if i < values.len() { values[i].clone() } else { "" }
+        let pad = if widths[i] > v.len() { widths[i] - v.len() } else { 0u64 }
+        out.push(" ${v}${std.text.repeat(" ", pad)} |")
+    }
+    out.push("\n")
+    out
+}
+
+/// Human-readable table for preview/apply/cleanup output. This is private operational output and
+/// may contain resource IDs; do not publish it unsanitized. Sanitized public diagnostics remain
+/// the separate `MUSIC_BOT_DIAGNOSTICS` stream with no IDs.
+pub fn production_preview_table(rows: Vec<ProductionDeploymentPreviewRow>, title: str) -> str {
+    let widths: Vec<u64> = [4u64, 4u64, 6u64, 11u64, 9u64, 12u64, 7u64, 6u64, 8u64]
+    let headers: Vec<str> = ["NAME", "TYPE", "ACTION", "EXISTING_ID", "COLLISION", "PRESERVATION", "CLEANUP", "STATUS", "RECOVERY"]
+    prod_update_widths(mut widths, headers)
+    for i in 0..rows.len() {
+        prod_update_widths(mut widths, prod_row_values(rows[i]))
+    }
+    let out = std.text.with_capacity(1024u64 + rows.len() * 160u64)
+    out.push("${title}\n")
+    out.push("(private operational output; contains resource IDs - do not publish unsanitized)\n")
+    out.push(prod_table_line(headers, widths))
+    let sep = std.text.with_capacity(256u64)
+    sep.push("|")
+    for i in 0..widths.len() {
+        sep.push("-${std.text.repeat("-", widths[i])}-|")
+    }
+    sep.push("\n")
+    out.push(sep)
+    for i in 0..rows.len() {
+        out.push(prod_table_line(prod_row_values(rows[i]), widths))
+    }
+    out
+}
+
+priv fn prod_preview_rows_json(rows: Vec<ProductionDeploymentPreviewRow>) -> str {
+    let out = std.text.with_capacity(rows.len() * 256u64 + 32u64)
+    out.push("[")
+    for i in 0..rows.len() {
+        if i > 0u64 { out.push(",") }
+        let r = rows[i]
+        out.push("{\"name\":${bdiscord.json_string(r.name)},\"kind\":${bdiscord.json_string(r.kind)},\"action\":${bdiscord.json_string(r.action)},\"existing_id\":${bdiscord.json_string(r.existing_id)},\"collision_reason\":${bdiscord.json_string(r.collision_reason)},\"preservation\":${bdiscord.json_string(r.preservation)},\"cleanup_eligibility\":${bdiscord.json_string(r.cleanup_eligibility)},\"status\":${bdiscord.json_string(r.status)},\"recovery_status\":${bdiscord.json_string(r.recovery_status)}}")
+    }
+    out.push("]")
+    out
+}
+
+pub fn production_deployment_preview_json(report: bdiscord.CommandDeploymentReport, rows: Vec<ProductionDeploymentPreviewRow>) -> str {
+    "{\"private_operational\":true,\"contains_resource_ids\":true,\"planned\":${if report.planned { "true" } else { "false" }},\"ok\":${if report.ok() { "true" } else { "false" }},\"created_count\":${report.created_count},\"updated_count\":${report.updated_count},\"unchanged_count\":${report.unchanged_count},\"collisions_count\":${report.collisions.len()},\"preserved_count\":${report.preserved.len()},\"planned_operations\":${report.planned_operations},\"attempted\":${report.attempted},\"confirmed\":${report.confirmed},\"failed\":${report.failed},\"ambiguous\":${report.ambiguous},\"unattempted\":${report.unattempted},\"error\":${bdiscord.json_string(report.error)},\"rows\":${prod_preview_rows_json(rows)}}"
+}
+
+pub fn production_cleanup_preview_json(preview: ProductionCleanupPreview, rows: Vec<ProductionDeploymentPreviewRow>) -> str {
+    "{\"private_operational\":true,\"contains_resource_ids\":true,\"planned_deletions\":${preview.deletions.len()},\"preserved\":${preview.preserved.len()},\"baseline_matches_before\":${if preview.baseline_matches_before { "true" } else { "false" }},\"baseline_matches_after\":${if preview.baseline_matches_after { "true" } else { "false" }},\"rows\":${prod_preview_rows_json(rows)}}"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Journaled deployment engine
+// ---------------------------------------------------------------------------------------------
+
+priv fn prod_local_specs(bot: bdiscord.Client) -> Result<Vec<bdiscord.ApplicationCommandSpec>, str> {
+    let body = match bot.commands() {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let v = match bdiscord.decode_json(body) {
+        .Ok(x) => x,
+        .Err(_) => return .Err("invalid local command schema"),
+    }
+    let .List { items } = v else { return .Err("invalid local command list") }
+    let specs: Vec<bdiscord.ApplicationCommandSpec> = []
+    for i in 0..items.len() {
+        let .Some(spec) = bdiscord.ApplicationCommandSpec.parse(items.get(i).clone()) else { return .Err("invalid local command spec") }
+        specs.push(spec)
+    }
+    .Ok(specs)
+}
+
+priv fn prod_find_spec(specs: Vec<bdiscord.ApplicationCommandSpec>, name: str, kind: str) -> Option<bdiscord.ApplicationCommandSpec> {
+    for i in 0..specs.len() {
+        let s = specs[i]
+        if s.name == name && prod_manifest_kind_name(s.kind) == kind { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn prod_spec_schema(spec: bdiscord.ApplicationCommandSpec) -> str {
+    match bdiscord.ApplicationCommandSpec.build(spec) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+}
+
+priv fn prod_edit_from_spec(spec: bdiscord.ApplicationCommandSpec) -> bdiscord.ApplicationCommandEdit {
+    bdiscord.ApplicationCommandEdit {
+        name: .Some(spec.name.clone()),
+        description: .Some(spec.description.clone()),
+        options: .Some(spec.options.clone()),
+        default_member_permissions: .Some(spec.default_member_permissions.clone()),
+        dm_permission: spec.dm_permission,
+        default_permission: spec.default_permission,
+        nsfw: .Some(spec.nsfw),
+        integration_types: .Some(spec.integration_types.clone()),
+        contexts: .Some(spec.contexts.clone()),
+        handler: spec.handler,
+        name_localizations: .Some(spec.name_localizations.clone()),
+        description_localizations: .Some(spec.description_localizations.clone()),
+    }
+}
+
+priv fn prod_remote_baseline(remote: Vec<bdiscord.ApplicationCommand>) -> Vec<ProductionDeploymentManifestEntry> {
+    let out: Vec<ProductionDeploymentManifestEntry> = []
+    for i in 0..remote.len() {
+        prod_manifest_push_entry(mut out, prod_manifest_entry_from_command(remote[i]))
+    }
+    out
+}
+
+priv fn prod_find_remote_index(remote: Vec<bdiscord.ApplicationCommand>, id: str) -> i64 {
+    for i in 0..remote.len() {
+        if remote[i].id == id { return i.to_i64() }
+    }
+    -1i64
+}
+
+priv fn prod_find_remote_by_name_kind(remote: Vec<bdiscord.ApplicationCommand>, name: str, kind: str) -> i64 {
+    for i in 0..remote.len() {
+        if remote[i].name == name && prod_manifest_kind_name(remote[i].kind) == kind { return i.to_i64() }
+    }
+    -1i64
+}
+
+priv fn prod_manifest_find_planned_op(manifest: ProductionDeploymentManifest, name: str, kind: str, action: str) -> i64 {
+    let found = -1i64
+    for i in 0..manifest.operations.len() {
+        let op = manifest.operations[i]
+        if op.name == name && op.kind == kind && op.action == action && (op.status == "planned" || op.status == "in_flight") {
+            found = i.to_i64()
+        }
+    }
+    found
+}
+
+priv fn prod_manifest_set_op(mut manifest: ProductionDeploymentManifest, update: ProductionOperationUpdate) -> bool {
+    let idx = prod_manifest_find_planned_op(manifest, update.name, update.kind, update.action)
+    if idx < 0i64 { return false }
+    let i = idx.to_u64()
+    manifest.operations[i].status = update.status.clone()
+    if update.remote_id.len() > 0u64 { manifest.operations[i].remote_id = update.remote_id.clone() }
+    if update.reason.len() > 0u64 { manifest.operations[i].reason = update.reason.clone() }
+    manifest.operations[i].error = update.error.clone()
+    manifest.operations[i].cleanup_eligible = update.cleanup_eligible
+    true
+}
+
+priv fn prod_manifest_mark_remaining_unattempted(mut manifest: ProductionDeploymentManifest) {
+    for i in 0..manifest.operations.len() {
+        if manifest.operations[i].status == "planned" || manifest.operations[i].status == "in_flight" {
+            manifest.operations[i].status = "unattempted"
+        }
+    }
+}
+
+priv fn prod_manifest_append_plan_operations(mut manifest: ProductionDeploymentManifest, report: bdiscord.CommandDeploymentReport) {
+    for i in 0..report.created.len() {
+        let item = report.created[i]
+        let exists = for j in 0..manifest.operations.len() {
+            let op = manifest.operations[j]
+            if op.name == item.name && op.kind == item.kind && op.action == "create" && (op.status == "planned" || op.status == "confirmed" || op.status == "ambiguous_present_unowned") { break true }
+        } else { false }
+        if !exists {
+            manifest.operations.push(ProductionDeploymentOperation { name: item.name.clone(), kind: item.kind.clone(), action: "create", remote_id: "", status: "planned", reason: "", error: "", cleanup_eligible: false })
+        }
+    }
+    for i in 0..report.updated.len() {
+        let item = report.updated[i]
+        let exists = for j in 0..manifest.operations.len() {
+            let op = manifest.operations[j]
+            if op.name == item.name && op.kind == item.kind && op.action == "update" && (op.status == "planned" || op.status == "confirmed" || op.status == "reconciled_confirmed") { break true }
+        } else { false }
+        if !exists {
+            manifest.operations.push(ProductionDeploymentOperation { name: item.name.clone(), kind: item.kind.clone(), action: "update", remote_id: item.remote_id.clone(), status: "planned", reason: "", error: "", cleanup_eligible: false })
+        }
+    }
+    for i in 0..report.collisions.len() {
+        let c = report.collisions[i]
+        let exists = for j in 0..manifest.operations.len() {
+            let op = manifest.operations[j]
+            if op.name == c.name && op.kind == c.kind && op.action == "collision" && op.reason == c.reason && op.remote_id == c.remote_id { break true }
+        } else { false }
+        if !exists {
+            manifest.operations.push(ProductionDeploymentOperation { name: c.name.clone(), kind: c.kind.clone(), action: "collision", remote_id: c.remote_id.clone(), status: "collision", reason: c.reason.clone(), error: "", cleanup_eligible: false })
+        }
+    }
+}
+
+priv fn prod_manifest_has_attention(manifest: ProductionDeploymentManifest) -> bool {
+    for i in 0..manifest.operations.len() {
+        let s = manifest.operations[i].status
+        if s == "in_flight" || s == "ambiguous" || s == "ambiguous_present_unowned" || s == "ambiguous_present_mismatch" || s == "concurrent_upsert" || s == "reconciled_missing_remote" {
+            return true
+        }
+    }
+    false
+}
+
+/// Reconcile interrupted/ambiguous journal entries against current remote state. Never assumes
+/// success/failure; never marks ambiguous resources as run-owned for automatic cleanup.
+priv fn prod_reconcile_manifest(mut manifest: ProductionDeploymentManifest, remote: Vec<bdiscord.ApplicationCommand>, specs: Vec<bdiscord.ApplicationCommandSpec>) {
+    for i in 0..manifest.operations.len() {
+        let status = manifest.operations[i].status
+        if status != "in_flight" && status != "ambiguous" { continue }
+        let name = manifest.operations[i].name.clone()
+        let kind = manifest.operations[i].kind.clone()
+        let action = manifest.operations[i].action.clone()
+        let remote_id = manifest.operations[i].remote_id.clone()
+        if action == "create" {
+            let idx = prod_find_remote_by_name_kind(remote, name, kind)
+            if idx >= 0i64 {
+                let cmd = remote[idx.to_u64()]
+                if prod_manifest_has_baseline_id(manifest, cmd.id) {
+                    manifest.operations[i].status = "collision"
+                    manifest.operations[i].reason = "baseline_collision"
+                    manifest.operations[i].remote_id = cmd.id.clone()
+                } else {
+                    let desired = match prod_find_spec(specs, name, kind) { .Some(s) => prod_spec_schema(s), .None => "" }
+                    let actual = prod_manifest_entry_from_command(cmd).schema
+                    if desired.len() > 0u64 && actual == desired {
+                        manifest.operations[i].status = "ambiguous_present_unowned"
+                        manifest.operations[i].reason = "reconciled_present_ownership_unverified"
+                        manifest.operations[i].remote_id = cmd.id.clone()
+                        manifest.operations[i].error = ""
+                        manifest.operations[i].cleanup_eligible = false
+                    } else {
+                        manifest.operations[i].status = "ambiguous_present_mismatch"
+                        manifest.operations[i].reason = "reconciled_schema_mismatch"
+                        manifest.operations[i].remote_id = cmd.id.clone()
+                        manifest.operations[i].error = ""
+                        manifest.operations[i].cleanup_eligible = false
+                    }
+                }
+            } else {
+                manifest.operations[i].status = "failed_not_applied"
+                manifest.operations[i].reason = "reconciled_absent"
+                manifest.operations[i].error = ""
+                manifest.operations[i].cleanup_eligible = false
+            }
+        } else if action == "update" {
+            let idx = prod_find_remote_index(remote, remote_id)
+            if idx >= 0i64 {
+                let cmd = remote[idx.to_u64()]
+                if cmd.name != name || prod_manifest_kind_name(cmd.kind) != kind {
+                    manifest.operations[i].status = "reconciled_missing_remote"
+                    manifest.operations[i].reason = "reconciled_identity_mismatch"
+                    manifest.operations[i].error = ""
+                } else {
+                    let desired = match prod_find_spec(specs, name, kind) { .Some(s) => prod_spec_schema(s), .None => "" }
+                    let actual = prod_manifest_entry_from_command(cmd).schema
+                    if desired.len() > 0u64 && actual == desired {
+                        manifest.operations[i].status = "reconciled_confirmed"
+                        manifest.operations[i].reason = "reconciled_matches_desired"
+                        manifest.operations[i].error = ""
+                        manifest.operations[i].cleanup_eligible = false
+                        prod_manifest_push_entry(mut manifest.updated, ProductionDeploymentManifestEntry { name: name.clone(), kind: kind.clone(), id: cmd.id.clone(), schema: actual })
+                    } else {
+                        manifest.operations[i].status = "reconciled_pending_retry"
+                        manifest.operations[i].reason = "reconciled_schema_differs"
+                        manifest.operations[i].error = ""
+                    }
+                }
+            } else {
+                manifest.operations[i].status = "reconciled_missing_remote"
+                manifest.operations[i].reason = "reconciled_missing_remote"
+                manifest.operations[i].error = ""
+            }
+        }
+    }
+    // Enrich v1 baseline entries with current schema when available.
+    for i in 0..manifest.baseline.len() {
+        if manifest.baseline[i].schema.len() > 0u64 { continue }
+        let idx = prod_find_remote_index(remote, manifest.baseline[i].id)
+        if idx >= 0i64 {
+            let entry = prod_manifest_entry_from_command(remote[idx.to_u64()])
+            manifest.baseline[i].schema = entry.schema
+        }
+    }
+}
+
+/// Run preview or apply against an explicit guild. Preview is read-only. Apply validates the
+/// private manifest destination, captures the original baseline, persists an initial journal
+/// before any remote mutation, executes conservative writes one at a time with durable journal
+/// updates after every confirmed/failed/ambiguous result, and returns partial reports on failure.
+pub fn production_command_deploy(
+    bot: bdiscord.Client,
+    mut api: bdiscord.Rest,
+    app: str,
+    guild: str,
+    request: ProductionDeployRequest,
+) -> Result<bdiscord.CommandDeploymentReport, bdiscord.ApiError> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, ProductionManifestWriter } {
+    if !bdiscord.valid_id(app) || !bdiscord.valid_id(guild) {
+        return .Err(bdiscord.ApiError { kind: "validation" })
+    }
+    let cfg = match production_deployment_config(request) {
+        .Ok(c) => c,
+        .Err(_) => return .Err(bdiscord.ApiError { kind: "validation" }),
+    }
+    if cfg.prune || cfg.prune_names.len() > 0u64 || cfg.bulk_replace { return .Err(bdiscord.ApiError { kind: "validation" }) }
+    if !request.apply {
+        return bot.plan_guild_commands(mut api, app, guild, cfg)
+    }
+    if request.manifest_path.len() == 0u64 {
+        return .Err(bdiscord.ApiError { kind: "manifest_destination" })
+    }
+    let manifest_path = match production_validate_manifest_destination(request.manifest_path) {
+        .Ok(p) => p,
+        .Err(_) => return .Err(bdiscord.ApiError { kind: "manifest_destination" }),
+    }
+    let existing_present = prod_fs_exists(manifest_path)
+    let existing: Option<ProductionDeploymentManifest> = if existing_present {
+        let text = try {
+            std.sys.Fs.read_text(manifest_path)?
+        } catch {
+            _ => return .Err(bdiscord.ApiError { kind: "manifest_invalid" }),
+        }
+        let parsed = match production_deployment_manifest_parse(text) {
+            .Ok(m) => m,
+            .Err(_) => return .Err(bdiscord.ApiError { kind: "manifest_invalid" }),
+        }
+        if parsed.application_id != app || parsed.guild_id != guild || parsed.mode != request.mode {
+            return .Err(bdiscord.ApiError { kind: "manifest_mismatch" })
+        }
+        .Some(parsed)
+    } else {
+        .None
+    }
+    let specs = match prod_local_specs(bot) {
+        .Ok(s) => s,
+        .Err(_) => return .Err(bdiscord.ApiError { kind: "validation" }),
+    }
+    let remote = match api.guild_commands(app, guild, true) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let baseline_entries = prod_remote_baseline(remote)
+    let manifest = match existing {
+        .Some(m) => m,
+        .None => ProductionDeploymentManifest {
+            application_id: app.clone(),
+            guild_id: guild.clone(),
+            mode: request.mode.clone(),
+            status: "prepared",
+            baseline: baseline_entries.clone(),
+        },
+    }
+    if manifest.baseline.len() == 0u64 && manifest.created.len() == 0u64 && manifest.updated.len() == 0u64 && baseline_entries.len() > 0u64 {
+        manifest.baseline = baseline_entries.clone()
+    }
+    if existing_present {
+        prod_reconcile_manifest(mut manifest, remote, specs)
+    }
+    let plan_cfg = bdiscord.CommandDeploymentConfig {
+        mode: cfg.mode,
+        apply: false,
+        prune: false,
+        prune_names: [],
+        bulk_replace: false,
+    }
+    let plan = match bot.plan_guild_commands(mut api, app, guild, plan_cfg) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    prod_manifest_append_plan_operations(mut manifest, plan)
+    manifest.status = "prepared"
+    let report = plan.clone()
+    report.planned = false
+    report.attempted = 0u64
+    report.confirmed = 0u64
+    report.failed = 0u64
+    report.ambiguous = 0u64
+    report.written = 0u64
+    report.unattempted = report.planned_operations
+    report.error = ""
+    // Persist initial journal before any remote mutation.
+    match ProductionManifestWriter.write(manifest_path, manifest) {
+        .Ok(_) => (),
+        .Err(_) => return .Err(bdiscord.ApiError { kind: "manifest_write" }),
+    }
+    if report.planned_operations == 0u64 {
+        if prod_manifest_has_attention(manifest) {
+            report.error = "reconciliation_required"
+            manifest.status = "reconciled_attention_required"
+        } else {
+            manifest.status = "completed"
+        }
+        match ProductionManifestWriter.write(manifest_path, manifest) {
+            .Ok(_) => (),
+            .Err(_) => {
+                report.error = "manifest_write_failed"
+                return .Ok(report)
+            },
+        }
+        return .Ok(report)
+    }
+    manifest.status = "applying"
+    // Execute planned creates in report order.
+    for i in 0..report.created.len() {
+        let item = report.created[i].clone()
+        if item.status != "planned" { continue }
+        let spec = match prod_find_spec(specs, item.name, item.kind) {
+            .Some(s) => s,
+            .None => {
+                report.attempted += 1u64
+                report.failed += 1u64
+                report.error = "local_spec_missing"
+                report.created[i].status = "failed"
+                let _ = prod_manifest_set_op(mut manifest, ProductionOperationUpdate { name: item.name.clone(), kind: item.kind.clone(), action: "create", status: "failed", error: "local_spec_missing" })
+                prod_manifest_mark_remaining_unattempted(mut manifest)
+                manifest.status = "partial"
+                let _ = ProductionManifestWriter.write(manifest_path, manifest)
+                return .Ok(report)
+            },
+        }
+        let _ = prod_manifest_set_op(mut manifest, ProductionOperationUpdate { name: item.name.clone(), kind: item.kind.clone(), action: "create", status: "in_flight" })
+        manifest.status = "applying"
+        match ProductionManifestWriter.write(manifest_path, manifest) {
+            .Ok(_) => (),
+            .Err(_) => return .Err(bdiscord.ApiError { kind: "manifest_write" }),
+        }
+        let schema = prod_spec_schema(spec)
+        match api.create_guild_command(app, guild, spec) {
+            .Ok(wr) => {
+                report.attempted += 1u64
+                if wr.created {
+                    report.confirmed += 1u64
+                    report.written += 1u64
+                    report.created[i].status = "confirmed"
+                    report.created[i].remote_id = wr.command.id.clone()
+                    let _ = prod_manifest_set_op(mut manifest, ProductionOperationUpdate { name: item.name.clone(), kind: item.kind.clone(), action: "create", status: "confirmed", remote_id: wr.command.id.clone(), reason: "created", cleanup_eligible: true })
+                    prod_manifest_push_entry(mut manifest.created, ProductionDeploymentManifestEntry { name: item.name.clone(), kind: item.kind.clone(), id: wr.command.id.clone(), schema })
+                    match ProductionManifestWriter.write(manifest_path, manifest) {
+                        .Ok(_) => (),
+                        .Err(_) => {
+                            report.error = "manifest_write_failed"
+                            return .Ok(report)
+                        },
+                    }
+                } else {
+                    report.confirmed += 1u64
+                    report.written += 1u64
+                    report.concurrent_upserts += 1u64
+                    report.error = "concurrent_upsert"
+                    report.created[i].status = "concurrent_upsert"
+                    report.created[i].remote_id = wr.command.id.clone()
+                    report.collisions.push(bdiscord.CommandCollision { name: item.name.clone(), kind: item.kind.clone(), reason: "concurrent_upsert", remote_id: wr.command.id.clone() })
+                    let _ = prod_manifest_set_op(mut manifest, ProductionOperationUpdate { name: item.name.clone(), kind: item.kind.clone(), action: "create", status: "concurrent_upsert", remote_id: wr.command.id.clone(), reason: "concurrent_upsert" })
+                    prod_manifest_mark_remaining_unattempted(mut manifest)
+                    manifest.status = "ambiguous"
+                    let _ = ProductionManifestWriter.write(manifest_path, manifest)
+                    report.unattempted = 0u64
+                    for k in 0..report.created.len() { if report.created[k].status == "planned" { report.unattempted += 1u64 } }
+                    for k in 0..report.updated.len() { if report.updated[k].status == "planned" { report.unattempted += 1u64 } }
+                    return .Ok(report)
+                }
+            },
+            .Err(e) => {
+                report.attempted += 1u64
+                let err = prod_error_text(e)
+                if prod_error_definite_failure(e) {
+                    report.failed += 1u64
+                    report.error = err.clone()
+                    report.created[i].status = "failed"
+                    let _ = prod_manifest_set_op(mut manifest, ProductionOperationUpdate { name: item.name.clone(), kind: item.kind.clone(), action: "create", status: "failed", error: err.clone() })
+                    prod_manifest_mark_remaining_unattempted(mut manifest)
+                    manifest.status = "partial"
+                    let _ = ProductionManifestWriter.write(manifest_path, manifest)
+                } else {
+                    report.ambiguous += 1u64
+                    report.error = err.clone()
+                    report.created[i].status = "ambiguous"
+                    let _ = prod_manifest_set_op(mut manifest, ProductionOperationUpdate { name: item.name.clone(), kind: item.kind.clone(), action: "create", status: "ambiguous", error: err.clone() })
+                    prod_manifest_mark_remaining_unattempted(mut manifest)
+                    manifest.status = "ambiguous"
+                    let _ = ProductionManifestWriter.write(manifest_path, manifest)
+                }
+                report.unattempted = 0u64
+                for k in 0..report.created.len() { if report.created[k].status == "planned" { report.unattempted += 1u64 } }
+                for k in 0..report.updated.len() { if report.updated[k].status == "planned" { report.unattempted += 1u64 } }
+                return .Ok(report)
+            },
+        }
+    }
+    // Execute planned updates in report order.
+    for i in 0..report.updated.len() {
+        let item = report.updated[i].clone()
+        if item.status != "planned" { continue }
+        let spec = match prod_find_spec(specs, item.name, item.kind) {
+            .Some(s) => s,
+            .None => {
+                report.attempted += 1u64
+                report.failed += 1u64
+                report.error = "local_spec_missing"
+                report.updated[i].status = "failed"
+                let _ = prod_manifest_set_op(mut manifest, ProductionOperationUpdate { name: item.name.clone(), kind: item.kind.clone(), action: "update", status: "failed", remote_id: item.remote_id.clone(), error: "local_spec_missing" })
+                prod_manifest_mark_remaining_unattempted(mut manifest)
+                manifest.status = "partial"
+                let _ = ProductionManifestWriter.write(manifest_path, manifest)
+                return .Ok(report)
+            },
+        }
+        let _ = prod_manifest_set_op(mut manifest, ProductionOperationUpdate { name: item.name.clone(), kind: item.kind.clone(), action: "update", status: "in_flight", remote_id: item.remote_id.clone() })
+        manifest.status = "applying"
+        match ProductionManifestWriter.write(manifest_path, manifest) {
+            .Ok(_) => (),
+            .Err(_) => return .Err(bdiscord.ApiError { kind: "manifest_write" }),
+        }
+        let schema = prod_spec_schema(spec)
+        match api.edit_guild_command(app, guild, item.remote_id, prod_edit_from_spec(spec)) {
+            .Ok(cmd) => {
+                report.attempted += 1u64
+                if cmd.id != item.remote_id {
+                    report.ambiguous += 1u64
+                    report.error = "response_mismatch"
+                    report.updated[i].status = "ambiguous"
+                    let _ = prod_manifest_set_op(mut manifest, ProductionOperationUpdate { name: item.name.clone(), kind: item.kind.clone(), action: "update", status: "ambiguous", remote_id: item.remote_id.clone(), reason: "response_mismatch", error: "response_mismatch" })
+                    prod_manifest_mark_remaining_unattempted(mut manifest)
+                    manifest.status = "ambiguous"
+                    let _ = ProductionManifestWriter.write(manifest_path, manifest)
+                    report.unattempted = 0u64
+                    for k in 0..report.created.len() { if report.created[k].status == "planned" { report.unattempted += 1u64 } }
+                    for k in 0..report.updated.len() { if report.updated[k].status == "planned" { report.unattempted += 1u64 } }
+                    return .Ok(report)
+                }
+                report.confirmed += 1u64
+                report.written += 1u64
+                report.updated[i].status = "confirmed"
+                let _ = prod_manifest_set_op(mut manifest, ProductionOperationUpdate { name: item.name.clone(), kind: item.kind.clone(), action: "update", status: "confirmed", remote_id: cmd.id.clone(), reason: "updated" })
+                prod_manifest_push_entry(mut manifest.updated, ProductionDeploymentManifestEntry { name: item.name.clone(), kind: item.kind.clone(), id: cmd.id.clone(), schema })
+                match ProductionManifestWriter.write(manifest_path, manifest) {
+                    .Ok(_) => (),
+                    .Err(_) => {
+                        report.error = "manifest_write_failed"
+                        return .Ok(report)
+                    },
+                }
+            },
+            .Err(e) => {
+                report.attempted += 1u64
+                let err = prod_error_text(e)
+                if prod_error_definite_failure(e) {
+                    report.failed += 1u64
+                    report.error = err.clone()
+                    report.updated[i].status = "failed"
+                    let _ = prod_manifest_set_op(mut manifest, ProductionOperationUpdate { name: item.name.clone(), kind: item.kind.clone(), action: "update", status: "failed", remote_id: item.remote_id.clone(), error: err.clone() })
+                    prod_manifest_mark_remaining_unattempted(mut manifest)
+                    manifest.status = "partial"
+                    let _ = ProductionManifestWriter.write(manifest_path, manifest)
+                } else {
+                    report.ambiguous += 1u64
+                    report.error = err.clone()
+                    report.updated[i].status = "ambiguous"
+                    let _ = prod_manifest_set_op(mut manifest, ProductionOperationUpdate { name: item.name.clone(), kind: item.kind.clone(), action: "update", status: "ambiguous", remote_id: item.remote_id.clone(), error: err.clone() })
+                    prod_manifest_mark_remaining_unattempted(mut manifest)
+                    manifest.status = "ambiguous"
+                    let _ = ProductionManifestWriter.write(manifest_path, manifest)
+                }
+                report.unattempted = 0u64
+                for k in 0..report.created.len() { if report.created[k].status == "planned" { report.unattempted += 1u64 } }
+                for k in 0..report.updated.len() { if report.updated[k].status == "planned" { report.unattempted += 1u64 } }
+                return .Ok(report)
+            },
+        }
+    }
+    report.unattempted = 0u64
+    if prod_manifest_has_attention(manifest) {
+        report.error = "reconciliation_required"
+        manifest.status = "completed_with_attention_required"
+    } else {
+        manifest.status = "completed"
+    }
+    match ProductionManifestWriter.write(manifest_path, manifest) {
+        .Ok(_) => (),
+        .Err(_) => {
+            report.error = "manifest_write_failed"
+            return .Ok(report)
+        },
+    }
+    .Ok(report)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Guarded cleanup apply
+// ---------------------------------------------------------------------------------------------
+
+priv fn prod_cleanup_item_still_eligible(manifest: ProductionDeploymentManifest, cmd: bdiscord.ApplicationCommand) -> bool {
+    if prod_manifest_has_baseline_id(manifest, cmd.id) { return false }
+    let kind_name = prod_manifest_kind_name(cmd.kind)
+    let matched = for j in 0..manifest.created.len() {
+        let e = manifest.created[j]
+        if e.id == cmd.id && e.name == cmd.name && e.kind == kind_name { break true }
+    } else { false }
+    matched
+}
+
+priv fn prod_cleanup_remove_created(mut manifest: ProductionDeploymentManifest, id: str) {
+    for i in 0..manifest.created.len() {
+        if manifest.created[i].id == id {
+            let _ = manifest.created.try_remove(i)
+            return
+        }
+    }
+}
+
+/// Guarded cleanup apply: requires matching application/guild, valid manifest, explicit confirmed
+/// deletion count matching a fresh read-only preview, and confirmed run-created ownership absent
+/// from baseline. Deletes only eligible commands, persists each confirmed deletion durably, and
+/// never deletes ambiguous/unowned/pre-existing/identity-mismatched resources.
+pub fn production_cleanup_apply(
+    mut api: bdiscord.Rest,
+    app: str,
+    guild: str,
+    manifest_path: str,
+    manifest: ProductionDeploymentManifest,
+    confirm_deletions: u64,
+) -> Result<ProductionCleanupApplyReport, bdiscord.ApiError> needs { http.Client, std.sys.Clock, ProductionManifestWriter } {
+    if !bdiscord.valid_id(app) || !bdiscord.valid_id(guild) { return .Err(bdiscord.ApiError { kind: "validation" }) }
+    if manifest.application_id != app || manifest.guild_id != guild { return .Err(bdiscord.ApiError { kind: "validation" }) }
+    let remote = match api.guild_commands(app, guild, true) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let preview = production_cleanup_preview(manifest, remote)
+    let report = ProductionCleanupApplyReport { manifest: manifest.clone(), preview: preview.clone() }
+    if preview.deletions.len() != confirm_deletions {
+        report.error = "confirmation_count_mismatch"
+        return .Ok(report)
+    }
+    let working = manifest.clone()
+    working.cleanup_status = "applying"
+    working.cleanup_error = ""
+    match ProductionManifestWriter.write(manifest_path, working) {
+        .Ok(_) => (),
+        .Err(_) => {
+            report.error = "manifest_write_failed"
+            report.manifest = working
+            return .Ok(report)
+        },
+    }
+    let remaining = remote.clone()
+    for i in 0..preview.deletions.len() {
+        let item = preview.deletions[i]
+        let idx = prod_find_remote_index(remaining, item.id)
+        if idx < 0i64 { continue }
+        let cmd = remaining[idx.to_u64()]
+        if !prod_cleanup_item_still_eligible(working, cmd) {
+            report.error = "identity_or_ownership_mismatch"
+            working.cleanup_status = "failed"
+            working.cleanup_error = report.error.clone()
+            let _ = ProductionManifestWriter.write(manifest_path, working)
+            report.manifest = working
+            return .Ok(report)
+        }
+        report.attempted += 1u64
+        match api.delete_guild_command(app, guild, item.id) {
+            .Ok(_) => {
+                report.confirmed += 1u64
+                prod_manifest_push_entry(mut working.cleanup_deleted, ProductionDeploymentManifestEntry { name: item.name.clone(), kind: item.kind.clone(), id: item.id.clone() })
+                prod_cleanup_remove_created(mut working, item.id)
+                let _ = remaining.try_remove(idx.to_u64())
+                working.cleanup_status = "applying"
+                match ProductionManifestWriter.write(manifest_path, working) {
+                    .Ok(_) => (),
+                    .Err(_) => {
+                        report.error = "manifest_write_failed"
+                        report.manifest = working
+                        return .Ok(report)
+                    },
+                }
+            },
+            .Err(e) => {
+                let err = prod_error_text(e)
+                report.error = err.clone()
+                working.cleanup_error = err.clone()
+                if prod_error_definite_failure(e) {
+                    report.failed += 1u64
+                    working.cleanup_status = "failed"
+                } else {
+                    report.ambiguous += 1u64
+                    working.cleanup_status = "ambiguous"
+                }
+                let _ = ProductionManifestWriter.write(manifest_path, working)
+                report.manifest = working
+                return .Ok(report)
+            },
+        }
+    }
+    let baseline_ok = production_baseline_matches(working, remaining)
+    report.baseline_matches_after = baseline_ok
+    if baseline_ok {
+        working.cleanup_status = "completed"
+    } else {
+        working.cleanup_status = "completed_baseline_mismatch"
+        if report.error.len() == 0u64 { report.error = "baseline_mismatch" }
+    }
+    match ProductionManifestWriter.write(manifest_path, working) {
+        .Ok(_) => (),
+        .Err(_) => {
+            report.error = "manifest_write_failed"
+            report.manifest = working
+            return .Ok(report)
+        },
+    }
+    report.manifest = working
+    report.ok = report.error.len() == 0u64 && report.failed == 0u64 && report.ambiguous == 0u64 && baseline_ok
+    .Ok(report)
+}
+
+pub fn production_cleanup_apply_json(report: ProductionCleanupApplyReport) -> str {
+    "{\"private_operational\":true,\"contains_resource_ids\":true,\"ok\":${if report.ok { "true" } else { "false" }},\"attempted\":${report.attempted},\"confirmed\":${report.confirmed},\"failed\":${report.failed},\"ambiguous\":${report.ambiguous},\"baseline_matches_after\":${if report.baseline_matches_after { "true" } else { "false" }},\"cleanup_status\":${bdiscord.json_string(report.manifest.cleanup_status)},\"error\":${bdiscord.json_string(report.error)}}"
+}
+
+// ---------------------------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------------------------
+
+priv fn prod_parse_manifest_arg(words: Vec<str>, allow_json: bool) -> Result<(str, bool), str> needs { std.sys.Env } {
+    let manifest_path = ""
+    let json_out = false
+    let i = 1u64
+    while i < words.len() {
+        let w = words[i].clone()
+        if w == "--manifest" {
+            i += 1u64
+            if i >= words.len() { return .Err("--manifest requires a local path") }
+            if manifest_path.len() > 0u64 { return .Err("--manifest specified more than once") }
+            manifest_path = words[i].clone()
+        } else if w == "--json" && allow_json {
+            json_out = true
+        } else {
+            return .Err("unknown argument: ${w}")
+        }
+        i += 1u64
+    }
+    if manifest_path.len() == 0u64 {
+        match std.sys.Env.var_non_empty("MUSIC_BOT_COMMAND_MANIFEST") {
+            .Some(v) => manifest_path = v.trim().clone(),
+            .None => (),
+        }
+    }
+    if manifest_path.len() == 0u64 { return .Err("--manifest <path> or MUSIC_BOT_COMMAND_MANIFEST is required") }
+    .Ok((manifest_path, json_out))
+}
+
+/// Read-only cleanup preview: `cleanup-plan --manifest <path> [--json]`.
+pub fn run_production_cleanup_plan_main(words: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, http.Client, std.sys.Clock } {
+    let (raw_path, json_out) = match prod_parse_manifest_arg(words, true) {
+        .Ok(v) => v,
+        .Err(message) => {
+            std.sys.Stdio.eprintln("music-bot-production: cleanup-plan rejected: ${message}")
+            return 2u8
+        },
+    }
+    let resolved_path = match production_validate_manifest_destination(raw_path) {
+        .Ok(p) => p,
+        .Err(message) => {
+            std.sys.Stdio.eprintln("music-bot-production: cleanup-plan manifest rejected: ${message}")
+            return 2u8
+        },
+    }
+    let text = try {
+        std.sys.Fs.read_text(resolved_path)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("music-bot-production: failed to read local command manifest")
+            return 2u8
+        },
+    }
+    let manifest = match production_deployment_manifest_parse(text) {
+        .Ok(m) => m,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("music-bot-production: invalid command manifest: ${e}")
+            return 2u8
+        },
+    }
+    let .Some((token, config)) = production_config_from_env() else { return 2 }
+    if config.bot.handler.application_id != manifest.application_id || config.bot.handler.guild_id != manifest.guild_id {
+        std.sys.Stdio.eprintln("music-bot-production: configured application/guild does not match the command manifest")
+        return 2u8
+    }
+    let api = bdiscord.Rest.new(token)
+    match api.guild_commands(manifest.application_id, manifest.guild_id, true) {
+        .Ok(remote) => {
+            let preview = production_cleanup_preview(manifest, remote)
+            let rows = production_cleanup_preview_rows(preview)
+            if json_out {
+                let out = std.text.with_capacity(4096u64)
+                out.push("${production_cleanup_preview_json(preview, rows)}\n")
+                std.sys.Stdio.write_out(out) ?? return 1u8
+            } else {
+                let table = production_preview_table(rows, "music-bot-production command cleanup plan (read-only, ${manifest.mode})")
+                std.sys.Stdio.write_out(table) ?? return 1u8
+                let out = std.text.with_capacity(256u64)
+                out.push("planned_deletions=${preview.deletions.len()} preserved=${preview.preserved.len()} baseline_matches_before=${if preview.baseline_matches_before { "true" } else { "false" }} baseline_matches_after=${if preview.baseline_matches_after { "true" } else { "false" }}\n")
+                std.sys.Stdio.write_out(out) ?? return 1u8
+            }
+            0u8
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("music-bot-production: command cleanup plan failed: status=${e.status} kind=${e.kind}")
+            1u8
+        },
+    }
+}
+
+priv fn prod_parse_cleanup_apply_request(words: Vec<str>) -> Result<(str, u64, bool), str> needs { std.sys.Env } {
+    if words.len() == 0u64 || words[0u64] != "cleanup-apply" { return .Err("use cleanup-apply") }
+    let apply = false
+    let manifest_path = ""
+    let confirm = 0u64
+    let has_confirm = false
+    let json_out = false
+    let i = 1u64
+    while i < words.len() {
+        let w = words[i].clone()
+        if w == "--apply" { apply = true }
+        else if w == "--json" { json_out = true }
+        else if w == "--manifest" {
+            i += 1u64
+            if i >= words.len() { return .Err("--manifest requires a local path") }
+            manifest_path = words[i].clone()
+        } else if w == "--confirm-deletions" {
+            i += 1u64
+            if i >= words.len() { return .Err("--confirm-deletions requires a non-negative count") }
+            let parsed = std.num.parse_u64(words[i].clone()) ?? 999_999_999u64
+            if parsed == 999_999_999u64 && words[i].clone() != "999999999" { return .Err("--confirm-deletions must be a non-negative integer") }
+            confirm = parsed
+            has_confirm = true
+        } else {
+            return .Err("unknown cleanup-apply argument: ${w}")
+        }
+        i += 1u64
+    }
+    if !apply { return .Err("cleanup-apply requires explicit --apply after a separate cleanup-plan preview") }
+    if !has_confirm { return .Err("cleanup-apply requires --confirm-deletions <preview-count>") }
+    if manifest_path.len() == 0u64 {
+        match std.sys.Env.var_non_empty("MUSIC_BOT_COMMAND_MANIFEST") {
+            .Some(v) => manifest_path = v.trim().clone(),
+            .None => (),
+        }
+    }
+    if manifest_path.len() == 0u64 { return .Err("--manifest <path> or MUSIC_BOT_COMMAND_MANIFEST is required") }
+    .Ok((manifest_path, confirm, json_out))
+}
+
+/// Guarded cleanup apply: `cleanup-apply --apply --manifest <path> --confirm-deletions <n> [--json]`.
+pub fn run_production_cleanup_apply_main(words: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, http.Client, std.sys.Clock, ProductionManifestWriter } {
+    let (raw_path, confirm_deletions, json_out) = match prod_parse_cleanup_apply_request(words) {
+        .Ok(v) => v,
+        .Err(message) => {
+            std.sys.Stdio.eprintln("music-bot-production: cleanup-apply rejected: ${message}")
+            return 2u8
+        },
+    }
+    let resolved_path = match production_validate_manifest_destination(raw_path) {
+        .Ok(p) => p,
+        .Err(message) => {
+            std.sys.Stdio.eprintln("music-bot-production: cleanup-apply manifest rejected: ${message}")
+            return 2u8
+        },
+    }
+    let text = try {
+        std.sys.Fs.read_text(resolved_path)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("music-bot-production: failed to read local command manifest")
+            return 2u8
+        },
+    }
+    let manifest = match production_deployment_manifest_parse(text) {
+        .Ok(m) => m,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("music-bot-production: invalid command manifest: ${e}")
+            return 2u8
+        },
+    }
+    let .Some((token, config)) = production_config_from_env() else { return 2 }
+    if config.bot.handler.application_id != manifest.application_id || config.bot.handler.guild_id != manifest.guild_id {
+        std.sys.Stdio.eprintln("music-bot-production: configured application/guild does not match the command manifest")
+        return 2u8
+    }
+    let api = bdiscord.Rest.new(token)
+    match production_cleanup_apply(mut api, manifest.application_id, manifest.guild_id, resolved_path, manifest, confirm_deletions) {
+        .Ok(report) => {
+            let rows = production_cleanup_preview_rows(report.preview)
+            if json_out {
+                let out = std.text.with_capacity(2048u64)
+                out.push("${production_cleanup_apply_json(report)}\n")
+                std.sys.Stdio.write_out(out) ?? return 1u8
+            } else {
+                let table = production_preview_table(rows, "music-bot-production command cleanup apply (${report.manifest.cleanup_status})")
+                std.sys.Stdio.write_out(table) ?? return 1u8
+                let out = std.text.with_capacity(320u64)
+                out.push("attempted=${report.attempted} confirmed=${report.confirmed} failed=${report.failed} ambiguous=${report.ambiguous} baseline_matches_after=${if report.baseline_matches_after { "true" } else { "false" }} ok=${if report.ok { "true" } else { "false" }} error=${if report.error.len() > 0u64 { report.error.clone() } else { "none" }}\n")
+                std.sys.Stdio.write_out(out) ?? return 1u8
+            }
+            if report.ok { 0u8 } else { 1u8 }
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("music-bot-production: command cleanup apply failed: status=${e.status} kind=${e.kind}")
+            1u8
+        },
+    }
+}
+
+pub fn run_production_deploy_main(words: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, http.Client, std.sys.Clock, ProductionManifestWriter } {
+    let request = match production_parse_deploy_request(words) {
+        .Ok(r) => r,
+        .Err(message) => {
+            std.sys.Stdio.eprintln("music-bot-production: deployment rejected: ${message}")
+            return 2u8
+        },
+    }
+    let manifest_path = request.manifest_path.clone()
+    if request.apply && manifest_path.len() == 0u64 {
+        match std.sys.Env.var_non_empty("MUSIC_BOT_COMMAND_MANIFEST") {
+            .Some(v) => manifest_path = v.trim().clone(),
+            .None => (),
+        }
+    }
+    if request.apply && manifest_path.len() == 0u64 {
+        std.sys.Stdio.eprintln("music-bot-production: deploy --apply requires --manifest <untracked local path> or MUSIC_BOT_COMMAND_MANIFEST")
+        return 2u8
+    }
+    if request.apply {
+        match production_validate_manifest_destination(manifest_path) {
+            .Ok(_) => (),
+            .Err(message) => {
+                std.sys.Stdio.eprintln("music-bot-production: manifest destination rejected: ${message}")
+                return 2u8
+            },
+        }
+    }
+    let .Some((token, config)) = production_config_from_env() else { return 2 }
+    let api = bdiscord.Rest.new(token)
+    let bot = music_bot.app()
+    let effective = ProductionDeployRequest { apply: request.apply, mode: request.mode.clone(), manifest_path: manifest_path.clone(), json: request.json }
+    match production_command_deploy(bot, mut api, config.bot.handler.application_id, config.bot.handler.guild_id, effective) {
+        .Ok(report) => {
+            let rows = production_deployment_preview_rows(report)
+            if request.json {
+                let out = std.text.with_capacity(4096u64)
+                out.push("${production_deployment_preview_json(report, rows)}\n")
+                std.sys.Stdio.write_out(out) ?? return 1u8
+            } else {
+                let title = if request.apply {
+                    "music-bot-production command deploy (apply, ${request.mode})"
+                } else {
+                    "music-bot-production command plan (read-only, ${request.mode})"
+                }
+                let table = production_preview_table(rows, title)
+                std.sys.Stdio.write_out(table) ?? return 1u8
+                let out = std.text.with_capacity(320u64)
+                out.push("created=${report.created_count} updated=${report.updated_count} unchanged=${report.unchanged_count} collisions=${report.collisions.len()} preserved=${report.preserved.len()} planned_operations=${report.planned_operations} confirmed=${report.confirmed} failed=${report.failed} ambiguous=${report.ambiguous} unattempted=${report.unattempted} ok=${if report.ok() { "true" } else { "false" }} error=${if report.error.len() > 0u64 { report.error.clone() } else { "none" }}\n")
+                std.sys.Stdio.write_out(out) ?? return 1u8
+            }
+            if report.ok() { 0u8 } else { 1u8 }
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("music-bot-production: command deployment failed: status=${e.status} kind=${e.kind}")
+            1u8
+        },
+    }
+}

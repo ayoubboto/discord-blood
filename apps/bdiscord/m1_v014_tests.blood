@@ -46,6 +46,31 @@ test "sync PlanOnly is read-only and reports the Replace plan" {
     }
 }
 
+test "sync treats numerically equivalent numeric option bounds as unchanged" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        let api = Rest.new("fixture")
+        let bot = Client {}
+        let spec = SlashBuilder.new("volume", "Set playback volume")
+        spec.number_option("level", "Volume percentage.", true, 0.0, 200.0)
+        assert bot.slash(spec, m1_sync_reply).is_ok()
+        // Discord returns whole-number number-option bounds with a decimal suffix while the
+        // local builder emits compact integral JSON; these represent the same schema.
+        let remote = r#"[{"id":"40","application_id":"1","name":"volume","description":"Set playback volume","type":1,"options":[{"type":10,"name":"level","description":"Volume percentage.","required":true,"min_value":0.0,"max_value":200.0}]}]"#
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/1/guilds/2/commands?with_localizations=true" }, 200, remote)
+        let .Ok(plan) = bot.plan_commands(mut api, "1", "2", CommandDeploymentConfig.new()) else { assert false; return }
+        assert plan.unchanged_count == 1u64 && plan.unchanged[0].name == "volume"
+        assert plan.collisions.len() == 0u64 && plan.created.len() == 0u64 && plan.updated.len() == 0u64
+        // A real numeric bound difference is still reported as a schema_diff collision.
+        let changed = r#"[{"id":"40","application_id":"1","name":"volume","description":"Set playback volume","type":1,"options":[{"type":10,"name":"level","description":"Volume percentage.","required":true,"min_value":0.0,"max_value":201.0}]}]"#
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/1/guilds/2/commands?with_localizations=true" }, 200, changed)
+        let .Ok(collision) = bot.plan_commands(mut api, "1", "2", CommandDeploymentConfig { mode: CommandDeploymentMode.CreateOnly }) else { assert false; return }
+        assert collision.collisions.len() == 1u64 && collision.collisions[0].reason == "schema_diff" && collision.collisions[0].name == "volume"
+    }
+}
+
 test "sync CreateOnly creates missing commands and reports schema and type collisions" {
     let cfg = http.ClientStubConfig.empty()
     provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {

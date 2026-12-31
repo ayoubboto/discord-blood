@@ -1,0 +1,158 @@
+namespace bdiscord;
+
+/// Deferred component-update correctness: private feedback and failures must never edit or
+/// destroy the source panel message, normal updates still edit it, and duplicate interactions
+/// still produce only one acknowledgement.
+priv fn dc_pure_component(ctx: ComponentContext, state: StateStore) -> Result<Reply, CommandError> {
+    let _ = ctx
+    let _ = state.len()
+    .Ok(reply("pure"))
+}
+
+priv layer DcComponentApp: AppHandlers {
+    fn component(ctx: ComponentContext) -> Result<Reply, CommandError> {
+        let action = ctx.param("action") ?? ""
+        if action == "private" {
+            let r = Reply {}
+            r.followup_ephemeral("Panel refresh is throttled; try again shortly.")
+            return .Ok(r)
+        }
+        if action == "fail" {
+            return .Err(CommandError.guard("Panel is stale."))
+        }
+        if action == "update" {
+            return .Ok(Reply { kind: 7u64, data: "{\"content\":\"updated panel\"}" })
+        }
+        .Ok(reply("component"))
+    }
+}
+
+priv fn dc_component_json(id: str, action: str) -> str {
+    "{\"id\":\"${id}\",\"type\":3,\"data\":{\"component_type\":2,\"custom_id\":\"panel:${action}\"},\"token\":\"tok\",\"guild_id\":\"7\",\"channel_id\":\"4\",\"message\":{\"id\":\"55\"},\"member\":{\"user\":{\"id\":\"5\"}}}"
+}
+
+priv fn dc_steps(interactions: Vec<str>, tail: u64) -> Vec<ScriptStep> {
+    let steps: Vec<ScriptStep> = [script_hello_interval(2000u64), script_ready()]
+    let seq = 2u64
+    for text in interactions.view_of() {
+        steps.push(ScriptStep.Text { text: "{\"op\":0,\"s\":${seq},\"t\":\"INTERACTION_CREATE\",\"d\":${text}}" })
+        seq += 1u64
+    }
+    for i in 0..tail { steps.push(ScriptStep.Timeout) }
+    steps
+}
+
+pub fn dc_test_job(ack: AckStrategy) -> EffectJob {
+    EffectJob {
+        event: Event { kind: "button", name: "panel:private", source_message: "55", guild: "7", channel: "4", user_id: "5" },
+        route_kind: "component",
+        ack: ack,
+        delivery: Delivery {
+            path: "/interactions/1/tok/callback",
+            expires: 2_800_000_000u64,
+            edit: "/webhooks/9/tok/messages/@original",
+            followup_path: "/webhooks/9/tok",
+            post_expires: 60_000_000_000u64,
+        },
+    }
+}
+
+test "deferred component private feedback and failures preserve original panel message" {
+    let job = dc_test_job(AckStrategy.DeferUpdate)
+    // Follow-up-only reply (no message data/edit/delete) posts private feedback without editing.
+    let private_reply = Reply {}
+    private_reply.followup_ephemeral("Panel refresh is throttled; try again shortly.")
+    let private_result: Option<Delivery> = effect_result_delivery(job, private_reply)
+    let .Some(feedback) = private_result else { assert false; return }
+    assert feedback.post && feedback.edit_original is .None && !feedback.delete_original
+    assert feedback.followup_path == "/webhooks/9/tok"
+    assert feedback.followups.len() == 1u64 && feedback.followups[0u64].ephemeral
+    assert feedback.followups[0u64].data.contains("throttled") && feedback.followups[0u64].data.contains("\"flags\":64")
+
+    let update_result = effect_result_delivery(job, Reply { kind: 7u64, data: "{\"content\":\"updated panel\"}" })
+    let .Some(update) = update_result else { assert false; return }
+    assert update.edit_original is .Some(d) && d.contains("updated panel")
+    assert update.followups.len() == 0u64
+
+    let failure = effect_failure_delivery(job, "This command is unavailable here.")
+    assert failure.post && failure.edit.len() == 0u64 && failure.edit_original is .None && !failure.delete_original
+    assert failure.followups.len() == 1u64 && failure.followups[0u64].ephemeral
+    assert failure.followups[0u64].data.contains("unavailable") && failure.followups[0u64].data.contains("\"flags\":64")
+
+    // Existing deferred slash/modal failure behavior still edits the original response privately.
+    let slash_job = dc_test_job(AckStrategy.Defer)
+    let slash_failure = effect_failure_delivery(slash_job, "This command is unavailable here.")
+    assert slash_failure.edit_original is .Some(d2) && d2.contains("unavailable")
+    assert slash_failure.followups.len() == 0u64
+}
+
+test "deferred component interactions preserve panel for throttled stale rapid and duplicate clicks" {
+    let steps = dc_steps([
+        dc_component_json("1", "private"),
+        dc_component_json("2", "update"),
+        dc_component_json("3", "fail"),
+        dc_component_json("1", "private"),
+    ], 16u64)
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    let state_cfg = StateBackendConfig { max_entries: 32u64, max_key_bytes: 32u64, max_value_bytes: 256u64, max_total_bytes: 4096u64 }
+    provide {
+        std.sim.SimClockStore, std.sim.SimClock, ScriptedGateway(move steps, 100_000_000u64),
+        RateLimits.Local, http.Client.Stub(move cfg), http.LiteralLookup,
+        std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.sys.Net.Live,
+        std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty,
+        std.tasks.Tasks = std.tasks.PoolTasks, DcComponentApp,
+        HandlerRuntime.Live("fixture", RuntimeConfig {
+            application_id: "9", guild_id: "7", effect_queue_capacity: 8u64,
+            effect_workers: 1u64, effect_timeout_ms: 60_000u64,
+        }),
+        StateBackend.Memory(state_cfg), std.Log.Null,
+    } {
+        http.ClientStubCtrl.on_post("/api/v10/interactions/1/tok/callback", 204, "")
+        http.ClientStubCtrl.on_post("/api/v10/interactions/2/tok/callback", 204, "")
+        http.ClientStubCtrl.on_post("/api/v10/interactions/3/tok/callback", 204, "")
+        http.ClientStubCtrl.on_post("/api/v10/webhooks/9/tok", 200, "{\"id\":\"1\"}")
+        http.ClientStubCtrl.on_patch("/api/v10/webhooks/9/tok/messages/@original", 200, "{}")
+        let .Ok(_) = StateBackend.hydrate(0u64) else { assert false; return }
+        let bot = Client {}
+        bot.component_route(ComponentRoute.new("button", "panel:{action}", dc_pure_component))
+        let gate = std.sync.Channel.new<StartGate>(1)
+        let _ = gate.send(StartGate.new(SessionStartLimit { remaining: 1u64, max_concurrency: 1u64 }))
+        let control = RunControl.new()
+        let report = bot.run_report_controlled_effectful_with_transport("fixture", 1u64, gate, control)
+        let _ = std.sync.Channel.into_vec(move gate)
+        assert report.effect.jobs_enqueued == 3u64 && report.effect.jobs_completed == 2u64 && report.effect.jobs_failed == 1u64
+        assert report.delivery.duplicate_interactions == 1u64
+        assert report.effect.ack_deferred == 3u64
+        let requests = http.ClientStubCtrl.requests()
+        let saw_ack1 = false
+        let saw_ack2 = false
+        let saw_ack3 = false
+        let saw_private_followup = false
+        let saw_stale_followup = false
+        let saw_panel_update = false
+        let original_edits = 0u64
+        let duplicate_acks = 0u64
+        for i in 0..requests.len() {
+            let req = requests[i].clone()
+            let .Json { data } = req.body else { assert false; return }
+            if req.url.contains("/callback") {
+                assert data == "{\"type\":6}"
+                if req.url.contains("/interactions/1/") { if saw_ack1 { duplicate_acks += 1u64 } else { saw_ack1 = true } }
+                if req.url.contains("/interactions/2/") { if saw_ack2 { duplicate_acks += 1u64 } else { saw_ack2 = true } }
+                if req.url.contains("/interactions/3/") { if saw_ack3 { duplicate_acks += 1u64 } else { saw_ack3 = true } }
+            } else if req.url.contains("/messages/@original") {
+                original_edits += 1u64
+                assert req.method is http.Method.Patch && data.contains("updated panel")
+                saw_panel_update = true
+            } else if req.url.contains("/api/v10/webhooks/9/tok") {
+                assert req.method is http.Method.Post && data.contains("\"flags\":64")
+                if data.contains("throttled") { saw_private_followup = true }
+                if data.contains("Command unavailable.") || data.contains("unavailable here") || data.contains("stale") { saw_stale_followup = true }
+            }
+        }
+        assert saw_ack1 && saw_ack2 && saw_ack3 && duplicate_acks == 0u64
+        assert original_edits == 1u64 && saw_panel_update
+        assert saw_private_followup && saw_stale_followup
+    }
+}

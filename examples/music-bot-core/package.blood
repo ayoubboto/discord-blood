@@ -1,0 +1,17 @@
+﻿Package {
+    name: "music_bot"
+    version: "0.17.0"
+    src: "."
+    deps: [
+        Dep {
+            name: "bdiscord"
+            source: .Path { path: "../../apps/bdiscord" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "bdiscord_voice"
+            source: .Path { path: "../../apps/bdiscord-voice" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+    ]
+}

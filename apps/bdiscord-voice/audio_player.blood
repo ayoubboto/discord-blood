@@ -1,0 +1,632 @@
+/// Bounded offline audio playback scheduler and metrics.
+///
+/// The player is deterministic: callers pass `now_ms` to `pump`, so playback timing, drift,
+/// buffering, backpressure, underrun/overrun handling and cancellation are testable without wall
+/// clock sleeps. It produces one Opus frame per scheduled 20 ms (or packet-duration) slot and
+/// calls either an `AudioSink` or the real `VoiceManager` media-transport path.
+namespace bdiscord_voice;
+
+pub const DEFAULT_AUDIO_BUFFER_CAPACITY_FRAMES: u64 = 25u64;
+pub const DEFAULT_AUDIO_INITIAL_BUFFER_FRAMES: u64 = 2u64;
+pub const DEFAULT_AUDIO_MAX_FRAMES_PER_PUMP: u64 = 8u64;
+pub const DEFAULT_AUDIO_MAX_CATCHUP_MS: u64 = 200u64;
+pub const DEFAULT_AUDIO_RECOVERY_TIMEOUT_MS: u64 = 30_000u64;
+pub const MAX_AUDIO_RECOVERY_TIMEOUT_MS: u64 = 600_000u64;
+
+@derive(Copy, Eq, Show)
+pub struct AudioPlayerConfig {
+    pub volume: f32 = 1.0f32,
+    pub buffer_capacity_frames: u64 = DEFAULT_AUDIO_BUFFER_CAPACITY_FRAMES,
+    pub initial_buffer_frames: u64 = DEFAULT_AUDIO_INITIAL_BUFFER_FRAMES,
+    pub max_frames_per_pump: u64 = DEFAULT_AUDIO_MAX_FRAMES_PER_PUMP,
+    pub max_catchup_ms: u64 = DEFAULT_AUDIO_MAX_CATCHUP_MS,
+    /// Maximum time playback may wait for transient voice/transport/DAVE unavailability before
+    /// failing predictably. Cancellation, stop, pause or success ends the recovery window.
+    pub recovery_timeout_ms: u64 = DEFAULT_AUDIO_RECOVERY_TIMEOUT_MS,
+}
+
+pub fn AudioPlayerConfig.default() -> AudioPlayerConfig { AudioPlayerConfig {} }
+
+pub fn AudioPlayerConfig.validate(c: AudioPlayerConfig) -> Result<(), PlaybackError> {
+    if !(c.volume >= 0.0f32 && c.volume <= 2.0f32) { return .Err(.InvalidVolume) }
+    if c.buffer_capacity_frames == 0u64 || c.buffer_capacity_frames > 1000u64 { return .Err(.InvalidAudio) }
+    if c.initial_buffer_frames == 0u64 || c.initial_buffer_frames > c.buffer_capacity_frames { return .Err(.InvalidAudio) }
+    if c.max_frames_per_pump == 0u64 || c.max_frames_per_pump > 64u64 { return .Err(.InvalidAudio) }
+    if c.max_catchup_ms > 10_000u64 { return .Err(.InvalidAudio) }
+    if c.recovery_timeout_ms == 0u64 || c.recovery_timeout_ms > MAX_AUDIO_RECOVERY_TIMEOUT_MS { return .Err(.InvalidAudio) }
+    .Ok(())
+}
+
+@derive(Copy, Eq, Show)
+pub enum SinkResult { Accepted, Backpressure, Failed }
+
+/// Optional playback destination seam. `AudioSink.Null` accepts frames without I/O; examples and
+/// tests can provide a fake transport sink, while `AudioPlayer.pump_voice` drives VoiceManager
+/// directly.
+pub service AudioSink default AudioSink.Null {
+    fn push(guild_id: str, frame: [u8], samples: u32, due_ms: u64) -> SinkResult;
+    fn state_changed(guild_id: str, state: PlaybackState, metrics: PlaybackMetrics);
+}
+
+pub layer AudioSink.Null: AudioSink {
+    fn push(guild_id: str, frame: [u8], samples: u32, due_ms: u64) -> SinkResult {
+        let _ = guild_id
+        let _ = frame
+        let _ = samples
+        let _ = due_ms
+        .Accepted
+    }
+    fn state_changed(guild_id: str, state: PlaybackState, metrics: PlaybackMetrics) {
+        let _ = guild_id
+        let _ = state
+        let _ = metrics
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlaybackPumpReport {
+    pub state: PlaybackState = .Idle,
+    pub frames_sent: u64 = 0u64,
+    pub underruns: u64 = 0u64,
+    pub overruns: u64 = 0u64,
+    pub buffer_len: u64 = 0u64,
+    pub drift_ms: i64 = 0i64,
+}
+
+pub fn PlaybackPumpReport.json(r: PlaybackPumpReport) -> str {
+    "{\"state\":${bdiscord.json_string(r.state.name())},\"frames_sent\":${r.frames_sent},\"underruns\":${r.underruns},\"overruns\":${r.overruns},\"buffer_len\":${r.buffer_len},\"drift_ms\":${r.drift_ms}}"
+}
+
+pub struct AudioPlayer {
+    priv config: AudioPlayerConfig = AudioPlayerConfig {},
+    priv track: Option<AudioTrack> = .None,
+    priv queue: Vec<OpusFrame> = [],
+    priv next_source_index: u64 = 0u64,
+    priv state: PlaybackState = .Idle,
+    priv volume: f32 = 1.0f32,
+    priv next_due_ms: u64 = 0u64,
+    priv last_now_ms: u64 = 0u64,
+    priv total_scheduled_ms: u64 = 0u64,
+    priv prev_drift_ms: i64 = 0i64,
+    priv late_streak: u64 = 0u64,
+    priv metrics: PlaybackMetrics = PlaybackMetrics {},
+    priv codec: Option<u64> = .None,
+    priv recovery_started_ms: Option<u64> = .None,
+    pub guild_id: str = "",
+}
+
+/// Record both original-deadline lateness (before any overrun re-anchor) and post-recovery
+/// scheduling drift (against the effective scheduled deadline). Returns updated drift and
+/// consecutive-late streak.
+priv fn audio_timing_record(
+    mut m: PlaybackMetrics,
+    now_ms: u64,
+    original_due_ms: u64,
+    scheduled_due_ms: u64,
+    prev_drift_ms: i64,
+    late_streak: u64,
+) -> (i64, u64) {
+    if m.frames_played > 0u64 && now_ms >= m.last_frame_at_ms {
+        let gap = now_ms - m.last_frame_at_ms
+        if gap > m.max_delivery_gap_ms { m.max_delivery_gap_ms = gap }
+    }
+    let deadline_late = if now_ms > original_due_ms { now_ms - original_due_ms } else { 0u64 }
+    m.deadline_lateness_ms = deadline_late
+    if deadline_late > m.max_deadline_lateness_ms { m.max_deadline_lateness_ms = deadline_late }
+    let next_streak = if deadline_late > 0u64 {
+        m.late_frames += 1u64
+        if deadline_late >= 20u64 { m.missed_deadlines += 1u64 }
+        late_streak + 1u64
+    } else {
+        0u64
+    }
+    if next_streak > m.max_consecutive_late_frames { m.max_consecutive_late_frames = next_streak }
+    let drift = now_ms.to_i64() - scheduled_due_ms.to_i64()
+    m.drift_ms = drift
+    let abs_drift = if drift < 0i64 { (-drift).to_u64() } else { drift.to_u64() }
+    if abs_drift > m.max_drift_ms { m.max_drift_ms = abs_drift }
+    let jd = drift - prev_drift_ms
+    let abs_j = if jd < 0i64 { (-jd).to_u64() } else { jd.to_u64() }
+    if abs_j > m.jitter_ms { m.jitter_ms = abs_j }
+    (drift, next_streak)
+}
+
+@derive(Copy, Eq, Show)
+priv enum VoiceSendGate { Ready, Transient, Permanent }
+
+/// Classify why media cannot be sent right now. Transport reconnects, DAVE transitions and a
+/// temporarily missing voice session are transient; disabled media transport, missing explicit
+/// audio/playback readiness or invalid frame/seal errors are permanent.
+priv fn voice_send_gate(manager: VoiceManager, guild_id: str) -> VoiceSendGate {
+    match VoiceManager.media_readiness(manager, guild_id) {
+        .Ok(r) => {
+            if r.media_ready { .Ready }
+            else if !r.transport_ready { .Transient }
+            else if r.dave_required && !r.dave_ready { .Transient }
+            else { .Permanent }
+        },
+        .Err(e) => {
+            if e is .NotInVoice { .Transient } else { .Permanent }
+        },
+    }
+}
+
+priv fn audio_player_fail_permanent(mut p: AudioPlayer) {
+    p.metrics.underruns += 1u64
+    p.metrics.frames_dropped += 1u64
+    p.state = .Failed
+    p.recovery_started_ms = .None
+}
+
+priv fn audio_player_recovery_wait(mut p: AudioPlayer, now_ms: u64) -> bool {
+    let started = match p.recovery_started_ms {
+        .Some(v) => v,
+        .None => {
+            p.recovery_started_ms = .Some(now_ms)
+            now_ms
+        },
+    }
+    if now_ms >= started && now_ms - started >= p.config.recovery_timeout_ms {
+        audio_player_fail_permanent(mut p)
+        return false
+    }
+    p.metrics.backpressure_events += 1u64
+    p.metrics.underruns += 1u64
+    true
+}
+
+priv fn audio_player_close_codec(mut p: AudioPlayer) needs { AudioCodecContexts } {
+    let old = std.mem.take(mut p.codec)
+    match old {
+        .Some(h) => AudioCodecContexts.contexts_close(h),
+        .None => (),
+    }
+}
+
+priv fn audio_player_open_codec(mut p: AudioPlayer) -> Result<u64, PlaybackError> needs { AudioCodecContexts } {
+    audio_player_close_codec(mut p)
+    if !AudioCodecContexts.contexts_available() { return .Err(.MissingDependency) }
+    let h = match AudioCodecContexts.contexts_open() {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    match AudioCodecContexts.contexts_reset(h) {
+        .Ok(_) => (),
+        .Err(e) => { AudioCodecContexts.contexts_close(h); return .Err(e) },
+    }
+    p.codec = .Some(h)
+    .Ok(h)
+}
+
+priv fn audio_player_ensure_codec(mut p: AudioPlayer) -> Result<u64, PlaybackError> needs { AudioCodecContexts } {
+    match p.codec {
+        .Some(h) => {
+            match AudioCodecContexts.contexts_reset(h) {
+                .Ok(_) => .Ok(h),
+                .Err(e) => .Err(e),
+            }
+        },
+        .None => audio_player_open_codec(mut p),
+    }
+}
+
+pub fn AudioPlayer.new(config: AudioPlayerConfig) -> AudioPlayer {
+    let cfg = if AudioPlayerConfig.validate(config) is .Ok(_) { config } else { AudioPlayerConfig.default() }
+    AudioPlayer { config: cfg, volume: cfg.volume, metrics: PlaybackMetrics {}, state: .Idle }
+}
+
+pub fn AudioPlayer.config(p: AudioPlayer) -> AudioPlayerConfig { p.config }
+pub fn AudioPlayer.state(p: AudioPlayer) -> PlaybackState { p.state }
+pub fn AudioPlayer.volume(p: AudioPlayer) -> f32 { p.volume }
+pub fn AudioPlayer.metrics(p: AudioPlayer) -> PlaybackMetrics { p.metrics.clone() }
+pub fn AudioPlayer.buffered_frames(p: AudioPlayer) -> u64 { p.queue.len() }
+pub fn AudioPlayer.track_loaded(p: AudioPlayer) -> bool { p.track is .Some(_) }
+pub fn AudioPlayer.guild_id(p: AudioPlayer) -> str { p.guild_id.clone() }
+
+pub fn AudioPlayer.bind_guild(mut p: AudioPlayer, guild_id: str) {
+    p.guild_id = guild_id.clone()
+}
+
+pub fn AudioPlayer.track_duration_ms(p: AudioPlayer) -> u64 {
+    match p.track {
+        .Some(t) => t.duration_ms,
+        .None => 0u64,
+    }
+}
+
+priv fn track_total_frames(p: AudioPlayer) -> u64 {
+    match p.track {
+        .Some(t) => t.frames.len(),
+        .None => 0u64,
+    }
+}
+
+priv fn frame_duration_ms(samples: u32) -> u64 {
+    let ms = (samples.to_u64() * 1000u64 + 24000u64) / 48000u64
+    if ms == 0u64 { 1u64 } else { ms }
+}
+
+priv fn refill_queue(mut p: AudioPlayer) {
+    let total = track_total_frames(p)
+    while p.queue.len() < p.config.buffer_capacity_frames && p.next_source_index < total {
+        let frame = match p.track {
+            .Some(t) => t.frames[p.next_source_index].clone(),
+            .None => break,
+        }
+        p.queue.push(move frame)
+        p.next_source_index += 1u64
+        p.metrics.frames_enqueued += 1u64
+    }
+    if p.queue.len() > p.metrics.buffer_high_water { p.metrics.buffer_high_water = p.queue.len() }
+}
+
+priv fn emit_state(p: AudioPlayer) needs { AudioSink } {
+    AudioSink.state_changed(p.guild_id, p.state, p.metrics)
+}
+
+priv fn is_cancelled(cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    match cancel {
+        .Some(t) => t.is_cancelled(),
+        .None => false,
+    }
+}
+
+pub fn AudioPlayer.load(mut p: AudioPlayer, move track: AudioTrack) -> Result<(), PlaybackError> needs { AudioCodecContexts } {
+    let loaded = track
+    if loaded.frames.len() == 0u64 { return .Err(.InvalidAudio) }
+    if p.volume != 1.0f32 {
+        let ctx = audio_player_open_codec(mut p)?
+        loaded.apply_volume_with_context(p.volume, ctx)?
+    } else {
+        audio_player_close_codec(mut p)
+    }
+    let skipped_on_replace = p.queue.len()
+    p.track = .Some(loaded)
+    p.queue.clear()
+    p.next_source_index = 0u64
+    p.state = .Buffering
+    p.next_due_ms = 0u64
+    p.last_now_ms = 0u64
+    p.total_scheduled_ms = 0u64
+    p.prev_drift_ms = 0i64
+    p.late_streak = 0u64
+    p.recovery_started_ms = .None
+    p.metrics = PlaybackMetrics {}
+    p.metrics.frames_skipped = skipped_on_replace
+    refill_queue(mut p)
+    if p.queue.len() == 0u64 { return .Err(.InvalidAudio) }
+    .Ok(())
+}
+
+pub fn AudioPlayer.load_source(mut p: AudioPlayer, move source: AudioSource) -> Result<(), PlaybackError> needs { AudioEncoder, AudioCodecContexts } {
+    let track = match AudioTrack.from_source(source) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    p.load(track)
+}
+
+pub fn AudioPlayer.set_volume(mut p: AudioPlayer, volume: f32) -> Result<(), PlaybackError> needs { AudioCodecContexts } {
+    if !(volume >= 0.0f32 && volume <= 2.0f32) { return .Err(.InvalidVolume) }
+    if p.track is .Some(_) && volume != p.volume {
+        let old_track = std.mem.take(mut p.track)
+        let .Some(track) = old_track else { p.volume = volume; return .Ok(()) }
+        let ctx = match audio_player_ensure_codec(mut p) {
+            .Ok(c) => c,
+            .Err(e) => { p.track = .Some(track); return .Err(e) },
+        }
+        let res = track.apply_volume_with_context(volume, ctx)
+        if res is .Err(_) {
+            let .Err(e) = res else { return .Err(.EncoderFailed) }
+            p.track = .Some(track)
+            return .Err(e)
+        }
+        let consumed = p.next_source_index - p.queue.len()
+        p.metrics.frames_skipped += p.queue.len()
+        p.track = .Some(track)
+        p.queue.clear()
+        p.next_source_index = consumed
+        refill_queue(mut p)
+    }
+    p.volume = volume
+    .Ok(())
+}
+
+pub fn AudioPlayer.play(mut p: AudioPlayer, now_ms: u64) -> Result<(), PlaybackError> {
+    if p.track is .None { return .Err(.NotLoaded) }
+    match p.state {
+        .Playing => .Ok(()),
+        .Paused | .Buffering | .Idle | .Stopped | .Completed | .Failed => {
+            if p.queue.len() == 0u64 { refill_queue(mut p) }
+            if p.queue.len() == 0u64 {
+                if track_total_frames(p) == 0u64 { return .Err(.InvalidAudio) }
+                p.state = .Completed
+                return .Ok(())
+            }
+            if p.metrics.started_at_ms == 0u64 { p.metrics.started_at_ms = now_ms }
+            p.state = .Playing
+            p.next_due_ms = now_ms
+            p.last_now_ms = now_ms
+            p.recovery_started_ms = .None
+            .Ok(())
+        },
+    }
+}
+
+pub fn AudioPlayer.pause(mut p: AudioPlayer, now_ms: u64) -> Result<(), PlaybackError> {
+    if !(p.state is .Playing) { return .Err(.InvalidState) }
+    p.state = .Paused
+    p.last_now_ms = now_ms
+    p.recovery_started_ms = .None
+    .Ok(())
+}
+
+/// Manager-backed pause: pauses playback and clears Speaking on the owning voice session.
+pub fn AudioPlayer.pause_voice(mut p: AudioPlayer, mut manager: VoiceManager, now_ms: u64) -> Result<(), PlaybackError> needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    let res = p.pause(now_ms)
+    if res is .Ok(_) {
+        let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
+    }
+    res
+}
+
+pub fn AudioPlayer.stop(mut p: AudioPlayer, now_ms: u64) -> PlaybackMetrics needs { AudioCodecContexts } {
+    p.last_now_ms = now_ms
+    p.metrics.frames_skipped += p.queue.len()
+    p.queue.clear()
+    p.track = .None
+    p.next_source_index = 0u64
+    p.state = .Stopped
+    p.recovery_started_ms = .None
+    audio_player_close_codec(mut p)
+    p.metrics.clone()
+}
+
+pub fn AudioPlayer.cancel(mut p: AudioPlayer, now_ms: u64) -> PlaybackMetrics needs { AudioCodecContexts } {
+    p.last_now_ms = now_ms
+    p.metrics.frames_skipped += p.queue.len()
+    p.queue.clear()
+    p.track = .None
+    p.next_source_index = 0u64
+    p.state = .Stopped
+    p.metrics.cancellations += 1u64
+    p.recovery_started_ms = .None
+    audio_player_close_codec(mut p)
+    p.metrics.clone()
+}
+
+/// Explicit destruction closes any codec context and discards playback state.
+pub fn AudioPlayer.destroy(mut p: AudioPlayer, now_ms: u64) needs { AudioCodecContexts } {
+    let _ = p.stop(now_ms)
+    p.state = .Stopped
+}
+
+/// Manager-backed stop: clears Speaking on the owning voice session before stopping playback.
+pub fn AudioPlayer.stop_voice(mut p: AudioPlayer, mut manager: VoiceManager, now_ms: u64) -> PlaybackMetrics needs { VoiceTransport, VoiceUdp, DaveProvider, AudioCodecContexts } {
+    let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
+    p.stop(now_ms)
+}
+
+/// Manager-backed cancel: clears Speaking on the owning voice session before cancelling playback.
+pub fn AudioPlayer.cancel_voice(mut p: AudioPlayer, mut manager: VoiceManager, now_ms: u64) -> PlaybackMetrics needs { VoiceTransport, VoiceUdp, DaveProvider, AudioCodecContexts } {
+    let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
+    p.cancel(now_ms)
+}
+
+/// Manager-backed destruction: clears Speaking best-effort and closes codec/playback state.
+pub fn AudioPlayer.destroy_voice(mut p: AudioPlayer, mut manager: VoiceManager, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider, AudioCodecContexts } {
+    let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
+    p.destroy(now_ms)
+}
+
+pub fn AudioPlayer.pump(mut p: AudioPlayer, now_ms: u64, cancel: Option<std.tasks.CancelToken>) -> PlaybackPumpReport needs { AudioSink, AudioCodecContexts, std.tasks.Tasks } {
+    let previous = p.state
+    if is_cancelled(cancel) {
+        audio_player_close_codec(mut p)
+        p.metrics.frames_skipped += p.queue.len()
+        p.queue.clear()
+        p.track = .None
+        p.next_source_index = 0u64
+        p.state = .Stopped
+        p.metrics.cancellations += 1u64
+        p.recovery_started_ms = .None
+        emit_state(p)
+        return PlaybackPumpReport { state: p.state, frames_sent: 0u64, underruns: p.metrics.underruns, overruns: p.metrics.overruns, buffer_len: p.queue.len(), drift_ms: p.metrics.drift_ms }
+    }
+    if p.state is .Buffering {
+        refill_queue(mut p)
+        if p.queue.len() >= p.config.initial_buffer_frames || p.queue.len() == track_total_frames(p) {
+            if p.metrics.started_at_ms == 0u64 { p.metrics.started_at_ms = now_ms }
+            p.state = .Playing
+            p.next_due_ms = now_ms
+        }
+    }
+    p.last_now_ms = now_ms
+    if p.state is .Playing {
+        refill_queue(mut p)
+        let sent = 0u64
+        let pump_started_late = false
+        while sent < p.config.max_frames_per_pump {
+            if p.queue.len() == 0u64 {
+                if p.next_source_index >= track_total_frames(p) {
+                    p.state = .Completed
+                } else {
+                    p.metrics.underruns += 1u64
+                }
+                break
+            }
+            if now_ms < p.next_due_ms { break }
+            let original_due_ms = p.next_due_ms
+            if now_ms > p.next_due_ms { pump_started_late = true }
+            if now_ms > p.next_due_ms && now_ms - p.next_due_ms > p.config.max_catchup_ms {
+                p.metrics.overruns += 1u64
+                p.next_due_ms = now_ms
+            }
+            let scheduled_due_ms = p.next_due_ms
+            let bytes = p.queue[0u64].bytes.clone()
+            let samples = p.queue[0u64].samples
+            let result = AudioSink.push(p.guild_id, bytes.view_of(), samples, original_due_ms)
+            match result {
+                .Accepted => {
+                    let .Some(popped) = p.queue.try_remove(0u64) else { break }
+                    let _ = popped
+                    let (next_drift, next_streak) = audio_timing_record(mut p.metrics, now_ms, original_due_ms, scheduled_due_ms, p.prev_drift_ms, p.late_streak)
+                    p.prev_drift_ms = next_drift
+                    p.late_streak = next_streak
+                    p.metrics.frames_played += 1u64
+                    p.metrics.bytes_sent += bytes.len()
+                    p.metrics.last_frame_at_ms = now_ms
+                    let dur = frame_duration_ms(samples)
+                    p.total_scheduled_ms += dur
+                    p.metrics.scheduled_ms = p.total_scheduled_ms
+                    p.next_due_ms = scheduled_due_ms.wrapping_add(dur)
+                    sent += 1u64
+                },
+                .Backpressure => {
+                    p.metrics.backpressure_events += 1u64
+                    p.metrics.underruns += 1u64
+                    p.metrics.delayed_frames += 1u64
+                    break
+                },
+                .Failed => {
+                    p.metrics.underruns += 1u64
+                    p.metrics.frames_dropped += 1u64
+                    p.state = .Failed
+                    break
+                },
+            }
+        }
+        if sent > 1u64 && pump_started_late {
+            p.metrics.catch_up_bursts += 1u64
+            if sent > p.metrics.max_catch_up_frames { p.metrics.max_catch_up_frames = sent }
+        }
+        if p.state is .Playing && p.queue.len() == 0u64 && p.next_source_index >= track_total_frames(p) {
+            p.state = .Completed
+        }
+        if p.state is .Completed || p.state is .Failed {
+            audio_player_close_codec(mut p)
+        }
+        refill_queue(mut p)
+        if p.state != previous { emit_state(p) }
+        return PlaybackPumpReport { state: p.state, frames_sent: sent, underruns: p.metrics.underruns, overruns: p.metrics.overruns, buffer_len: p.queue.len(), drift_ms: p.metrics.drift_ms }
+    }
+    if p.state != previous { emit_state(p) }
+    PlaybackPumpReport { state: p.state, frames_sent: 0u64, underruns: p.metrics.underruns, overruns: p.metrics.overruns, buffer_len: p.queue.len(), drift_ms: p.metrics.drift_ms }
+}
+
+/// Drive the real `VoiceManager` media transport path with scheduled Opus frames. The manager
+/// performs DAVE frame encryption (when required/ready), transport encryption and UDP delivery.
+pub fn AudioPlayer.pump_voice(mut p: AudioPlayer, mut manager: VoiceManager, now_ms: u64, cancel: Option<std.tasks.CancelToken>) -> PlaybackPumpReport needs { VoiceTransport, VoiceUdp, DaveProvider, AudioCodecContexts, std.tasks.Tasks } {
+    let previous = p.state
+    if is_cancelled(cancel) {
+        let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
+        audio_player_close_codec(mut p)
+        p.metrics.frames_skipped += p.queue.len()
+        p.queue.clear()
+        p.track = .None
+        p.next_source_index = 0u64
+        p.state = .Stopped
+        p.metrics.cancellations += 1u64
+        p.recovery_started_ms = .None
+        return PlaybackPumpReport { state: p.state, frames_sent: 0u64, underruns: p.metrics.underruns, overruns: p.metrics.overruns, buffer_len: p.queue.len(), drift_ms: p.metrics.drift_ms }
+    }
+    if p.state is .Buffering {
+        refill_queue(mut p)
+        if p.queue.len() >= p.config.initial_buffer_frames || p.queue.len() == track_total_frames(p) {
+            if p.metrics.started_at_ms == 0u64 { p.metrics.started_at_ms = now_ms }
+            p.state = .Playing
+            p.next_due_ms = now_ms
+        }
+    }
+    p.last_now_ms = now_ms
+    if p.state is .Playing {
+        refill_queue(mut p)
+        let sent = 0u64
+        let pump_started_late = false
+        while sent < p.config.max_frames_per_pump {
+            if p.queue.len() == 0u64 {
+                if p.next_source_index >= track_total_frames(p) {
+                    p.state = .Completed
+                } else {
+                    p.metrics.underruns += 1u64
+                }
+                break
+            }
+            if now_ms < p.next_due_ms { break }
+            let original_due_ms = p.next_due_ms
+            if now_ms > p.next_due_ms { pump_started_late = true }
+            if now_ms > p.next_due_ms && now_ms - p.next_due_ms > p.config.max_catchup_ms {
+                p.metrics.overruns += 1u64
+                p.next_due_ms = now_ms
+            }
+            let scheduled_due_ms = p.next_due_ms
+            let gate = voice_send_gate(manager, p.guild_id)
+            if gate is .Transient {
+                p.metrics.delayed_frames += 1u64
+                let _ = audio_player_recovery_wait(mut p, now_ms)
+                break
+            }
+            if gate is .Permanent {
+                audio_player_fail_permanent(mut p)
+                break
+            }
+            let bytes = p.queue[0u64].bytes.clone()
+            let samples = p.queue[0u64].samples
+            let send_res = VoiceManager.send_audio_frame_at_with_dave(mut manager, p.guild_id, bytes.view_of(), samples, now_ms)
+            match send_res {
+                .Ok(_) => {
+                    let .Some(popped) = p.queue.try_remove(0u64) else { break }
+                    let _ = popped
+                    p.recovery_started_ms = .None
+                    let (next_drift, next_streak) = audio_timing_record(mut p.metrics, now_ms, original_due_ms, scheduled_due_ms, p.prev_drift_ms, p.late_streak)
+                    p.prev_drift_ms = next_drift
+                    p.late_streak = next_streak
+                    p.metrics.frames_played += 1u64
+                    p.metrics.bytes_sent += bytes.len()
+                    p.metrics.last_frame_at_ms = now_ms
+                    let dur = frame_duration_ms(samples)
+                    p.total_scheduled_ms += dur
+                    p.metrics.scheduled_ms = p.total_scheduled_ms
+                    p.next_due_ms = scheduled_due_ms.wrapping_add(dur)
+                    sent += 1u64
+                },
+                .Err(e) => {
+                    if e is .QueueFull || e is .DAVEUnavailable || e is .NotReady || e is .TransportUnavailable {
+                        // Transient: DAVE transition/epoch, reconnect or outbound backpressure.
+                        // Keep the frame queued and retry on a later tick until the recovery deadline.
+                        p.metrics.delayed_frames += 1u64
+                        let _ = audio_player_recovery_wait(mut p, now_ms)
+                    } else {
+                        // Permanent (for example invalid frame, seal failure, missing media or a
+                        // readiness prerequisite removed while transport stayed ready).
+                        audio_player_fail_permanent(mut p)
+                    }
+                    break
+                },
+            }
+        }
+        if sent > 1u64 && pump_started_late {
+            p.metrics.catch_up_bursts += 1u64
+            if sent > p.metrics.max_catch_up_frames { p.metrics.max_catch_up_frames = sent }
+        }
+        if p.state is .Playing && p.queue.len() == 0u64 && p.next_source_index >= track_total_frames(p) {
+            p.state = .Completed
+        }
+        if p.state is .Completed || p.state is .Failed {
+            let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
+            p.recovery_started_ms = .None
+            audio_player_close_codec(mut p)
+        }
+        refill_queue(mut p)
+        return PlaybackPumpReport { state: p.state, frames_sent: sent, underruns: p.metrics.underruns, overruns: p.metrics.overruns, buffer_len: p.queue.len(), drift_ms: p.metrics.drift_ms }
+    }
+    if p.state != previous { let _ = previous }
+    PlaybackPumpReport { state: p.state, frames_sent: 0u64, underruns: p.metrics.underruns, overruns: p.metrics.overruns, buffer_len: p.queue.len(), drift_ms: p.metrics.drift_ms }
+}
+
+
+
+
+
+
+

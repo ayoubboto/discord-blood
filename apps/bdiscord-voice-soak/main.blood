@@ -1,0 +1,827 @@
+/// Real wall-clock offline soak for streaming music playback, multi-guild interleaving,
+/// cancellation, stream-handle churn and resource cleanup. Run through `scripts/run-soak.ps1`
+/// with a duration of at least 600 seconds for the M5.6 verification checkpoint.
+namespace bdiscord_voice_soak;
+
+/// Histogram cap for original-deadline lateness (milliseconds); values above the cap are recorded
+/// in the last bucket while the true max remains tracked separately.
+priv const SOAK_LATENESS_HISTOGRAM_MAX_MS: u64 = 1000u64;
+
+priv fn soak_pcm_packet(pcm: [i16], frame_samples: u32) -> Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError> {
+    if pcm.len() == 0u64 || frame_samples == 0u32 || frame_samples > bdiscord_voice.MAX_OPUS_FRAME_SAMPLES {
+        return .Err(.InvalidAudio)
+    }
+    let frames: Vec<bdiscord_voice.OpusFrame> = []
+    let at = 0u64
+    let left = pcm.len()
+    let frame_i16 = frame_samples.to_u64() * 2u64
+    while left > 0u64 {
+        let take = if left < frame_i16 { left } else { frame_i16 }
+        let samples = (take / 2u64).to_u32()
+        let raw: Vec<u8> = []
+        raw.push_byte(0xAAu8)
+        raw.push_byte(0x55u8)
+        for i in 0..take {
+            let v = pcm[at + i].to_u16()
+            raw.push_byte((v & 0xffu16).to_u8())
+            raw.push_byte(((v >> 8u16) & 0xffu16).to_u8())
+        }
+        let .Ok(frame) = bdiscord_voice.OpusFrame.new(raw, samples) else { return .Err(.EncoderFailed) }
+        frames.push(frame)
+        at += take
+        left -= take
+    }
+    .Ok(frames)
+}
+
+priv fn soak_decode(frame: [u8]) -> Result<Vec<i16>, bdiscord_voice.PlaybackError> {
+    if frame.len() < 4u64 || frame[0u64] != 0xAAu8 || frame[1u64] != 0x55u8 || (frame.len() - 2u64) % 4u64 != 0u64 {
+        return .Err(.DecoderFailed)
+    }
+    let pcm: Vec<i16> = []
+    let at = 2u64
+    while at < frame.len() {
+        pcm.push(std.bytes.load_i16_le(frame, at))
+        at += 2u64
+    }
+    .Ok(pcm)
+}
+
+priv struct SoakCodecState {
+    next_handle: u64 = 1u64,
+    active: Vec<u64> = [],
+    opened: u64 = 0u64,
+    closed: u64 = 0u64,
+    resets: u64 = 0u64,
+    max_active: u64 = 0u64,
+}
+
+priv fn soak_codec_shutdown(move state: std.sync.Mutex<SoakCodecState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv fn soak_codec_contains(s: SoakCodecState, handle: u64) -> bool {
+    for i in 0..s.active.len() {
+        if s.active[i] == handle { return true }
+    }
+    false
+}
+
+priv service SoakCodecCtl {
+    fn reset();
+    fn active() -> u64;
+    fn opened() -> u64;
+    fn closed() -> u64;
+    fn resets() -> u64;
+    fn max_active() -> u64;
+}
+
+priv layer SoakEncoder: bdiscord_voice.AudioEncoder, bdiscord_voice.AudioCodecContexts, SoakCodecCtl {
+    let state: std.sync.Mutex<SoakCodecState> = std.sync.Mutex.new(SoakCodecState {})
+    defer soak_codec_shutdown(move state)
+
+    fn available() -> bool { true }
+    fn name() -> str { "soak-pcm" }
+    fn encode_pcm_48k_stereo(pcm: [i16], frame_samples: u32) -> Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError> {
+        soak_pcm_packet(pcm, frame_samples)
+    }
+    fn decode_opus_48k_stereo(frame: [u8], frame_samples: u32) -> Result<Vec<i16>, bdiscord_voice.PlaybackError> {
+        let _ = frame_samples
+        soak_decode(frame)
+    }
+    fn contexts_available() -> bool { true }
+    fn contexts_capacity() -> u64 { 63u64 }
+    fn contexts_open() -> Result<u64, bdiscord_voice.PlaybackError> {
+        std.sync.Mutex.with<SoakCodecState, Result<u64, bdiscord_voice.PlaybackError>>(state, |mut s: SoakCodecState| -> Result<u64, bdiscord_voice.PlaybackError> {
+            let id = s.next_handle
+            s.next_handle += 1u64
+            s.active.push(id)
+            s.opened += 1u64
+            if s.active.len() > s.max_active { s.max_active = s.active.len() }
+            .Ok(id)
+        })
+    }
+    fn contexts_close(handle: u64) {
+        std.sync.Mutex.with<SoakCodecState, ()>(state, |mut s: SoakCodecState| {
+            for i in 0..s.active.len() {
+                if s.active[i] == handle {
+                    let _ = s.active.try_remove(i)
+                    s.closed += 1u64
+                    return
+                }
+            }
+        })
+    }
+    fn contexts_reset(handle: u64) -> Result<(), bdiscord_voice.PlaybackError> {
+        std.sync.Mutex.with<SoakCodecState, Result<(), bdiscord_voice.PlaybackError>>(state, |mut s: SoakCodecState| -> Result<(), bdiscord_voice.PlaybackError> {
+            if !soak_codec_contains(s, handle) { return .Err(.InvalidState) }
+            s.resets += 1u64
+            .Ok(())
+        })
+    }
+    fn contexts_encode(handle: u64, pcm: [i16], frame_samples: u32) -> Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError> {
+        std.sync.Mutex.with<SoakCodecState, Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError>>(state, |mut s: SoakCodecState| -> Result<Vec<bdiscord_voice.OpusFrame>, bdiscord_voice.PlaybackError> {
+            if !soak_codec_contains(s, handle) { return .Err(.InvalidState) }
+            soak_pcm_packet(pcm, frame_samples)
+        })
+    }
+    fn contexts_decode(handle: u64, frame: [u8], frame_samples: u32) -> Result<Vec<i16>, bdiscord_voice.PlaybackError> {
+        std.sync.Mutex.with<SoakCodecState, Result<Vec<i16>, bdiscord_voice.PlaybackError>>(state, |mut s: SoakCodecState| -> Result<Vec<i16>, bdiscord_voice.PlaybackError> {
+            let _ = frame_samples
+            if !soak_codec_contains(s, handle) { return .Err(.InvalidState) }
+            soak_decode(frame)
+        })
+    }
+    fn reset() {
+        std.sync.Mutex.with<SoakCodecState, ()>(state, |mut s: SoakCodecState| {
+            s.next_handle = 1u64
+            s.active.clear()
+            s.opened = 0u64
+            s.closed = 0u64
+            s.resets = 0u64
+            s.max_active = 0u64
+        })
+    }
+    fn active() -> u64 { std.sync.Mutex.with<SoakCodecState, u64>(state, |mut s: SoakCodecState| -> u64 { s.active.len() }) }
+    fn opened() -> u64 { std.sync.Mutex.with<SoakCodecState, u64>(state, |mut s: SoakCodecState| -> u64 { s.opened }) }
+    fn closed() -> u64 { std.sync.Mutex.with<SoakCodecState, u64>(state, |mut s: SoakCodecState| -> u64 { s.closed }) }
+    fn resets() -> u64 { std.sync.Mutex.with<SoakCodecState, u64>(state, |mut s: SoakCodecState| -> u64 { s.resets }) }
+    fn max_active() -> u64 { std.sync.Mutex.with<SoakCodecState, u64>(state, |mut s: SoakCodecState| -> u64 { s.max_active }) }
+}
+
+@derive(Eq, Show)
+priv struct SoakDriftStats {
+    pub samples: u64 = 0u64,
+    pub median_ms: u64 = 0u64,
+    pub p95_ms: u64 = 0u64,
+    pub p99_ms: u64 = 0u64,
+    pub max_ms: u64 = 0u64,
+    pub late_frames: u64 = 0u64,
+    pub missed_deadlines: u64 = 0u64,
+    pub max_consecutive_late: u64 = 0u64,
+    pub cadence_samples: u64 = 0u64,
+    pub cadence_avg_ms: u64 = 0u64,
+    pub cadence_max_gap_ms: u64 = 0u64,
+}
+
+priv struct SoakGuildState {
+    slot: u64 = 0u64,
+    pushes: u64 = 0u64,
+    drift_counts: Vec<u64> = [],
+    drift_samples: u64 = 0u64,
+    drift_max_ms: u64 = 0u64,
+    late_frames: u64 = 0u64,
+    missed_deadlines: u64 = 0u64,
+    consecutive_late: u64 = 0u64,
+    max_consecutive_late: u64 = 0u64,
+    cadence_samples: u64 = 0u64,
+    cadence_total_ms: u64 = 0u64,
+    cadence_max_gap_ms: u64 = 0u64,
+    last_push_ms: u64 = 0u64,
+    has_last_push: bool = false,
+}
+
+priv struct SoakOutlier {
+    lateness_ms: u64 = 0u64,
+    tick_id: u64 = 0u64,
+    relative_ms: u64 = 0u64,
+    expected_deadline_ms: u64 = 0u64,
+    actual_execution_ms: u64 = 0u64,
+    tick_duration_ms: u64 = 0u64,
+    tick_duration_us: u64 = 0u64,
+    sleep_overshoot_ms: u64 = 0u64,
+    recovery_action: str = "late_frame",
+    queue_depth: u64 = 0u64,
+    track_queue_depth: u64 = 0u64,
+    guild_slot: u64 = 0u64,
+}
+
+priv struct SoakSinkState {
+    pushes: u64 = 0u64,
+    bytes: u64 = 0u64,
+    state_changes: u64 = 0u64,
+    start_ms: u64 = 0u64,
+    tick_ms: u64 = 0u64,
+    tick_id: u64 = 0u64,
+    tick_start_ms: u64 = 0u64,
+    queue_depth: u64 = 0u64,
+    track_queue_depth: u64 = 0u64,
+    drift_counts: Vec<u64> = [],
+    drift_samples: u64 = 0u64,
+    drift_max_ms: u64 = 0u64,
+    late_frames: u64 = 0u64,
+    missed_deadlines: u64 = 0u64,
+    max_consecutive_late: u64 = 0u64,
+    cadence_samples: u64 = 0u64,
+    cadence_total_ms: u64 = 0u64,
+    cadence_max_gap_ms: u64 = 0u64,
+    last_push_ms: Vec<(str, u64)> = [],
+    consecutive_late: Vec<(str, u64)> = [],
+    guilds: Vec<SoakGuildState> = [],
+    outliers: Vec<SoakOutlier> = [],
+}
+
+priv fn soak_sink_shutdown(move state: std.sync.Mutex<SoakSinkState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv fn soak_percentile_ms(counts: Vec<u64>, total: u64, pct: u64) -> u64 {
+    if total == 0u64 || counts.len() == 0u64 { return 0u64 }
+    let target = (total * pct + 99u64) / 100u64
+    let want = if target == 0u64 { 1u64 } else { target }
+    let acc = 0u64
+    for i in 0..counts.len() {
+        acc += counts[i]
+        if acc >= want { return i }
+    }
+    counts.len() - 1u64
+}
+
+priv fn soak_pair_get(entries: Vec<(str, u64)>, key: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].0 == key { return .Some(entries[i].1) }
+    }
+    .None
+}
+
+priv fn soak_pair_put(mut entries: Vec<(str, u64)>, key: str, value: u64) {
+    for i in 0..entries.len() {
+        if entries[i].0 == key {
+            entries[i].1 = value
+            return
+        }
+    }
+    entries.push((key.clone(), value))
+}
+
+priv fn soak_guild_slot(guild_id: str) -> Option<u64> {
+    if guild_id == "1001" { return .Some(0u64) }
+    if guild_id == "1002" { return .Some(1u64) }
+    if guild_id == "1003" { return .Some(2u64) }
+    .None
+}
+
+priv fn soak_guild_state(slot: u64) -> SoakGuildState {
+    SoakGuildState { slot, drift_counts: Vec.filled(SOAK_LATENESS_HISTOGRAM_MAX_MS + 1u64, 0u64) }
+}
+
+priv fn soak_guilds_new() -> Vec<SoakGuildState> {
+    [soak_guild_state(0u64), soak_guild_state(1u64), soak_guild_state(2u64)]
+}
+
+priv service SoakSinkCtl {
+    fn reset();
+    fn set_start_ms(ms: u64);
+    fn set_tick_context(tick_id: u64, tick_start_ms: u64, queue_depth: u64, track_queue_depth: u64);
+    fn finish_tick(tick_id: u64, duration_ms: u64, duration_us: u64, sleep_overshoot_ms: u64);
+    fn drift_stats() -> SoakDriftStats;
+    fn guilds_json() -> str;
+    fn outliers_json() -> str;
+    fn pushes() -> u64;
+    fn bytes() -> u64;
+    fn state_changes() -> u64;
+}
+
+priv layer SoakSink: bdiscord_voice.AudioSink, SoakSinkCtl {
+    let state: std.sync.Mutex<SoakSinkState> = std.sync.Mutex.new(SoakSinkState {})
+    defer soak_sink_shutdown(move state)
+
+    /// The sink receives the original pre-reanchor due deadline from the player; `lateness` here
+    /// is therefore original-deadline lateness, reported under explicitly named fields below.
+    fn push(guild_id: str, frame: [u8], samples: u32, due_ms: u64) -> bdiscord_voice.SinkResult {
+        let _ = samples
+        std.sync.Mutex.with<SoakSinkState, bdiscord_voice.SinkResult>(state, |mut s: SoakSinkState| -> bdiscord_voice.SinkResult {
+            s.pushes += 1u64
+            s.bytes += frame.len()
+            if guild_id != "1099" {
+                let lateness = if s.tick_ms > due_ms { s.tick_ms - due_ms } else { 0u64 }
+                let bucket = if lateness > SOAK_LATENESS_HISTOGRAM_MAX_MS { SOAK_LATENESS_HISTOGRAM_MAX_MS } else { lateness }
+                if s.drift_counts.len() == 0u64 { s.drift_counts = Vec.filled(SOAK_LATENESS_HISTOGRAM_MAX_MS + 1u64, 0u64) }
+                if bucket < s.drift_counts.len() { s.drift_counts[bucket] += 1u64 }
+                s.drift_samples += 1u64
+                if lateness > s.drift_max_ms { s.drift_max_ms = lateness }
+                let prev_consecutive = match soak_pair_get(s.consecutive_late, guild_id) {
+                    .Some(v) => v,
+                    .None => 0u64,
+                }
+                if lateness > 0u64 {
+                    s.late_frames += 1u64
+                    if lateness >= 20u64 { s.missed_deadlines += 1u64 }
+                    let next_consecutive = prev_consecutive + 1u64
+                    soak_pair_put(mut s.consecutive_late, guild_id, next_consecutive)
+                    if next_consecutive > s.max_consecutive_late { s.max_consecutive_late = next_consecutive }
+                } else {
+                    soak_pair_put(mut s.consecutive_late, guild_id, 0u64)
+                }
+                match soak_pair_get(s.last_push_ms, guild_id) {
+                    .Some(prev) => {
+                        if s.tick_ms >= prev {
+                            let gap = s.tick_ms - prev
+                            s.cadence_samples += 1u64
+                            s.cadence_total_ms += gap
+                            if gap > s.cadence_max_gap_ms { s.cadence_max_gap_ms = gap }
+                        }
+                    },
+                    .None => (),
+                }
+                soak_pair_put(mut s.last_push_ms, guild_id, s.tick_ms)
+                if s.guilds.len() == 0u64 { s.guilds = soak_guilds_new() }
+                if soak_guild_slot(guild_id) is .Some(slot) {
+                    for i in 0..s.guilds.len() {
+                        if s.guilds[i].slot == slot {
+                            s.guilds[i].pushes += 1u64
+                            if s.guilds[i].drift_counts.len() == 0u64 { s.guilds[i].drift_counts = Vec.filled(SOAK_LATENESS_HISTOGRAM_MAX_MS + 1u64, 0u64) }
+                            if bucket < s.guilds[i].drift_counts.len() { s.guilds[i].drift_counts[bucket] += 1u64 }
+                            s.guilds[i].drift_samples += 1u64
+                            if lateness > s.guilds[i].drift_max_ms { s.guilds[i].drift_max_ms = lateness }
+                            if lateness > 0u64 {
+                                s.guilds[i].late_frames += 1u64
+                                if lateness >= 20u64 { s.guilds[i].missed_deadlines += 1u64 }
+                                s.guilds[i].consecutive_late += 1u64
+                                if s.guilds[i].consecutive_late > s.guilds[i].max_consecutive_late { s.guilds[i].max_consecutive_late = s.guilds[i].consecutive_late }
+                            } else {
+                                s.guilds[i].consecutive_late = 0u64
+                            }
+                            if s.guilds[i].has_last_push && s.tick_ms >= s.guilds[i].last_push_ms {
+                                let g = s.tick_ms - s.guilds[i].last_push_ms
+                                s.guilds[i].cadence_samples += 1u64
+                                s.guilds[i].cadence_total_ms += g
+                                if g > s.guilds[i].cadence_max_gap_ms { s.guilds[i].cadence_max_gap_ms = g }
+                            }
+                            s.guilds[i].last_push_ms = s.tick_ms
+                            s.guilds[i].has_last_push = true
+                            break
+                        }
+                    }
+                }
+                if lateness >= 20u64 {
+                    let rel_now = if s.tick_ms >= s.start_ms { s.tick_ms - s.start_ms } else { 0u64 }
+                    let rel_due = if due_ms >= s.start_ms { due_ms - s.start_ms } else { 0u64 }
+                    let action = if lateness > 200u64 { "overrun_reanchor" } else { "late_frame" }
+                    let item = SoakOutlier {
+                        lateness_ms: lateness,
+                        tick_id: s.tick_id,
+                        relative_ms: rel_now,
+                        expected_deadline_ms: rel_due,
+                        actual_execution_ms: rel_now,
+                        tick_duration_ms: 0u64,
+                        tick_duration_us: 0u64,
+                        sleep_overshoot_ms: 0u64,
+                        recovery_action: action,
+                        queue_depth: s.queue_depth,
+                        track_queue_depth: s.track_queue_depth,
+                        guild_slot: match soak_guild_slot(guild_id) { .Some(slot) => slot, .None => 99u64 },
+                    }
+                    if s.outliers.len() < 16u64 {
+                        s.outliers.push(item)
+                    } else {
+                        let min_i = 0u64
+                        let min_lat = s.outliers[0u64].lateness_ms
+                        for i in 1..s.outliers.len() {
+                            if s.outliers[i].lateness_ms < min_lat {
+                                min_lat = s.outliers[i].lateness_ms
+                                min_i = i
+                            }
+                        }
+                        if lateness > min_lat { s.outliers[min_i] = item }
+                    }
+                }
+            }
+            .Accepted
+        })
+    }
+    fn state_changed(guild_id: str, st: bdiscord_voice.PlaybackState, metrics: bdiscord_voice.PlaybackMetrics) {
+        let _ = guild_id
+        let _ = st
+        let _ = metrics
+        std.sync.Mutex.with<SoakSinkState, ()>(state, |mut s: SoakSinkState| { s.state_changes += 1u64 })
+    }
+    fn reset() {
+        std.sync.Mutex.with<SoakSinkState, ()>(state, |mut s: SoakSinkState| {
+            s.pushes = 0u64
+            s.bytes = 0u64
+            s.state_changes = 0u64
+            s.start_ms = 0u64
+            s.tick_ms = 0u64
+            s.tick_id = 0u64
+            s.tick_start_ms = 0u64
+            s.queue_depth = 0u64
+            s.track_queue_depth = 0u64
+            s.drift_counts = Vec.filled(SOAK_LATENESS_HISTOGRAM_MAX_MS + 1u64, 0u64)
+            s.drift_samples = 0u64
+            s.drift_max_ms = 0u64
+            s.late_frames = 0u64
+            s.missed_deadlines = 0u64
+            s.max_consecutive_late = 0u64
+            s.cadence_samples = 0u64
+            s.cadence_total_ms = 0u64
+            s.cadence_max_gap_ms = 0u64
+            s.last_push_ms.clear()
+            s.consecutive_late.clear()
+            s.guilds = soak_guilds_new()
+            s.outliers.clear()
+        })
+    }
+    fn set_start_ms(ms: u64) {
+        std.sync.Mutex.with<SoakSinkState, ()>(state, |mut s: SoakSinkState| { s.start_ms = ms })
+    }
+    fn set_tick_context(tick_id: u64, tick_start_ms: u64, queue_depth: u64, track_queue_depth: u64) {
+        std.sync.Mutex.with<SoakSinkState, ()>(state, |mut s: SoakSinkState| {
+            s.tick_id = tick_id
+            s.tick_start_ms = tick_start_ms
+            s.tick_ms = tick_start_ms
+            s.queue_depth = queue_depth
+            s.track_queue_depth = track_queue_depth
+        })
+    }
+    fn finish_tick(tick_id: u64, duration_ms: u64, duration_us: u64, sleep_overshoot_ms: u64) {
+        std.sync.Mutex.with<SoakSinkState, ()>(state, |mut s: SoakSinkState| {
+            for i in 0..s.outliers.len() {
+                if s.outliers[i].tick_id == tick_id {
+                    s.outliers[i].tick_duration_ms = duration_ms
+                    s.outliers[i].tick_duration_us = duration_us
+                    s.outliers[i].sleep_overshoot_ms = sleep_overshoot_ms
+                }
+            }
+        })
+    }
+    fn drift_stats() -> SoakDriftStats {
+        std.sync.Mutex.with<SoakSinkState, SoakDriftStats>(state, |mut s: SoakSinkState| -> SoakDriftStats {
+            let cadence_avg = if s.cadence_samples > 0u64 { s.cadence_total_ms / s.cadence_samples } else { 0u64 }
+            SoakDriftStats {
+                samples: s.drift_samples,
+                median_ms: soak_percentile_ms(s.drift_counts, s.drift_samples, 50u64),
+                p95_ms: soak_percentile_ms(s.drift_counts, s.drift_samples, 95u64),
+                p99_ms: soak_percentile_ms(s.drift_counts, s.drift_samples, 99u64),
+                max_ms: s.drift_max_ms,
+                late_frames: s.late_frames,
+                missed_deadlines: s.missed_deadlines,
+                max_consecutive_late: s.max_consecutive_late,
+                cadence_samples: s.cadence_samples,
+                cadence_avg_ms: cadence_avg,
+                cadence_max_gap_ms: s.cadence_max_gap_ms,
+            }
+        })
+    }
+    fn guilds_json() -> str {
+        std.sync.Mutex.with<SoakSinkState, str>(state, |mut s: SoakSinkState| -> str {
+            let out = std.text.with_capacity(1024u64)
+            out.push("[")
+            for i in 0..s.guilds.len() {
+                if i > 0u64 { out.push(",") }
+                let g = s.guilds[i]
+                let avg = if g.cadence_samples > 0u64 { g.cadence_total_ms / g.cadence_samples } else { 0u64 }
+                out.push("{\"slot\":${g.slot},\"pushes\":${g.pushes},\"original_deadline_lateness_samples\":${g.drift_samples},\"original_deadline_lateness_median_ms\":${soak_percentile_ms(g.drift_counts, g.drift_samples, 50u64)},\"original_deadline_lateness_p95_ms\":${soak_percentile_ms(g.drift_counts, g.drift_samples, 95u64)},\"original_deadline_lateness_p99_ms\":${soak_percentile_ms(g.drift_counts, g.drift_samples, 99u64)},\"original_deadline_lateness_max_ms\":${g.drift_max_ms},\"late_frames\":${g.late_frames},\"missed_deadlines\":${g.missed_deadlines},\"max_consecutive_late_frames\":${g.max_consecutive_late},\"cadence_samples\":${g.cadence_samples},\"cadence_avg_ms\":${avg},\"cadence_max_gap_ms\":${g.cadence_max_gap_ms}}")
+            }
+            out.push("]")
+            out
+        })
+    }
+    fn outliers_json() -> str {
+        std.sync.Mutex.with<SoakSinkState, str>(state, |mut s: SoakSinkState| -> str {
+            let out = std.text.with_capacity(2048u64)
+            out.push("[")
+            for i in 0..s.outliers.len() {
+                if i > 0u64 { out.push(",") }
+                let o = s.outliers[i]
+                out.push("{\"guild_slot\":${o.guild_slot},\"relative_ms\":${o.relative_ms},\"expected_deadline_ms\":${o.expected_deadline_ms},\"actual_execution_ms\":${o.actual_execution_ms},\"lateness_ms\":${o.lateness_ms},\"tick_duration_ms\":${o.tick_duration_ms},\"tick_duration_us\":${o.tick_duration_us},\"sleep_overshoot_ms\":${o.sleep_overshoot_ms},\"recovery_action\":\"${o.recovery_action}\",\"queue_depth\":${o.queue_depth},\"track_queue_depth\":${o.track_queue_depth}}")
+            }
+            out.push("]")
+            out
+        })
+    }
+    fn pushes() -> u64 { std.sync.Mutex.with<SoakSinkState, u64>(state, |mut s: SoakSinkState| -> u64 { s.pushes }) }
+    fn bytes() -> u64 { std.sync.Mutex.with<SoakSinkState, u64>(state, |mut s: SoakSinkState| -> u64 { s.bytes }) }
+    fn state_changes() -> u64 { std.sync.Mutex.with<SoakSinkState, u64>(state, |mut s: SoakSinkState| -> u64 { s.state_changes }) }
+}
+
+priv fn soak_seconds() -> u64 needs { std.sys.Env } {
+    let raw: str = ""
+    let args: Vec<std.bytes.Bytes> = std.os.args_bytes()
+    if args.len() > 0u64 {
+        raw = std.text.from_utf8_lossy(args[0u64].view_of()).trim().clone()
+    } else {
+        match std.sys.Env.var_non_empty("BDISCORD_SOAK_SECONDS") {
+            .Some(v) => raw = v.trim().clone(),
+            .None => (),
+        }
+    }
+    if raw.len() > 0u64 {
+        let parsed = std.num.parse_u64(raw) ?? 0u64
+        if parsed > 0u64 {
+            if parsed > 3600u64 { return 3600u64 }
+            return parsed
+        }
+    }
+    600u64
+}
+
+priv fn soak_env_u64(name: str, fallback: u64, max: u64) -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty(name) {
+        .Some(v) => {
+            let parsed = std.num.parse_u64(v.trim()) ?? fallback
+            if parsed > max { max } else { parsed }
+        },
+        .None => fallback,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let requested_seconds = 600u64
+    let heap_start = std.perf.heap_bytes()
+    let allocs_start = std.perf.heap_allocs()
+    let rss_start = std.perf.rss_bytes() ?? 0u64
+    let ok = true
+    let elapsed_ms = 0u64
+    let frames_played = 0u64
+    let underruns = 0u64
+    let overruns = 0u64
+    let max_drift_ms = 0u64
+    let max_jitter_ms = 0u64
+    let frame_buffer_high_water = 0u64
+    let track_queue_high_water = 0u64
+    let tracks_started = 0u64
+    let tracks_ended = 0u64
+    let tracks_failed = 0u64
+    let contexts_opened = 0u64
+    let contexts_closed = 0u64
+    let contexts_resets = 0u64
+    let contexts_max_active = 0u64
+    let contexts_active_final = 0u64
+    let rss_peak = rss_start
+    let rss_end = rss_start
+    let cancel_ops = 0u64
+    let cancel_total_ns = 0u64
+    let cancel_max_ns = 0u64
+    let provider_cycles = 0u64
+    let provider_errors = 0u64
+    let loop_ticks = 0u64
+    let sink_pushes = 0u64
+    let sink_bytes = 0u64
+    let sink_state_changes = 0u64
+    let drift_stats = SoakDriftStats {}
+    let guilds_json = ""
+    let outliers_json = ""
+    let player_late_frames = 0u64
+    let player_missed_deadlines = 0u64
+    let player_catch_up_bursts = 0u64
+    let player_max_catch_up_frames = 0u64
+    let player_max_delivery_gap_ms = 0u64
+    let player_max_deadline_lateness_ms = 0u64
+    let player_max_consecutive_late = 0u64
+    let player_frames_dropped = 0u64
+    let player_frames_skipped = 0u64
+    let player_delayed_frames = 0u64
+    let inject_delay_ms = 0u64
+    let inject_every_ms = 0u64
+    let injected_delays = 0u64
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Threads.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        SoakEncoder,
+        SoakSink,
+        bdiscord_voice.AudioStreamProvider.Builtin,
+    } {
+        requested_seconds = soak_seconds()
+        inject_delay_ms = soak_env_u64("BDISCORD_SOAK_INJECT_DELAY_MS", 0u64, 5_000u64)
+        inject_every_ms = soak_env_u64("BDISCORD_SOAK_INJECT_EVERY_MS", 0u64, 600_000u64)
+        if inject_delay_ms > 0u64 && inject_every_ms == 0u64 { inject_every_ms = 1_000u64 }
+        SoakCodecCtl.reset()
+        SoakSinkCtl.reset()
+        // Effective production music-bot configuration: validated MusicBotConfig.player settings
+        // (max_frames_per_pump = 4, max_catchup_ms = 200) with the controlled live-test default
+        // 30% volume (PRODUCTION_MAX_VOLUME_PERCENT remains a 50% ceiling elsewhere).
+        let pm = bdiscord_voice.PlayerManager.new(bdiscord_voice.MusicPlayerConfig {
+            volume: 0.30f32,
+            audio: bdiscord_voice.AudioPlayerConfig {
+                buffer_capacity_frames: 25u64,
+                initial_buffer_frames: 2u64,
+                max_frames_per_pump: 4u64,
+                max_catchup_ms: 200u64,
+            },
+            auto_disconnect_idle: true,
+        })
+        let guilds: Vec<str> = ["1001", "1002", "1003"]
+        let start_ms = std.sys.Clock.now() / 1_000_000u64
+        SoakSinkCtl.set_start_ms(start_ms)
+        for i in 0..guilds.len() {
+            let guild = guilds[i].clone()
+            let first = bdiscord_voice.MusicTrack.synthetic("soak-${guild}-0", 480_000u64, 440u32 + i.to_u32() * 110u32, 6000i16)
+            if pm.play(guild, move first, start_ms) is .Err(_) { ok = false }
+            for j in 1..3u64 {
+                let t = bdiscord_voice.MusicTrack.synthetic("soak-${guild}-${j}", 480_000u64, 440u32 + i.to_u32() * 110u32 + j.to_u32() * 20u32, 6000i16)
+                if pm.enqueue(guild, move t) is .Err(_) { ok = false }
+            }
+            pm.set_repeat(guild, bdiscord_voice.RepeatMode.All)
+        }
+        let cancel_player = bdiscord_voice.StreamingAudioPlayer.new(bdiscord_voice.AudioPlayerConfig {
+            volume: 0.30f32,
+            max_frames_per_pump: 4u64,
+            buffer_capacity_frames: 25u64,
+            initial_buffer_frames: 2u64,
+            max_catchup_ms: 200u64,
+        })
+        cancel_player.bind_guild("1099")
+        let last_cancel_ms = 0u64
+        let deadline_ms = start_ms + requested_seconds * 1000u64
+        let last_queue_depth = 0u64
+        let last_track_queue_depth = 0u64
+        let tick_id = 0u64
+        let last_tick_start_ms = 0u64
+        let next_inject_ms = start_ms + inject_every_ms
+        while std.sys.Clock.now() / 1_000_000u64 < deadline_ms {
+            let tick_start_ns = std.perf.now_ns()
+            let now_ms = tick_start_ns / 1_000_000u64
+            if inject_delay_ms > 0u64 && now_ms >= next_inject_ms {
+                std.sys.Clock.sleep(std.time.millis(inject_delay_ms.to_i64()))
+                injected_delays += 1u64
+                next_inject_ms = std.sys.Clock.now() / 1_000_000u64 + inject_every_ms
+            }
+            let actual_start_ns = std.perf.now_ns()
+            let actual_ms = actual_start_ns / 1_000_000u64
+            let sleep_overshoot = if tick_id > 0u64 && actual_ms > last_tick_start_ms + 10u64 { actual_ms - (last_tick_start_ms + 10u64) } else { 0u64 }
+            last_tick_start_ms = actual_ms
+            SoakSinkCtl.set_tick_context(tick_id, actual_ms, last_queue_depth, last_track_queue_depth)
+            pm.tick(actual_ms)
+            let tick_end_ns = std.perf.now_ns()
+            let duration_us = (tick_end_ns - actual_start_ns) / 1000u64
+            let duration_ms = duration_us / 1000u64
+            SoakSinkCtl.finish_tick(tick_id, duration_ms, duration_us, sleep_overshoot)
+            loop_ticks += 1u64
+            let active = SoakCodecCtl.active()
+            if active > contexts_max_active { contexts_max_active = active }
+            if active > 8u64 { ok = false }
+            if (loop_ticks % 5u64) == 0u64 {
+                let max_q = 0u64
+                let max_tq = 0u64
+                for i in 0..guilds.len() {
+                    match pm.player_snapshot(guilds[i]) {
+                        .Some(s) => {
+                            let m = s.metrics
+                            let lm = s.lifetime
+                            if s.queue_len > max_q { max_q = s.queue_len }
+                            if s.upcoming_len > max_tq { max_tq = s.upcoming_len }
+                            if lm.max_drift_ms > max_drift_ms { max_drift_ms = lm.max_drift_ms }
+                            if m.jitter_ms > max_jitter_ms { max_jitter_ms = m.jitter_ms }
+                            if lm.max_catch_up_frames > player_max_catch_up_frames { player_max_catch_up_frames = lm.max_catch_up_frames }
+                            if lm.max_delivery_gap_ms > player_max_delivery_gap_ms { player_max_delivery_gap_ms = lm.max_delivery_gap_ms }
+                            if lm.max_deadline_lateness_ms > player_max_deadline_lateness_ms { player_max_deadline_lateness_ms = lm.max_deadline_lateness_ms }
+                            if m.max_consecutive_late_frames > player_max_consecutive_late { player_max_consecutive_late = m.max_consecutive_late_frames }
+                            if m.buffer_high_water > frame_buffer_high_water { frame_buffer_high_water = m.buffer_high_water }
+                            if s.queue_len > track_queue_high_water { track_queue_high_water = s.queue_len }
+                        },
+                        .None => (),
+                    }
+                }
+                last_queue_depth = max_q
+                last_track_queue_depth = max_tq
+            }
+            if (loop_ticks % 10u64) == 0u64 {
+                let rss = std.perf.rss_bytes() ?? 0u64
+                if rss > rss_peak { rss_peak = rss }
+            }
+            if now_ms >= last_cancel_ms + 5_000u64 {
+                last_cancel_ms = now_ms
+                let load_res = cancel_player.load_source(bdiscord_voice.AudioSourceSpec.synthetic(19_200u64, 520u32, 6000i16))
+                if load_res is .Ok(_) {
+                    let _ = cancel_player.play(now_ms)
+                    let _ = cancel_player.pump(now_ms, .None)
+                    let src = std.tasks.CancelSource.new()
+                    let tok = src.token()
+                    src.cancel()
+                    let c0 = std.perf.now_ns()
+                    let r = cancel_player.pump(now_ms, .Some(tok))
+                    let c1 = std.perf.now_ns()
+                    src.close()
+                    let lat = c1 - c0
+                    cancel_ops += 1u64
+                    cancel_total_ns += lat
+                    if lat > cancel_max_ns { cancel_max_ns = lat }
+                    if r.state != bdiscord_voice.PlaybackState.Stopped || cancel_player.loaded() { ok = false }
+                    cancel_player.destroy()
+                } else {
+                    ok = false
+                }
+                match bdiscord_voice.AudioStreamProvider.open(bdiscord_voice.AudioSourceSpec.synthetic(1920u64, 440u32, 6000i16)) {
+                    .Ok(h) => {
+                        let got = bdiscord_voice.AudioStreamProvider.next_frames(h, 1u64)
+                        if got is .Err(_) { ok = false }
+                        bdiscord_voice.AudioStreamProvider.close(h)
+                        provider_cycles += 1u64
+                        if !(bdiscord_voice.AudioStreamProvider.info(h) is .Err(bdiscord_voice.PlaybackError.InvalidState)) {
+                            provider_errors += 1u64
+                            ok = false
+                        }
+                    },
+                    .Err(_) => { ok = false },
+                }
+                if SoakCodecCtl.active() > 6u64 { ok = false }
+            }
+            tick_id += 1u64
+            let spent_ms = duration_ms
+            if spent_ms < 10u64 {
+                std.sys.Clock.sleep(std.time.millis((10u64 - spent_ms).to_i64()))
+            }
+        }
+        let end_ms = std.sys.Clock.now() / 1_000_000u64
+        elapsed_ms = end_ms - start_ms
+        let d = pm.diagnostics()
+        tracks_started = d.tracks_started
+        tracks_ended = d.tracks_ended
+        tracks_failed = d.tracks_failed
+        if d.queued_tracks > track_queue_high_water { track_queue_high_water = d.queued_tracks }
+        for i in 0..guilds.len() {
+            match pm.player_snapshot(guilds[i]) {
+                .Some(s) => {
+                    let m = s.metrics
+                    let lm = s.lifetime
+                    // Lifetime counters are accumulated inside the player at the exact point where
+                    // per-track metrics reset, so sampling cadence can never drop frames across
+                    // track boundaries.
+                    frames_played += lm.frames_played
+                    underruns += lm.underruns
+                    overruns += lm.overruns
+                    player_late_frames += lm.late_frames
+                    player_missed_deadlines += lm.missed_deadlines
+                    player_catch_up_bursts += lm.catch_up_bursts
+                    player_frames_dropped += lm.frames_dropped
+                    player_frames_skipped += lm.frames_skipped
+                    player_delayed_frames += lm.delayed_frames
+                    if lm.max_catch_up_frames > player_max_catch_up_frames { player_max_catch_up_frames = lm.max_catch_up_frames }
+                    if lm.max_delivery_gap_ms > player_max_delivery_gap_ms { player_max_delivery_gap_ms = lm.max_delivery_gap_ms }
+                    if lm.max_deadline_lateness_ms > player_max_deadline_lateness_ms { player_max_deadline_lateness_ms = lm.max_deadline_lateness_ms }
+                    if lm.max_consecutive_late_frames > player_max_consecutive_late { player_max_consecutive_late = lm.max_consecutive_late_frames }
+                    if m.max_drift_ms > max_drift_ms { max_drift_ms = m.max_drift_ms }
+                    if lm.max_drift_ms > max_drift_ms { max_drift_ms = lm.max_drift_ms }
+                    if m.jitter_ms > max_jitter_ms { max_jitter_ms = m.jitter_ms }
+                    if m.buffer_high_water > frame_buffer_high_water { frame_buffer_high_water = m.buffer_high_water }
+                    if s.queue_len > track_queue_high_water { track_queue_high_water = s.queue_len }
+                },
+                .None => { ok = false },
+            }
+        }
+        pm.shutdown(end_ms)
+        if pm.player_count() != 0u64 { ok = false }
+        contexts_opened = SoakCodecCtl.opened()
+        contexts_closed = SoakCodecCtl.closed()
+        contexts_resets = SoakCodecCtl.resets()
+        contexts_active_final = SoakCodecCtl.active()
+        if contexts_active_final != 0u64 || contexts_opened != contexts_closed { ok = false }
+        if cancel_ops == 0u64 || provider_cycles == 0u64 { ok = false }
+        if frames_played == 0u64 || tracks_started < 3u64 { ok = false }
+        if elapsed_ms < requested_seconds * 1000u64 { ok = false }
+        if provider_errors != 0u64 { ok = false }
+        rss_end = std.perf.rss_bytes() ?? 0u64
+        if rss_end > rss_peak { rss_peak = rss_end }
+        sink_pushes = SoakSinkCtl.pushes()
+        // Guild lifetime frames must equal guild sink pushes; cancellation probes push one frame
+        // each from the separate probe player, so total sink pushes = guild frames + cancel_ops.
+        if frames_played + cancel_ops != sink_pushes { ok = false }
+        sink_bytes = SoakSinkCtl.bytes()
+        sink_state_changes = SoakSinkCtl.state_changes()
+        drift_stats = SoakSinkCtl.drift_stats()
+        guilds_json = SoakSinkCtl.guilds_json()
+        outliers_json = SoakSinkCtl.outliers_json()
+    }
+
+    let heap_end = std.perf.heap_bytes()
+    let allocs_end = std.perf.heap_allocs()
+    let cancel_avg_ns = if cancel_ops > 0u64 { cancel_total_ns / cancel_ops } else { 0u64 }
+    let out = std.text.with_capacity(4096u64)
+    out.push("SOAK_RESULT {\"ok\":${if ok { "true" } else { "false" }}")
+    out.push(",\"workload_kind\":\"synthetic_in_process_codec_sink\",\"effective_volume\":0.3,\"effective_max_frames_per_pump\":4,\"effective_max_catchup_ms\":200,\"effective_buffer_capacity_frames\":25,\"effective_initial_buffer_frames\":2")
+    out.push(",\"requested_seconds\":${requested_seconds},\"elapsed_ms\":${elapsed_ms},\"loop_ticks\":${loop_ticks}")
+    out.push(",\"guilds\":3,\"frames_played\":${frames_played},\"underruns\":${underruns},\"overruns\":${overruns}")
+    // post_recovery_max_drift_ms is measured against each frame's effective scheduled deadline
+    // (after any overrun re-anchor); original_deadline_lateness_* measures lateness against the
+    // original pre-reanchor deadline in the sink. These are distinct metrics with distinct names.
+    out.push(",\"post_recovery_max_drift_ms\":${max_drift_ms},\"max_jitter_ms\":${max_jitter_ms}")
+    out.push(",\"frame_buffer_high_water\":${frame_buffer_high_water},\"track_queue_high_water\":${track_queue_high_water}")
+    out.push(",\"tracks_started\":${tracks_started},\"tracks_ended\":${tracks_ended},\"tracks_failed\":${tracks_failed}")
+    out.push(",\"cancel_ops\":${cancel_ops},\"cancel_latency_avg_ns\":${cancel_avg_ns},\"cancel_latency_max_ns\":${cancel_max_ns}")
+    out.push(",\"provider_cycles\":${provider_cycles},\"provider_errors\":${provider_errors}")
+    out.push(",\"contexts_opened\":${contexts_opened},\"contexts_closed\":${contexts_closed},\"contexts_resets\":${contexts_resets}")
+    out.push(",\"contexts_max_active\":${contexts_max_active},\"contexts_active_final\":${contexts_active_final}")
+    out.push(",\"sink_pushes\":${sink_pushes},\"sink_bytes\":${sink_bytes},\"sink_state_changes\":${sink_state_changes}")
+    out.push(",\"original_deadline_lateness_samples\":${drift_stats.samples},\"original_deadline_lateness_median_ms\":${drift_stats.median_ms},\"original_deadline_lateness_p95_ms\":${drift_stats.p95_ms},\"original_deadline_lateness_p99_ms\":${drift_stats.p99_ms},\"original_deadline_lateness_max_ms\":${drift_stats.max_ms}")
+    out.push(",\"late_frames\":${drift_stats.late_frames},\"missed_deadlines\":${drift_stats.missed_deadlines},\"max_consecutive_late_frames\":${drift_stats.max_consecutive_late}")
+    out.push(",\"cadence_samples\":${drift_stats.cadence_samples},\"cadence_avg_ms\":${drift_stats.cadence_avg_ms},\"cadence_max_gap_ms\":${drift_stats.cadence_max_gap_ms}")
+    out.push(",\"player_late_frames\":${player_late_frames},\"player_missed_deadlines\":${player_missed_deadlines}")
+    out.push(",\"catch_up_bursts\":${player_catch_up_bursts},\"max_catch_up_frames\":${player_max_catch_up_frames}")
+    out.push(",\"max_delivery_gap_ms\":${player_max_delivery_gap_ms},\"player_max_deadline_lateness_ms\":${player_max_deadline_lateness_ms}")
+    out.push(",\"player_max_consecutive_late_frames\":${player_max_consecutive_late}")
+    out.push(",\"frames_dropped\":${player_frames_dropped},\"frames_skipped\":${player_frames_skipped},\"delayed_frames\":${player_delayed_frames}")
+    out.push(",\"inject_delay_ms\":${inject_delay_ms},\"inject_every_ms\":${inject_every_ms},\"injected_delays\":${injected_delays}")
+    out.push(",\"per_guild\":${guilds_json}")
+    out.push(",\"outliers\":${outliers_json}")
+    out.push(",\"rss_start_bytes\":${rss_start},\"rss_peak_bytes\":${rss_peak},\"rss_end_bytes\":${rss_end}")
+    out.push(",\"heap_start_bytes\":${heap_start},\"heap_end_bytes\":${heap_end},\"heap_delta_bytes\":${heap_end - heap_start}")
+    out.push(",\"heap_allocs_delta\":${allocs_end - allocs_start}}\n")
+    std.sys.Stdio.write_out(out) ?? return 1u8
+    if ok { 0u8 } else { 1u8 }
+}

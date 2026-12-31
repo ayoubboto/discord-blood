@@ -1,0 +1,35 @@
+/// Deterministic offline tests for preflight checks. All configuration fixtures are synthetic;
+/// no credentials or Discord operations are used.
+namespace music_bot_production;
+
+test "M7-A preflight checks validate versions commit compiler providers config audio redaction shutdown and manifest" {
+    assert production_preflight_blood_version_ok("blood 0.0.29 (#1d5852f2)\n")
+    assert !production_preflight_blood_version_ok("blood 0.0.28")
+    assert !production_preflight_blood_version_ok("blood 0.0.26")
+    assert production_preflight_version_ok("version: \"0.17.0\"", "version: \"0.17.0\"", "version: \"0.17.0\"")
+    assert !production_preflight_version_ok("version: \"0.16.0\"", "version: \"0.17.0\"", "version: \"0.17.0\"")
+    assert production_preflight_commit_ok("7b5eda6", "7b5eda6")
+    assert production_preflight_commit_ok("7b5eda6abcdef", "7b5eda6")
+    assert !production_preflight_commit_ok("7b5eda6", "deadbeef")
+    assert !production_preflight_commit_ok("", "7b5eda6")
+    assert production_preflight_provider_ok(ProductionPreflightProviderCheck { available: true, integrity_verified: true, library_loaded: true, library_version: "1.6.1", expected_version: "1.6.1" })
+    assert !production_preflight_provider_ok(ProductionPreflightProviderCheck { available: true, integrity_verified: false, library_loaded: true, library_version: "1.6.1", expected_version: "1.6.1" })
+    assert !production_preflight_provider_ok(ProductionPreflightProviderCheck { available: true, integrity_verified: true, library_loaded: true, library_version: "1.3.0", expected_version: "1.6.1" })
+    assert production_preflight_config_schema_ok()
+    assert production_preflight_generated_audio_ok()
+    assert production_preflight_redaction_ok()
+    assert production_preflight_emergency_shutdown_source_ok(
+        "production_signal_watch std.sys.Signal.Int std.sys.Signal.Term RunControl",
+        "Graceful and emergency shutdown recorded start time",
+    )
+    assert !production_preflight_emergency_shutdown_source_ok("RunControl", "Graceful and emergency shutdown recorded start time")
+    assert !production_preflight_emergency_shutdown_source_ok("production_signal_watch std.sys.Signal.Int std.sys.Signal.Term RunControl", "no docs")
+    assert production_preflight_manifest_ok()
+    let report = ProductionPreflightReport {
+        ok: true,
+        checks: [ProductionPreflightCheck { name: "sdk_version", ok: true, detail: "core/voice/production 0.17.0" }],
+    }
+    let json = report.json()
+    assert json.contains("\"ok\":true") && json.contains("\"name\":\"sdk_version\"")
+    assert !json.contains("fixture-token-not-real")
+}

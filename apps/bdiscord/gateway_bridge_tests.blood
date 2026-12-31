@@ -1,0 +1,217 @@
+﻿/// Tests for the optional Gateway voice bridge: raw voice signals reach the bridge, outbound
+/// Opcode 4 frames are sent through the existing GatewayTransport, and credentials are redacted.
+namespace bdiscord;
+
+priv enum BridgeStep {
+    Text { text: str },
+    Timeout,
+}
+
+priv struct BridgeTransportState {
+    connects: u64 = 0u64,
+    sent: Vec<str> = [],
+    closed: Vec<u16> = [],
+    aborted: u64 = 0u64,
+    steps: Vec<BridgeStep> = [],
+    pos: u64 = 0u64,
+    step_ns: u64 = 0u64,
+    open: bool = false,
+}
+
+priv fn bridge_transport_shutdown(move state: std.sync.Mutex<BridgeTransportState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv service BridgeTransportCtl {
+    fn sent() -> Vec<str>;
+    fn connects() -> u64;
+    fn aborted() -> u64;
+}
+
+priv fn bridge_state_new(move steps: Vec<BridgeStep>, step_ns: u64) -> std.sync.Mutex<BridgeTransportState> {
+    std.sync.Mutex.new(BridgeTransportState { steps, step_ns })
+}
+
+priv layer BridgeTransport(move steps: Vec<BridgeStep>, step_ns: u64): GatewayTransport, BridgeTransportCtl needs { std.sim.ClockCtrl } {
+    let state: std.sync.Mutex<BridgeTransportState> = bridge_state_new(move steps, step_ns)
+    defer bridge_transport_shutdown(move state)
+
+    fn connect(url: str, now: u64) -> Result<u64, GatewayTransportError> {
+        let _ = url
+        let _ = now
+        std.sync.Mutex.with<BridgeTransportState, Result<u64, GatewayTransportError>>(state, |mut s: BridgeTransportState| -> Result<u64, GatewayTransportError> {
+            s.connects += 1u64
+            s.open = true
+            .Ok(s.connects)
+        })
+    }
+
+    fn send_text(id: u64, text: str, deadline: u64) -> Result<(), GatewayTransportError> {
+        let _ = id
+        let _ = deadline
+        std.sync.Mutex.with<BridgeTransportState, Result<(), GatewayTransportError>>(state, |mut s: BridgeTransportState| -> Result<(), GatewayTransportError> {
+            if !s.open { return .Err(GatewayTransportError { detail: "closed", kind: GatewayTransportErrorKind.Closed }) }
+            s.sent.push(text.clone())
+            .Ok(())
+        })
+    }
+
+    fn next_event(id: u64, deadline: u64) -> Result<Option<GatewayEvent>, GatewayTransportError> {
+        let _ = id
+        let _ = deadline
+        let step_ns = std.sync.Mutex.with<BridgeTransportState, u64>(state, |mut s: BridgeTransportState| -> u64 { s.step_ns })
+        if step_ns > 0u64 { std.sim.ClockCtrl.advance(step_ns) }
+        std.sync.Mutex.with<BridgeTransportState, Result<Option<GatewayEvent>, GatewayTransportError>>(state, |mut s: BridgeTransportState| -> Result<Option<GatewayEvent>, GatewayTransportError> {
+            if !s.open { return .Err(GatewayTransportError { detail: "closed", kind: GatewayTransportErrorKind.Closed }) }
+            let .Some(step) = s.steps.try_remove(0u64) else {
+                return .Err(GatewayTransportError { detail: "gateway read timeout", kind: GatewayTransportErrorKind.Timeout })
+            }
+            match step {
+                BridgeStep.Text { text } => .Ok(Option.Some(GatewayEvent.Text { text })),
+                BridgeStep.Timeout => .Err(GatewayTransportError { detail: "gateway read timeout", kind: GatewayTransportErrorKind.Timeout }),
+            }
+        })
+    }
+
+    fn close(id: u64, code: u16, timeout: u64) {
+        let _ = id
+        let _ = timeout
+        std.sync.Mutex.with<BridgeTransportState, ()>(state, |mut s: BridgeTransportState| {
+            s.closed.push(code)
+            s.open = false
+        })
+    }
+
+    fn abort(id: u64) {
+        let _ = id
+        std.sync.Mutex.with<BridgeTransportState, ()>(state, |mut s: BridgeTransportState| {
+            s.aborted += 1u64
+            s.open = false
+        })
+    }
+
+    fn sent() -> Vec<str> {
+        std.sync.Mutex.with<BridgeTransportState, Vec<str>>(state, |mut s: BridgeTransportState| -> Vec<str> { s.sent.clone() })
+    }
+    fn connects() -> u64 {
+        std.sync.Mutex.with<BridgeTransportState, u64>(state, |mut s: BridgeTransportState| -> u64 { s.connects })
+    }
+    fn aborted() -> u64 {
+        std.sync.Mutex.with<BridgeTransportState, u64>(state, |mut s: BridgeTransportState| -> u64 { s.aborted })
+    }
+}
+
+priv fn bridge_hello() -> BridgeStep {
+    BridgeStep.Text { text: "{\"op\":10,\"d\":{\"heartbeat_interval\":41250}}" }
+}
+
+priv fn bridge_ready() -> BridgeStep {
+    BridgeStep.Text { text: "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"sess\",\"resume_gateway_url\":\"wss://gateway.discord.gg/\",\"application\":{\"id\":\"9\"},\"user\":{\"username\":\"bot\",\"id\":\"1\"}}}" }
+}
+
+priv fn bridge_voice_state() -> BridgeStep {
+    BridgeStep.Text { text: "{\"op\":0,\"s\":2,\"t\":\"VOICE_STATE_UPDATE\",\"d\":{\"guild_id\":\"10\",\"channel_id\":\"20\",\"user_id\":\"1\",\"session_id\":\"voice-session\",\"self_mute\":false,\"self_deaf\":false}}" }
+}
+
+priv fn bridge_voice_server() -> BridgeStep {
+    BridgeStep.Text { text: "{\"op\":0,\"s\":3,\"t\":\"VOICE_SERVER_UPDATE\",\"d\":{\"guild_id\":\"10\",\"token\":\"voice-secret-token\",\"endpoint\":\"voice.example.test:443\"}}" }
+}
+
+test "gateway loop delivers raw voice credentials to the bridge and sends queued opcode 4" {
+    let steps: Vec<BridgeStep> = [bridge_hello(), bridge_ready(), bridge_voice_state(), bridge_voice_server()]
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    let bridge = GatewayBridge.new()
+    defer GatewayBridge.close(move bridge)
+    let shared = GatewayBridge.share(bridge)
+    assert GatewayBridge.enqueue_voice_state(bridge, "10", "20", GatewayVoiceFlags { self_mute: false, self_deaf: true }) is .Ok(_)
+    provide { std.sim.SimClockStore, std.sim.SimClock, BridgeTransport(move steps, 250_000_000u64), RunDelivery, http.Client.Stub(move cfg), std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sim.ClockCtrl.advance(10_000_000_000u64)
+        let gate = std.sync.Channel.new<StartGate>(1)
+        let _ = gate.send(StartGate.new(SessionStartLimit { remaining: 1u64, max_concurrency: 1u64 }))
+        let bot = Client {}
+        let control = RunControl.new()
+        let report = bot.run_report_controlled_shared_with_transport_and_bridge("test-token", 1u64, gate, control, move shared)
+        assert report.established || report.ok || report.transcript.contains("ready")
+        let sent = BridgeTransportCtl.sent()
+        let found = false
+        for frame in sent {
+            if frame.contains("\"op\":4") && frame.contains("\"guild_id\":\"10\"") && frame.contains("\"channel_id\":\"20\"") && frame.contains("\"self_deaf\":true") { found = true }
+        }
+        assert found
+        let events = GatewayBridge.take_voice_events(bridge)
+        assert events.len() == 2u64
+        let state = events[0]
+        let server = events[1]
+        assert state is .VoiceState { guild: "10", channel: "20", user_id: "1", .. }
+        assert server is .VoiceServer { guild: "10", endpoint: "voice.example.test:443", .. }
+        let shown = "${server}"
+        assert shown.contains("<redacted>") && !shown.contains("voice-secret-token")
+        assert GatewayBridge.delivered_voice_events(bridge) == 2u64
+        let _ = std.sync.Channel.into_vec(move gate)
+    }
+}
+
+test "gateway bridge outbound queue is bounded and refuses overflow" {
+    let bridge = GatewayBridge.new()
+    for i in 0..GATEWAY_BRIDGE_MAX_OUTBOUND {
+        let guild = "${1000u64 + i}"
+        assert GatewayBridge.enqueue_voice_state(bridge, guild, "2", GatewayVoiceFlags {}) is .Ok(_)
+    }
+    assert GatewayBridge.enqueue_voice_state(bridge, "9999", "2", GatewayVoiceFlags {}) is .Err("gateway outbound queue full")
+    assert GatewayBridge.dropped_outbound(bridge) == 1u64
+    assert GatewayBridge.pending_outbound(bridge) == GATEWAY_BRIDGE_MAX_OUTBOUND
+    let frames = GatewayBridge.take_outbound(bridge)
+    assert frames.len() == GATEWAY_BRIDGE_MAX_OUTBOUND
+    assert GatewayBridge.pending_outbound(bridge) == 0u64
+    assert GatewayBridge.enqueue_voice_state(bridge, "bad", "2", GatewayVoiceFlags {}) is .Err("invalid guild id")
+    GatewayBridge.close(move bridge)
+}
+
+test "gateway voice event extraction validates ids and redacts credentials" {
+    let .Ok(v) = decode_json(r#"{"guild_id":"1","channel_id":"2","user_id":"3","session_id":"sess-secret","self_mute":true,"self_deaf":false}"#) else { assert false; return }
+    let .Some(ev) = gateway_voice_event("VOICE_STATE_UPDATE", v) else { assert false; return }
+    let shown = "${ev}"
+    assert shown.contains("guild: 1") && shown.contains("session_id: <redacted>") && !shown.contains("sess-secret")
+    let .Ok(s) = decode_json(r#"{"guild_id":"1","token":"voice-token-secret","endpoint":"voice.example.test:443"}"#) else { assert false; return }
+    let .Some(se) = gateway_voice_event("VOICE_SERVER_UPDATE", s) else { assert false; return }
+    let server_shown = "${se}"
+    assert server_shown.contains("endpoint: voice.example.test:443") && server_shown.contains("token: <redacted>") && !server_shown.contains("voice-token-secret")
+    assert gateway_voice_event("MESSAGE_CREATE", s) is .None
+}
+
+test "gateway heartbeats keep flowing while the voice bridge is active" {
+    let steps: Vec<BridgeStep> = [
+        BridgeStep.Text { text: "{\"op\":10,\"d\":{\"heartbeat_interval\":1000}}" },
+        bridge_ready(),
+        bridge_voice_state(),
+        bridge_voice_server(),
+        BridgeStep.Timeout, BridgeStep.Timeout, BridgeStep.Timeout, BridgeStep.Timeout,
+        BridgeStep.Timeout, BridgeStep.Timeout, BridgeStep.Timeout, BridgeStep.Timeout,
+        BridgeStep.Timeout, BridgeStep.Timeout, BridgeStep.Timeout, BridgeStep.Timeout,
+    ]
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    let bridge = GatewayBridge.new()
+    defer GatewayBridge.close(move bridge)
+    let shared = GatewayBridge.share(bridge)
+    assert GatewayBridge.enqueue_voice_state(bridge, "10", "20", GatewayVoiceFlags {}) is .Ok(_)
+    provide { std.sim.SimClockStore, std.sim.SimClock, BridgeTransport(move steps, 250_000_000u64), RunDelivery, http.Client.Stub(move cfg), std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sim.ClockCtrl.advance(10_000_000_000u64)
+        let gate = std.sync.Channel.new<StartGate>(1)
+        let _ = gate.send(StartGate.new(SessionStartLimit { remaining: 1u64, max_concurrency: 1u64 }))
+        let bot = Client {}
+        let control = RunControl.new()
+        let report = bot.run_report_controlled_shared_with_transport_and_bridge("test-token", 2u64, gate, control, move shared)
+        assert report.established
+        let sent = BridgeTransportCtl.sent()
+        let heartbeat = false
+        let op4 = false
+        for frame in sent {
+            if frame.contains("\"op\":1") && frame.contains("\"d\":") { heartbeat = true }
+            if frame.contains("\"op\":4") && frame.contains("\"guild_id\":\"10\"") { op4 = true }
+        }
+        assert heartbeat && op4
+        let _ = std.sync.Channel.into_vec(move gate)
+    }
+}

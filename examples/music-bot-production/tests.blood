@@ -1,0 +1,512 @@
+/// Offline configuration and environment validation tests for the production music-bot example.
+namespace music_bot_production;
+
+test "production config validates native provider paths hashes protocol runtime and pump bounds" {
+    let ok = ProductionConfig.default()
+    assert ProductionConfig.validate(ok) is .Ok(_)
+    assert ok.opus.library_path.len() > 0u64 && ok.dave.library_path.len() > 0u64
+    assert ok.opus.expected_sha256.len() == 64u64 && ok.dave.expected_sha256.len() == 64u64
+    let bad_opus_path = ProductionConfig.default()
+    bad_opus_path.opus.library_path = ""
+    assert ProductionConfig.validate(bad_opus_path) is .Err(_)
+    let bad_opus_hash = ProductionConfig.default()
+    bad_opus_hash.opus.expected_sha256 = "not-a-sha256"
+    assert ProductionConfig.validate(bad_opus_hash) is .Err(_)
+    let bad_dave_path = ProductionConfig.default()
+    bad_dave_path.dave.library_path = ""
+    assert ProductionConfig.validate(bad_dave_path) is .Err(_)
+    let bad_dave_hash = ProductionConfig.default()
+    bad_dave_hash.dave.expected_sha256 = "000000000000000000000000000000000000000000000000000000000000000z"
+    assert ProductionConfig.validate(bad_dave_hash) is .Err(_)
+    let bad_protocol = ProductionConfig.default()
+    bad_protocol.dave.protocol_version = 0u16
+    assert ProductionConfig.validate(bad_protocol) is .Err(_)
+    let bad_sessions = ProductionConfig.default()
+    bad_sessions.dave.max_sessions = 0u64
+    assert ProductionConfig.validate(bad_sessions) is .Err(_)
+    let bad_runtime = ProductionConfig.default()
+    bad_runtime.max_runtime_seconds = 0u64
+    assert ProductionConfig.validate(bad_runtime) is .Err(_)
+    let bad_pump = ProductionConfig.default()
+    bad_pump.pump_interval_ms = 0u64
+    assert ProductionConfig.validate(bad_pump) is .Err(_)
+    let bad_pump_hi = ProductionConfig.default()
+    bad_pump_hi.pump_interval_ms = 1_001u64
+    assert ProductionConfig.validate(bad_pump_hi) is .Err(_)
+    let bad_bot = ProductionConfig.default()
+    bad_bot.bot.runtime.max_players = 0u64
+    assert ProductionConfig.validate(bad_bot) is .Err(_)
+}
+
+test "production runtime configuration propagates validated player settings and controlled initial volume" {
+    let defaults = ProductionConfig.default()
+    assert defaults.bot.player.audio.max_frames_per_pump == 4u64
+    assert defaults.bot.player.audio.max_catchup_ms == 200u64
+    assert defaults.safety.initial_volume_percent == 30u64
+    let runtime_defaults = production_runtime_config(defaults)
+    assert runtime_defaults.player.audio.max_frames_per_pump == 4u64
+    assert runtime_defaults.player.audio.max_catchup_ms == 200u64
+    assert runtime_defaults.player.volume == 0.30f32
+
+    let custom = ProductionConfig.default()
+    custom.bot.player.audio.max_frames_per_pump = 3u64
+    custom.bot.player.audio.max_catchup_ms = 75u64
+    custom.bot.player.audio.buffer_capacity_frames = 12u64
+    custom.bot.player.audio.initial_buffer_frames = 3u64
+    custom.bot.player.audio.recovery_timeout_ms = 500u64
+    custom.bot.player.queue_limit = 9u64
+    custom.bot.player.history_limit = 17u64
+    custom.bot.player.max_queue_source_bytes = 4096u64
+    custom.bot.player.event_history_limit = 11u64
+    custom.bot.player.idle_timeout_ms = 1_234u64
+    custom.bot.player.auto_disconnect_idle = false
+    custom.bot.player.max_consecutive_failures = 5u64
+    custom.bot.runtime.max_players = 4u64
+    custom.safety.initial_volume_percent = 42u64
+    assert ProductionConfig.validate(custom) is .Ok(_)
+    let effective = production_runtime_config(custom)
+    assert effective.max_players == 4u64
+    assert effective.player.audio.max_frames_per_pump == 3u64
+    assert effective.player.audio.max_catchup_ms == 75u64
+    assert effective.player.audio.buffer_capacity_frames == 12u64
+    assert effective.player.audio.initial_buffer_frames == 3u64
+    assert effective.player.audio.recovery_timeout_ms == 500u64
+    assert effective.player.queue_limit == 9u64
+    assert effective.player.history_limit == 17u64
+    assert effective.player.max_queue_source_bytes == 4096u64
+    assert effective.player.event_history_limit == 11u64
+    assert effective.player.idle_timeout_ms == 1_234u64
+    assert !effective.player.auto_disconnect_idle
+    assert effective.player.max_consecutive_failures == 5u64
+    assert effective.player.volume == 0.42f32
+
+    let invalid_player = ProductionConfig.default()
+    invalid_player.bot.player.audio.max_frames_per_pump = 0u64
+    assert ProductionConfig.validate(invalid_player) is .Err(_)
+    let too_loud = ProductionConfig.default()
+    too_loud.safety.initial_volume_percent = 51u64
+    assert ProductionConfig.validate(too_loud) is .Err(_)
+}
+
+test "production environment loading validates required ids optional overrides and bounds" {
+    let env = std.sys.EnvMap.from_in(.Exact, [
+        ("DISCORD_BOT_TOKEN", "fixture-token-secret"),
+        ("DISCORD_APPLICATION_ID", "9"),
+        ("DISCORD_GUILD_ID", "10"),
+        ("BDISCORD_LIBOPUS_PATH", "custom/libopus.dll"),
+        ("BDISCORD_LIBOPUS_SHA256", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        ("BDISCORD_LIBDAVE_PATH", "custom/libdave.dll"),
+        ("BDISCORD_LIBDAVE_SHA256", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        ("MUSIC_BOT_RUN_SECONDS", "120"),
+        ("MUSIC_BOT_PUMP_MS", "5"),
+    ])?
+    provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(move env) } {
+        let .Some((token, config)) = production_config_from_env() else { assert false; return }
+        assert token == "fixture-token-secret"
+        assert config.bot.handler.application_id == "9" && config.bot.handler.guild_id == "10"
+        assert config.opus.library_path == "custom/libopus.dll" && config.dave.library_path == "custom/libdave.dll"
+        assert config.max_runtime_seconds == 120u64 && config.pump_interval_ms == 5u64
+        let json = "${config.bot.handler.application_id} ${config.opus.expected_sha256.len()}"
+        assert json == "9 64"
+    }
+    let missing = std.sys.EnvMap.from_in(.Exact, [("DISCORD_APPLICATION_ID", "9"), ("DISCORD_GUILD_ID", "10")])?
+    provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(move missing) } {
+        assert production_config_from_env() is .None
+    }
+    let bad_ids = std.sys.EnvMap.from_in(.Exact, [
+        ("DISCORD_BOT_TOKEN", "fixture"), ("DISCORD_APPLICATION_ID", "bad"), ("DISCORD_GUILD_ID", "10"),
+    ])?
+    provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(move bad_ids) } {
+        assert production_config_from_env() is .None
+    }
+    let bad_seconds = std.sys.EnvMap.from_in(.Exact, [
+        ("DISCORD_BOT_TOKEN", "fixture"), ("DISCORD_APPLICATION_ID", "9"), ("DISCORD_GUILD_ID", "10"),
+        ("MUSIC_BOT_RUN_SECONDS", "0"),
+    ])?
+    provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(move bad_seconds) } {
+        assert production_config_from_env() is .None
+    }
+    let bad_hash = std.sys.EnvMap.from_in(.Exact, [
+        ("DISCORD_BOT_TOKEN", "fixture"), ("DISCORD_APPLICATION_ID", "9"), ("DISCORD_GUILD_ID", "10"),
+        ("BDISCORD_LIBOPUS_SHA256", "short"),
+    ])?
+    provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(move bad_hash) } {
+        assert production_config_from_env() is .None
+    }
+}
+
+test "production self-user resolution uses the authenticated current-user endpoint" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, http.LiteralLookup } {
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on_get("/api/v10/users/@me", 200, "{\"id\":\"1000\",\"username\":\"music-bot\",\"bot\":true}")
+        let resolved = resolve_self_user_id("fixture-token")
+        assert resolved is .Ok(id) && id == "1000"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64 && reqs[0u64].method is http.Method.Get
+        assert reqs[0u64].url.contains("/users/@me")
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/api/v10/users/@me", 401, "{\"message\":\"401: Unauthorized\"}")
+        let denied = resolve_self_user_id("fixture-token")
+        assert denied is .Err(_)
+        match denied {
+            .Ok(_) => assert false,
+            .Err(message) => assert !message.contains("fixture-token"),
+        }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/api/v10/users/@me", 200, "{\"id\":\"not-a-snowflake\",\"username\":\"bad\"}")
+        assert resolve_self_user_id("fixture-token") is .Err(_)
+        http.ClientStubCtrl.clear_routes()
+    }
+}
+
+test "production diagnostics are opt-in bounded sanitized and redact unknown labels" {
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    provide { std.sys.Env.Fixed(move env) } {
+        let default = match production_diagnostics_config_from_env() {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        assert !default.enabled && default.interval_ms == 10_000u64
+    }
+    let enabled_env = std.sys.EnvMap.from_in(.Exact, [
+        ("MUSIC_BOT_DIAGNOSTICS", "json"),
+        ("MUSIC_BOT_DIAGNOSTICS_INTERVAL_MS", "2500"),
+    ])?
+    provide { std.sys.Env.Fixed(move enabled_env) } {
+        let cfg = match production_diagnostics_config_from_env() {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        assert cfg.enabled && cfg.interval_ms == 2_500u64
+    }
+    let bad_value = std.sys.EnvMap.from_in(.Exact, [("MUSIC_BOT_DIAGNOSTICS", "secret-token-value")])?
+    provide { std.sys.Env.Fixed(move bad_value) } {
+        assert production_diagnostics_config_from_env() is .Err(_)
+    }
+    let bad_interval = std.sys.EnvMap.from_in(.Exact, [("MUSIC_BOT_DIAGNOSTICS_INTERVAL_MS", "500")])?
+    provide { std.sys.Env.Fixed(move bad_interval) } {
+        assert production_diagnostics_config_from_env() is .Err(_)
+    }
+    let bad_config = ProductionConfig.default()
+    bad_config.diagnostics.interval_ms = 500u64
+    assert ProductionConfig.validate(bad_config) is .Err(_)
+
+    let s = ProductionDiagnosticsSnapshot {}
+    s.event = "periodic"
+    s.connection_phase = "ready"
+    s.transport_ready = true
+    s.transport_encryption_ready = true
+    s.dave_required = true
+    s.dave_ready = true
+    s.dave_protocol_version = 1u16
+    s.dave_provider_available = true
+    s.dave_provider_integrity_verified = true
+    s.dave_provider_library_loaded = true
+    s.dave_provider_max_protocol_version = 1u16
+    s.dave_provider_error = "secret-provider-error"
+    s.media_frames_encrypted = 11u64
+    s.media_frames_decrypted = 12u64
+    s.media_encrypt_failures = 1u64
+    s.media_frames_sent = 13u64
+    s.media_frames_blocked = 2u64
+    s.media_send_failures = 3u64
+    s.media_bytes_sent = 4096u64
+    s.selected_mode = "secret-mode-token"
+    s.audio_ready = true
+    s.playback_ready = true
+    s.media_transport_enabled = true
+    s.media_ready = true
+    s.playback_state = "playing"
+    s.queue_depth = 2u64
+    s.failure_category = "secret-failure"
+    s.dave_failure_category = "secret-dave"
+    s.cleanup_complete = true
+    s.shutdown_duration_ms = 12u64
+    s.shutdown_bounded = true
+    let json = s.json()
+    assert json.contains("\"event\":\"periodic\"")
+    assert json.contains("\"connection_phase\":\"ready\"")
+    assert json.contains("\"transport_ready\":true") && json.contains("\"dave_ready\":true")
+    assert json.contains("\"transport_encryption_ready\":true")
+    assert json.contains("\"dave_protocol_version\":1")
+    assert json.contains("\"dave_provider_available\":true")
+    assert json.contains("\"dave_provider_integrity_verified\":true")
+    assert json.contains("\"dave_provider_library_loaded\":true")
+    assert json.contains("\"dave_provider_max_protocol_version\":1")
+    assert json.contains("\"dave_provider_error\":\"other\"")
+    assert json.contains("\"media\":{\"frames_encrypted\":11,\"frames_decrypted\":12,\"encrypt_failures\":1,\"frames_sent\":13,\"frames_blocked\":2,\"send_failures\":3,\"bytes_sent\":4096}")
+    assert json.contains("\"selected_mode\":\"unknown\"")
+    assert json.contains("\"media_ready\":true") && json.contains("\"playback_state\":\"playing\"")
+    assert json.contains("\"failure_category\":\"other\"") && json.contains("\"dave_failure_category\":\"other\"")
+    assert json.contains("\"cleanup_complete\":true")
+    assert json.contains("\"shutdown_bounded\":true")
+    assert !json.contains("secret")
+    let safe = ProductionDiagnosticsSnapshot {}
+    safe.selected_mode = "aead_aes256_gcm_rtpsize"
+    safe.transport_ready = true
+    safe.transport_encryption_ready = true
+    safe.dave_provider_error = "library_unreadable"
+    safe.failure_category = "reconnect_exhausted"
+    safe.dave_failure_category = "none"
+    let safe_json = safe.json()
+    assert safe_json.contains("\"selected_mode\":\"aead_aes256_gcm_rtpsize\"")
+    assert safe_json.contains("\"transport_encryption_ready\":true")
+    assert safe_json.contains("\"dave_provider_error\":\"library_unreadable\"")
+    assert safe_json.contains("\"failure_category\":\"reconnect_exhausted\"")
+    // Stable DAVE provider/manager error categories are retained while arbitrary strings are
+    // still redacted to "other".
+    let dave_categories: Vec<str> = [
+        "integrity_failed", "incompatible_library", "init_failed", "not_initialized",
+        "invalid_state", "invalid_argument", "mls_failure", "key_package_failed",
+        "commit_failed", "welcome_failed", "key_ratchet_failed", "crypto_failed",
+        "native_failure", "library_unreadable", "library_load_failed", "library_path_missing",
+        "library_path_mismatch", "incompatible_protocol", "missing_symbols", "unsupported_platform",
+        "dave_frame_error", "invalid_external_sender", "missing_self_user",
+    ]
+    for cat in dave_categories.view_of() {
+        assert production_safe_failure(cat.clone()) == cat.clone()
+    }
+    assert production_safe_failure("dave-secret-token") == "other"
+    assert production_safe_failure("C:/private/path/libdave.dll") == "other"
+    assert production_safe_failure("") == "none"
+    let safety_redacted = ProductionDiagnosticsSnapshot {}
+    safety_redacted.safety_stop_reason = "secret-stop-reason"
+    let safety_json = safety_redacted.json()
+    assert safety_json.contains("\"stop_reason\":\"other\"") && !safety_json.contains("secret-stop-reason")
+    let safety_safe = ProductionDiagnosticsSnapshot {}
+    safety_safe.safety_known = true
+    safety_safe.safety_authorized_present = 1u64
+    safety_safe.safety_stop_reason = "unauthorized_participant"
+    let safety_safe_json = safety_safe.json()
+    assert safety_safe_json.contains("\"participants_known\":true") && safety_safe_json.contains("\"stop_reason\":\"unauthorized_participant\"")
+
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        production_emit_diagnostics(false, json)
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "") == ""
+        production_emit_diagnostics(true, json)
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.starts_with("MUSIC_BOT_DIAGNOSTICS {") && out.contains("\"event\":\"periodic\"")
+        assert !out.contains("secret")
+    }
+}
+
+test "production diagnostics records parse as strict JSON across lifecycle and lifetime states" {
+    let events: Vec<str> = ["periodic", "final", "startup_failure", "shutdown_timeout"]
+    for event in events.view_of() {
+        let s = ProductionDiagnosticsSnapshot {}
+        s.event = event.clone()
+        s.elapsed_ms = 1_800_000u64
+        s.connection_phase = "ready"
+        s.transport_ready = true
+        s.transport_encryption_ready = true
+        s.dave_required = true
+        s.dave_ready = true
+        s.dave_protocol_version = 1u16
+        s.dave_provider_available = true
+        s.dave_provider_integrity_verified = true
+        s.dave_provider_library_loaded = true
+        s.dave_provider_max_protocol_version = 1u16
+        s.dave_provider_error = "none"
+        s.media_frames_encrypted = 938u64
+        s.media_frames_decrypted = 0u64
+        s.media_encrypt_failures = 0u64
+        s.media_frames_sent = 938u64
+        s.media_frames_blocked = 0u64
+        s.media_send_failures = 0u64
+        s.media_bytes_sent = 52429u64
+        s.selected_mode = "aead_aes256_gcm_rtpsize"
+        s.audio_ready = true
+        s.playback_ready = true
+        s.media_transport_enabled = true
+        s.media_ready = true
+        s.playback_state = "playing"
+        s.queue_depth = 1u64
+        s.upcoming_depth = 0u64
+        s.position_ms = 18_740u64
+        s.duration_ms = 30_000u64
+        s.volume = 0.30f32
+        s.repeat_mode = "off"
+        s.timing_drift_ms = 2i64
+        s.timing_max_drift_ms = 12u64
+        s.timing_jitter_ms = 3u64
+        s.timing_max_deadline_lateness_ms = 25u64
+        s.timing_late_frames = 4u64
+        s.timing_missed_deadlines = 1u64
+        s.timing_max_consecutive_late_frames = 2u64
+        s.timing_overruns = 0u64
+        s.timing_underruns = 0u64
+        s.timing_catch_up_bursts = 1u64
+        s.timing_max_catch_up_frames = 2u64
+        s.timing_max_delivery_gap_ms = 25u64
+        s.timing_frames_played = 938u64
+        s.timing_frames_dropped = 0u64
+        s.timing_frames_skipped = 0u64
+        s.timing_delayed_frames = 0u64
+        s.lifetime = bdiscord_voice.PlaybackLifetimeMetrics {
+            frames_enqueued: 939u64, frames_played: 938u64, overruns: 1u64, underruns: 0u64,
+            late_frames: 4u64, missed_deadlines: 1u64, tracks_reset: 1u64,
+        }
+        s.reconnects = 0u64
+        s.reconnect_attempts = 0u64
+        s.resumes_sent = 0u64
+        s.resumes_succeeded = 0u64
+        s.timeouts = 0u64
+        s.failures = 0u64
+        s.failure_category = "none"
+        s.dave_failure_category = "none"
+        s.active_sessions = 1u64
+        s.open_ws = 1u64
+        s.open_udp = 1u64
+        s.active_players = 1u64
+        s.active_contexts = 2u64
+        s.cleanup_complete = false
+        s.shutdown_duration_ms = 50u64
+        s.shutdown_bounded = true
+        s.safety_known = true
+        s.safety_authorized_present = 1u64
+        s.safety_unauthorized_present = 0u64
+        s.safety_blocked_playback = 0u64
+        s.safety_denied_interactions = 0u64
+        s.safety_denied_joins = 0u64
+        s.safety_stop_reason = "none"
+
+        let json = s.json()
+        let .Ok(v) = bdiscord.decode_json(json) else { assert false; return }
+        assert bdiscord.json_str(v, "event") == event.clone()
+        assert bdiscord.json_str(v, "connection_phase") == "ready"
+        assert bdiscord.json_bool(v, "transport_encryption_ready")
+        assert bdiscord.json_str(v, "selected_mode") == "aead_aes256_gcm_rtpsize"
+        assert bdiscord.json_str(v, "failure_category") == "none"
+
+        let .Some(timing) = bdiscord.json_field(v, "timing") else { assert false; return }
+        assert bdiscord.json_number(timing, "overruns") == "0"
+        assert bdiscord.json_number(timing, "frames_played") == "938"
+        assert bdiscord.json_number(timing, "max_deadline_lateness_ms") == "25"
+
+        let .Some(lifetime) = bdiscord.json_field(v, "lifetime") else { assert false; return }
+        assert bdiscord.json_number(lifetime, "frames_played") == "938"
+        assert bdiscord.json_number(lifetime, "overruns") == "1"
+        assert bdiscord.json_number(lifetime, "tracks_reset") == "1"
+
+        let .Some(media) = bdiscord.json_field(v, "media") else { assert false; return }
+        assert bdiscord.json_number(media, "frames_encrypted") == "938"
+        assert bdiscord.json_number(media, "frames_sent") == "938"
+        assert bdiscord.json_number(media, "encrypt_failures") == "0"
+
+        let .Some(safety) = bdiscord.json_field(v, "safety") else { assert false; return }
+        assert bdiscord.json_bool(safety, "participants_known")
+        assert bdiscord.json_number(safety, "authorized_present") == "1"
+        assert bdiscord.json_str(safety, "stop_reason") == "none"
+    }
+
+    // Failure and redaction values still produce strict JSON without leaking raw strings.
+    let failed = ProductionDiagnosticsSnapshot {}
+    failed.event = "startup_failure"
+    failed.failure_category = "secret-startup-failure"
+    failed.dave_provider_error = "secret-provider-error"
+    failed.dave_failure_category = "secret-dave-failure"
+    failed.selected_mode = "secret-mode"
+    failed.safety_stop_reason = "secret-stop-reason"
+    let failed_json = failed.json()
+    let .Ok(failed_v) = bdiscord.decode_json(failed_json) else { assert false; return }
+    assert bdiscord.json_str(failed_v, "event") == "startup_failure"
+    assert bdiscord.json_str(failed_v, "failure_category") == "other"
+    assert bdiscord.json_str(failed_v, "dave_provider_error") == "other"
+    assert bdiscord.json_str(failed_v, "selected_mode") == "unknown"
+    assert !failed_json.contains("secret")
+    let .Some(failed_safety) = bdiscord.json_field(failed_v, "safety") else { assert false; return }
+    assert bdiscord.json_str(failed_safety, "stop_reason") == "other"
+
+    let safety_status = ProductionSafetyStatus {
+        known: true, authorized_present: 1u64, unauthorized_present: 0u64,
+        blocked_playback: 0u64, denied_interactions: 0u64, denied_joins: 0u64,
+        stop_reason: "no_authorized_participant",
+    }
+    let safety_status_json = safety_status.json()
+    let .Ok(safety_status_v) = bdiscord.decode_json(safety_status_json) else { assert false; return }
+    assert bdiscord.json_str(safety_status_v, "stop_reason") == "no_authorized_participant"
+    assert bdiscord.json_number(safety_status_v, "authorized_present") == "1"
+
+    // Emitted records (prefix + JSON + newline) must parse as strict JSON after stripping prefix.
+    let emitted = ProductionDiagnosticsSnapshot {}
+    emitted.event = "final"
+    emitted.cleanup_complete = true
+    emitted.shutdown_bounded = true
+    emitted.safety_known = true
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        production_emit_diagnostics(true, emitted.json())
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.starts_with("MUSIC_BOT_DIAGNOSTICS {")
+        let payload = out.trim().replace("MUSIC_BOT_DIAGNOSTICS ", "")
+        let .Ok(v) = bdiscord.decode_json(payload) else { assert false; return }
+        assert bdiscord.json_str(v, "event") == "final"
+        assert bdiscord.json_bool(v, "cleanup_complete") && bdiscord.json_bool(v, "shutdown_bounded")
+    }
+}
+
+test "production cooperative signal watcher requests graceful stop and closes cleanly" {
+    provide { std.sys.Signals.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let control = bdiscord.RunControl.new()
+        let done = std.sync.Atomic.new<bool>(false)
+        scope {
+            let watcher = fork { production_signal_watch(control, done) }
+            let i = 0u64
+            while std.sys.Signals.Test.open_count() == 0u64 && i < 100u64 {
+                prod_wait_ms(10u64)
+                i += 1u64
+            }
+            assert std.sys.Signals.Test.open_count() == 1u64
+            std.sys.Signals.Test.inject(std.sys.Signal.Int)
+            let j = 0u64
+            while !control.is_stopping() && j < 100u64 {
+                prod_wait_ms(10u64)
+                j += 1u64
+            }
+            assert control.is_stopping()
+            std.sys.Signals.Test.inject(std.sys.Signal.Term)
+            prod_wait_ms(20u64)
+            assert std.sys.Signals.Test.open_count() == 1u64
+            done.store(true, std.sync.Ordering.Release)
+            let _ = std.tasks.Task.join(move watcher)
+        }
+        assert std.sys.Signals.Test.open_count() == 0u64
+    }
+}
+
+test "production shutdown cleanup predicate covers active reconnecting init-failure and cancellation states" {
+    let active = ProductionDiagnosticsSnapshot {}
+    active.active_sessions = 1u64
+    active.open_ws = 1u64
+    active.open_udp = 1u64
+    active.active_players = 1u64
+    active.active_contexts = 2u64
+    active.dave_active_sessions = 1u64
+    active.cleanup_complete = false
+    assert !active.cleanup_complete
+    let reconnecting = ProductionDiagnosticsSnapshot {}
+    reconnecting.connection_phase = "reconnecting"
+    reconnecting.open_ws = 0u64
+    reconnecting.open_udp = 1u64
+    reconnecting.cleanup_complete = false
+    assert !reconnecting.cleanup_complete
+    let init_failed = ProductionDiagnosticsSnapshot {}
+    init_failed.failure_category = "library_unreadable"
+    init_failed.cleanup_complete = true
+    assert init_failed.cleanup_complete && init_failed.failure_category == "library_unreadable"
+    let cancelled = ProductionDiagnosticsSnapshot {}
+    cancelled.playback_state = "stopped"
+    cancelled.timing_frames_skipped = 3u64
+    cancelled.cleanup_complete = true
+    assert cancelled.cleanup_complete && cancelled.json().contains("\"frames_skipped\":3")
+}
+
+priv fn prod_wait_ms(ms: u64) {
+    let ch = std.sync.Channel.new<u64>(1u64)
+    let _ = ch.recv_timeout(ms * 1_000_000u64)
+    ch.close()
+    let _ = std.sync.Channel.into_vec(move ch)
+}

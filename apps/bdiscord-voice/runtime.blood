@@ -1,0 +1,644 @@
+/// Bounded, typed command-to-manager runtime for effectful `bdiscord.AppHandlers`.
+///
+/// Effectful command handlers never touch voice sockets or the transport state machine directly:
+/// they submit a typed [[VoiceCommand]] to a bounded, per-guild-limited queue and return
+/// immediately. A dedicated pump (for example a background task or the application's own loop)
+/// drains a bounded batch of commands, drives the real [[VoiceManager]] and pumps transport I/O.
+/// Cancellation tokens are checked before enqueue and again when a queued command is drained.
+namespace bdiscord_voice;
+
+pub const VOICE_COMMAND_QUEUE_CAPACITY: u64 = 64u64;
+pub const VOICE_COMMAND_PER_GUILD_CAPACITY: u64 = 8u64;
+pub const VOICE_COMMAND_BATCH_PER_PUMP: u64 = 8u64;
+pub const VOICE_COMMAND_OUTCOME_HISTORY: u64 = 32u64;
+
+@derive(Copy, Eq, Show)
+pub enum VoiceCommandKind { Join, Move, Leave, Status, Cancel }
+
+/// Typed voice request accepted from an effectful handler. No credentials are carried here;
+/// gateway credentials arrive later through the existing `GatewayBridge`/voice events.
+@derive(Eq, Show)
+pub enum VoiceCommand {
+    Join { guild_id: str, channel_id: str, options: JoinOptions },
+    Move { guild_id: str, channel_id: str, options: JoinOptions },
+    Leave { guild_id: str },
+    Status { guild_id: str },
+    Cancel { guild_id: str },
+}
+
+pub fn VoiceCommand.guild_id(c: VoiceCommand) -> str {
+    match c {
+        .Join { guild_id, .. } => guild_id.clone(),
+        .Move { guild_id, .. } => guild_id.clone(),
+        .Leave { guild_id } => guild_id.clone(),
+        .Status { guild_id } => guild_id.clone(),
+        .Cancel { guild_id } => guild_id.clone(),
+    }
+}
+
+pub fn VoiceCommand.kind(c: VoiceCommand) -> VoiceCommandKind {
+    match c {
+        .Join { .. } => VoiceCommandKind.Join,
+        .Move { .. } => VoiceCommandKind.Move,
+        .Leave { .. } => VoiceCommandKind.Leave,
+        .Status { .. } => VoiceCommandKind.Status,
+        .Cancel { .. } => VoiceCommandKind.Cancel,
+    }
+}
+
+pub fn VoiceCommandKind.name(k: VoiceCommandKind) -> str {
+    match k {
+        .Join => "join",
+        .Move => "move",
+        .Leave => "leave",
+        .Status => "status",
+        .Cancel => "cancel",
+    }
+}
+
+/// Redacted outcome record retained in a bounded ring for diagnostics/tests. Contains no
+/// credentials or raw frames; `channel_id` is only returned to the submitting adapter.
+@derive(Eq, Show)
+pub struct VoiceCommandOutcome {
+    pub request_id: u64 = 0u64,
+    pub kind: str = "",
+    pub guild_id: str = "",
+    pub channel_id: str = "",
+    pub phase: str = "",
+    pub error: str = "",
+    pub applied: bool = false,
+    pub cancelled: bool = false,
+    pub transport_ready: bool = false,
+    pub dave_required: bool = false,
+    pub dave_ready: bool = false,
+    pub media_ready: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct VoiceCommandMetrics {
+    pub submitted: u64 = 0u64,
+    pub accepted: u64 = 0u64,
+    pub rejected_invalid: u64 = 0u64,
+    pub rejected_full: u64 = 0u64,
+    pub rejected_per_guild: u64 = 0u64,
+    pub rejected_closed: u64 = 0u64,
+    pub cancelled_before_queue: u64 = 0u64,
+    pub cancelled_in_queue: u64 = 0u64,
+    pub expired_in_queue: u64 = 0u64,
+    pub processed: u64 = 0u64,
+    pub applied: u64 = 0u64,
+    pub failed: u64 = 0u64,
+    pub status_reads: u64 = 0u64,
+    pub pumps: u64 = 0u64,
+    pub max_queue_depth: u64 = 0u64,
+    pub queue_len: u64 = 0u64,
+    pub queue_capacity: u64 = VOICE_COMMAND_QUEUE_CAPACITY,
+    pub per_guild_capacity: u64 = VOICE_COMMAND_PER_GUILD_CAPACITY,
+}
+
+@derive(Copy, Eq, Show)
+pub struct VoicePumpReport {
+    pub processed: u64 = 0u64,
+    pub applied: u64 = 0u64,
+    pub failed: u64 = 0u64,
+    pub cancelled: u64 = 0u64,
+    pub expired: u64 = 0u64,
+    pub status_reads: u64 = 0u64,
+    pub queue_len: u64 = 0u64,
+    pub active_sessions: u64 = 0u64,
+}
+
+/// Identifier-free runtime diagnostics: command counters plus the underlying manager snapshot.
+@derive(Eq, Show)
+pub struct VoiceCommandDiagnostics {
+    pub metrics: VoiceCommandMetrics = VoiceCommandMetrics {},
+    pub manager: VoiceDiagnostics = VoiceDiagnostics {},
+}
+
+pub fn VoiceCommandDiagnostics.json(d: VoiceCommandDiagnostics) -> str {
+    let m = d.metrics
+    let out = std.text.with_capacity(512u64)
+    out.push("{\"submitted\":${m.submitted},\"accepted\":${m.accepted},\"rejected_invalid\":${m.rejected_invalid}")
+    out.push(",\"rejected_full\":${m.rejected_full},\"rejected_per_guild\":${m.rejected_per_guild},\"rejected_closed\":${m.rejected_closed}")
+    out.push(",\"cancelled_before_queue\":${m.cancelled_before_queue},\"cancelled_in_queue\":${m.cancelled_in_queue},\"expired_in_queue\":${m.expired_in_queue}")
+    out.push(",\"processed\":${m.processed},\"applied\":${m.applied},\"failed\":${m.failed},\"status_reads\":${m.status_reads},\"pumps\":${m.pumps}")
+    out.push(",\"max_queue_depth\":${m.max_queue_depth},\"queue_len\":${m.queue_len},\"queue_capacity\":${m.queue_capacity},\"per_guild_capacity\":${m.per_guild_capacity}")
+    out.push(",\"manager\":${VoiceDiagnostics.json(d.manager)}}")
+    out
+}
+
+priv struct QueuedVoiceCommand {
+    id: u64 = 0u64,
+    guild_id: str = "",
+    command: VoiceCommand = VoiceCommand.Status { guild_id: "" },
+    deadline_ms: u64 = 0u64,
+}
+
+priv struct VoiceCommandState {
+    manager: VoiceManager,
+    queue: Vec<QueuedVoiceCommand> = [],
+    next_id: u64 = 1u64,
+    metrics: VoiceCommandMetrics = VoiceCommandMetrics {},
+    closed: bool = false,
+    outcomes: Vec<VoiceCommandOutcome> = [],
+}
+
+/// Shared command queue over one linear [[VoiceManager]]. Handlers submit typed requests; a
+/// bounded pump executes them against the manager. The layer consumes the manager on scope exit.
+pub service VoiceCommandRuntime {
+    /// Enqueue a command. Returns the bounded request id or a redacted error:
+    /// `cancelled` (token already cancelled), `queue_full`, or validation errors.
+    fn submit(command: VoiceCommand, deadline_ms: u64, cancel: Option<std.tasks.CancelToken>) -> Result<u64, VoiceError>;
+    /// Drain at most [[VOICE_COMMAND_BATCH_PER_PUMP]] commands, then pump the manager once.
+    fn pump(now_ms: u64) -> VoicePumpReport;
+    /// Synchronous snapshot of one guild session; does not touch transport I/O.
+    fn status(guild_id: str) -> Option<VoiceStatus>;
+    fn diagnostics() -> VoiceCommandDiagnostics;
+    fn outcomes() -> Vec<VoiceCommandOutcome>;
+    /// Close the runtime, drop queued work, send best-effort leaves and clean up all resources.
+    fn shutdown(now_ms: u64) -> VoiceDiagnostics;
+}
+
+priv fn queued_for_guild(q: Vec<QueuedVoiceCommand>, guild_id: str) -> u64 {
+    let n = 0u64
+    for i in 0..q.len() {
+        if q[i].guild_id == guild_id { n += 1u64 }
+    }
+    n
+}
+
+priv fn push_outcome(mut s: VoiceCommandState, move outcome: VoiceCommandOutcome) {
+    if s.outcomes.len() >= VOICE_COMMAND_OUTCOME_HISTORY {
+        s.outcomes.drop_front(1u64)
+    }
+    s.outcomes.push(move outcome)
+}
+
+priv fn validate_command(c: VoiceCommand) -> Result<(), VoiceError> {
+    match c {
+        .Join { guild_id, channel_id, .. } | .Move { guild_id, channel_id, .. } => {
+            if !bdiscord.valid_id(guild_id) { return .Err(.InvalidGuild) }
+            if !bdiscord.valid_id(channel_id) { return .Err(.InvalidChannel) }
+            .Ok(())
+        },
+        .Leave { guild_id } | .Status { guild_id } | .Cancel { guild_id } => {
+            if !bdiscord.valid_id(guild_id) { return .Err(.InvalidGuild) }
+            .Ok(())
+        },
+    }
+}
+
+priv fn outcome_from_status(item: QueuedVoiceCommand, status: Option<VoiceStatus>, applied: bool, error: str) -> VoiceCommandOutcome {
+    match status {
+        .Some(st) => VoiceCommandOutcome {
+            request_id: item.id,
+            kind: VoiceCommandKind.name(item.command.kind()),
+            guild_id: item.guild_id.clone(),
+            channel_id: st.channel_id.clone(),
+            phase: st.phase.name(),
+            error: error.clone(),
+            applied,
+            cancelled: false,
+            transport_ready: st.readiness.transport_ready,
+            dave_required: st.readiness.dave_required,
+            dave_ready: st.readiness.dave_ready,
+            media_ready: st.readiness.media_ready,
+        },
+        .None => VoiceCommandOutcome {
+            request_id: item.id,
+            kind: VoiceCommandKind.name(item.command.kind()),
+            guild_id: item.guild_id.clone(),
+            channel_id: "",
+            phase: "disconnected",
+            error: error.clone(),
+            applied,
+            cancelled: false,
+            transport_ready: false,
+            dave_required: false,
+            dave_ready: false,
+            media_ready: false,
+        },
+    }
+}
+
+priv fn queued_cancel_for(q: Vec<QueuedVoiceCommand>, guild_id: str) -> bool {
+    for i in 0..q.len() {
+        if q[i].guild_id == guild_id {
+            if q[i].command.kind() is .Cancel { return true }
+        }
+    }
+    false
+}
+
+priv fn execute_command(mut s: VoiceCommandState, item: QueuedVoiceCommand, now_ms: u64) -> VoiceCommandOutcome needs { VoiceTransport, VoiceUdp } {
+    match item.command.clone() {
+        .Join { guild_id, channel_id, options } => {
+            if queued_cancel_for(s.queue, item.guild_id) {
+                let out = outcome_from_status(item, s.manager.status(item.guild_id), false, VoiceError.name(VoiceError.Cancelled))
+                return VoiceCommandOutcome { cancelled: true, ..out }
+            }
+            match s.manager.join_at(guild_id, channel_id, options, now_ms) {
+                .Ok(st) => outcome_from_status(item, .Some(st), true, ""),
+                .Err(e) => outcome_from_status(item, s.manager.status(item.guild_id), false, VoiceError.name(e)),
+            }
+        },
+        .Move { guild_id, channel_id, options } => {
+            if queued_cancel_for(s.queue, item.guild_id) {
+                let out = outcome_from_status(item, s.manager.status(item.guild_id), false, VoiceError.name(VoiceError.Cancelled))
+                return VoiceCommandOutcome { cancelled: true, ..out }
+            }
+            match s.manager.move_channel_at(guild_id, channel_id, options, now_ms) {
+                .Ok(st) => outcome_from_status(item, .Some(st), true, ""),
+                .Err(e) => outcome_from_status(item, s.manager.status(item.guild_id), false, VoiceError.name(e)),
+            }
+        },
+        .Leave { guild_id } => {
+            match s.manager.leave_at(guild_id, now_ms) {
+                .Ok(_) => outcome_from_status(item, .None, true, ""),
+                .Err(e) => outcome_from_status(item, s.manager.status(item.guild_id), false, VoiceError.name(e)),
+            }
+        },
+        .Cancel { guild_id } => {
+            // Typed cancellation drops any still-queued work for the same guild before leaving.
+            let kept: Vec<QueuedVoiceCommand> = []
+            let old = std.mem.replace(mut s.queue, [])
+            for q in move old {
+                if q.guild_id == guild_id {
+                    s.metrics.cancelled_in_queue += 1u64
+                    let out = outcome_from_status(q, s.manager.status(q.guild_id), false, VoiceError.name(VoiceError.Cancelled))
+                    let cancelled_out = VoiceCommandOutcome { cancelled: true, ..out }
+                    push_outcome(mut s, move cancelled_out)
+                } else {
+                    kept.push(q)
+                }
+            }
+            s.queue = kept
+            match s.manager.leave_at(guild_id, now_ms) {
+                .Ok(_) => outcome_from_status(item, .None, true, ""),
+                .Err(e) => {
+                    if e is .NotInVoice { outcome_from_status(item, .None, true, "") }
+                    else { outcome_from_status(item, s.manager.status(item.guild_id), false, VoiceError.name(e)) }
+                },
+            }
+        },
+        .Status { guild_id } => {
+            let st = s.manager.status(guild_id)
+            outcome_from_status(item, st, true, "")
+        },
+    }
+}
+
+priv fn runtime_pump(mut s: VoiceCommandState, now_ms: u64) -> VoicePumpReport needs { VoiceTransport, VoiceUdp } {
+    let report = VoicePumpReport {}
+    if s.closed {
+        report.queue_len = s.queue.len()
+        return report
+    }
+    s.metrics.pumps += 1u64
+    let processed = 0u64
+    while processed < VOICE_COMMAND_BATCH_PER_PUMP && s.queue.len() > 0u64 {
+        let .Some(item) = s.queue.try_remove(0u64) else { break }
+        processed += 1u64
+        if item.deadline_ms > 0u64 && now_ms > item.deadline_ms {
+            s.metrics.expired_in_queue += 1u64
+            let out = outcome_from_status(item, s.manager.status(item.guild_id), false, VoiceError.name(VoiceError.Cancelled))
+            let expired_out = VoiceCommandOutcome { cancelled: true, ..out }
+            push_outcome(mut s, move expired_out)
+            report.expired += 1u64
+            continue
+        }
+        let outcome = execute_command(mut s, item, now_ms)
+        if outcome.cancelled {
+            s.metrics.cancelled_in_queue += 1u64
+            report.cancelled += 1u64
+            push_outcome(mut s, move outcome)
+            continue
+        }
+        s.metrics.processed += 1u64
+        if outcome.applied {
+            s.metrics.applied += 1u64
+            report.applied += 1u64
+        } else {
+            s.metrics.failed += 1u64
+            report.failed += 1u64
+        }
+        if outcome.kind == "status" { s.metrics.status_reads += 1u64; report.status_reads += 1u64 }
+        push_outcome(mut s, move outcome)
+    }
+    s.manager.pump_at(now_ms)
+    let diag = s.manager.diagnostics()
+    report.processed = processed
+    report.queue_len = s.queue.len()
+    report.active_sessions = diag.active_sessions
+    s.metrics.queue_len = s.queue.len()
+    report
+}
+
+priv fn runtime_shutdown(mut s: VoiceCommandState, now_ms: u64) -> VoiceDiagnostics needs { VoiceTransport, VoiceUdp } {
+    if s.closed {
+        return s.manager.diagnostics()
+    }
+    s.closed = true
+    s.queue.clear()
+    s.metrics.queue_len = 0u64
+    s.manager.shutdown_in_place(now_ms)
+}
+
+priv fn voice_command_state_drop(move s: VoiceCommandState) needs { VoiceTransport, VoiceUdp } {
+    let VoiceCommandState { manager, queue: _queue, next_id: _next, metrics: _metrics, closed: _closed, outcomes: _outcomes } = move s
+    let _ = VoiceManager.shutdown(move manager, 0u64)
+}
+
+priv fn voice_command_layer_state(move manager: VoiceManager) -> std.sync.Shared<std.sync.Mutex<VoiceCommandState>> {
+    std.sync.Shared.new_mutex<VoiceCommandState>(VoiceCommandState { manager: manager })
+}
+
+priv fn voice_command_layer_shutdown(move state: std.sync.Shared<std.sync.Mutex<VoiceCommandState>>) needs { VoiceTransport, VoiceUdp } {
+    std.sync.Shared.release_mutex_with<VoiceCommandState>(move state, |move s: VoiceCommandState| {
+        voice_command_state_drop(move s)
+    })
+}
+
+/// Live runtime layer owning one [[VoiceManager]]. The manager is consumed on scope exit.
+pub layer VoiceCommandRuntime.Live(move manager: VoiceManager): VoiceCommandRuntime needs { VoiceTransport, VoiceUdp, std.tasks.Tasks } {
+    let state: std.sync.Shared<std.sync.Mutex<VoiceCommandState>> = voice_command_layer_state(move manager)
+    defer voice_command_layer_shutdown(move state)
+
+    fn submit(command: VoiceCommand, deadline_ms: u64, cancel: Option<std.tasks.CancelToken>) -> Result<u64, VoiceError> {
+        std.sync.Shared.with_mutex<VoiceCommandState, Result<u64, VoiceError>>(state, |mut s: VoiceCommandState| -> Result<u64, VoiceError> {
+            s.metrics.submitted += 1u64
+            match validate_command(command.clone()) {
+                .Err(e) => { s.metrics.rejected_invalid += 1u64; return .Err(e) },
+                .Ok(_) => (),
+            }
+            let already_cancelled = match cancel {
+                .Some(t) => t.is_cancelled(),
+                .None => false,
+            }
+            if already_cancelled {
+                s.metrics.cancelled_before_queue += 1u64
+                return .Err(.Cancelled)
+            }
+            if s.closed {
+                s.metrics.rejected_closed += 1u64
+                return .Err(.Internal)
+            }
+            let guild = command.guild_id()
+            if queued_for_guild(s.queue, guild) >= VOICE_COMMAND_PER_GUILD_CAPACITY {
+                s.metrics.rejected_per_guild += 1u64
+                s.metrics.rejected_full += 1u64
+                return .Err(.QueueFull)
+            }
+            if s.queue.len() >= VOICE_COMMAND_QUEUE_CAPACITY {
+                s.metrics.rejected_full += 1u64
+                return .Err(.QueueFull)
+            }
+            let id = s.next_id
+            s.next_id += 1u64
+            s.queue.push(QueuedVoiceCommand { id, guild_id: guild, command: command.clone(), deadline_ms })
+            s.metrics.accepted += 1u64
+            if s.queue.len() > s.metrics.max_queue_depth { s.metrics.max_queue_depth = s.queue.len() }
+            s.metrics.queue_len = s.queue.len()
+            .Ok(id)
+        })
+    }
+
+    fn pump(now_ms: u64) -> VoicePumpReport {
+        std.sync.Shared.with_mutex<VoiceCommandState, VoicePumpReport>(state, |mut s: VoiceCommandState| -> VoicePumpReport {
+            runtime_pump(mut s, now_ms)
+        })
+    }
+
+    fn status(guild_id: str) -> Option<VoiceStatus> {
+        std.sync.Shared.with_mutex<VoiceCommandState, Option<VoiceStatus>>(state, |mut s: VoiceCommandState| -> Option<VoiceStatus> {
+            s.manager.status(guild_id)
+        })
+    }
+
+    fn diagnostics() -> VoiceCommandDiagnostics {
+        std.sync.Shared.with_mutex<VoiceCommandState, VoiceCommandDiagnostics>(state, |mut s: VoiceCommandState| -> VoiceCommandDiagnostics {
+            s.metrics.queue_len = s.queue.len()
+            VoiceCommandDiagnostics { metrics: s.metrics.clone(), manager: s.manager.diagnostics() }
+        })
+    }
+
+    fn outcomes() -> Vec<VoiceCommandOutcome> {
+        std.sync.Shared.with_mutex<VoiceCommandState, Vec<VoiceCommandOutcome>>(state, |mut s: VoiceCommandState| -> Vec<VoiceCommandOutcome> {
+            s.outcomes.clone()
+        })
+    }
+
+    fn shutdown(now_ms: u64) -> VoiceDiagnostics {
+        std.sync.Shared.with_mutex<VoiceCommandState, VoiceDiagnostics>(state, |mut s: VoiceCommandState| -> VoiceDiagnostics {
+            runtime_shutdown(mut s, now_ms)
+        })
+    }
+}
+
+
+
+
+
+
+
+
+
+priv fn execute_command_with_dave(mut s: VoiceCommandState, item: QueuedVoiceCommand, now_ms: u64) -> VoiceCommandOutcome needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    match item.command.clone() {
+        .Join { guild_id, channel_id, options } => {
+            if queued_cancel_for(s.queue, item.guild_id) {
+                let out = outcome_from_status(item, s.manager.status(item.guild_id), false, VoiceError.name(VoiceError.Cancelled))
+                return VoiceCommandOutcome { cancelled: true, ..out }
+            }
+            match s.manager.join_at_with_dave(guild_id, channel_id, options, now_ms) {
+                .Ok(st) => outcome_from_status(item, .Some(st), true, ""),
+                .Err(e) => outcome_from_status(item, s.manager.status(item.guild_id), false, VoiceError.name(e)),
+            }
+        },
+        .Move { guild_id, channel_id, options } => {
+            if queued_cancel_for(s.queue, item.guild_id) {
+                let out = outcome_from_status(item, s.manager.status(item.guild_id), false, VoiceError.name(VoiceError.Cancelled))
+                return VoiceCommandOutcome { cancelled: true, ..out }
+            }
+            match s.manager.move_channel_at_with_dave(guild_id, channel_id, options, now_ms) {
+                .Ok(st) => outcome_from_status(item, .Some(st), true, ""),
+                .Err(e) => outcome_from_status(item, s.manager.status(item.guild_id), false, VoiceError.name(e)),
+            }
+        },
+        .Leave { guild_id } => {
+            match s.manager.leave_at_with_dave(guild_id, now_ms) {
+                .Ok(_) => outcome_from_status(item, .None, true, ""),
+                .Err(e) => outcome_from_status(item, s.manager.status(item.guild_id), false, VoiceError.name(e)),
+            }
+        },
+        .Cancel { guild_id } => {
+            let kept: Vec<QueuedVoiceCommand> = []
+            let old = std.mem.replace(mut s.queue, [])
+            for q in move old {
+                if q.guild_id == guild_id {
+                    s.metrics.cancelled_in_queue += 1u64
+                    let out = outcome_from_status(q, s.manager.status(q.guild_id), false, VoiceError.name(VoiceError.Cancelled))
+                    let cancelled_out = VoiceCommandOutcome { cancelled: true, ..out }
+                    push_outcome(mut s, move cancelled_out)
+                } else {
+                    kept.push(q)
+                }
+            }
+            s.queue = kept
+            match s.manager.leave_at_with_dave(guild_id, now_ms) {
+                .Ok(_) => outcome_from_status(item, .None, true, ""),
+                .Err(e) => {
+                    if e is .NotInVoice { outcome_from_status(item, .None, true, "") }
+                    else { outcome_from_status(item, s.manager.status(item.guild_id), false, VoiceError.name(e)) }
+                },
+            }
+        },
+        .Status { guild_id } => {
+            let st = s.manager.status(guild_id)
+            outcome_from_status(item, st, true, "")
+        },
+    }
+}
+
+priv fn runtime_pump_with_dave(mut s: VoiceCommandState, now_ms: u64) -> VoicePumpReport needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    let report = VoicePumpReport {}
+    if s.closed {
+        report.queue_len = s.queue.len()
+        return report
+    }
+    s.metrics.pumps += 1u64
+    let processed = 0u64
+    while processed < VOICE_COMMAND_BATCH_PER_PUMP && s.queue.len() > 0u64 {
+        let .Some(item) = s.queue.try_remove(0u64) else { break }
+        processed += 1u64
+        if item.deadline_ms > 0u64 && now_ms > item.deadline_ms {
+            s.metrics.expired_in_queue += 1u64
+            let out = outcome_from_status(item, s.manager.status(item.guild_id), false, VoiceError.name(VoiceError.Cancelled))
+            let expired_out = VoiceCommandOutcome { cancelled: true, ..out }
+            push_outcome(mut s, move expired_out)
+            report.expired += 1u64
+            continue
+        }
+        let outcome = execute_command_with_dave(mut s, item, now_ms)
+        if outcome.cancelled {
+            s.metrics.cancelled_in_queue += 1u64
+            report.cancelled += 1u64
+            push_outcome(mut s, move outcome)
+            continue
+        }
+        s.metrics.processed += 1u64
+        if outcome.applied {
+            s.metrics.applied += 1u64
+            report.applied += 1u64
+        } else {
+            s.metrics.failed += 1u64
+            report.failed += 1u64
+        }
+        if outcome.kind == "status" { s.metrics.status_reads += 1u64; report.status_reads += 1u64 }
+        push_outcome(mut s, move outcome)
+    }
+    s.manager.pump_at_with_dave(now_ms)
+    let diag = s.manager.diagnostics()
+    report.processed = processed
+    report.queue_len = s.queue.len()
+    report.active_sessions = diag.active_sessions
+    s.metrics.queue_len = s.queue.len()
+    report
+}
+
+priv fn runtime_shutdown_with_dave(mut s: VoiceCommandState, now_ms: u64) -> VoiceDiagnostics needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    if s.closed {
+        return s.manager.diagnostics()
+    }
+    s.closed = true
+    s.queue.clear()
+    s.metrics.queue_len = 0u64
+    s.manager.shutdown_in_place_with_dave(now_ms)
+}
+
+priv fn voice_command_state_drop_with_dave(move s: VoiceCommandState) needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    let VoiceCommandState { manager, queue: _queue, next_id: _next, metrics: _metrics, closed: _closed, outcomes: _outcomes } = move s
+    let _ = VoiceManager.shutdown_with_dave(move manager, 0u64)
+}
+
+priv fn voice_command_layer_shutdown_with_dave(move state: std.sync.Shared<std.sync.Mutex<VoiceCommandState>>) needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    std.sync.Shared.release_mutex_with<VoiceCommandState>(move state, |move s: VoiceCommandState| {
+        voice_command_state_drop_with_dave(move s)
+    })
+}
+
+/// Live runtime layer with an optional DAVE provider available to the owned `VoiceManager`.
+pub layer VoiceCommandRuntime.LiveWithDave(move manager: VoiceManager): VoiceCommandRuntime needs { VoiceTransport, VoiceUdp, std.tasks.Tasks, DaveProvider } {
+    let state: std.sync.Shared<std.sync.Mutex<VoiceCommandState>> = voice_command_layer_state(move manager)
+    defer voice_command_layer_shutdown_with_dave(move state)
+
+    fn submit(command: VoiceCommand, deadline_ms: u64, cancel: Option<std.tasks.CancelToken>) -> Result<u64, VoiceError> {
+        std.sync.Shared.with_mutex<VoiceCommandState, Result<u64, VoiceError>>(state, |mut s: VoiceCommandState| -> Result<u64, VoiceError> {
+            s.metrics.submitted += 1u64
+            match validate_command(command.clone()) {
+                .Err(e) => { s.metrics.rejected_invalid += 1u64; return .Err(e) },
+                .Ok(_) => (),
+            }
+            let already_cancelled = match cancel {
+                .Some(t) => t.is_cancelled(),
+                .None => false,
+            }
+            if already_cancelled {
+                s.metrics.cancelled_before_queue += 1u64
+                return .Err(.Cancelled)
+            }
+            if s.closed {
+                s.metrics.rejected_closed += 1u64
+                return .Err(.Internal)
+            }
+            let guild = command.guild_id()
+            if queued_for_guild(s.queue, guild) >= VOICE_COMMAND_PER_GUILD_CAPACITY {
+                s.metrics.rejected_per_guild += 1u64
+                s.metrics.rejected_full += 1u64
+                return .Err(.QueueFull)
+            }
+            if s.queue.len() >= VOICE_COMMAND_QUEUE_CAPACITY {
+                s.metrics.rejected_full += 1u64
+                return .Err(.QueueFull)
+            }
+            let id = s.next_id
+            s.next_id += 1u64
+            s.queue.push(QueuedVoiceCommand { id, guild_id: guild, command: command.clone(), deadline_ms })
+            s.metrics.accepted += 1u64
+            if s.queue.len() > s.metrics.max_queue_depth { s.metrics.max_queue_depth = s.queue.len() }
+            s.metrics.queue_len = s.queue.len()
+            .Ok(id)
+        })
+    }
+
+    fn pump(now_ms: u64) -> VoicePumpReport {
+        std.sync.Shared.with_mutex<VoiceCommandState, VoicePumpReport>(state, |mut s: VoiceCommandState| -> VoicePumpReport {
+            runtime_pump_with_dave(mut s, now_ms)
+        })
+    }
+
+    fn status(guild_id: str) -> Option<VoiceStatus> {
+        std.sync.Shared.with_mutex<VoiceCommandState, Option<VoiceStatus>>(state, |mut s: VoiceCommandState| -> Option<VoiceStatus> {
+            s.manager.status(guild_id)
+        })
+    }
+
+    fn diagnostics() -> VoiceCommandDiagnostics {
+        std.sync.Shared.with_mutex<VoiceCommandState, VoiceCommandDiagnostics>(state, |mut s: VoiceCommandState| -> VoiceCommandDiagnostics {
+            s.metrics.queue_len = s.queue.len()
+            VoiceCommandDiagnostics { metrics: s.metrics.clone(), manager: s.manager.diagnostics() }
+        })
+    }
+
+    fn outcomes() -> Vec<VoiceCommandOutcome> {
+        std.sync.Shared.with_mutex<VoiceCommandState, Vec<VoiceCommandOutcome>>(state, |mut s: VoiceCommandState| -> Vec<VoiceCommandOutcome> {
+            s.outcomes.clone()
+        })
+    }
+
+    fn shutdown(now_ms: u64) -> VoiceDiagnostics {
+        std.sync.Shared.with_mutex<VoiceCommandState, VoiceDiagnostics>(state, |mut s: VoiceCommandState| -> VoiceDiagnostics {
+            runtime_shutdown_with_dave(mut s, now_ms)
+        })
+    }
+}

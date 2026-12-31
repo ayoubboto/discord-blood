@@ -1,0 +1,37 @@
+/// `bdiscord_voice_audio_bench`: optional native audio measurement runner for M4.
+/// Measures real official libopus encode/decode, WAV-to-track conversion, bounded continuous
+/// playback scheduling, cancellation latency, repeated lifecycle, multiple players and optional
+/// FFmpeg decoding on synthetic local fixtures. No Discord connection or user audio is involved.
+Package {
+    name: "bdiscord_voice_audio_bench"
+    version: "0.17.0"
+    entry: "bdiscord_voice_audio_bench.main"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep {
+            name: "bdiscord"
+            source: .Path { path: "../bdiscord" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "bdiscord_voice"
+            source: .Path { path: "../bdiscord-voice" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "bdiscord_voice_opus"
+            source: .Path { path: "../bdiscord-voice-opus" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+            allow_ffi: true
+        }
+        Dep {
+            name: "bdiscord_voice_ffmpeg"
+            source: .Path { path: "../bdiscord-voice-ffmpeg" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+    ]
+    ffi: Ffi {
+        symbols: ["bopus_*"]
+    }
+}

@@ -1,0 +1,158 @@
+/// Configurable music permission, ownership, cooldown, queue-limit and stale-panel policy.
+/// Component identifiers are never treated as authorization; callers must pass a live actor
+/// snapshot and the current player generation.
+namespace bdiscord_voice;
+
+@derive(Eq, Show)
+pub struct MusicActor {
+    pub guild_id: str = "",
+    pub user_id: str = "",
+    pub voice_channel_id: str = "",
+    pub permissions: u64 = 0u64,
+    pub role_ids: Vec<str> = [],
+}
+
+@derive(Copy, Eq, Show)
+pub enum MusicAction {
+    Join, Leave, Play, Pause, Resume, Skip, Previous, Stop, Seek, Volume, Shuffle, Repeat,
+    Queue, NowPlaying, Remove, Move, Clear, Refresh, Panel,
+}
+
+pub fn MusicAction.name(a: MusicAction) -> str {
+    match a {
+        .Join => "join",
+        .Leave => "leave",
+        .Play => "play",
+        .Pause => "pause",
+        .Resume => "resume",
+        .Skip => "skip",
+        .Previous => "previous",
+        .Stop => "stop",
+        .Seek => "seek",
+        .Volume => "volume",
+        .Shuffle => "shuffle",
+        .Repeat => "repeat",
+        .Queue => "queue",
+        .NowPlaying => "now_playing",
+        .Remove => "remove",
+        .Move => "move",
+        .Clear => "clear",
+        .Refresh => "refresh",
+        .Panel => "panel",
+    }
+}
+
+@derive(Eq, Show)
+pub struct MusicPolicy {
+    pub require_voice_membership: bool = true,
+    pub require_same_voice_channel: bool = true,
+    pub require_connect_permission: bool = true,
+    pub require_speak_permission: bool = true,
+    pub allow_requester_track_control: bool = true,
+    pub dj_role_id: str = "",
+    pub moderator_permission: u64 = bdiscord.PERM_MANAGE_MESSAGES,
+    pub destructive_requires_moderator: bool = true,
+    pub command_cooldown_ms: u64 = 0u64,
+    pub max_queue_tracks: u64 = DEFAULT_MUSIC_QUEUE_LIMIT,
+    pub max_tracks_per_user: u64 = 10u64,
+    pub require_clear_confirmation: bool = true,
+}
+
+pub fn MusicPolicy.default() -> MusicPolicy { MusicPolicy {} }
+
+pub fn MusicPolicy.is_moderator_or_dj(p: MusicPolicy, actor: MusicActor) -> bool {
+    if p.moderator_permission != 0u64 && (actor.permissions & p.moderator_permission) != 0u64 { return true }
+    if (actor.permissions & bdiscord.PERM_ADMINISTRATOR) != 0u64 { return true }
+    if p.dj_role_id.len() > 0u64 {
+        for r in actor.role_ids.view_of() {
+            if r == p.dj_role_id { return true }
+        }
+    }
+    false
+}
+
+pub fn MusicPolicy.is_requester_track(actor: MusicActor, target_requester_id: str) -> bool {
+    actor.user_id.len() > 0u64 && actor.user_id == target_requester_id
+}
+
+pub fn MusicPolicy.authorize(
+    p: MusicPolicy,
+    actor: MusicActor,
+    action: MusicAction,
+    target_requester_id: str,
+    bot_channel_id: str,
+    last_action_ms: u64,
+    now_ms: u64,
+    confirmed_clear: bool,
+) -> Result<(), PlayerError> {
+    if p.require_connect_permission && (actor.permissions & PERMISSION_CONNECT) == 0u64 { return .Err(.Unauthorized) }
+    if p.require_speak_permission && (actor.permissions & PERMISSION_SPEAK) == 0u64 { return .Err(.Unauthorized) }
+    if p.require_voice_membership && actor.voice_channel_id.len() == 0u64 { return .Err(.NotInVoiceChannel) }
+    if p.require_same_voice_channel && !(action is .Join) {
+        if bot_channel_id.len() == 0u64 { return .Err(.NotConnected) }
+        if actor.voice_channel_id != bot_channel_id { return .Err(.NotSameVoiceChannel) }
+    }
+    if p.command_cooldown_ms > 0u64 && last_action_ms > 0u64 && now_ms >= last_action_ms && now_ms < last_action_ms + p.command_cooldown_ms {
+        return .Err(.Cooldown)
+    }
+    let moderator = MusicPolicy.is_moderator_or_dj(p, actor)
+    let owns_target = p.allow_requester_track_control && MusicPolicy.is_requester_track(actor, target_requester_id)
+    match action {
+        .Join | .Play | .Queue | .NowPlaying | .Panel | .Refresh => .Ok(()),
+        .Pause | .Resume | .Skip | .Previous | .Seek => {
+            if moderator || owns_target { .Ok(()) } else { .Err(.Unauthorized) }
+        },
+        .Stop => {
+            if moderator || owns_target { .Ok(()) } else { .Err(.Unauthorized) }
+        },
+        .Remove | .Move => {
+            if moderator || owns_target { .Ok(()) } else { .Err(.Unauthorized) }
+        },
+        .Volume | .Shuffle | .Repeat => {
+            if moderator { .Ok(()) } else { .Err(.Unauthorized) }
+        },
+        .Clear => {
+            if p.destructive_requires_moderator && !moderator { return .Err(.Unauthorized) }
+            if p.require_clear_confirmation && !confirmed_clear { return .Err(.ConfirmationRequired) }
+            .Ok(())
+        },
+        .Leave => {
+            if p.destructive_requires_moderator && !moderator { return .Err(.Unauthorized) }
+            .Ok(())
+        },
+    }
+}
+
+pub fn MusicPolicy.user_track_count(q: MusicQueue, user_id: str) -> u64 {
+    let n = 0u64
+    match q.current() {
+        .Some(t) => if t.requester_id == user_id { n += 1u64 },
+        .None => (),
+    }
+    for t in q.upcoming() { if t.requester_id == user_id { n += 1u64 } }
+    n
+}
+
+pub fn MusicPolicy.check_user_queue_limit(p: MusicPolicy, q: MusicQueue, user_id: str) -> Result<(), PlayerError> {
+    if p.max_tracks_per_user == 0u64 { return .Ok(()) }
+    if MusicPolicy.user_track_count(q, user_id) >= p.max_tracks_per_user { return .Err(.QueueFull) }
+    .Ok(())
+}
+
+pub fn MusicPolicy.effective_queue_limit(p: MusicPolicy, player_limit: u64) -> u64 {
+    let lim = if p.max_queue_tracks == 0u64 { player_limit } else { p.max_queue_tracks }
+    if lim < player_limit { lim } else { player_limit }
+}
+
+/// Reject a component click/menu action from an older playback session.
+pub fn MusicPolicy.check_panel_generation(expected_generation: u64, current_generation: u64) -> Result<(), PlayerError> {
+    if expected_generation != current_generation { return .Err(.StaleControl) }
+    .Ok(())
+}
+
+/// Panel refresh throttling: returns true when enough time has elapsed since the last refresh.
+pub fn MusicPolicy.refresh_allowed(last_refresh_ms: u64, now_ms: u64, min_interval_ms: u64) -> bool {
+    if last_refresh_ms == 0u64 { return true }
+    if min_interval_ms == 0u64 { return true }
+    now_ms >= last_refresh_ms + min_interval_ms
+}

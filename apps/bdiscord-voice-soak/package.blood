@@ -1,0 +1,23 @@
+/// `bdiscord_voice_soak`: real wall-clock offline soak runner for the M5.6 audio/music pipeline.
+/// Uses synthetic audio, an in-process deterministic codec/sink and local stream provider only.
+/// No sockets, Discord service, real audio device or user audio is involved. Simulated
+/// benchmarks remain separate in `apps/bdiscord-voice-audio-bench`.
+Package {
+    name: "bdiscord_voice_soak"
+    version: "0.17.0"
+    entry: "bdiscord_voice_soak.main"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep {
+            name: "bdiscord"
+            source: .Path { path: "../bdiscord" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "bdiscord_voice"
+            source: .Path { path: "../bdiscord-voice" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+    ]
+}

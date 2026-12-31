@@ -1,0 +1,255 @@
+﻿/// Injectable UDP seam and Discord IP Discovery codec.
+namespace bdiscord_voice;
+
+pub const DISCOVERY_PACKET_LEN: u64 = 74u64;
+pub const DISCOVERY_PAYLOAD_LEN: u16 = 70u16;
+pub const DISCOVERY_REQUEST: u16 = 1u16;
+pub const DISCOVERY_RESPONSE: u16 = 2u16;
+
+@derive(Copy, Eq, Show)
+pub enum VoiceUdpErrorKind { Io, Closed, InvalidAddress, Malformed }
+
+@derive(Eq, Show)
+pub struct VoiceUdpError {
+    pub kind: VoiceUdpErrorKind = VoiceUdpErrorKind.Io,
+    pub detail: str = "",
+}
+
+/// UDP seam used for IP Discovery and later RTP transport. A socket id is returned by `open`
+/// and consumed by `close`.
+pub service VoiceUdp {
+    fn open() -> Result<u64, VoiceUdpError>;
+    /// Open a UDP socket whose address family matches the voice server destination address.
+    /// Implementations that are address-family agnostic may delegate to `open`.
+    fn open_for(address: str) -> Result<u64, VoiceUdpError>;
+    fn send_to(id: u64, address: str, port: u16, bytes: [u8]) -> Result<(), VoiceUdpError>;
+    fn recv_from(id: u64, max_bytes: u64, timeout_ms: u64) -> Result<Option<Vec<u8>>, VoiceUdpError>;
+    fn close(id: u64);
+}
+
+@derive(Eq, Show)
+pub struct DiscoveredAddress {
+    pub ssrc: u32 = 0u32,
+    pub address: str = "",
+    pub port: u16 = 0u16,
+}
+
+pub fn build_discovery_request(ssrc: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(70u8)
+    out.push_byte(((ssrc >> 24u32) & 0xFFu32).to_u8())
+    out.push_byte(((ssrc >> 16u32) & 0xFFu32).to_u8())
+    out.push_byte(((ssrc >> 8u32) & 0xFFu32).to_u8())
+    out.push_byte((ssrc & 0xFFu32).to_u8())
+    for _ in 0..66u64 { out.push_byte(0u8) }
+    out
+}
+
+pub fn build_discovery_response(ssrc: u32, address: str, port: u16) -> Vec<u8> fails { VoiceUdpError } {
+    if address.len() == 0u64 || address.len() > 63u64 { fail VoiceUdpError { kind: .Malformed, detail: "malformed discovery packet" } }
+    for i in 0..address.len() {
+        if std.text.byte(address, i) >= 128u8 { fail VoiceUdpError { kind: .Malformed, detail: "malformed discovery packet" } }
+    }
+    let out: Vec<u8> = []
+    out.push_byte(0u8)
+    out.push_byte(2u8)
+    out.push_byte(0u8)
+    out.push_byte(70u8)
+    out.push_byte(((ssrc >> 24u32) & 0xFFu32).to_u8())
+    out.push_byte(((ssrc >> 16u32) & 0xFFu32).to_u8())
+    out.push_byte(((ssrc >> 8u32) & 0xFFu32).to_u8())
+    out.push_byte((ssrc & 0xFFu32).to_u8())
+    for i in 0..address.len() { out.push_byte(std.text.byte(address, i)) }
+    for _ in 0..(64u64 - address.len()) { out.push_byte(0u8) }
+    out.push_byte(((port >> 8u16) & 0xFFu16).to_u8())
+    out.push_byte((port & 0xFFu16).to_u8())
+    out
+}
+
+pub fn parse_discovery_request(packet: [u8]) -> u32 fails { VoiceUdpError } {
+    if packet.len() != DISCOVERY_PACKET_LEN { fail VoiceUdpError { kind: .Malformed, detail: "malformed discovery packet" } }
+    if std.bytes.load_u16_be(packet, 0u64) != DISCOVERY_REQUEST { fail VoiceUdpError { kind: .Malformed, detail: "malformed discovery packet" } }
+    if std.bytes.load_u16_be(packet, 2u64) != DISCOVERY_PAYLOAD_LEN { fail VoiceUdpError { kind: .Malformed, detail: "malformed discovery packet" } }
+    std.bytes.load_u32_be(packet, 4u64)
+}
+
+pub fn parse_discovery_response(packet: [u8]) -> DiscoveredAddress fails { VoiceUdpError } {
+    if packet.len() != DISCOVERY_PACKET_LEN { fail VoiceUdpError { kind: .Malformed, detail: "malformed discovery packet" } }
+    if std.bytes.load_u16_be(packet, 0u64) != DISCOVERY_RESPONSE { fail VoiceUdpError { kind: .Malformed, detail: "malformed discovery packet" } }
+    if std.bytes.load_u16_be(packet, 2u64) != DISCOVERY_PAYLOAD_LEN { fail VoiceUdpError { kind: .Malformed, detail: "malformed discovery packet" } }
+    let ssrc = std.bytes.load_u32_be(packet, 4u64)
+    let nul_at: Option<u64> = .None
+    for i in 8..72u64 {
+        if packet[i] == 0u8 { nul_at = .Some(i); break }
+    }
+    let .Some(end) = nul_at else { fail VoiceUdpError { kind: .Malformed, detail: "malformed discovery packet" } }
+    if end == 8u64 { fail VoiceUdpError { kind: .Malformed, detail: "malformed discovery packet" } }
+    let address = ""
+    for i in 8..end {
+        if packet[i] >= 128u8 { fail VoiceUdpError { kind: .Malformed, detail: "malformed discovery packet" } }
+        address.push_byte(packet[i] & 127u8)
+    }
+    if !is_valid_ip_literal(address) { fail VoiceUdpError { kind: .Malformed, detail: "malformed discovery packet" } }
+    let port = std.bytes.load_u16_be(packet, 72u64)
+    if port == 0u16 { fail VoiceUdpError { kind: .Malformed, detail: "malformed discovery packet" } }
+    DiscoveredAddress { ssrc, address, port }
+}
+
+priv fn live_udp_slot(id: u64, ids: Vec<u64>) -> Option<u64> {
+    for i in 0..ids.len() {
+        if ids[i] == id { return .Some(i) }
+    }
+    .None
+}
+
+priv struct LiveUdpState {
+    next_id: u64 = 1u64,
+    sockets: Vec<Option<std.os.Fd>> = [],
+    ids: Vec<u64> = [],
+}
+
+priv fn live_udp_shutdown(move state: std.sync.Mutex<LiveUdpState>) needs { std.sys.Net } {
+    let inner = std.sync.Mutex.into_inner(move state)
+    let LiveUdpState { next_id, sockets, ids } = inner
+    let _ = next_id
+    let _ = ids
+    for slot in move sockets {
+        match move slot {
+            .Some(fd) => std.sys.Net.close_quiet(move fd),
+            .None => (),
+        }
+    }
+}
+
+priv fn live_udp_error(kind: VoiceUdpErrorKind, detail: str) -> VoiceUdpError {
+    VoiceUdpError { kind, detail: detail.clone() }
+}
+
+priv fn open_live_udp(state: std.sync.Mutex<LiveUdpState>, bind_addr: std.sys.SocketAddr) -> Result<u64, VoiceUdpError> needs { std.sys.Net } {
+    let bound = std.sys.bind_udp(bind_addr) catch { std.sys.IoError { .. } => { return .Err(live_udp_error(.Io, "udp socket open failed")) } }
+    let nonblocking_ok = try { std.sys.Net.set_nonblocking(bound, true)?; true } catch { std.sys.IoError { .. } => false }
+    if !nonblocking_ok {
+        std.sys.Net.close_quiet(move bound)
+        return .Err(live_udp_error(.Io, "udp socket open failed"))
+    }
+    let id = std.sync.Mutex.with<LiveUdpState, u64>(state, |mut s: LiveUdpState| -> u64 {
+        let next = s.next_id
+        s.next_id += 1u64
+        s.sockets.push(Option.Some(bound))
+        s.ids.push(next)
+        next
+    })
+    .Ok(id)
+}
+
+/// Production UDP layer backed by `std.sys.Net` with bounded non-blocking receive polling.
+pub layer VoiceUdp.Live: VoiceUdp needs { std.sys.Net, std.sys.Clock } {
+    let state: std.sync.Mutex<LiveUdpState> = std.sync.Mutex.new(LiveUdpState {})
+    defer live_udp_shutdown(move state)
+
+    fn open() -> Result<u64, VoiceUdpError> {
+        open_live_udp(state, std.sys.SocketAddr.unspecified(0u16))
+    }
+
+    fn open_for(address: str) -> Result<u64, VoiceUdpError> {
+        let parsed = std.sys.IpAddr.parse(address) catch { std.Malformed { .. } => { return .Err(live_udp_error(.InvalidAddress, "invalid udp destination family")) } }
+        let bind_addr = match parsed {
+            .V6(_) => std.sys.SocketAddr.unspecified_v6(0u16),
+            .V4(_) => std.sys.SocketAddr.unspecified(0u16),
+        }
+        open_live_udp(state, bind_addr)
+    }
+
+    fn send_to(id: u64, address: str, port: u16, bytes: [u8]) -> Result<(), VoiceUdpError> {
+        let addr = std.sys.SocketAddr.parse_ip(address, port) catch { std.Malformed { .. } => { return .Err(live_udp_error(.InvalidAddress, "invalid udp destination")) } }
+        let slot: Option<std.os.Fd> = std.sync.Mutex.with<LiveUdpState, Option<std.os.Fd>>(state, |mut s: LiveUdpState| -> Option<std.os.Fd> {
+            let .Some(idx) = live_udp_slot(id, s.ids) else { return Option.None }
+            std.mem.take(mut s.sockets[idx])
+        })
+        match move slot {
+            .Some(sock) => {
+                let result: Result<(), VoiceUdpError> = try {
+                    let sent = std.sys.Net.send_to(sock, addr, bytes)?
+                    if sent != bytes.len() { .Err(live_udp_error(.Io, "short udp send")) } else { .Ok(()) }
+                } catch {
+                    std.sys.IoError { .. } => .Err(live_udp_error(.Io, "udp send failed")),
+                }
+                std.sync.Mutex.with<LiveUdpState, ()>(state, |mut s: LiveUdpState| {
+                    if live_udp_slot(id, s.ids) is .Some(idx) {
+                        let old = std.mem.replace(mut s.sockets[idx], Option.Some(sock))
+                        match move old { .Some(prev) => std.sys.Net.close_quiet(move prev), .None => () }
+                    } else { std.sys.Net.close_quiet(move sock) }
+                })
+                result
+            },
+            .None => .Err(live_udp_error(.Closed, "udp socket is closed")),
+        }
+    }
+
+    fn recv_from(id: u64, max_bytes: u64, timeout_ms: u64) -> Result<Option<Vec<u8>>, VoiceUdpError> {
+        let deadline_ms = std.sys.Clock.now() / 1_000_000u64 + timeout_ms
+        loop {
+            let slot: Option<std.os.Fd> = std.sync.Mutex.with<LiveUdpState, Option<std.os.Fd>>(state, |mut s: LiveUdpState| -> Option<std.os.Fd> {
+                let .Some(idx) = live_udp_slot(id, s.ids) else { return Option.None }
+                std.mem.take(mut s.sockets[idx])
+            })
+            match move slot {
+                .Some(sock) => {
+                    let buf = std.bytes.Bytes.new()
+                    let result: Result<Option<Vec<u8>>, VoiceUdpError> = try {
+                        let _info = std.sys.Net.recv_from(sock, mut buf, max_bytes)?
+                        .Ok(Option.Some(buf.into_vec()))
+                    } catch {
+                        e => if e.kind is std.sys.IoKind.WouldBlock { .Ok(Option.None) } else { .Err(live_udp_error(.Io, "udp receive failed")) },
+                    }
+                    std.sync.Mutex.with<LiveUdpState, ()>(state, |mut s: LiveUdpState| {
+                        if live_udp_slot(id, s.ids) is .Some(idx) {
+                            let old = std.mem.replace(mut s.sockets[idx], Option.Some(sock))
+                            match move old { .Some(prev) => std.sys.Net.close_quiet(move prev), .None => () }
+                        } else { std.sys.Net.close_quiet(move sock) }
+                    })
+                    match result {
+                        .Ok(Option.Some(bytes)) => return .Ok(Option.Some(bytes)),
+                        .Ok(Option.None) => {
+                            if std.sys.Clock.now() / 1_000_000u64 >= deadline_ms { return .Ok(Option.None) }
+                            std.time.sleep(std.time.millis(1))
+                        },
+                        .Err(e) => return .Err(e),
+                    }
+                },
+                .None => return .Err(live_udp_error(.Closed, "udp socket is closed")),
+            }
+        }
+    }
+
+    fn close(id: u64) {
+        let slot: Option<std.os.Fd> = std.sync.Mutex.with<LiveUdpState, Option<std.os.Fd>>(state, |mut s: LiveUdpState| -> Option<std.os.Fd> {
+            let .Some(idx) = live_udp_slot(id, s.ids) else { return Option.None }
+            let sock = std.mem.take(mut s.sockets[idx])
+            let old_sockets = move s.sockets
+            let old_ids = move s.ids
+            let kept_sockets: Vec<Option<std.os.Fd>> = []
+            let kept_ids: Vec<u64> = []
+            let i = 0u64
+            for entry in move old_sockets {
+                if i != idx { kept_sockets.push(entry) } else { match move entry { .Some(fd) => std.sys.Net.close_quiet(move fd), .None => () } }
+                i += 1u64
+            }
+            let j = 0u64
+            for entry in move old_ids {
+                if j != idx { kept_ids.push(entry) }
+                j += 1u64
+            }
+            s.sockets = kept_sockets
+            s.ids = kept_ids
+            sock
+        })
+        match move slot {
+            .Some(sock) => std.sys.Net.close_quiet(move sock),
+            .None => (),
+        }
+    }
+}

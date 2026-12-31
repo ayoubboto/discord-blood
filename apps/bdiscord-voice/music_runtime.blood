@@ -1,0 +1,453 @@
+/// Bounded runtime service integrating the music player manager with a linear VoiceManager.
+namespace bdiscord_voice;
+
+/// Worst-case explicit codec contexts held by one active music player: one for the streaming
+/// player's volume conversion and one for its active stream slot (WAV/synthetic encoding).
+pub const MUSIC_PLAYER_WORST_CASE_CONTEXTS: u64 = 2u64;
+
+@derive(Eq, Show)
+pub struct MusicRuntimeConfig {
+    pub player: MusicPlayerConfig = MusicPlayerConfig {},
+    pub max_players: u64 = DEFAULT_MAX_MUSIC_PLAYERS,
+}
+
+pub fn MusicRuntimeConfig.default() -> MusicRuntimeConfig { MusicRuntimeConfig {} }
+
+pub fn MusicRuntimeConfig.validate(c: MusicRuntimeConfig) -> Result<(), PlayerError> {
+    if c.max_players == 0u64 || c.max_players > MAX_MUSIC_PLAYERS_LIMIT { return .Err(.InvalidState) }
+    match MusicPlayerConfig.validate(c.player) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Provider-aware effective player limit. A codec provider that advertises a finite explicit
+/// context capacity limits the number of players to the worst-case two contexts per player
+/// (libopus: 63 explicit contexts -> at most 31 players). A provider that reports 0 capacity is
+/// unavailable and left uncapped here; operations fail predictably with MissingDependency.
+pub fn music_effective_max_players(configured: u64, contexts_capacity: u64) -> u64 {
+    let lim = if configured == 0u64 || configured > MAX_MUSIC_PLAYERS_LIMIT { DEFAULT_MAX_MUSIC_PLAYERS } else { configured }
+    if contexts_capacity == 0u64 { return lim }
+    let context_limit = contexts_capacity / MUSIC_PLAYER_WORST_CASE_CONTEXTS
+    let floor = if context_limit == 0u64 { 1u64 } else { context_limit }
+    if lim > floor { floor } else { lim }
+}
+
+@derive(Eq, Show)
+pub struct MusicRuntimeDiagnostics {
+    pub players: PlayerManagerDiagnostics = PlayerManagerDiagnostics {},
+    pub voice: VoiceDiagnostics = VoiceDiagnostics {},
+    pub closed: bool = false,
+}
+
+pub fn MusicRuntimeDiagnostics.json(d: MusicRuntimeDiagnostics) -> str {
+    "{\"closed\":${if d.closed { "true" } else { "false" }},\"players\":${PlayerManagerDiagnostics.json(d.players)},\"voice\":${VoiceDiagnostics.json(d.voice)}}"
+}
+
+pub service MusicRuntime {
+    fn join(guild_id: str, channel_id: str, options: JoinOptions, now_ms: u64, cancel: Option<std.tasks.CancelToken>) -> Result<(), PlayerError>;
+    fn leave(guild_id: str, now_ms: u64) -> Result<(), PlayerError>;
+    fn ensure_player(guild_id: str) -> Result<(), PlayerError>;
+    fn play(guild_id: str, move track: MusicTrack, now_ms: u64, cancel: Option<std.tasks.CancelToken>) -> Result<MusicTrack, PlayerError>;
+    fn enqueue(guild_id: str, move track: MusicTrack) -> Result<MusicTrack, PlayerError>;
+    fn enqueue_many(guild_id: str, move tracks: Vec<MusicTrack>) -> Result<Vec<MusicTrack>, PlayerError>;
+    fn insert(guild_id: str, position: u64, move track: MusicTrack) -> Result<MusicTrack, PlayerError>;
+    fn play_next(guild_id: str, move track: MusicTrack) -> Result<MusicTrack, PlayerError>;
+    fn remove(guild_id: str, id: str) -> Result<MusicTrack, PlayerError>;
+    fn move_track(guild_id: str, from: u64, to: u64) -> Result<(), PlayerError>;
+    fn move_track_checked(guild_id: str, from: u64, to: u64, expected_id: str) -> Result<(), PlayerError>;
+    fn clear_upcoming(guild_id: str) -> Result<u64, PlayerError>;
+    fn clear_queue(guild_id: str, now_ms: u64) -> Result<u64, PlayerError>;
+    fn pause(guild_id: str, now_ms: u64) -> Result<(), PlayerError>;
+    fn resume(guild_id: str, now_ms: u64) -> Result<(), PlayerError>;
+    fn skip(guild_id: str, now_ms: u64) -> Result<MusicTrack, PlayerError>;
+    fn previous(guild_id: str, now_ms: u64) -> Result<MusicTrack, PlayerError>;
+    fn stop(guild_id: str, now_ms: u64) -> Result<(), PlayerError>;
+    fn seek(guild_id: str, position_ms: u64, now_ms: u64) -> Result<(), PlayerError>;
+    fn set_volume(guild_id: str, volume: f32) -> Result<(), PlayerError>;
+    fn shuffle(guild_id: str) -> Result<(), PlayerError>;
+    fn set_repeat(guild_id: str, mode: RepeatMode) -> Result<(), PlayerError>;
+    fn cycle_repeat(guild_id: str) -> Result<RepeatMode, PlayerError>;
+    fn snapshot(guild_id: str) -> Option<PlaybackSnapshot>;
+    fn lifetime_metrics(guild_id: str) -> PlaybackLifetimeMetrics;
+    fn queue(guild_id: str) -> Option<MusicQueue>;
+    fn queue_page(guild_id: str, offset: u64, limit: u64) -> Option<QueuePage>;
+    fn history(guild_id: str) -> Vec<MusicTrack>;
+    fn voice_status(guild_id: str) -> Option<VoiceStatus>;
+    fn add_recognized_user(guild_id: str, user_id: str);
+    fn remove_recognized_user(guild_id: str, user_id: str);
+    fn replace_recognized_users(guild_id: str, users: Vec<str>);
+    fn clear_recognized_users(guild_id: str);
+    fn events() -> Vec<PlayerEvent>;
+    fn take_events() -> Vec<PlayerEvent>;
+    fn diagnostics() -> MusicRuntimeDiagnostics;
+    fn pump(now_ms: u64) -> MusicRuntimeDiagnostics;
+    fn shutdown(now_ms: u64) -> MusicRuntimeDiagnostics;
+}
+
+priv struct MusicRuntimeState {
+    manager: VoiceManager,
+    players: PlayerManager,
+    closed: bool = false,
+}
+
+priv fn music_map_voice_error(e: VoiceError) -> PlayerError {
+    if e is .Cancelled { return .Cancelled }
+    if e is .QueueFull { return .QueueFull }
+    if e is .DAVEUnavailable { return .MissingDependency }
+    if e is .NotInVoice { return .NotConnected }
+    if e is .NotReady || e is .MediaNotReady { return .NotConnected }
+    if e is .TransportUnavailable || e is .TransportProtocol { return .TransportFailed }
+    .InvalidState
+}
+
+priv fn music_runtime_shutdown_state(move state: std.sync.Mutex<MusicRuntimeState>) needs { VoiceTransport, VoiceUdp, DaveProvider, AudioStreamProvider, AudioCodecContexts } {
+    let inner = std.sync.Mutex.into_inner(move state)
+    let MusicRuntimeState { manager, players, closed: _closed } = move inner
+    let players_mut = players
+    players_mut.shutdown(0u64)
+    let _ = VoiceManager.shutdown_with_dave(move manager, 0u64)
+}
+
+priv fn music_runtime_state_new(move manager: VoiceManager, config: MusicRuntimeConfig) -> std.sync.Mutex<MusicRuntimeState> needs { AudioCodecContexts } {
+    let validated: MusicRuntimeConfig = if MusicRuntimeConfig.validate(config) is .Ok(_) { config } else { MusicRuntimeConfig.default() }
+    let effective_max: u64 = music_effective_max_players(validated.max_players, AudioCodecContexts.contexts_capacity())
+    std.sync.Mutex.new(MusicRuntimeState {
+        manager: move manager,
+        players: PlayerManager.new_with_limit(validated.player, effective_max),
+    })
+}
+
+pub layer MusicRuntime.Live(move manager: VoiceManager, config: MusicRuntimeConfig): MusicRuntime needs { VoiceTransport, VoiceUdp, DaveProvider, AudioStreamProvider, AudioEncoder, AudioCodecContexts, std.tasks.Tasks } {
+    let state: std.sync.Mutex<MusicRuntimeState> = music_runtime_state_new(move manager, config)
+    defer music_runtime_shutdown_state(move state)
+
+    fn join(guild_id: str, channel_id: str, options: JoinOptions, now_ms: u64, cancel: Option<std.tasks.CancelToken>) -> Result<(), PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            let cancelled = match cancel {
+                .Some(t) => t.is_cancelled(),
+                .None => false,
+            }
+            if cancelled { return .Err(.Cancelled) }
+            let had_session = VoiceManager.status(s.manager, guild_id) is .Some(_)
+            if !s.players.has_player(guild_id) && s.players.player_count() >= s.players.max_players() {
+                return .Err(.Capacity)
+            }
+            match VoiceManager.join_at_with_dave(mut s.manager, guild_id, channel_id, options, now_ms) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(music_map_voice_error(e)),
+            }
+            match s.players.ensure_player(guild_id) {
+                .Ok(_) => .Ok(()),
+                .Err(e) => {
+                    if !had_session {
+                        match VoiceManager.leave_at_with_dave(mut s.manager, guild_id, now_ms) {
+                            .Ok(_) => (),
+                            .Err(_) => (),
+                        }
+                    }
+                    .Err(e)
+                },
+            }
+        })
+    }
+
+    fn leave(guild_id: str, now_ms: u64) -> Result<(), PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            let _ = VoiceManager.set_speaking_at(mut s.manager, guild_id, false, now_ms)
+            if s.players.has_player(guild_id) {
+                match s.players.stop(guild_id, now_ms) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            }
+            match VoiceManager.leave_at_with_dave(mut s.manager, guild_id, now_ms) {
+                .Ok(_) => (),
+                .Err(e) => if !(e is .NotInVoice) { return .Err(music_map_voice_error(e)) },
+            }
+            if s.players.has_player(guild_id) {
+                let _ = s.players.tick_voice(mut s.manager, now_ms)
+                let _ = s.players.destroy_player(guild_id, now_ms)
+            }
+            .Ok(())
+        })
+    }
+
+    fn ensure_player(guild_id: str) -> Result<(), PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            s.players.ensure_player(guild_id)
+        })
+    }
+
+    fn play(guild_id: str, move track: MusicTrack, now_ms: u64, cancel: Option<std.tasks.CancelToken>) -> Result<MusicTrack, PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<MusicTrack, PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<MusicTrack, PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            let cancelled = match cancel {
+                .Some(t) => t.is_cancelled(),
+                .None => false,
+            }
+            if cancelled { return .Err(.Cancelled) }
+            let ready = match VoiceManager.status(s.manager, guild_id) {
+                .Some(st) => st.phase is .Ready,
+                .None => false,
+            }
+            if !ready { return .Err(.NotConnected) }
+            let _ = VoiceManager.set_audio_ready(mut s.manager, guild_id, true)
+            s.players.play(guild_id, move track, now_ms)
+        })
+    }
+
+    fn enqueue(guild_id: str, move track: MusicTrack) -> Result<MusicTrack, PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<MusicTrack, PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<MusicTrack, PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            s.players.enqueue(guild_id, move track)
+        })
+    }
+
+    fn enqueue_many(guild_id: str, move tracks: Vec<MusicTrack>) -> Result<Vec<MusicTrack>, PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<Vec<MusicTrack>, PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<Vec<MusicTrack>, PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            s.players.enqueue_many(guild_id, move tracks)
+        })
+    }
+
+    fn insert(guild_id: str, position: u64, move track: MusicTrack) -> Result<MusicTrack, PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<MusicTrack, PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<MusicTrack, PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            s.players.insert(guild_id, position, move track)
+        })
+    }
+
+    fn play_next(guild_id: str, move track: MusicTrack) -> Result<MusicTrack, PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<MusicTrack, PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<MusicTrack, PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            s.players.play_next(guild_id, move track)
+        })
+    }
+
+    fn remove(guild_id: str, id: str) -> Result<MusicTrack, PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<MusicTrack, PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<MusicTrack, PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            s.players.remove(guild_id, id)
+        })
+    }
+
+    fn move_track(guild_id: str, from: u64, to: u64) -> Result<(), PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            s.players.move_track(guild_id, from, to)
+        })
+    }
+
+    fn move_track_checked(guild_id: str, from: u64, to: u64, expected_id: str) -> Result<(), PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            s.players.move_track_checked(guild_id, from, to, expected_id)
+        })
+    }
+
+    fn clear_upcoming(guild_id: str) -> Result<u64, PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<u64, PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<u64, PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            s.players.clear_upcoming(guild_id)
+        })
+    }
+
+    fn clear_queue(guild_id: str, now_ms: u64) -> Result<u64, PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<u64, PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<u64, PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            let _ = VoiceManager.set_speaking_at(mut s.manager, guild_id, false, now_ms)
+            s.players.clear_queue(guild_id, now_ms)
+        })
+    }
+
+    fn pause(guild_id: str, now_ms: u64) -> Result<(), PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            let result = s.players.pause(guild_id, now_ms)
+            if result is .Ok(_) { let _ = VoiceManager.set_speaking_at(mut s.manager, guild_id, false, now_ms) }
+            result
+        })
+    }
+
+    fn resume(guild_id: str, now_ms: u64) -> Result<(), PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            let ready = match VoiceManager.status(s.manager, guild_id) {
+                .Some(st) => st.phase is .Ready,
+                .None => false,
+            }
+            if !ready { return .Err(.NotConnected) }
+            // Restore readiness automatically so explicit resume works after a full reconnect or
+            // session replacement without callers toggling readiness manually.
+            let _ = VoiceManager.set_audio_ready(mut s.manager, guild_id, true)
+            s.players.resume(guild_id, now_ms)
+        })
+    }
+
+    fn skip(guild_id: str, now_ms: u64) -> Result<MusicTrack, PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<MusicTrack, PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<MusicTrack, PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            let _ = VoiceManager.set_speaking_at(mut s.manager, guild_id, false, now_ms)
+            s.players.skip(guild_id, now_ms)
+        })
+    }
+
+    fn previous(guild_id: str, now_ms: u64) -> Result<MusicTrack, PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<MusicTrack, PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<MusicTrack, PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            let _ = VoiceManager.set_speaking_at(mut s.manager, guild_id, false, now_ms)
+            s.players.previous(guild_id, now_ms)
+        })
+    }
+
+    fn stop(guild_id: str, now_ms: u64) -> Result<(), PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            let result = s.players.stop(guild_id, now_ms)
+            if result is .Ok(_) { let _ = VoiceManager.set_speaking_at(mut s.manager, guild_id, false, now_ms) }
+            result
+        })
+    }
+
+    fn seek(guild_id: str, position_ms: u64, now_ms: u64) -> Result<(), PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            s.players.seek(guild_id, position_ms, now_ms)
+        })
+    }
+
+    fn set_volume(guild_id: str, volume: f32) -> Result<(), PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            s.players.set_volume(guild_id, volume)
+        })
+    }
+
+    fn shuffle(guild_id: str) -> Result<(), PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            s.players.shuffle(guild_id)
+        })
+    }
+
+    fn set_repeat(guild_id: str, mode: RepeatMode) -> Result<(), PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            s.players.set_repeat(guild_id, mode)
+        })
+    }
+
+    fn cycle_repeat(guild_id: str) -> Result<RepeatMode, PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<RepeatMode, PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<RepeatMode, PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            s.players.cycle_repeat(guild_id)
+        })
+    }
+
+    fn snapshot(guild_id: str) -> Option<PlaybackSnapshot> {
+        std.sync.Mutex.with<MusicRuntimeState, Option<PlaybackSnapshot>>(state, |mut s: MusicRuntimeState| -> Option<PlaybackSnapshot> {
+            s.players.player_snapshot(guild_id)
+        })
+    }
+
+    fn lifetime_metrics(guild_id: str) -> PlaybackLifetimeMetrics {
+        std.sync.Mutex.with<MusicRuntimeState, PlaybackLifetimeMetrics>(state, |mut s: MusicRuntimeState| -> PlaybackLifetimeMetrics {
+            s.players.lifetime_metrics(guild_id)
+        })
+    }
+
+    fn queue(guild_id: str) -> Option<MusicQueue> {
+        std.sync.Mutex.with<MusicRuntimeState, Option<MusicQueue>>(state, |mut s: MusicRuntimeState| -> Option<MusicQueue> {
+            s.players.queue(guild_id)
+        })
+    }
+
+    fn queue_page(guild_id: str, offset: u64, limit: u64) -> Option<QueuePage> {
+        std.sync.Mutex.with<MusicRuntimeState, Option<QueuePage>>(state, |mut s: MusicRuntimeState| -> Option<QueuePage> {
+            s.players.queue_page(guild_id, offset, limit)
+        })
+    }
+
+    fn history(guild_id: str) -> Vec<MusicTrack> {
+        std.sync.Mutex.with<MusicRuntimeState, Vec<MusicTrack>>(state, |mut s: MusicRuntimeState| -> Vec<MusicTrack> {
+            s.players.history(guild_id)
+        })
+    }
+
+    fn voice_status(guild_id: str) -> Option<VoiceStatus> {
+        std.sync.Mutex.with<MusicRuntimeState, Option<VoiceStatus>>(state, |mut s: MusicRuntimeState| -> Option<VoiceStatus> {
+            VoiceManager.status(s.manager, guild_id)
+        })
+    }
+
+    fn add_recognized_user(guild_id: str, user_id: str) {
+        std.sync.Mutex.with<MusicRuntimeState, ()>(state, |mut s: MusicRuntimeState| {
+            VoiceManager.add_recognized_user(mut s.manager, guild_id, user_id)
+        })
+    }
+
+    fn remove_recognized_user(guild_id: str, user_id: str) {
+        std.sync.Mutex.with<MusicRuntimeState, ()>(state, |mut s: MusicRuntimeState| {
+            VoiceManager.remove_recognized_user(mut s.manager, guild_id, user_id)
+        })
+    }
+
+    fn replace_recognized_users(guild_id: str, users: Vec<str>) {
+        std.sync.Mutex.with<MusicRuntimeState, ()>(state, |mut s: MusicRuntimeState| {
+            VoiceManager.replace_recognized_users(mut s.manager, guild_id, users)
+        })
+    }
+
+    fn clear_recognized_users(guild_id: str) {
+        std.sync.Mutex.with<MusicRuntimeState, ()>(state, |mut s: MusicRuntimeState| {
+            VoiceManager.clear_recognized_users(mut s.manager, guild_id)
+        })
+    }
+
+    fn events() -> Vec<PlayerEvent> {
+        std.sync.Mutex.with<MusicRuntimeState, Vec<PlayerEvent>>(state, |mut s: MusicRuntimeState| -> Vec<PlayerEvent> {
+            s.players.events()
+        })
+    }
+
+    fn take_events() -> Vec<PlayerEvent> {
+        std.sync.Mutex.with<MusicRuntimeState, Vec<PlayerEvent>>(state, |mut s: MusicRuntimeState| -> Vec<PlayerEvent> {
+            s.players.take_events()
+        })
+    }
+
+    fn diagnostics() -> MusicRuntimeDiagnostics {
+        std.sync.Mutex.with<MusicRuntimeState, MusicRuntimeDiagnostics>(state, |mut s: MusicRuntimeState| -> MusicRuntimeDiagnostics {
+            MusicRuntimeDiagnostics { players: s.players.diagnostics(), voice: VoiceManager.diagnostics(s.manager), closed: s.closed }
+        })
+    }
+
+    fn pump(now_ms: u64) -> MusicRuntimeDiagnostics {
+        std.sync.Mutex.with<MusicRuntimeState, MusicRuntimeDiagnostics>(state, |mut s: MusicRuntimeState| -> MusicRuntimeDiagnostics {
+            if !s.closed {
+                VoiceManager.pump_at_with_dave(mut s.manager, now_ms)
+                s.players.restore_voice_readiness(mut s.manager)
+                s.players.tick_voice(mut s.manager, now_ms)
+            }
+            MusicRuntimeDiagnostics { players: s.players.diagnostics(), voice: VoiceManager.diagnostics(s.manager), closed: s.closed }
+        })
+    }
+
+    fn shutdown(now_ms: u64) -> MusicRuntimeDiagnostics {
+        std.sync.Mutex.with<MusicRuntimeState, MusicRuntimeDiagnostics>(state, |mut s: MusicRuntimeState| -> MusicRuntimeDiagnostics {
+            if !s.closed {
+                s.players.shutdown_voice(mut s.manager, now_ms)
+                let _ = VoiceManager.shutdown_in_place_with_dave(mut s.manager, now_ms)
+                s.closed = true
+            }
+            MusicRuntimeDiagnostics { players: s.players.diagnostics(), voice: VoiceManager.diagnostics(s.manager), closed: s.closed }
+        })
+    }
+}
+
+
+

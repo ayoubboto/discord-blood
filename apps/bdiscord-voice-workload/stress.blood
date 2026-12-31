@@ -1,0 +1,282 @@
+/// Bounded resource stress with real libopus and controlled fake voice transports. Exercises
+/// join/leave, player create/destroy, stream open/close, queue replace/clear, track switching,
+/// cancellation, source failures, provider context acquire/release, multiple guilds and playback
+/// while sampling live RSS, cumulative heap allocation and resource cleanup. No Discord connection.
+namespace bdiscord_voice_workload;
+
+@derive(Eq, Show)
+pub struct ResourceStressReport {
+    pub ok: bool = false,
+    pub cycles: u64 = 0u64,
+    pub guilds_per_cycle: u64 = 0u64,
+    pub joins: u64 = 0u64,
+    pub leaves: u64 = 0u64,
+    pub player_destroys: u64 = 0u64,
+    pub tracks_started: u64 = 0u64,
+    pub tracks_ended: u64 = 0u64,
+    pub tracks_failed: u64 = 0u64,
+    pub tracks_skipped: u64 = 0u64,
+    pub queue_replace_ops: u64 = 0u64,
+    pub queue_clear_ops: u64 = 0u64,
+    pub track_switch_ops: u64 = 0u64,
+    pub streams_opened: u64 = 0u64,
+    pub streams_closed: u64 = 0u64,
+    pub source_failures: u64 = 0u64,
+    pub cancellations: u64 = 0u64,
+    pub context_cycles: u64 = 0u64,
+    pub frames_sent: u64 = 0u64,
+    pub queued_tracks_high_water: u64 = 0u64,
+    pub buffer_frames_high_water: u64 = 0u64,
+    pub max_active_contexts: u64 = 0u64,
+    pub contexts_opened: u64 = 0u64,
+    pub contexts_closed: u64 = 0u64,
+    pub contexts_active_final: u64 = 0u64,
+    pub sessions_final: u64 = 0u64,
+    pub players_final: u64 = 0u64,
+    pub transport_active_final: u64 = 0u64,
+    pub udp_active_final: u64 = 0u64,
+    pub rss_start_bytes: u64 = 0u64,
+    pub rss_after_warmup_bytes: u64 = 0u64,
+    pub rss_peak_bytes: u64 = 0u64,
+    pub rss_end_bytes: u64 = 0u64,
+    pub rss_delta_bytes: u64 = 0u64,
+    pub heap_start_bytes: u64 = 0u64,
+    pub heap_end_bytes: u64 = 0u64,
+    pub heap_delta_bytes: u64 = 0u64,
+    pub heap_allocs_delta: u64 = 0u64,
+    pub elapsed_ms: u64 = 0u64,
+}
+
+pub fn ResourceStressReport.json(r: ResourceStressReport) -> str {
+    "{\"ok\":${if r.ok { "true" } else { "false" }},\"cycles\":${r.cycles},\"guilds_per_cycle\":${r.guilds_per_cycle},\"joins\":${r.joins},\"leaves\":${r.leaves},\"player_destroys\":${r.player_destroys},\"tracks_started\":${r.tracks_started},\"tracks_ended\":${r.tracks_ended},\"tracks_failed\":${r.tracks_failed},\"tracks_skipped\":${r.tracks_skipped},\"queue_replace_ops\":${r.queue_replace_ops},\"queue_clear_ops\":${r.queue_clear_ops},\"track_switch_ops\":${r.track_switch_ops},\"streams_opened\":${r.streams_opened},\"streams_closed\":${r.streams_closed},\"source_failures\":${r.source_failures},\"cancellations\":${r.cancellations},\"context_cycles\":${r.context_cycles},\"frames_sent\":${r.frames_sent},\"queued_tracks_high_water\":${r.queued_tracks_high_water},\"buffer_frames_high_water\":${r.buffer_frames_high_water},\"max_active_contexts\":${r.max_active_contexts},\"contexts_opened\":${r.contexts_opened},\"contexts_closed\":${r.contexts_closed},\"contexts_active_final\":${r.contexts_active_final},\"sessions_final\":${r.sessions_final},\"players_final\":${r.players_final},\"transport_active_final\":${r.transport_active_final},\"udp_active_final\":${r.udp_active_final},\"rss_start_bytes\":${r.rss_start_bytes},\"rss_after_warmup_bytes\":${r.rss_after_warmup_bytes},\"rss_peak_bytes\":${r.rss_peak_bytes},\"rss_end_bytes\":${r.rss_end_bytes},\"rss_delta_bytes\":${r.rss_delta_bytes},\"heap_start_bytes\":${r.heap_start_bytes},\"heap_end_bytes\":${r.heap_end_bytes},\"heap_delta_bytes\":${r.heap_delta_bytes},\"heap_allocs_delta\":${r.heap_allocs_delta},\"elapsed_ms\":${r.elapsed_ms}}"
+}
+
+pub fn run_resource_stress_case() -> ResourceStressReport needs {
+    bdiscord_voice.AudioCodecContexts, bdiscord_voice.AudioEncoder,
+    bdiscord_voice_opus.LibOpusDiagnostics, std.sys.Fs, std.tasks.Tasks,
+} {
+    let report = ResourceStressReport { ok: true, cycles: 32u64, guilds_per_cycle: 2u64 }
+    let start_ns = std.perf.now_ns()
+    let rss_start = std.perf.rss_bytes() ?? 0u64
+    let rss_peak = rss_start
+    let rss_after_warmup = 0u64
+    let heap_start = std.perf.heap_bytes()
+    let allocs_start = std.perf.heap_allocs()
+    let bridge = bdiscord.GatewayBridge.new()
+    let shared = bdiscord.GatewayBridge.share(bridge)
+    let manager = bdiscord_voice.VoiceManager.with_bridge(
+        bdiscord_voice.VoiceConfig { media_transport_enabled: true, self_user_id: "1000", max_sessions: 32u64 },
+        move shared,
+    )
+    let runtime_cfg = bdiscord_voice.MusicRuntimeConfig {
+        player: bdiscord_voice.MusicPlayerConfig {
+            volume: 0.7f32,
+            audio: bdiscord_voice.AudioPlayerConfig {
+                buffer_capacity_frames: 25u64,
+                initial_buffer_frames: 2u64,
+                max_frames_per_pump: 4u64,
+                max_catchup_ms: 200u64,
+            },
+            queue_limit: 8u64,
+            auto_disconnect_idle: false,
+        },
+        max_players: 16u64,
+    }
+    provide {
+        ScaleTransport,
+        ScaleUdp,
+        bdiscord_voice.DaveProvider.Unavailable,
+        bdiscord_voice.AudioStreamProvider.Builtin,
+        bdiscord_voice.MusicRuntime.Live(move manager, runtime_cfg),
+    } {
+        ScaleTransportCtl.clear()
+        ScaleUdpCtl.clear()
+        let now = 0u64
+        let cycle = 0u64
+        while cycle < report.cycles {
+            let g = 0u64
+            while g < report.guilds_per_cycle {
+                let guild = "${6000u64 + g}"
+                let channel = "${7000u64 + g}"
+                match bdiscord_voice.MusicRuntime.join(guild, channel, bdiscord_voice.JoinOptions {}, now, .None) {
+                    .Ok(_) => report.joins += 1u64,
+                    .Err(_) => report.ok = false,
+                }
+                bdiscord.GatewayBridge.push_voice_event(bridge, bdiscord.GatewayVoiceEvent.VoiceState {
+                    guild: guild.clone(), channel: channel.clone(), user_id: "1000", session_id: "stress-${cycle}-${guild}", self_mute: false, self_deaf: false,
+                })
+                bdiscord.GatewayBridge.push_voice_event(bridge, bdiscord.GatewayVoiceEvent.VoiceServer {
+                    guild: guild.clone(), token: "tok-${cycle}-${guild}", endpoint: "voice-${guild}.example.test:443",
+                })
+                ScaleTransportCtl.push_text(scale_hello(60_000u64))
+                ScaleTransportCtl.push_text(scale_ready((6000u32 + g.to_u32()), "[\"aead_aes256_gcm_rtpsize\"]"))
+                let _ = bdiscord_voice.MusicRuntime.pump(now)
+                now += 5u64
+                ScaleTransportCtl.push_text_latest(scale_session("aead_aes256_gcm_rtpsize", 0u16))
+                let _ = bdiscord_voice.MusicRuntime.pump(now)
+                now += 5u64
+                let ready = match bdiscord_voice.MusicRuntime.voice_status(guild) {
+                    .Some(st) => st.phase is bdiscord_voice.ConnectionPhase.Ready,
+                    .None => false,
+                }
+                if !ready { report.ok = false }
+                g += 1u64
+            }
+            g = 0u64
+            while g < report.guilds_per_cycle {
+                let guild = "${6000u64 + g}"
+                let base_hz = 420u32 + g.to_u32() * 37u32
+                // Cancellation before playback starts (during buffering) leaves no player state.
+                if (cycle % 3u64) == 0u64 && g == 0u64 {
+                    let src = std.tasks.CancelSource.new()
+                    let tok = src.token()
+                    src.cancel()
+                    let cancelled_track = bdiscord_voice.MusicTrack.synthetic("stress-cancel-${cycle}", 1920u64, base_hz, 6000i16)
+                    match bdiscord_voice.MusicRuntime.play(guild, move cancelled_track, now, .Some(tok)) {
+                        .Err(bdiscord_voice.PlayerError.Cancelled) => report.cancellations += 1u64,
+                        .Ok(_) => report.ok = false,
+                        .Err(_) => report.ok = false,
+                    }
+                    std.tasks.CancelSource.close(move src)
+                }
+                let t1 = bdiscord_voice.MusicTrack.synthetic("stress-${cycle}-${g}-a", 3840u64, base_hz, 6000i16)
+                if bdiscord_voice.MusicRuntime.play(guild, move t1, now, .None) is .Err(_) { report.ok = false }
+                let t2 = bdiscord_voice.MusicTrack.synthetic("stress-${cycle}-${g}-b", 1920u64, base_hz + 15u32, 6000i16)
+                let t3 = bdiscord_voice.MusicTrack.synthetic("stress-${cycle}-${g}-c", 1920u64, base_hz + 30u32, 6000i16)
+                if bdiscord_voice.MusicRuntime.enqueue(guild, move t2) is .Err(_) { report.ok = false }
+                if bdiscord_voice.MusicRuntime.enqueue(guild, move t3) is .Err(_) { report.ok = false }
+                // Queue replacement: clear upcoming, then insert a fresh track at the front.
+                if bdiscord_voice.MusicRuntime.clear_upcoming(guild) is .Ok(_) { report.queue_replace_ops += 1u64 } else { report.ok = false }
+                let t4 = bdiscord_voice.MusicTrack.synthetic("stress-${cycle}-${g}-d", 1920u64, base_hz + 45u32, 6000i16)
+                if bdiscord_voice.MusicRuntime.enqueue(guild, move t4) is .Err(_) { report.ok = false }
+                let t5 = bdiscord_voice.MusicTrack.synthetic("stress-${cycle}-${g}-e", 1920u64, base_hz + 60u32, 6000i16)
+                if bdiscord_voice.MusicRuntime.play_next(guild, move t5) is .Err(_) { report.ok = false }
+                // Stream provider open/next/close and a deliberate missing-file failure.
+                match bdiscord_voice.AudioStreamProvider.open(bdiscord_voice.AudioSourceSpec.synthetic(1920u64, 500u32, 6000i16)) {
+                    .Ok(h) => {
+                        let got = bdiscord_voice.AudioStreamProvider.next_frames(h, 2u64)
+                        if got is .Err(_) { report.ok = false }
+                        bdiscord_voice.AudioStreamProvider.close(h)
+                        report.streams_opened += 1u64
+                        report.streams_closed += 1u64
+                    },
+                    .Err(_) => report.ok = false,
+                }
+                match bdiscord_voice.AudioStreamProvider.open(bdiscord_voice.AudioSourceSpec.wav_file("nonexistent-m6-stress-${cycle}-${g}.wav")) {
+                    .Ok(h) => { bdiscord_voice.AudioStreamProvider.close(h); report.ok = false },
+                    .Err(_) => report.source_failures += 1u64,
+                }
+                // Direct native codec context acquire/release cycle.
+                match bdiscord_voice.AudioCodecContexts.contexts_open() {
+                    .Ok(h) => {
+                        if bdiscord_voice.AudioCodecContexts.contexts_reset(h) is .Err(_) { report.ok = false }
+                        bdiscord_voice.AudioCodecContexts.contexts_close(h)
+                        report.context_cycles += 1u64
+                    },
+                    .Err(_) => report.ok = false,
+                }
+                g += 1u64
+            }
+            let tick = 0u64
+            while tick < 4u64 {
+                let _ = bdiscord_voice.MusicRuntime.pump(now)
+                now += 20u64
+                tick += 1u64
+                if tick == 2u64 {
+                    let g2 = 0u64
+                    while g2 < report.guilds_per_cycle {
+                        let guild = "${6000u64 + g2}"
+                        match bdiscord_voice.MusicRuntime.snapshot(guild) {
+                            .Some(s) => {
+                                if s.queue_len > report.queued_tracks_high_water { report.queued_tracks_high_water = s.queue_len }
+                                if s.metrics.buffer_high_water > report.buffer_frames_high_water { report.buffer_frames_high_water = s.metrics.buffer_high_water }
+                            },
+                            .None => (),
+                        }
+                        g2 += 1u64
+                    }
+                    let opus_tick = bdiscord_voice_opus.LibOpusDiagnostics.info()
+                    if opus_tick.active_contexts > report.max_active_contexts { report.max_active_contexts = opus_tick.active_contexts }
+                }
+                let rss = std.perf.rss_bytes() ?? 0u64
+                if rss > rss_peak { rss_peak = rss }
+            }
+            // Track switching: skip the current track and start the queued urgent track.
+            match bdiscord_voice.MusicRuntime.skip("6000", now) {
+                .Ok(_) => report.track_switch_ops += 1u64,
+                .Err(_) => report.ok = false,
+            }
+            let _ = bdiscord_voice.MusicRuntime.pump(now)
+            now += 20u64
+            tick = 0u64
+            while tick < 12u64 {
+                let _ = bdiscord_voice.MusicRuntime.pump(now)
+                now += 20u64
+                tick += 1u64
+                let rss = std.perf.rss_bytes() ?? 0u64
+                if rss > rss_peak { rss_peak = rss }
+            }
+            // Clear queue on the second guild before leaving.
+            if report.guilds_per_cycle >= 2u64 {
+                match bdiscord_voice.MusicRuntime.clear_queue("6001", now) {
+                    .Ok(_) => report.queue_clear_ops += 1u64,
+                    .Err(_) => report.ok = false,
+                }
+            }
+            // Sample active contexts/queues at the end of the cycle.
+            let opus_mid = bdiscord_voice_opus.LibOpusDiagnostics.info()
+            if opus_mid.active_contexts > report.max_active_contexts { report.max_active_contexts = opus_mid.active_contexts }
+            let dmid = bdiscord_voice.MusicRuntime.diagnostics()
+            if dmid.players.queued_tracks > report.queued_tracks_high_water { report.queued_tracks_high_water = dmid.players.queued_tracks }
+            // Leave and destroy both players/voice sessions.
+            g = 0u64
+            while g < report.guilds_per_cycle {
+                let guild = "${6000u64 + g}"
+                match bdiscord_voice.MusicRuntime.leave(guild, now) {
+                    .Ok(_) => report.leaves += 1u64,
+                    .Err(_) => report.ok = false,
+                }
+                g += 1u64
+            }
+            let dcycle = bdiscord_voice.MusicRuntime.diagnostics()
+            report.player_destroys = dcycle.players.players_destroyed
+            if dcycle.voice.active_sessions != 0u64 || dcycle.players.players != 0u64 { report.ok = false }
+            if ScaleTransportCtl.active() != 0u64 || ScaleUdpCtl.active() != 0u64 { report.ok = false }
+            if cycle == 4u64 { rss_after_warmup = std.perf.rss_bytes() ?? 0u64 }
+            let rss_cycle = std.perf.rss_bytes() ?? 0u64
+            if rss_cycle > rss_peak { rss_peak = rss_cycle }
+            cycle += 1u64
+        }
+        let d = bdiscord_voice.MusicRuntime.diagnostics()
+        report.tracks_started = d.players.tracks_started
+        report.tracks_ended = d.players.tracks_ended
+        report.tracks_failed = d.players.tracks_failed
+        report.tracks_skipped = d.players.tracks_skipped
+        report.frames_sent = d.voice.media_frames_sent
+        report.queued_tracks_high_water = if d.players.queued_tracks > report.queued_tracks_high_water { d.players.queued_tracks } else { report.queued_tracks_high_water }
+        let shutdown = bdiscord_voice.MusicRuntime.shutdown(now + 20u64)
+        report.sessions_final = shutdown.voice.active_sessions
+        report.players_final = shutdown.players.players
+        report.transport_active_final = ScaleTransportCtl.active()
+        report.udp_active_final = ScaleUdpCtl.active()
+        let opus_after = bdiscord_voice_opus.LibOpusDiagnostics.info()
+        report.contexts_opened = opus_after.contexts_opened
+        report.contexts_closed = opus_after.contexts_closed
+        report.contexts_active_final = opus_after.active_contexts
+        if opus_after.active_contexts > report.max_active_contexts { report.max_active_contexts = opus_after.active_contexts }
+        report.rss_start_bytes = rss_start
+        report.rss_after_warmup_bytes = rss_after_warmup
+        report.rss_peak_bytes = rss_peak
+        report.rss_end_bytes = std.perf.rss_bytes() ?? 0u64
+        report.rss_delta_bytes = if report.rss_end_bytes > rss_start { report.rss_end_bytes - rss_start } else { 0u64 }
+        report.heap_start_bytes = heap_start
+        report.heap_end_bytes = std.perf.heap_bytes()
+        report.heap_delta_bytes = report.heap_end_bytes - heap_start
+        report.heap_allocs_delta = std.perf.heap_allocs() - allocs_start
+        report.elapsed_ms = (std.perf.now_ns() - start_ns) / 1_000_000u64
+        let rss_growth = if report.rss_end_bytes > report.rss_after_warmup_bytes { report.rss_end_bytes - report.rss_after_warmup_bytes } else { 0u64 }
+        report.ok = report.ok && report.joins == report.cycles * report.guilds_per_cycle && report.leaves == report.joins && report.player_destroys == report.joins && report.tracks_started > 0u64 && report.tracks_failed == 0u64 && report.queue_replace_ops == report.joins && report.queue_clear_ops > 0u64 && report.track_switch_ops > 0u64 && report.streams_opened == report.streams_closed && report.streams_opened == report.joins && report.source_failures == report.joins && report.cancellations > 0u64 && report.context_cycles == report.joins && report.frames_sent > 0u64 && report.contexts_active_final == 0u64 && report.contexts_opened == report.contexts_closed && report.sessions_final == 0u64 && report.players_final == 0u64 && report.transport_active_final == 0u64 && report.udp_active_final == 0u64 && rss_growth <= 16u64 * 1024u64 * 1024u64
+    }
+    bdiscord.GatewayBridge.close(move bridge)
+    report
+}

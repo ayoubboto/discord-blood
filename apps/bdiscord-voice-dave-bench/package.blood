@@ -1,0 +1,31 @@
+/// `bdiscord_voice_dave_bench`: optional M3 benchmarks for the official libdave provider.
+/// Requires the local official libdave v1.3.0 library installed under
+/// `apps/bdiscord-voice-dave/vendor/` (see docs/VOICE.md).
+Package {
+    name: "bdiscord_voice_dave_bench"
+    version: "0.17.0"
+    entry: "bdiscord_voice_dave_bench.main"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep {
+            name: "bdiscord"
+            source: .Path { path: "../bdiscord" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "bdiscord_voice"
+            source: .Path { path: "../bdiscord-voice" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "bdiscord_voice_dave"
+            source: .Path { path: "../bdiscord-voice-dave" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+            allow_ffi: true
+        }
+    ]
+    ffi: Ffi {
+        symbols: ["bdave_*"]
+    }
+}

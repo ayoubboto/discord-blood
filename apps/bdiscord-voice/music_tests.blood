@@ -1,0 +1,612 @@
+/// Deterministic M5 music queue, player, manager, events, voice integration and cleanup tests.
+namespace bdiscord_voice;
+
+priv fn music_test_track(title: str, frames: u64) -> MusicTrack {
+    MusicTrack.synthetic(title, frames, 440u32, 6000i16)
+}
+
+priv fn music_test_track_meta(title: str, requester: str) -> MusicTrack {
+    let t = MusicTrack.synthetic(title, 960u64, 440u32, 6000i16)
+    t.with_metadata("artist", requester, 20u64, true)
+}
+
+test "M5 queue ordering limits insertion removal move pagination and stable ids" {
+    let q = MusicQueue.new(6u64, 3u64)
+    let .Ok(t1) = q.enqueue(music_test_track("one", 960u64)) else { assert false; return }
+    let .Ok(t2) = q.enqueue(music_test_track("two", 960u64)) else { assert false; return }
+    assert t1.id == "t-1" && t2.id == "t-2" && q.current_id() == "t-1" && q.upcoming_len() == 1u64
+    let many: Vec<MusicTrack> = []
+    many.push(music_test_track("three", 960u64))
+    many.push(music_test_track("four", 960u64))
+    let .Ok(stored) = q.enqueue_many(move many) else { assert false; return }
+    assert stored.len() == 2u64 && stored[0u64].id == "t-3" && stored[1u64].id == "t-4"
+    assert q.total_len() == 4u64
+    let .Ok(inserted) = q.insert(1u64, music_test_track("inserted", 960u64)) else { assert false; return }
+    assert inserted.id == "t-5"
+    let upcoming = q.upcoming()
+    assert upcoming.len() == 4u64 && upcoming[0u64].title == "two" && upcoming[1u64].title == "inserted"
+    let .Ok(next) = q.play_next(music_test_track("next", 960u64)) else { assert false; return }
+    assert next.id == "t-6" && q.upcoming()[0u64].title == "next"
+    assert q.insert(9u64, music_test_track("bad", 960u64)) is .Err(PlayerError.NotFound)
+    assert q.move_track(0u64, 2u64) is .Ok(_)
+    let after_move = q.upcoming()
+    assert after_move[0u64].title == "two" && after_move[2u64].title == "next"
+    let .Ok(removed) = q.remove("t-3") else { assert false; return }
+    assert removed.title == "three" && q.find("t-3") is .None
+    let page = q.pagination(0u64, 2u64)
+    assert page.total == 5u64 && page.items.len() == 2u64 && page.has_more && page.items[0u64].title == "one"
+    let page2 = q.pagination(2u64, 10u64)
+    assert page2.items.len() == 3u64 && !page2.has_more
+    // Limit is bounded and atomic for enqueue_many.
+    let small = MusicQueue.new(2u64, 2u64)
+    let _ = small.enqueue(music_test_track("a", 960u64))
+    let two: Vec<MusicTrack> = [music_test_track("b", 960u64), music_test_track("c", 960u64)]
+    assert small.enqueue_many(move two) is .Err(PlayerError.QueueFull)
+    assert small.total_len() == 1u64
+    let _ = small.clear()
+    assert small.is_empty() && small.total_len() == 0u64
+}
+
+test "M5 queue shuffle integrity history bounds previous and repeat rotation" {
+    let q = MusicQueue.new(10u64, 2u64)
+    q.set_shuffle_seed(12345u64)
+    for i in 0..6u64 { let _ = q.enqueue(music_test_track("track-${i}", 960u64)) }
+    let cur_before = q.current_id()
+    q.shuffle()
+    assert q.current_id() == cur_before && q.upcoming_len() == 5u64
+    let ids: Vec<str> = []
+    for t in q.upcoming() { ids.push(t.id.clone()) }
+    assert cur_before == q.current_id()
+    for i in 1..6u64 {
+        let id = "t-${i + 1u64}"
+        assert ids.contains(id)
+    }
+    assert ids.len() == 5u64
+    // Deterministic shuffle with the same seed.
+    let q2 = MusicQueue.new(10u64, 2u64)
+    q2.set_shuffle_seed(12345u64)
+    for i in 0..6u64 { let _ = q2.enqueue(music_test_track("track-${i}", 960u64)) }
+    q2.shuffle()
+    let u1 = q.upcoming()
+    let u2 = q2.upcoming()
+    for i in 0..u1.len() { assert u1[i].id == u2[i].id }
+    // History is bounded; advance 4 tracks; previous restores old current to upcoming front.
+    let qh = MusicQueue.new(10u64, 2u64)
+    for i in 0..4u64 { let _ = qh.enqueue(music_test_track("h-${i}", 960u64)) }
+    let _ = qh.advance()
+    let _ = qh.advance()
+    let _ = qh.advance()
+    assert qh.history_len() == 2u64
+    let .Some(prev) = qh.previous() else { assert false; return }
+    assert prev.id == "t-3" && qh.current_id() == "t-3" && qh.upcoming_len() == 1u64
+    // Repeat-all rotation preserves all tracks and returns to the first track.
+    let qr = MusicQueue.new(10u64, 2u64)
+    let _ = qr.enqueue(music_test_track("r-0", 960u64))
+    let _ = qr.enqueue(music_test_track("r-1", 960u64))
+    let _ = qr.rotate()
+    assert qr.current() is .Some(t) && t.title == "r-1"
+    let _ = qr.rotate()
+    assert qr.current() is .Some(t) && t.title == "r-0" && qr.total_len() == 2u64
+}
+
+test "M5 music player play pause resume skip stop events and history" {
+    provide { std.sys.SystemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        let cfg = MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64, max_catchup_ms: 200u64 }, event_history_limit: 32u64 }
+        let p = MusicPlayer.new(cfg, "100")
+        let .Ok(t1) = p.play(music_test_track("one", 1920u64), 0u64) else { assert false; return }
+        assert p.state() == PlaybackState.Playing && p.current() is .Some(t) && t.id == t1.id
+        let .Ok(t2) = p.enqueue(music_test_track("two", 960u64)) else { assert false; return }
+        assert p.upcoming_len() == 1u64 && p.queue_len() == 2u64
+        let r0 = p.tick(0u64)
+        assert r0.frames_sent == 1u64 && p.position_ms() == 20u64
+        assert p.pause(5u64) is .Ok(_) && p.state() == PlaybackState.Paused
+        assert p.tick(20u64).frames_sent == 0u64
+        assert p.resume(20u64) is .Ok(_) && p.state() == PlaybackState.Playing
+        let r1 = p.tick(20u64)
+        assert r1.frames_sent == 1u64
+        // Track one ended; automatic progression started track two.
+        assert p.current() is .Some(t) && t.id == t2.id && p.state() == PlaybackState.Playing
+        assert p.history_len() == 1u64 && p.history()[0u64].title == "one"
+        let .Ok(t3) = p.enqueue(music_test_track("three", 960u64)) else { assert false; return }
+        let .Ok(skipped) = p.skip(40u64) else { assert false; return }
+        assert skipped.title == "three" && p.current_id() == t3.id
+        let evs = p.take_events()
+        let kinds: Vec<str> = []
+        for e in evs { kinds.push(PlayerEvent.kind(e)) }
+        assert kinds.contains("track_queued") && kinds.contains("track_started") && kinds.contains("track_ended")
+        assert kinds.contains("playback_paused") && kinds.contains("playback_resumed") && kinds.contains("track_skipped")
+        assert p.stop(60u64) is .Ok(_) && p.state() == PlaybackState.Stopped && p.queue_len() == 0u64
+        let stop_events = p.take_events()
+        let stop_kinds: Vec<str> = []
+        for e in stop_events { stop_kinds.push(PlayerEvent.kind(e)) }
+        assert stop_kinds.contains("track_skipped") && stop_kinds.contains("queue_finished")
+    }
+}
+
+test "M7-A music player lifetime counters survive track resets without changing per-track metrics" {
+    provide { std.sys.SystemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        let p = MusicPlayer.new(MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64 } }, "150")
+        let .Ok(first) = p.play(music_test_track("first", 1920u64), 0u64) else { assert false; return }
+        let .Ok(second) = p.enqueue(music_test_track("second", 1920u64)) else { assert false; return }
+        let r0 = p.tick(0u64)
+        let s0 = p.snapshot()
+        assert r0.frames_sent == 1u64 && p.current_id() == first.id
+        assert s0.metrics.frames_played == 1u64 && s0.lifetime.frames_played == 1u64 && s0.lifetime.tracks_reset == 1u64
+        let r1 = p.tick(20u64)
+        let s1 = p.snapshot()
+        // The first track ended and the second started in the same tick. Per-track metrics reset
+        // to zero for the new track while lifetime delivery keeps both delivered frames.
+        assert r1.frames_sent == 1u64 && p.current_id() == second.id
+        assert s1.metrics.frames_played == 0u64 && s1.lifetime.frames_played == 2u64 && s1.lifetime.tracks_reset == 2u64
+        assert s1.json().contains("\"lifetime\":")
+        let r2 = p.tick(20u64)
+        assert r2.frames_sent == 1u64 && p.snapshot().lifetime.frames_played == 3u64 && p.snapshot().metrics.frames_played == 1u64
+        let r3 = p.tick(40u64)
+        let s3 = p.snapshot()
+        assert r3.frames_sent == 1u64 && p.state() == PlaybackState.Completed
+        assert s3.metrics.frames_played == 2u64 && s3.lifetime.frames_played == 4u64 && s3.lifetime.tracks_reset == 2u64
+        p.destroy(60u64)
+    }
+}
+
+test "M7-C lifetime overrun counters survive stop player destruction and manager shutdown" {
+    provide { std.sys.SystemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        let cfg = MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64, max_catchup_ms: 20u64 } }
+        let pm = PlayerManager.new(cfg)
+        let .Ok(_) = pm.play("160", music_test_track("overrun-track", 3840u64), 0u64) else { assert false; return }
+        let _ = pm.tick(0u64)
+        let .Some(s0) = pm.player_snapshot("160") else { assert false; return }
+        assert s0.metrics.overruns == 0u64 && s0.lifetime.overruns == 0u64
+        let _ = pm.tick(100u64)
+        let .Some(s1) = pm.player_snapshot("160") else { assert false; return }
+        assert s1.metrics.overruns == 1u64 && s1.lifetime.overruns == 1u64
+        assert s1.metrics.frames_played == 2u64 && s1.lifetime.frames_played == 2u64
+        assert pm.stop("160", 110u64) is .Ok(_)
+        let .Some(s2) = pm.player_snapshot("160") else { assert false; return }
+        assert s2.metrics.overruns == 1u64 && s2.lifetime.overruns == 1u64
+        let active = pm.lifetime_metrics("160")
+        assert active.overruns == 1u64 && active.frames_played == 2u64
+        // Manual stop keeps the player alive; destroying/removing it must retain the session lifetime.
+        assert pm.destroy_player("160", 120u64) is .Ok(_)
+        assert pm.player_snapshot("160") is .None
+        let retired = pm.lifetime_metrics("160")
+        assert retired.overruns == 1u64 && retired.frames_played == 2u64
+        // Manager shutdown also retires active player lifetime counters for final diagnostics.
+        let .Ok(_) = pm.play("161", music_test_track("shutdown-overrun", 3840u64), 200u64) else { assert false; return }
+        let _ = pm.tick(200u64)
+        let _ = pm.tick(300u64)
+        let .Some(s3) = pm.player_snapshot("161") else { assert false; return }
+        assert s3.metrics.overruns == 1u64 && s3.lifetime.overruns == 1u64
+        pm.shutdown(310u64)
+        assert pm.player_count() == 0u64
+        let after_shutdown = pm.lifetime_metrics("161")
+        assert after_shutdown.overruns == 1u64 && after_shutdown.frames_played == 2u64
+    }
+}
+
+test "M5 music player repeat one and repeat all automatic progression" {
+    provide { std.sys.SystemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        let p = MusicPlayer.new(MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64 }, repeat_mode: RepeatMode.One }, "101")
+        let .Ok(one) = p.play(music_test_track("loop", 960u64), 0u64) else { assert false; return }
+        let _ = p.tick(0u64)
+        assert p.current_id() == one.id && p.state() == PlaybackState.Playing
+        let _ = p.tick(20u64)
+        assert p.current_id() == one.id && p.state() == PlaybackState.Playing
+        let evs = p.take_events()
+        let starts = 0u64
+        let ends = 0u64
+        for e in evs {
+            let k = PlayerEvent.kind(e)
+            if k == "track_started" { starts += 1u64 }
+            if k == "track_ended" { ends += 1u64 }
+        }
+        assert starts >= 2u64 && ends >= 1u64
+        let p2 = MusicPlayer.new(MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64 }, repeat_mode: RepeatMode.All }, "102")
+        let .Ok(a) = p2.play(music_test_track("a", 960u64), 0u64) else { assert false; return }
+        let .Ok(b) = p2.enqueue(music_test_track("b", 960u64)) else { assert false; return }
+        let _ = p2.tick(0u64)
+        assert p2.current_id() == b.id && p2.state() == PlaybackState.Playing
+        let _ = p2.tick(20u64)
+        assert p2.current_id() == a.id && p2.state() == PlaybackState.Playing && p2.queue_len() == 2u64
+    }
+}
+
+test "M5 music player invalid tracks missing dependency and failure progression" {
+    provide { std.sys.SystemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        let p = MusicPlayer.new(MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64 }, max_consecutive_failures: 3u64 }, "103")
+        assert p.enqueue(MusicTrack.synthetic("", 960u64, 440u32, 1000i16)) is .Err(PlayerError.InvalidTrack)
+        assert p.enqueue(MusicTrack.synthetic("zero", 0u64, 440u32, 1000i16)) is .Err(PlayerError.InvalidTrack)
+        let bad = MusicTrack { title: "missing", source: AudioSourceSpec.wav_file("C:/does-not-exist/bdiscord.wav") }
+        assert p.enqueue(bad) is .Ok(_)
+        let .Ok(good) = p.enqueue(music_test_track("good", 960u64)) else { assert false; return }
+        // Manually make the bad track current (queue enqueue already did); start via play on empty? Use start_queued.
+        let start_res = p.start_queued(0u64)
+        assert start_res is .Err(PlayerError.Io)
+        // Failure progression automatically started the next valid track.
+        assert p.current() is .Some(t) && t.id == good.id && p.state() == PlaybackState.Playing
+        let evs = p.take_events()
+        let failed = 0u64
+        let started = 0u64
+        for e in evs {
+            let k = PlayerEvent.kind(e)
+            if k == "track_failed" { failed += 1u64 }
+            if k == "track_started" { started += 1u64 }
+        }
+        assert failed == 1u64 && started == 1u64
+    }
+    provide { std.sys.SystemFs, AudioEncoder.Unavailable, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        let p = MusicPlayer.new(MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64 } }, "104")
+        let res = p.play(music_test_track("needs-codec", 960u64), 0u64)
+        assert res is .Err(PlayerError.MissingDependency)
+        assert p.state() == PlaybackState.Completed || p.state() == PlaybackState.Failed
+        let evs = p.take_events()
+        let failed = 0u64
+        for e in evs { if PlayerEvent.kind(e) == "track_failed" { failed += 1u64 } }
+        assert failed == 1u64
+    }
+}
+
+test "M5 music player seek boundaries volume temp WAV and nonseekable Ogg source" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        let pcm = stream_test_pcm_frames(48000u64)
+        let wav = wav_pcm16(48000u32, 2u16, pcm)
+        let raw_frames: Vec<Vec<u8>> = []
+        raw_frames.push([0xF8u8, 1u8, 2u8])
+        let ogg = build_ogg_opus(9u32, 2u8, 0u16, 48000u32, raw_frames)
+        std.test.with_temp_dir("bdiscord-music-", |dir| {
+            let wav_path = "${dir}/song.wav"
+            let ogg_path = "${dir}/song.ogg"
+            std.sys.Fs.write(wav_path, wav.clone()) catch { std.sys.IoError { .. } => { assert false; return } }
+            std.sys.Fs.write(ogg_path, ogg.clone()) catch { std.sys.IoError { .. } => { assert false; return } }
+            let p = MusicPlayer.new(MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64 } }, "105")
+            let wav_track = MusicTrack { title: "wav", source: AudioSourceSpec.wav_file(wav_path), duration_ms: 1000u64, seekable: true }
+            let .Ok(started) = p.play(wav_track, 0u64) else { assert false; return }
+            let _ = p.tick(0u64)
+            assert p.seek(500u64, 20u64) is .Ok(_)
+            assert p.position_ms() >= 500u64
+            assert p.seek(1001u64, 20u64) is .Err(PlayerError.InvalidSeek)
+            assert p.set_volume(0.5f32) is .Ok(_) && p.snapshot().volume == 0.5f32
+            assert p.set_volume(2.5f32) is .Err(PlayerError.InvalidVolume)
+            let _ = p.stop(30u64)
+            assert p.seek(0u64, 30u64) is .Err(PlayerError.NotPlaying)
+            let ogg_track = MusicTrack { title: "ogg", source: AudioSourceSpec.ogg_opus_file(ogg_path) }
+            let .Ok(ot) = p.play(ogg_track, 40u64) else { assert false; return }
+            assert p.seek(0u64, 40u64) is .Err(PlayerError.UnsupportedSeek)
+            let _ = p.tick(40u64)
+            let _ = ot
+            let _ = p.stop(60u64)
+            let _ = std.sys.Fs.remove(wav_path) catch { std.sys.IoError { .. } => { assert false } }
+            let _ = std.sys.Fs.remove(ogg_path) catch { std.sys.IoError { .. } => { assert false } }
+            let _ = started
+        })?;
+    }
+}
+
+test "M5 PlayerManager isolates guilds bounds events and diagnostics" {
+    provide { std.sys.SystemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        let cfg = MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64 }, queue_limit: 2u64, event_history_limit: 3u64 }
+        let pm = PlayerManager.new_with_limit(cfg, 2u64)
+        assert pm.create_player("200") is .Ok(_)
+        assert pm.create_player("200") is .Err(PlayerError.DuplicatePlayer)
+        assert pm.create_player("201") is .Ok(_)
+        assert pm.create_player("202") is .Err(PlayerError.Capacity)
+        let .Ok(a) = pm.play("200", music_test_track("guild-a", 1920u64), 0u64) else { assert false; return }
+        let .Ok(b) = pm.play("201", music_test_track("guild-b", 1920u64), 0u64) else { assert false; return }
+        assert pm.set_volume("200", 0.5f32) is .Ok(_)
+        assert pm.set_repeat("200", RepeatMode.All) is .Ok(_)
+        assert pm.set_volume("201", 1.0f32) is .Ok(_)
+        assert pm.set_repeat("201", RepeatMode.Off) is .Ok(_)
+        assert pm.player_snapshot("200") is .Some(s) && s.current is .Some(t) && t.id == a.id && s.volume == 0.5f32 && s.repeat_mode is .All
+        assert pm.player_snapshot("201") is .Some(s) && s.current is .Some(t) && t.id == b.id && s.volume == 1.0f32 && s.repeat_mode is .Off
+        assert pm.enqueue("200", music_test_track("extra", 960u64)) is .Ok(_)
+        assert pm.enqueue("200", music_test_track("overflow", 960u64)) is .Err(PlayerError.QueueFull)
+        pm.tick(0u64)
+        assert pm.player_snapshot("200") is .Some(s) && s.state == PlaybackState.Playing
+        assert pm.player_snapshot("201") is .Some(s) && s.state == PlaybackState.Playing
+        assert pm.pending_events() <= 3u64
+        let d = pm.diagnostics()
+        assert d.players == 2u64 && d.playing == 2u64 && d.queued_tracks >= 3u64 && d.events_pending <= 3u64
+        assert d.max_players == 2u64 && d.event_history_limit == 3u64
+        assert pm.destroy_player("200", 20u64) is .Ok(_)
+        assert pm.player_count() == 1u64 && pm.player_snapshot("200") is .None
+        let drained = pm.take_events()
+        assert drained.len() <= 3u64 && pm.pending_events() == 0u64
+        pm.shutdown(30u64)
+        assert pm.player_count() == 0u64
+        assert pm.diagnostics().players_destroyed >= 2u64
+    }
+}
+
+test "M5 music player voice tick idle disconnect events and cleanup" {
+    provide { std.sys.SystemFs, FakeVoiceTransport, FakeVoiceUdp, bdiscord_voice.DaveProvider.Unavailable, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        TestSinkCtl.reset()
+        let vm = VoiceManager.new(VoiceConfig { media_transport_enabled: true })
+        connect_ready_plain(mut vm, "300", "3000", 300u32, "aead_aes256_gcm_rtpsize", 0u16, 0u64)
+        assert vm.set_audio_ready("300", true) is .Ok(_)
+        assert vm.status("300") is .Some(s) && s.readiness.media_ready
+        let cfg = MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64 }, idle_timeout_ms: 100u64, auto_disconnect_idle: true }
+        let pm = PlayerManager.new(cfg)
+        let .Ok(track) = pm.play("300", music_test_track("voice-song", 960u64), 0u64) else { assert false; return }
+        assert track.title == "voice-song"
+        assert pm.player_snapshot("300") is .Some(s) && s.state == PlaybackState.Playing && s.current is .Some(t) && t.title == "voice-song"
+        pm.tick_voice(mut vm, 0u64)
+        assert pm.player_snapshot("300") is .Some(s) && s.state == PlaybackState.Completed && s.connected
+        assert vm.diagnostics().media_frames_sent >= 1u64
+        // Idle timeout disconnects the voice session and emits PlayerDisconnected.
+        pm.tick_voice(mut vm, 150u64)
+        assert vm.status("300") is .None
+        let evs = pm.events()
+        let disconnected = 0u64
+        let idle_reason = false
+        for e in evs {
+            match e {
+                .PlayerDisconnected { reason, .. } => { disconnected += 1u64; if reason == "idle" { idle_reason = true } },
+                _ => (),
+            }
+        }
+        assert disconnected >= 1u64 && idle_reason
+        assert FakeUdpCtl.active() == 0u64
+        pm.shutdown_voice(mut vm, 200u64)
+        let _ = vm.shutdown_with_dave(210u64)
+        assert pm.player_count() == 0u64
+        assert FakeUdpCtl.active() == 0u64
+    }
+}
+
+test "M5.6 queue enqueue_many duplicate ids stay atomic and checked move rejects stale ids" {
+    let q = MusicQueue.new(8u64, 4u64)
+    let .Ok(cur) = q.enqueue(music_test_track("current", 960u64)) else { assert false; return }
+    let a = music_test_track("a", 960u64)
+    a.id = "a"
+    let b = music_test_track("b", 960u64)
+    b.id = "b"
+    let dup = music_test_track("dup", 960u64)
+    dup.id = "dup"
+    let batch: Vec<MusicTrack> = [a.clone(), dup.clone(), b.clone(), dup.clone()]
+    assert q.enqueue_many(move batch) is .Err(PlayerError.InvalidTrack)
+    assert q.total_len() == 1u64 && q.upcoming_len() == 0u64
+    // The failed batch consumed no generated ids; the next generated id is t-2.
+    let existing_dup = music_test_track("existing-dup", 960u64)
+    existing_dup.id = cur.id.clone()
+    let batch2: Vec<MusicTrack> = [existing_dup, music_test_track("new", 960u64)]
+    assert q.enqueue_many(move batch2) is .Err(PlayerError.InvalidTrack)
+    assert q.total_len() == 1u64 && q.upcoming_len() == 0u64
+    let ok_batch: Vec<MusicTrack> = [music_test_track("ok", 960u64)]
+    let .Ok(stored) = q.enqueue_many(move ok_batch) else { assert false; return }
+    assert stored.len() == 1u64 && stored[0u64].id == "t-2"
+    assert q.total_len() == 2u64
+
+    let q2 = MusicQueue.new(8u64, 4u64)
+    let .Ok(_) = q2.enqueue(music_test_track("cur", 960u64)) else { assert false; return }
+    let .Ok(u1) = q2.enqueue(music_test_track("u1", 960u64)) else { assert false; return }
+    let .Ok(u2) = q2.enqueue(music_test_track("u2", 960u64)) else { assert false; return }
+    let .Ok(u3) = q2.enqueue(music_test_track("u3", 960u64)) else { assert false; return }
+    assert q2.move_track_checked(0u64, 2u64, "stale") is .Err(PlayerError.StaleControl)
+    let before = q2.upcoming()
+    assert before[0u64].id == u1.id && before[1u64].id == u2.id && before[2u64].id == u3.id
+    assert q2.move_track_checked(0u64, 2u64, u1.id) is .Ok(_)
+    let after = q2.upcoming()
+    assert after[0u64].id == u2.id && after[1u64].id == u3.id && after[2u64].id == u1.id
+    assert q2.move_track_checked(9u64, 0u64, u1.id) is .Err(PlayerError.NotFound)
+    assert q2.upcoming_at(0u64) is .Some(t) && t.id == u2.id
+    assert q2.upcoming_at(9u64) is .None
+    let pm = PlayerManager.new(MusicPlayerConfig.default())
+    let .Ok(p1) = pm.enqueue("130", music_test_track("pm1", 960u64)) else { assert false; return }
+    let .Ok(p2) = pm.enqueue("130", music_test_track("pm2", 960u64)) else { assert false; return }
+    let .Ok(p3) = pm.enqueue("130", music_test_track("pm3", 960u64)) else { assert false; return }
+    assert pm.move_track_checked("130", 0u64, 1u64, "stale") is .Err(PlayerError.StaleControl)
+    assert pm.move_track_checked("130", 0u64, 1u64, p2.id) is .Ok(_)
+    assert pm.move_track_checked("130", 9u64, 0u64, p3.id) is .Err(PlayerError.NotFound)
+    assert pm.queue("130") is .Some(qm) && qm.upcoming_at(1u64) is .Some(t) && t.id == p2.id
+    let _ = p1
+}
+
+test "M5.6 music player previous with empty history and resume while playing stay side-effect free" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        TestCodecCtl.reset()
+        let p = MusicPlayer.new(MusicPlayerConfig { volume: 0.5f32, audio: AudioPlayerConfig { max_frames_per_pump: 1u64 } }, "120")
+        let .Ok(track) = p.play(music_test_track("only", 1920u64), 0u64) else { assert false; return }
+        assert p.tick(0u64).frames_sent == 1u64
+        assert TestCodecCtl.active() >= 1u64
+        let _ = p.take_events()
+        let active_before = TestCodecCtl.active()
+        let state_before = p.state()
+        let pos_before = p.position_ms()
+        assert p.previous(10u64) is .Err(PlayerError.NoPrevious)
+        assert p.state() == state_before && p.current_id() == track.id && p.position_ms() == pos_before
+        assert TestCodecCtl.active() == active_before && active_before >= 2u64
+        assert p.resume(10u64) is .Err(PlayerError.NotPaused)
+        let events = p.take_events()
+        for e in events.view_of() {
+            assert PlayerEvent.kind(e) != "playback_resumed"
+        }
+        assert p.state() == PlaybackState.Playing
+        assert p.stop(20u64) is .Ok(_)
+        assert TestCodecCtl.active() == 0u64
+        p.destroy(30u64)
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+    }
+}
+
+test "M5.6 player manager isolates codec contexts per guild and releases on destroy and shutdown" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        TestCodecCtl.reset()
+        let pm = PlayerManager.new(MusicPlayerConfig { volume: 0.5f32, audio: AudioPlayerConfig { max_frames_per_pump: 1u64 } })
+        assert pm.play("1000", music_test_track("a", 3840u64), 0u64) is .Ok(_)
+        assert pm.play("2000", music_test_track("b", 3840u64), 0u64) is .Ok(_)
+        assert TestCodecCtl.active() == 2u64
+        pm.tick(0u64)
+        assert TestCodecCtl.active() == 4u64 && TestCodecCtl.max_active() >= 4u64
+        let live = TestCodecCtl.active_handles()
+        assert live.len() == 4u64
+        for i in 0..live.len() {
+            for j in (i + 1u64)..live.len() {
+                assert live[i] != live[j]
+            }
+        }
+        pm.tick(20u64)
+        assert pm.player_snapshot("1000") is .Some(s) && s.state == PlaybackState.Playing
+        assert pm.player_snapshot("2000") is .Some(s) && s.state == PlaybackState.Playing
+        assert pm.destroy_player("1000", 30u64) is .Ok(_)
+        assert TestCodecCtl.active() == 2u64
+        assert pm.player_snapshot("2000") is .Some(s) && s.state == PlaybackState.Playing
+        pm.shutdown(40u64)
+        assert pm.player_count() == 0u64 && TestCodecCtl.active() == 0u64
+        assert TestCodecCtl.opened() == TestCodecCtl.closed()
+    }
+}
+
+
+
+
+
+
+
+
+
+
+
+test "M5 duplicate controls max consecutive failures and repeated cleanup cycles" {
+    provide { std.sys.SystemFs, FakeVoiceTransport, FakeVoiceUdp, bdiscord_voice.DaveProvider.Unavailable, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        let p = MusicPlayer.new(MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64 } }, "110")
+        let .Ok(_) = p.play(music_test_track("controls", 1920u64), 0u64) else { assert false; return }
+        assert p.pause(0u64) is .Ok(_)
+        assert p.pause(5u64) is .Err(PlayerError.NotPaused)
+        assert p.resume(10u64) is .Ok(_)
+        assert p.set_volume(0.5f32) is .Ok(_) && p.set_volume(2.5f32) is .Err(PlayerError.InvalidVolume)
+        assert p.seek(0u64, 10u64) is .Ok(_)
+        assert p.stop(20u64) is .Ok(_)
+        assert p.skip(30u64) is .Err(PlayerError.QueueEmpty)
+        assert p.resume(40u64) is .Err(PlayerError.NotPlaying)
+
+        // Two consecutive failing sources trip the bounded failure circuit.
+        let p2 = MusicPlayer.new(MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64 }, max_consecutive_failures: 2u64 }, "111")
+        let bad1 = MusicTrack { title: "bad1", source: AudioSourceSpec.wav_file("C:/does-not-exist/one.wav") }
+        let bad2 = MusicTrack { title: "bad2", source: AudioSourceSpec.wav_file("C:/does-not-exist/two.wav") }
+        let _ = p2.enqueue(bad1)
+        let _ = p2.enqueue(bad2)
+        let _ = p2.enqueue(music_test_track("good", 960u64))
+        assert p2.start_queued(0u64) is .Err(PlayerError.Io)
+        assert p2.state() == PlaybackState.Failed && p2.snapshot().error == "too_many_track_failures"
+        let evs = p2.take_events()
+        let failed = 0u64
+        let errors = 0u64
+        for e in evs {
+            let k = PlayerEvent.kind(e)
+            if k == "track_failed" { failed += 1u64 }
+            if k == "playback_error" { errors += 1u64 }
+        }
+        assert failed == 2u64 && errors == 1u64
+        p2.destroy(100u64)
+
+        // Repeated connect/play/stop/disconnect cycles release every resource.
+        for i in 0..20u64 {
+            let vm = VoiceManager.new(VoiceConfig { media_transport_enabled: true })
+            let guild = "${200u64 + i}"
+            let channel = "${2000u64 + i}"
+            connect_ready_plain(mut vm, guild, channel, (200u32 + i.to_u32()), "aead_aes256_gcm_rtpsize", 0u16, 0u64)
+            assert vm.set_audio_ready(guild, true) is .Ok(_)
+            let pm = PlayerManager.new(MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64 } })
+            let .Ok(_) = pm.play(guild, music_test_track("cycle-${i}", 1920u64), 0u64) else { assert false; return }
+            pm.tick_voice(mut vm, 0u64)
+            assert pm.stop(guild, 20u64) is .Ok(_)
+            pm.shutdown_voice(mut vm, 30u64)
+            let d = vm.shutdown_with_dave(40u64)
+            assert d.active_sessions == 0u64 && d.open_ws == 0u64 && d.open_udp == 0u64
+            assert pm.player_count() == 0u64 && FakeUdpCtl.active() == 0u64 && FakeVoiceCtl.active() == 0u64
+        }
+    }
+}
+
+test "M5 queue and player enforce aggregate source byte budgets atomically" {
+    let q = MusicQueue.new(10u64, 5u64)
+    q.set_source_limit(100u64)
+    let b60: Vec<u8> = Vec.filled(60u64, 1u8)
+    let b40: Vec<u8> = Vec.filled(40u64, 2u8)
+    let t1 = MusicTrack { title: "a", source: AudioSourceSpec.WavBytes { bytes: b60.clone() } }
+    let t2 = MusicTrack { title: "b", source: AudioSourceSpec.WavBytes { bytes: b60.clone() } }
+    let t3 = MusicTrack { title: "c", source: AudioSourceSpec.WavBytes { bytes: b40.clone() } }
+    assert MusicTrack.source_bytes(t1) == 60u64
+    let .Ok(_) = q.enqueue(t1) else { assert false; return }
+    assert MusicQueue.source_bytes(q) == 60u64
+    assert q.enqueue(t2) is .Err(PlayerError.QueueFull)
+    assert q.total_len() == 1u64 && MusicQueue.source_bytes(q) == 60u64
+    let many: Vec<MusicTrack> = []
+    many.push(MusicTrack { title: "m1", source: AudioSourceSpec.WavBytes { bytes: b40.clone() } })
+    many.push(MusicTrack { title: "m2", source: AudioSourceSpec.WavBytes { bytes: b40.clone() } })
+    assert q.enqueue_many(move many) is .Err(PlayerError.QueueFull)
+    assert q.total_len() == 1u64 && MusicQueue.source_bytes(q) == 60u64
+    assert q.enqueue(t3) is .Ok(_)
+    assert MusicQueue.source_bytes(q) == 100u64
+    let bad_cfg = MusicPlayerConfig { max_queue_source_bytes: 0u64 }
+    assert MusicPlayerConfig.validate(bad_cfg) is .Err(PlayerError.InvalidState)
+    let p = MusicPlayer.new(MusicPlayerConfig { max_queue_source_bytes: 100u64 }, "400")
+    assert p.enqueue(MusicTrack { title: "p1", source: AudioSourceSpec.WavBytes { bytes: b60.clone() } }) is .Ok(_)
+    assert p.enqueue(MusicTrack { title: "p2", source: AudioSourceSpec.WavBytes { bytes: b60.clone() } }) is .Err(PlayerError.QueueFull)
+}
+
+test "M5 music queue and player bounded stress preserves limits ids isolation and cleanup" {
+    provide { std.sys.SystemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        let q = MusicQueue.new(64u64, 8u64)
+        let accepted = 0u64
+        for i in 0..500u64 {
+            match q.enqueue(music_test_track("stress-${i}", 960u64)) {
+                .Ok(t) => { accepted += 1u64; assert t.id == "t-${accepted}" },
+                .Err(PlayerError.QueueFull) => assert q.total_len() == 64u64,
+                .Err(_) => assert false,
+            }
+            if i % 17u64 == 0u64 { let _ = q.advance() }
+        }
+        assert accepted >= 64u64 && q.total_len() <= 64u64 && q.history_len() <= 8u64
+        // Removing and re-enqueueing never reuses ids.
+        let current_id = q.current_id()
+        let .Ok(removed) = q.remove(current_id) else { assert false; return }
+        assert removed.id == current_id
+        let before = q.total_len()
+        if before < 64u64 {
+            let .Ok(next) = q.enqueue(music_test_track("after-remove", 960u64)) else { assert false; return }
+            assert next.id != removed.id
+        }
+
+        // Interleaved guild players keep independent queues, volume and cleanup.
+        let pm = PlayerManager.new_with_limit(MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64 }, queue_limit: 8u64 }, 8u64)
+        for g in 0..8u64 {
+            let guild = "${300u64 + g}"
+            assert pm.play(guild, music_test_track("g-${g}", 1920u64), 0u64) is .Ok(_)
+            assert pm.set_volume(guild, 0.5f32 + (g.to_f32() * 0.1f32)) is .Ok(_)
+            assert pm.enqueue(guild, music_test_track("g-${g}-extra", 960u64)) is .Ok(_)
+        }
+        for round in 0..50u64 {
+            pm.tick(round * 20u64)
+            if round < 2u64 {
+                for g in 0..8u64 {
+                    let guild = "${300u64 + g}"
+                    assert pm.player_snapshot(guild) is .Some(s) && s.current is .Some(_)
+                }
+            }
+        }
+        let d = pm.diagnostics()
+        assert d.players == 8u64 && d.queued_tracks <= 16u64 && d.events_pending <= 64u64
+        pm.shutdown(2000u64)
+        assert pm.player_count() == 0u64 && pm.diagnostics().players == 0u64
+    }
+}
+
+
+
+
+

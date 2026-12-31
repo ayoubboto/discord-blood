@@ -1,0 +1,93 @@
+/// Components V2 control panel rendering with generation-bearing custom ids.
+namespace music_bot;
+
+pub const PANEL_ACCENT: u64 = 5_865_934u64;
+
+pub fn music_panel_custom_id(guild_id: str, generation: u64, action: str) -> str {
+    "music:${guild_id}:${generation}:${action}"
+}
+
+pub fn music_format_ms(ms: u64) -> str {
+    let total_s = ms / 1000u64
+    let minutes = total_s / 60u64
+    let seconds = total_s % 60u64
+    if seconds < 10u64 { return "${minutes}:0${seconds}" }
+    "${minutes}:${seconds}"
+}
+
+pub fn music_panel_text(guild_id: str, snap: Option<bdiscord_voice.PlaybackSnapshot>, voice: Option<bdiscord_voice.VoiceStatus>, page: Option<bdiscord_voice.QueuePage>) -> str {
+    let out = std.text.with_capacity(512u64)
+    out.push("**Music Player**\n")
+    match voice {
+        .Some(st) => out.push("Voice: ${st.phase.name()} channel=${st.channel_id} generation=${st.generation}\n"),
+        .None => out.push("Voice: disconnected\n"),
+    }
+    match snap {
+        .Some(s) => {
+            out.push("State: ${s.state.name()} | Volume: ${(s.volume * 100.0f32).to_i64()}% | Repeat: ${s.repeat_mode.name()}\n")
+            out.push("Queue: ${s.queue_len} track(s) | History: ${s.history_len} | Upcoming: ${s.upcoming_len}\n")
+            match s.current {
+                .Some(t) => {
+                    out.push("Now playing: ${t.title}")
+                    if t.artist.len() > 0u64 { out.push(" - ${t.artist}") }
+                    out.push(" [${t.id}] (${music_format_ms(s.position_ms)}/${music_format_ms(s.duration_ms)})\n")
+                },
+                .None => out.push("Now playing: nothing\n"),
+            }
+        },
+        .None => out.push("State: no player for this guild\n"),
+    }
+    match page {
+        .Some(p) => {
+            if p.items.len() == 0u64 {
+                out.push("Upcoming: none\n")
+            } else {
+                out.push("Upcoming page ${p.offset} (total ${p.total}):\n")
+                for i in 0..p.items.len() {
+                    let idx = p.offset + i
+                    let t = p.items[i]
+                    out.push("${idx + 1u64}. [${t.id}] ${t.title}")
+                    if t.requester_id.len() > 0u64 { out.push(" <@${t.requester_id}>") }
+                    out.push("\n")
+                }
+                if p.has_more { out.push("More tracks are available with /queue page.\n") }
+            }
+        },
+        .None => out.push("Upcoming: none\n"),
+    }
+    let _ = guild_id
+    out
+}
+
+pub fn music_panel_build(cfg: MusicBotConfig, guild_id: str, snap: Option<bdiscord_voice.PlaybackSnapshot>, voice: Option<bdiscord_voice.VoiceStatus>, page: Option<bdiscord_voice.QueuePage>) -> bdiscord.PanelBuilder {
+    let p = bdiscord.PanelBuilder.new()
+    p.accent(PANEL_ACCENT)
+    let text = music_panel_text(guild_id, snap, voice, page)
+    p.text(text)
+    p.separator(true, 1u64)
+    let gen = match snap {
+        .Some(s) => s.session_generation,
+        .None => 0u64,
+    }
+    let paused = match snap {
+        .Some(s) => s.state is bdiscord_voice.PlaybackState.Paused,
+        .None => false,
+    }
+    let row = bdiscord.RowBuilder.new()
+    if paused {
+        row.button(music_panel_custom_id(guild_id, gen, "resume"), "Resume", 3u64)
+    } else {
+        row.button(music_panel_custom_id(guild_id, gen, "pause"), "Pause", 1u64)
+    }
+    row.button(music_panel_custom_id(guild_id, gen, "skip"), "Skip", 2u64)
+    row.button(music_panel_custom_id(guild_id, gen, "stop"), "Stop", 4u64)
+    row.button(music_panel_custom_id(guild_id, gen, "shuffle"), "Shuffle", 2u64)
+    row.button(music_panel_custom_id(guild_id, gen, "repeat"), "Repeat", 2u64)
+    p.action_row(row)
+    let row2 = bdiscord.RowBuilder.new()
+    row2.button(music_panel_custom_id(guild_id, gen, "previous"), "Previous", 2u64)
+    row2.button(music_panel_custom_id(guild_id, gen, "refresh"), "Refresh", 2u64)
+    p.action_row(row2)
+    let _ = cfg
+    p
+}

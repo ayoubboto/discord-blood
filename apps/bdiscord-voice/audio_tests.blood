@@ -1,0 +1,1380 @@
+/// Offline M4 audio pipeline, source parsing, transport crypto and playback scheduler tests.
+/// All fixtures are synthetic and generated in-process; no live Discord connection or user audio
+/// is involved.
+namespace bdiscord_voice;
+
+// ---------------------------------------------------------------------------------------------
+// Synthetic fixture builders
+// ---------------------------------------------------------------------------------------------
+
+priv fn push_tag(mut out: Vec<u8>, tag: str) {
+    for i in 0..4u64 { out.push_byte(tag.byte(i)) }
+}
+
+priv fn push_tag8(mut out: Vec<u8>, tag: str) {
+    for i in 0..8u64 { out.push_byte(tag.byte(i)) }
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push_byte((v & 0xffu16).to_u8())
+    out.push_byte(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push_byte((v & 0xffu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xffu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xffu32).to_u8())
+    out.push_byte(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push_byte(((v >> 24u32) & 0xffu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xffu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xffu32).to_u8())
+    out.push_byte((v & 0xffu32).to_u8())
+}
+
+priv fn push_f32_le(mut out: Vec<u8>, v: f32) {
+    push_u32_le(mut out, v.to_bits())
+}
+
+priv fn push_i24_le(mut out: Vec<u8>, v: i32) {
+    out.push_byte((v & 0xffi32).to_u8())
+    out.push_byte(((v >> 8i32) & 0xffi32).to_u8())
+    out.push_byte(((v >> 16i32) & 0xffi32).to_u8())
+}
+
+priv fn build_wav(fmt_code: u16, channels: u16, rate: u32, bits: u16, data: Vec<u8>, extensible: bool) -> Vec<u8> {
+    let fmt_body: Vec<u8> = []
+    if extensible {
+        push_u16_le(mut fmt_body, 0xfffeu16)
+    } else {
+        push_u16_le(mut fmt_body, fmt_code)
+    }
+    push_u16_le(mut fmt_body, channels)
+    push_u32_le(mut fmt_body, rate)
+    let block_align = channels * (bits / 8u16)
+    push_u32_le(mut fmt_body, rate * block_align.to_u32())
+    push_u16_le(mut fmt_body, block_align)
+    push_u16_le(mut fmt_body, bits)
+    if extensible {
+        push_u16_le(mut fmt_body, 22u16)
+        push_u16_le(mut fmt_body, bits)
+        push_u32_le(mut fmt_body, 0u32)
+        push_u16_le(mut fmt_body, fmt_code)
+        let tail: [u8; 14] = [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8, 0x00u8, 0x80u8, 0x00u8, 0x00u8, 0xaau8, 0x00u8, 0x38u8, 0x9bu8, 0x71u8]
+        for b in tail { fmt_body.push_byte(b) }
+    }
+    let out: Vec<u8> = []
+    push_tag(mut out, "RIFF")
+    push_u32_le(mut out, (4u64 + 8u64 + fmt_body.len() + 8u64 + data.len()).to_u32())
+    push_tag(mut out, "WAVE")
+    push_tag(mut out, "fmt ")
+    push_u32_le(mut out, fmt_body.len().to_u32())
+    out.push_bytes(fmt_body.view_of())
+    push_tag(mut out, "data")
+    push_u32_le(mut out, data.len().to_u32())
+    out.push_bytes(data.view_of())
+    out
+}
+
+priv fn wav_pcm16(rate: u32, channels: u16, samples: Vec<i16>) -> Vec<u8> {
+    let data: Vec<u8> = []
+    for s in samples {
+        let v = s.to_u16()
+        push_u16_le(mut data, v)
+    }
+    build_wav(1u16, channels, rate, 16u16, data, false)
+}
+
+priv fn key_1_to_32() -> Vec<u8> {
+    let key: Vec<u8> = []
+    for i in 1..33u64 { key.push_byte(i.to_u8()) }
+    key
+}
+
+priv fn opus_frame_bytes(index: u64) -> Vec<u8> {
+    [0xF8u8, (index & 0xffu64).to_u8(), 0x5Au8]
+}
+
+priv fn frames_track(count: u64) -> Result<AudioTrack, PlaybackError> {
+    let frames: Vec<OpusFrame> = []
+    for i in 0..count {
+        let .Ok(f) = OpusFrame.new(opus_frame_bytes(i), 960u32) else { return .Err(.InvalidAudio) }
+        frames.push(f)
+    }
+    AudioTrack.from_opus_frames(frames)
+}
+
+priv fn test_pcm_track(count: u64) -> Result<AudioTrack, PlaybackError> {
+    let pcm: Vec<i16> = []
+    for i in 0..(count * 960u64) {
+        let phase = (i % 160u64).to_i32()
+        let tri = if phase < 80i32 { phase * 180i32 } else { (160i32 - phase) * 180i32 }
+        pcm.push((tri - 7200i32).to_i16())
+        pcm.push((tri / 2i32 - 3600i32).to_i16())
+    }
+    let .Ok(frames) = test_audio_encode(pcm.view_of(), 960u32) else { return .Err(.EncoderFailed) }
+    AudioTrack.from_opus_frames(frames)
+}
+
+priv fn test_ogg_crc_byte(crc_in: u32, byte: u8) -> u32 {
+    let crc = crc_in ^ (byte.to_u32() << 24u32)
+    for _ in 0..8u64 {
+        if (crc & 0x8000_0000u32) != 0u32 {
+            crc = (crc << 1u32) ^ 0x04c1_1db7u32
+        } else {
+            crc = crc << 1u32
+        }
+    }
+    crc
+}
+
+priv fn ogg_page_granule(serial: u32, seq: u32, header_type: u8, granule: u64, packet: Vec<u8>) -> Vec<u8> {
+    let segs: Vec<u8> = []
+    let remaining = packet.len()
+    if remaining == 0u64 {
+        segs.push_byte(0u8)
+    } else {
+        let left = remaining
+        while left >= 255u64 {
+            segs.push_byte(255u8)
+            left -= 255u64
+        }
+        segs.push_byte(left.to_u8())
+    }
+    let page: Vec<u8> = []
+    push_tag(mut page, "OggS")
+    page.push_byte(0u8)
+    page.push_byte(header_type)
+    push_u64_le(mut page, granule)
+    push_u32_le(mut page, serial)
+    push_u32_le(mut page, seq)
+    for _ in 0..4u64 { page.push_byte(0u8) }
+    page.push_byte(segs.len().to_u8())
+    page.push_bytes(segs.view_of())
+    page.push_bytes(packet.view_of())
+    let crc = 0u32
+    for b in page { crc = test_ogg_crc_byte(crc, b) }
+    page[22u64] = (crc & 0xffu32).to_u8()
+    page[23u64] = ((crc >> 8u32) & 0xffu32).to_u8()
+    page[24u64] = ((crc >> 16u32) & 0xffu32).to_u8()
+    page[25u64] = ((crc >> 24u32) & 0xffu32).to_u8()
+    page
+}
+
+priv fn ogg_raw_page(serial: u32, seq: u32, header_type: u8, granule: u64, segs: Vec<u8>, body: Vec<u8>) -> Vec<u8> {
+    let page: Vec<u8> = []
+    push_tag(mut page, "OggS")
+    page.push_byte(0u8)
+    page.push_byte(header_type)
+    push_u64_le(mut page, granule)
+    push_u32_le(mut page, serial)
+    push_u32_le(mut page, seq)
+    for _ in 0..4u64 { page.push_byte(0u8) }
+    page.push_byte(segs.len().to_u8())
+    page.push_bytes(segs.view_of())
+    page.push_bytes(body.view_of())
+    let crc = 0u32
+    for b in page { crc = test_ogg_crc_byte(crc, b) }
+    page[22u64] = (crc & 0xffu32).to_u8()
+    page[23u64] = ((crc >> 8u32) & 0xffu32).to_u8()
+    page[24u64] = ((crc >> 16u32) & 0xffu32).to_u8()
+    page[25u64] = ((crc >> 24u32) & 0xffu32).to_u8()
+    page
+}
+
+priv fn ogg_page(serial: u32, seq: u32, header_type: u8, packet: Vec<u8>) -> Vec<u8> {
+    let granule = 0u64
+    if (header_type & 0x04u8) != 0u8 && packet.len() >= 3u64 && packet[0u64] != 0x4fu8 {
+        let samples = match opus_packet_samples(packet.view_of()) { .Ok(s) => s, .Err(_) => 0u32 }
+        granule = samples.to_u64()
+    }
+    ogg_page_granule(serial, seq, header_type, granule, packet)
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    for i in 0..8u64 {
+        out.push_byte(((v >> (8u64 * i).to_u32()) & 0xffu64).to_u8())
+    }
+}
+
+priv fn opus_head_packet(channels: u8, pre_skip: u16, rate: u32) -> Vec<u8> {
+    let p: Vec<u8> = []
+    push_tag8(mut p, "OpusHead")
+    p.push_byte(1u8)
+    p.push_byte(channels)
+    push_u16_le(mut p, pre_skip)
+    push_u32_le(mut p, rate)
+    push_u16_le(mut p, 0u16)
+    p.push_byte(0u8)
+    p
+}
+
+priv fn opus_tags_packet() -> Vec<u8> {
+    let p: Vec<u8> = []
+    push_tag8(mut p, "OpusTags")
+    push_u32_le(mut p, 4u32)
+    push_tag(mut p, "test")
+    push_u32_le(mut p, 0u32)
+    p
+}
+
+priv fn build_ogg_opus(serial: u32, channels: u8, pre_skip: u16, rate: u32, frames: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(ogg_page_granule(serial, 0u32, 0x02u8, 0u64, opus_head_packet(channels, pre_skip, rate)).view_of())
+    out.push_bytes(ogg_page_granule(serial, 1u32, 0x00u8, 0u64, opus_tags_packet()).view_of())
+    let seq = 2u32
+    let granule = 0u64
+    for i in 0..frames.len() {
+        let samples = match opus_packet_samples(frames[i].view_of()) { .Ok(s) => s, .Err(_) => 960u32 }
+        granule += samples.to_u64()
+        let flag = if i + 1u64 == frames.len() { 0x04u8 } else { 0x00u8 }
+        out.push_bytes(ogg_page_granule(serial, seq, flag, granule, frames[i].clone()).view_of())
+        seq += 1u32
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deterministic test encoder (encodes frames as 0xAA 0x55 + raw PCM16 for volume/roundtrip tests)
+// ---------------------------------------------------------------------------------------------
+
+priv fn test_audio_encode(pcm: [i16], frame_samples: u32) -> Result<Vec<OpusFrame>, PlaybackError> {
+    if pcm.len() == 0u64 || frame_samples == 0u32 || frame_samples > MAX_OPUS_FRAME_SAMPLES { return .Err(.InvalidAudio) }
+    let frames: Vec<OpusFrame> = []
+    let at = 0u64
+    let left = pcm.len()
+    while left > 0u64 {
+        let samples = if left < frame_samples.to_u64() * 2u64 { (left / 2u64).to_u32() } else { frame_samples }
+        let raw: Vec<u8> = []
+        raw.push_byte(0xAAu8)
+        raw.push_byte(0x55u8)
+        for i in 0..(samples.to_u64() * 2u64) {
+            let v = pcm[at + i].to_u16()
+            push_u16_le(mut raw, v)
+        }
+        let .Ok(frame) = OpusFrame.new(raw, samples) else { return .Err(.EncoderFailed) }
+        frames.push(frame)
+        let consumed = samples.to_u64() * 2u64
+        at += consumed
+        left -= consumed
+    }
+    .Ok(frames)
+}
+
+priv fn test_audio_decode(frame: [u8], frame_samples: u32) -> Result<Vec<i16>, PlaybackError> {
+    let _ = frame_samples
+    if frame.len() < 4u64 || frame[0u64] != 0xAAu8 || frame[1u64] != 0x55u8 || (frame.len() - 2u64) % 4u64 != 0u64 {
+        return .Err(.DecoderFailed)
+    }
+    let pcm: Vec<i16> = []
+    let at = 2u64
+    while at < frame.len() {
+        pcm.push(std.bytes.load_i16_le(frame, at))
+        at += 2u64
+    }
+    .Ok(pcm)
+}
+
+priv struct TestCodecState {
+    next_handle: u64 = 1u64,
+    active: Vec<u64> = [],
+    opened: u64 = 0u64,
+    closed: u64 = 0u64,
+    resets: u64 = 0u64,
+    encodes: u64 = 0u64,
+    decodes: u64 = 0u64,
+    max_active: u64 = 0u64,
+    capacity: u64 = 63u64,
+    fail_open: bool = false,
+    fail_decode_at: u64 = 0u64,
+}
+
+priv fn test_codec_shutdown(move state: std.sync.Mutex<TestCodecState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv fn test_codec_contains(s: TestCodecState, handle: u64) -> bool {
+    for i in 0..s.active.len() {
+        if s.active[i] == handle { return true }
+    }
+    false
+}
+
+priv service TestCodecCtl {
+    fn reset();
+    fn set_capacity(n: u64);
+    fn capacity() -> u64;
+    fn fail_next_open();
+    fn fail_decode_at(n: u64);
+    fn opened() -> u64;
+    fn closed() -> u64;
+    fn active() -> u64;
+    fn max_active() -> u64;
+    fn resets() -> u64;
+    fn encodes() -> u64;
+    fn decodes() -> u64;
+    fn active_handles() -> Vec<u64>;
+}
+
+priv layer TestAudioEncoder: AudioEncoder, AudioCodecContexts, TestCodecCtl {
+    let state: std.sync.Mutex<TestCodecState> = std.sync.Mutex.new(TestCodecState {})
+    defer test_codec_shutdown(move state)
+
+    fn available() -> bool { true }
+    fn contexts_available() -> bool { true }
+    fn contexts_capacity() -> u64 {
+        std.sync.Mutex.with<TestCodecState, u64>(state, |mut s: TestCodecState| -> u64 { s.capacity })
+    }
+    fn contexts_open() -> Result<u64, PlaybackError> {
+        std.sync.Mutex.with<TestCodecState, Result<u64, PlaybackError>>(state, |mut s: TestCodecState| -> Result<u64, PlaybackError> {
+            if s.fail_open {
+                s.fail_open = false
+                return .Err(.EncoderFailed)
+            }
+            if s.capacity > 0u64 && s.active.len() >= s.capacity { return .Err(.BufferFull) }
+            let id = s.next_handle
+            s.next_handle += 1u64
+            s.active.push(id)
+            s.opened += 1u64
+            if s.active.len() > s.max_active { s.max_active = s.active.len() }
+            .Ok(id)
+        })
+    }
+    fn contexts_close(handle: u64) {
+        std.sync.Mutex.with<TestCodecState, ()>(state, |mut s: TestCodecState| {
+            for i in 0..s.active.len() {
+                if s.active[i] == handle {
+                    let _ = s.active.try_remove(i)
+                    s.closed += 1u64
+                    return
+                }
+            }
+        })
+    }
+    fn contexts_reset(handle: u64) -> Result<(), PlaybackError> {
+        std.sync.Mutex.with<TestCodecState, Result<(), PlaybackError>>(state, |mut s: TestCodecState| -> Result<(), PlaybackError> {
+            if !test_codec_contains(s, handle) { return .Err(.InvalidState) }
+            s.resets += 1u64
+            .Ok(())
+        })
+    }
+    fn contexts_encode(handle: u64, pcm: [i16], frame_samples: u32) -> Result<Vec<OpusFrame>, PlaybackError> {
+        std.sync.Mutex.with<TestCodecState, Result<Vec<OpusFrame>, PlaybackError>>(state, |mut s: TestCodecState| -> Result<Vec<OpusFrame>, PlaybackError> {
+            if !test_codec_contains(s, handle) { return .Err(.InvalidState) }
+            s.encodes += 1u64
+            test_audio_encode(pcm, frame_samples)
+        })
+    }
+    fn contexts_decode(handle: u64, frame: [u8], frame_samples: u32) -> Result<Vec<i16>, PlaybackError> {
+        std.sync.Mutex.with<TestCodecState, Result<Vec<i16>, PlaybackError>>(state, |mut s: TestCodecState| -> Result<Vec<i16>, PlaybackError> {
+            if !test_codec_contains(s, handle) { return .Err(.InvalidState) }
+            s.decodes += 1u64
+            if s.fail_decode_at != 0u64 && s.decodes == s.fail_decode_at { return .Err(.DecoderFailed) }
+            test_audio_decode(frame, frame_samples)
+        })
+    }
+    fn name() -> str { "test-pcm" }
+    fn encode_pcm_48k_stereo(pcm: [i16], frame_samples: u32) -> Result<Vec<OpusFrame>, PlaybackError> {
+        test_audio_encode(pcm, frame_samples)
+    }
+    fn decode_opus_48k_stereo(frame: [u8], frame_samples: u32) -> Result<Vec<i16>, PlaybackError> {
+        test_audio_decode(frame, frame_samples)
+    }
+    fn reset() {
+        std.sync.Mutex.with<TestCodecState, ()>(state, |mut s: TestCodecState| {
+            s.next_handle = 1u64
+            s.active.clear()
+            s.opened = 0u64
+            s.closed = 0u64
+            s.resets = 0u64
+            s.encodes = 0u64
+            s.decodes = 0u64
+            s.max_active = 0u64
+            s.capacity = 63u64
+            s.fail_open = false
+            s.fail_decode_at = 0u64
+        })
+    }
+    fn set_capacity(n: u64) {
+        std.sync.Mutex.with<TestCodecState, ()>(state, |mut s: TestCodecState| { s.capacity = n })
+    }
+    fn capacity() -> u64 {
+        std.sync.Mutex.with<TestCodecState, u64>(state, |mut s: TestCodecState| -> u64 { s.capacity })
+    }
+    fn fail_next_open() {
+        std.sync.Mutex.with<TestCodecState, ()>(state, |mut s: TestCodecState| { s.fail_open = true })
+    }
+    fn fail_decode_at(n: u64) {
+        std.sync.Mutex.with<TestCodecState, ()>(state, |mut s: TestCodecState| { s.fail_decode_at = n })
+    }
+    fn opened() -> u64 { std.sync.Mutex.with<TestCodecState, u64>(state, |mut s: TestCodecState| -> u64 { s.opened }) }
+    fn closed() -> u64 { std.sync.Mutex.with<TestCodecState, u64>(state, |mut s: TestCodecState| -> u64 { s.closed }) }
+    fn active() -> u64 { std.sync.Mutex.with<TestCodecState, u64>(state, |mut s: TestCodecState| -> u64 { s.active.len() }) }
+    fn max_active() -> u64 { std.sync.Mutex.with<TestCodecState, u64>(state, |mut s: TestCodecState| -> u64 { s.max_active }) }
+    fn resets() -> u64 { std.sync.Mutex.with<TestCodecState, u64>(state, |mut s: TestCodecState| -> u64 { s.resets }) }
+    fn encodes() -> u64 { std.sync.Mutex.with<TestCodecState, u64>(state, |mut s: TestCodecState| -> u64 { s.encodes }) }
+    fn decodes() -> u64 { std.sync.Mutex.with<TestCodecState, u64>(state, |mut s: TestCodecState| -> u64 { s.decodes }) }
+    fn active_handles() -> Vec<u64> {
+        std.sync.Mutex.with<TestCodecState, Vec<u64>>(state, |mut s: TestCodecState| -> Vec<u64> { s.active.clone() })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deterministic test AudioSink with controllable backpressure/failure
+// ---------------------------------------------------------------------------------------------
+
+priv struct TestSinkState {
+    pushes: u64 = 0u64,
+    accepted: u64 = 0u64,
+    bytes: u64 = 0u64,
+    backpressure_every: u64 = 0u64,
+    fail_at: u64 = 0u64,
+    states: Vec<PlaybackState> = [],
+    due_times: Vec<u64> = [],
+}
+
+priv service TestSinkCtl {
+    fn reset();
+    fn set_backpressure_every(n: u64);
+    fn set_fail_at(n: u64);
+    fn pushes() -> u64;
+    fn accepted() -> u64;
+    fn bytes() -> u64;
+    fn state_count(state: PlaybackState) -> u64;
+    fn due_times() -> Vec<u64>;
+}
+
+priv layer TestAudioSink: AudioSink, TestSinkCtl {
+    let state: std.sync.Mutex<TestSinkState> = std.sync.Mutex.new(TestSinkState {})
+    defer test_sink_shutdown(move state)
+
+    fn push(guild_id: str, frame: [u8], samples: u32, due_ms: u64) -> SinkResult {
+        let _ = guild_id
+        let _ = samples
+        std.sync.Mutex.with<TestSinkState, SinkResult>(state, |mut s: TestSinkState| -> SinkResult {
+            s.pushes += 1u64
+            if s.fail_at != 0u64 && s.pushes == s.fail_at { return .Failed }
+            if s.backpressure_every != 0u64 && s.pushes % s.backpressure_every == 0u64 { return .Backpressure }
+            s.accepted += 1u64
+            s.bytes += frame.len()
+            s.due_times.push(due_ms)
+            .Accepted
+        })
+    }
+    fn state_changed(guild_id: str, st: PlaybackState, metrics: PlaybackMetrics) {
+        let _ = guild_id
+        let _ = metrics
+        std.sync.Mutex.with<TestSinkState, ()>(state, |mut s: TestSinkState| { s.states.push(st) })
+    }
+    fn reset() {
+        std.sync.Mutex.with<TestSinkState, ()>(state, |mut s: TestSinkState| {
+            s.pushes = 0u64
+            s.accepted = 0u64
+            s.bytes = 0u64
+            s.backpressure_every = 0u64
+            s.fail_at = 0u64
+            s.states.clear()
+            s.due_times.clear()
+        })
+    }
+    fn set_backpressure_every(n: u64) {
+        std.sync.Mutex.with<TestSinkState, ()>(state, |mut s: TestSinkState| { s.backpressure_every = n })
+    }
+    fn set_fail_at(n: u64) {
+        std.sync.Mutex.with<TestSinkState, ()>(state, |mut s: TestSinkState| { s.fail_at = n })
+    }
+    fn pushes() -> u64 { std.sync.Mutex.with<TestSinkState, u64>(state, |mut s: TestSinkState| -> u64 { s.pushes }) }
+    fn accepted() -> u64 { std.sync.Mutex.with<TestSinkState, u64>(state, |mut s: TestSinkState| -> u64 { s.accepted }) }
+    fn bytes() -> u64 { std.sync.Mutex.with<TestSinkState, u64>(state, |mut s: TestSinkState| -> u64 { s.bytes }) }
+    fn state_count(wanted: PlaybackState) -> u64 {
+        std.sync.Mutex.with<TestSinkState, u64>(state, |mut s: TestSinkState| -> u64 {
+            let n = 0u64
+            for x in s.states { if x == wanted { n += 1u64 } }
+            n
+        })
+    }
+    fn due_times() -> Vec<u64> {
+        std.sync.Mutex.with<TestSinkState, Vec<u64>>(state, |mut s: TestSinkState| -> Vec<u64> { s.due_times.clone() })
+    }
+}
+
+priv fn test_sink_shutdown(move state: std.sync.Mutex<TestSinkState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+// ---------------------------------------------------------------------------------------------
+// WAV / PCM / normalization tests
+// ---------------------------------------------------------------------------------------------
+
+test "M4 WAV parser decodes PCM 8/16/24/32 and float32 with mono stereo and extensible headers" {
+    let clip16 = decode_wav(wav_pcm16(48000u32, 1u16, [1000i16, -1000i16, 32767i16]))
+    assert clip16 is .Ok(c) && c.sample_rate == 48000u32 && c.channels == 1u16 && c.samples.len() == 3u64
+    assert clip16 is .Ok(c) && c.samples[0u64] == 1000i16 && c.samples[1u64] == -1000i16 && c.samples[2u64] == 32767i16
+
+    let stereo = decode_wav(wav_pcm16(44100u32, 2u16, [1i16, 2i16, -3i16, -4i16]))
+    assert stereo is .Ok(c) && c.sample_rate == 44100u32 && c.channels == 2u16 && c.samples.len() == 4u64
+    assert stereo is .Ok(c) && c.samples[1u64] == 2i16 && c.samples[3u64] == -4i16
+
+    let data8: Vec<u8> = [128u8, 255u8, 0u8]
+    let clip8 = decode_wav(build_wav(1u16, 1u16, 8000u32, 8u16, data8, false))
+    assert clip8 is .Ok(c) && c.samples.len() == 3u64
+    assert clip8 is .Ok(c) && c.samples[0u64] == 0i16 && c.samples[1u64] == 32512i16 && c.samples[2u64] == -32768i16
+
+    let data24: Vec<u8> = []
+    push_i24_le(mut data24, 0x7fffffi32)
+    push_i24_le(mut data24, -8388608i32)
+    let clip24 = decode_wav(build_wav(1u16, 1u16, 48000u32, 24u16, data24, false))
+    assert clip24 is .Ok(c) && c.samples.len() == 2u64
+    assert clip24 is .Ok(c) && c.samples[0u64] == 32767i16 && c.samples[1u64] == -32768i16
+
+    let data32: Vec<u8> = []
+    push_u32_le(mut data32, 0x7fff_ffffu32)
+    push_u32_le(mut data32, 0x8000_0000u32)
+    let clip32 = decode_wav(build_wav(1u16, 1u16, 48000u32, 32u16, data32, false))
+    assert clip32 is .Ok(c) && c.samples[0u64] == 32767i16 && c.samples[1u64] == -32768i16
+
+    let fdata: Vec<u8> = []
+    push_f32_le(mut fdata, 0.5f32)
+    push_f32_le(mut fdata, -1.0f32)
+    push_f32_le(mut fdata, 2.0f32)
+    let fclip = decode_wav(build_wav(3u16, 1u16, 48000u32, 32u16, fdata, false))
+    assert fclip is .Ok(c) && c.samples.len() == 3u64
+    assert fclip is .Ok(c) && c.samples[0u64] == 16383i16 && c.samples[1u64] == -32767i16 && c.samples[2u64] == 32767i16
+
+    let ext_data: Vec<u8> = []
+    push_u16_le(mut ext_data, 1234u16)
+    let ext = decode_wav(build_wav(1u16, 1u16, 48000u32, 16u16, ext_data, true))
+    assert ext is .Ok(c) && c.samples.len() == 1u64 && c.samples[0u64] == 1234i16
+}
+
+test "M4 WAV parser rejects malformed unsupported and oversized inputs" {
+    assert decode_wav([]) is .Err(PlaybackError.InvalidAudio)
+    let good = wav_pcm16(48000u32, 1u16, [1i16, 2i16])
+    let bad_magic = good.clone()
+    bad_magic[0u64] = 0u8
+    assert decode_wav(bad_magic.view_of()) is .Err(PlaybackError.InvalidAudio)
+    let truncated = good.clone()
+    assert decode_wav(truncated[0u64..(truncated.len() - 1u64)]) is .Err(PlaybackError.InvalidAudio)
+    // Odd-sized unknown chunk before data must be padded correctly and still parse.
+    let with_list: Vec<u8> = []
+    push_tag(mut with_list, "RIFF")
+    push_u32_le(mut with_list, 100u32)
+    push_tag(mut with_list, "WAVE")
+    push_tag(mut with_list, "LIST")
+    push_u32_le(mut with_list, 3u32)
+    with_list.push_byte(1u8)
+    with_list.push_byte(2u8)
+    with_list.push_byte(3u8)
+    with_list.push_byte(0u8)
+    push_tag(mut with_list, "fmt ")
+    push_u32_le(mut with_list, 16u32)
+    push_u16_le(mut with_list, 1u16)
+    push_u16_le(mut with_list, 1u16)
+    push_u32_le(mut with_list, 48000u32)
+    push_u32_le(mut with_list, 96000u32)
+    push_u16_le(mut with_list, 2u16)
+    push_u16_le(mut with_list, 16u16)
+    push_tag(mut with_list, "data")
+    push_u32_le(mut with_list, 4u32)
+    push_u16_le(mut with_list, 77u16)
+    push_u16_le(mut with_list, 88u16)
+    // Correct the RIFF size to the actual remaining length.
+    let riff_len = with_list.len() - 8u64
+    let riff_bytes = riff_len.to_u32()
+    with_list[4u64] = (riff_bytes & 0xffu32).to_u8()
+    with_list[5u64] = ((riff_bytes >> 8u32) & 0xffu32).to_u8()
+    with_list[6u64] = ((riff_bytes >> 16u32) & 0xffu32).to_u8()
+    with_list[7u64] = ((riff_bytes >> 24u32) & 0xffu32).to_u8()
+    let parsed = decode_wav(with_list.view_of())
+    assert parsed is .Ok(c) && c.samples.len() == 2u64 && c.samples[0u64] == 77i16
+
+    // 3 channels is unsupported (only mono/stereo).
+    let data3: Vec<u8> = []
+    for _ in 0..6u64 { push_u16_le(mut data3, 0u16) }
+    assert decode_wav(build_wav(1u16, 3u16, 48000u32, 16u16, data3, false)) is .Err(PlaybackError.UnsupportedFormat)
+    // Unsupported codec tag.
+    let data1: Vec<u8> = []
+    push_u16_le(mut data1, 0u16)
+    assert decode_wav(build_wav(6u16, 1u16, 48000u32, 16u16, data1, false)) is .Err(PlaybackError.UnsupportedFormat)
+    // Zero data frames.
+    let empty: Vec<u8> = []
+    assert decode_wav(build_wav(1u16, 1u16, 48000u32, 16u16, empty, false)) is .Err(PlaybackError.InvalidAudio)
+    // Frame limit enforcement.
+    assert decode_wav_limited(wav_pcm16(48000u32, 1u16, [1i16, 2i16, 3i16]).view_of(), 2u64) is .Err(PlaybackError.InvalidAudio)
+    // Non-finite float sample.
+    let nan_data: Vec<u8> = []
+    push_u32_le(mut nan_data, 0x7fc0_0000u32)
+    assert decode_wav(build_wav(3u16, 1u16, 48000u32, 32u16, nan_data, false)) is .Err(PlaybackError.InvalidAudio)
+}
+
+test "M4 normalization folds mono and resamples to 48k stereo" {
+    let clip = WavClip { sample_rate: 24000u32, channels: 1u16, samples: [1000i16, 2000i16] }
+    let .Ok(pcm) = normalize_pcm_48k_stereo(clip) else { assert false; return }
+    assert pcm.len() == 8u64
+    assert pcm[0u64] == 1000i16 && pcm[1u64] == 1000i16
+    assert pcm[2u64] == 1500i16 && pcm[3u64] == 1500i16
+    assert pcm[4u64] == 2000i16 && pcm[5u64] == 2000i16
+    assert pcm[6u64] == 2000i16 && pcm[7u64] == 2000i16
+
+    let stereo = WavClip { sample_rate: 48000u32, channels: 2u16, samples: [10i16, 20i16, -10i16, -20i16] }
+    let .Ok(pcm2) = normalize_pcm_48k_stereo(stereo) else { assert false; return }
+    assert pcm2.len() == 4u64 && pcm2[1u64] == 20i16 && pcm2[2u64] == -10i16
+
+    assert normalize_pcm_48k_stereo(WavClip { sample_rate: 0u32, channels: 1u16, samples: [1i16] }) is .Err(PlaybackError.UnsupportedFormat)
+    assert normalize_pcm_48k_stereo(WavClip { sample_rate: 48000u32, channels: 2u16, samples: [1i16] }) is .Err(PlaybackError.InvalidAudio)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ogg Opus demuxing and packet duration tests
+// ---------------------------------------------------------------------------------------------
+
+test "M4 Ogg Opus demuxer parses OpusHead OpusTags and packet durations" {
+    let frames: Vec<Vec<u8>> = []
+    frames.push([0xF8u8, 0x01u8, 0x02u8])
+    frames.push([0xF8u8, 0x03u8, 0x04u8, 0x05u8])
+    let ogg = build_ogg_opus(0x12345678u32, 2u8, 312u16, 48000u32, frames)
+    let .Ok(clip) = parse_ogg_opus(ogg.view_of()) else { assert false; return }
+    assert clip.pre_skip == 312u16 && clip.channels == 2u8 && clip.input_sample_rate == 48000u32
+    assert clip.granule_position == 1920u64 && clip.playable_samples == 1608u64
+    assert clip.frames.len() == 2u64 && clip.frames[0u64].samples == 648u32 && clip.frames[1u64].samples == 960u32
+    let .Ok(track) = AudioTrack.from_ogg_opus(ogg.view_of()) else { assert false; return }
+    assert track.kind == "ogg_opus" && track.total_samples == 1608u64 && track.pre_skip == 312u16
+    assert track.duration_ms == 34u64 // 1608 samples -> 33.5 ms rounded to 34
+    let source_track: Result<AudioTrack, PlaybackError> = provide { TestAudioEncoder } { AudioTrack.from_source(AudioSource.ogg_opus(ogg.clone())) }
+    assert source_track is .Ok(t) && t.frames.len() == 2u64
+
+    // Packet duration variants.
+    assert opus_packet_samples([0xF8u8]) is .Ok(960u32) // 20 ms single frame
+    assert opus_packet_samples([0xF8u8 | 0x01u8, 0xF8u8]) is .Ok(1920u32) // 2 equal frames, code 1
+    assert opus_packet_samples([0xF8u8 | 0x02u8, 1u8, 0xAAu8, 0xF8u8, 0xBBu8]) is .Ok(1920u32) // code 2
+    assert opus_packet_samples([0xF8u8 | 0x03u8, 3u8, 0xF8u8, 0xF8u8, 0xF8u8]) is .Ok(2880u32) // code 3 CBR 3 frames
+    assert opus_packet_samples([]) is .Err(PlaybackError.InvalidAudio)
+    assert opus_packet_samples([0xF8u8 | 0x03u8]) is .Err(PlaybackError.InvalidAudio)
+    assert opus_packet_samples([0xF8u8 | 0x03u8, 0u8]) is .Err(PlaybackError.InvalidAudio)
+    assert opus_packet_samples([0xF8u8 | 0x02u8, 9u8, 0xAAu8]) is .Err(PlaybackError.InvalidAudio)
+}
+
+test "M4 Ogg Opus demuxer rejects CRC truncation serial mismatch and malformed headers" {
+    let frames: Vec<Vec<u8>> = []
+    frames.push([0xF8u8, 0x01u8, 0x02u8])
+    let ogg = build_ogg_opus(7u32, 1u8, 0u16, 48000u32, frames)
+    assert parse_ogg_opus([]) is .Err(PlaybackError.InvalidAudio)
+    let bad_crc = ogg.clone()
+    bad_crc[22u64] = bad_crc[22u64] ^ 0xFFu8
+    assert parse_ogg_opus(bad_crc.view_of()) is .Err(PlaybackError.InvalidAudio)
+    assert parse_ogg_opus(ogg[0u64..(ogg.len() - 1u64)]) is .Err(PlaybackError.InvalidAudio)
+    let bad_magic = ogg.clone()
+    bad_magic[0u64] = 0u8
+    assert parse_ogg_opus(bad_magic.view_of()) is .Err(PlaybackError.InvalidAudio)
+
+    // Wrong serial on the second page.
+    let mismatch: Vec<u8> = []
+    mismatch.push_bytes(ogg_page(7u32, 0u32, 0x02u8, opus_head_packet(1u8, 0u16, 48000u32)).view_of())
+    mismatch.push_bytes(ogg_page(8u32, 1u32, 0x00u8, opus_tags_packet()).view_of())
+    mismatch.push_bytes(ogg_page(8u32, 2u32, 0x04u8, [0xF8u8, 1u8]).view_of())
+    assert parse_ogg_opus(mismatch.view_of()) is .Err(PlaybackError.UnsupportedFormat)
+
+    // Unsupported channel count in OpusHead.
+    let bad_ch: Vec<u8> = []
+    bad_ch.push_bytes(ogg_page(1u32, 0u32, 0x02u8, opus_head_packet(3u8, 0u16, 48000u32)).view_of())
+    bad_ch.push_bytes(ogg_page(1u32, 1u32, 0x00u8, opus_tags_packet()).view_of())
+    bad_ch.push_bytes(ogg_page(1u32, 2u32, 0x04u8, [0xF8u8, 1u8]).view_of())
+    assert parse_ogg_opus(bad_ch.view_of()) is .Err(PlaybackError.InvalidAudio)
+
+    // Missing tags.
+    let no_tags: Vec<u8> = []
+    no_tags.push_bytes(ogg_page(1u32, 0u32, 0x02u8, opus_head_packet(2u8, 0u16, 48000u32)).view_of())
+    no_tags.push_bytes(ogg_page(1u32, 1u32, 0x04u8, [0xF8u8, 1u8]).view_of())
+    assert parse_ogg_opus(no_tags.view_of()) is .Err(PlaybackError.InvalidAudio)
+
+    // No audio frames after headers.
+    let no_audio: Vec<u8> = []
+    no_audio.push_bytes(ogg_page(1u32, 0u32, 0x02u8, opus_head_packet(2u8, 0u16, 48000u32)).view_of())
+    no_audio.push_bytes(ogg_page(1u32, 1u32, 0x04u8, opus_tags_packet()).view_of())
+    assert parse_ogg_opus(no_audio.view_of()) is .Err(PlaybackError.InvalidAudio)
+
+    // Sequence gap.
+    let gap: Vec<u8> = []
+    gap.push_bytes(ogg_page(1u32, 0u32, 0x02u8, opus_head_packet(2u8, 0u16, 48000u32)).view_of())
+    gap.push_bytes(ogg_page(1u32, 2u32, 0x00u8, opus_tags_packet()).view_of())
+    gap.push_bytes(ogg_page(1u32, 3u32, 0x04u8, [0xF8u8, 1u8]).view_of())
+    assert parse_ogg_opus(gap.view_of()) is .Err(PlaybackError.InvalidAudio)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Media transport crypto known-answer and roundtrip tests
+// ---------------------------------------------------------------------------------------------
+
+test "M4 Ogg Opus strict BOS EOS continuation granule trimming and source budgets" {
+    let frames: Vec<Vec<u8>> = []
+    frames.push([0xF8u8, 0x11u8])
+    frames.push([0xF8u8, 0x22u8])
+    let valid = build_ogg_opus(55u32, 2u8, 0u16, 48000u32, frames)
+    let .Ok(clip) = parse_ogg_opus(valid.view_of()) else { assert false; return }
+    assert clip.granule_position == 1920u64 && clip.playable_samples == 1920u64 && clip.frames.len() == 2u64
+
+    // Bounded parse rejects aggregate bytes, frame count and sample budgets explicitly.
+    assert parse_ogg_opus_limited(valid.view_of(), valid.len() - 1u64, 10u64, 100_000u64) is .Err(PlaybackError.InvalidAudio)
+    assert parse_ogg_opus_limited(valid.view_of(), valid.len(), 1u64, 100_000u64) is .Err(PlaybackError.InvalidAudio)
+    assert parse_ogg_opus_limited(valid.view_of(), valid.len(), 10u64, 1000u64) is .Err(PlaybackError.InvalidAudio)
+    assert parse_ogg_opus_limited(valid.view_of(), valid.len(), 10u64, 100_000u64) is .Ok(_)
+
+    // Final EOS granule trims trailing padding samples.
+    let trimmed_ogg: Vec<u8> = []
+    trimmed_ogg.push_bytes(ogg_page_granule(55u32, 0u32, 0x02u8, 0u64, opus_head_packet(2u8, 0u16, 48000u32)).view_of())
+    trimmed_ogg.push_bytes(ogg_page_granule(55u32, 1u32, 0x00u8, 0u64, opus_tags_packet()).view_of())
+    trimmed_ogg.push_bytes(ogg_page_granule(55u32, 2u32, 0x00u8, 960u64, [0xF8u8, 1u8]).view_of())
+    trimmed_ogg.push_bytes(ogg_page_granule(55u32, 3u32, 0x04u8, 1500u64, [0xF8u8, 2u8]).view_of())
+    let .Ok(tclip) = parse_ogg_opus(trimmed_ogg.view_of()) else { assert false; return }
+    assert tclip.granule_position == 1500u64 && tclip.playable_samples == 1500u64
+    assert tclip.frames.len() == 2u64 && tclip.frames[0u64].samples == 960u32 && tclip.frames[1u64].samples == 540u32
+    let .Ok(track) = AudioTrack.from_ogg_opus(trimmed_ogg.view_of()) else { assert false; return }
+    assert track.total_samples == 1500u64 && track.duration_ms == 31u64
+
+    // Missing BOS, missing EOS and a continuation flag with no pending packet fail closed.
+    let no_bos: Vec<u8> = []
+    no_bos.push_bytes(ogg_page_granule(55u32, 0u32, 0x00u8, 0u64, opus_head_packet(2u8, 0u16, 48000u32)).view_of())
+    no_bos.push_bytes(ogg_page_granule(55u32, 1u32, 0x00u8, 0u64, opus_tags_packet()).view_of())
+    no_bos.push_bytes(ogg_page_granule(55u32, 2u32, 0x04u8, 960u64, [0xF8u8, 1u8]).view_of())
+    assert parse_ogg_opus(no_bos.view_of()) is .Err(PlaybackError.InvalidAudio)
+    let no_eos: Vec<u8> = []
+    no_eos.push_bytes(ogg_page_granule(55u32, 0u32, 0x02u8, 0u64, opus_head_packet(2u8, 0u16, 48000u32)).view_of())
+    no_eos.push_bytes(ogg_page_granule(55u32, 1u32, 0x00u8, 0u64, opus_tags_packet()).view_of())
+    no_eos.push_bytes(ogg_page_granule(55u32, 2u32, 0x00u8, 960u64, [0xF8u8, 1u8]).view_of())
+    assert parse_ogg_opus(no_eos.view_of()) is .Err(PlaybackError.InvalidAudio)
+    let bad_cont: Vec<u8> = []
+    bad_cont.push_bytes(ogg_page_granule(55u32, 0u32, 0x02u8, 0u64, opus_head_packet(2u8, 0u16, 48000u32)).view_of())
+    bad_cont.push_bytes(ogg_raw_page(55u32, 1u32, 0x01u8, 0u64, [20u8], opus_tags_packet()).view_of())
+    bad_cont.push_bytes(ogg_page_granule(55u32, 2u32, 0x04u8, 960u64, [0xF8u8, 1u8]).view_of())
+    assert parse_ogg_opus(bad_cont.view_of()) is .Err(PlaybackError.InvalidAudio)
+
+    // Multi-page packet continuation: valid continuation parses; missing continuation fails.
+    let packet: Vec<u8> = []
+    packet.push_byte(0xF8u8)
+    for i in 1..300u64 { packet.push_byte((i & 0xffu64).to_u8()) }
+    let head_part: Vec<u8> = []
+    for i in 0..255u64 { head_part.push_byte(packet[i]) }
+    let tail_part: Vec<u8> = []
+    for i in 255..300u64 { tail_part.push_byte(packet[i]) }
+    let multi: Vec<u8> = []
+    multi.push_bytes(ogg_page_granule(55u32, 0u32, 0x02u8, 0u64, opus_head_packet(2u8, 0u16, 48000u32)).view_of())
+    multi.push_bytes(ogg_page_granule(55u32, 1u32, 0x00u8, 0u64, opus_tags_packet()).view_of())
+    multi.push_bytes(ogg_raw_page(55u32, 2u32, 0x00u8, 0u64, [255u8], head_part).view_of())
+    multi.push_bytes(ogg_raw_page(55u32, 3u32, 0x05u8, 960u64, [45u8], tail_part).view_of())
+    let .Ok(mclip) = parse_ogg_opus(multi.view_of()) else { assert false; return }
+    assert mclip.frames.len() == 1u64 && mclip.frames[0u64].samples == 960u32
+    let missing_cont: Vec<u8> = []
+    missing_cont.push_bytes(ogg_page_granule(55u32, 0u32, 0x02u8, 0u64, opus_head_packet(2u8, 0u16, 48000u32)).view_of())
+    missing_cont.push_bytes(ogg_page_granule(55u32, 1u32, 0x00u8, 0u64, opus_tags_packet()).view_of())
+    missing_cont.push_bytes(ogg_raw_page(55u32, 2u32, 0x00u8, 0u64, [255u8], head_part).view_of())
+    missing_cont.push_bytes(ogg_raw_page(55u32, 3u32, 0x04u8, 960u64, [45u8], tail_part).view_of())
+    assert parse_ogg_opus(missing_cont.view_of()) is .Err(PlaybackError.InvalidAudio)
+}
+
+test "M4 media transport AES-256-GCM RTP matches known-answer packet and opens locally" {
+    let key = key_1_to_32()
+    let .Ok(sender) = MediaTransport.new("aead_aes256_gcm_rtpsize", key.view_of(), 0x11223344u32, 0u16, 0u32) else { assert false; return }
+    let payload: Vec<u8> = [0xF8u8, 1u8, 2u8, 3u8]
+    let .Ok(packet) = sender.seal_opus(payload.view_of(), 960u32) else { assert false; return }
+    let expected = std.enc.hex_decode_vec("8078000000000000112233442116aeedbd9a3cedaf8fa4925d08633374d2c01000000001")?
+    assert packet == expected
+    assert sender.sequence() == 1u16 && sender.timestamp() == 960u32 && sender.packets_sealed == 1u64
+    let .Ok(receiver) = MediaTransport.new("aead_aes256_gcm_rtpsize", key.view_of(), 0x11223344u32, 0u16, 0u32) else { assert false; return }
+    let .Ok(opened) = receiver.open_packet(packet.view_of()) else { assert false; return }
+    assert opened.sequence == 0u16 && opened.timestamp == 0u32 && opened.ssrc == 0x11223344u32
+    assert opened.payload == payload
+    assert receiver.packets_opened == 1u64
+
+    // Next packet uses sequence 1, timestamp 960 and nonce 2.
+    let .Ok(packet2) = sender.seal_opus(payload.view_of(), 960u32) else { assert false; return }
+    assert packet2[2u64] == 0u8 && packet2[3u64] == 1u8
+    assert packet2[4u64] == 0u8 && packet2[5u64] == 0u8 && packet2[6u64] == 3u8 && packet2[7u64] == 0xC0u8
+    assert packet2[packet2.len() - 1u64] == 2u8
+
+    // Tampered ciphertext/tag/header/nonce all fail authentication.
+    let tampered = packet.clone()
+    tampered[12u64] = tampered[12u64] ^ 1u8
+    assert receiver.open_packet(tampered.view_of()) is .Err(MediaTransportError.CryptoFailed)
+    let bad_nonce = packet.clone()
+    bad_nonce[bad_nonce.len() - 1u64] = 9u8
+    assert receiver.open_packet(bad_nonce.view_of()) is .Err(MediaTransportError.CryptoFailed)
+    let bad_header = packet.clone()
+    bad_header[3u64] = 7u8
+    assert receiver.open_packet(bad_header.view_of()) is .Err(MediaTransportError.CryptoFailed)
+    assert receiver.failures == 3u64
+}
+
+test "M4 media transport XChaCha20-Poly1305 RTP matches known-answer packet and opens locally" {
+    let key = key_1_to_32()
+    let .Ok(sender) = MediaTransport.new("aead_xchacha20_poly1305_rtpsize", key.view_of(), 0x11223344u32, 0u16, 0u32) else { assert false; return }
+    let payload: Vec<u8> = [0xF8u8, 1u8, 2u8, 3u8]
+    let .Ok(packet) = sender.seal_opus(payload.view_of(), 960u32) else { assert false; return }
+    let expected = std.enc.hex_decode_vec("807800000000000011223344dc071eb24ff32cd36d9544b4afb62f0480f231be00000001")?
+    assert packet == expected
+    let .Ok(receiver) = MediaTransport.new("aead_xchacha20_poly1305_rtpsize", key.view_of(), 0x11223344u32, 0u16, 0u32) else { assert false; return }
+    let .Ok(opened) = receiver.open_packet(packet.view_of()) else { assert false; return }
+    assert opened.sequence == 0u16 && opened.timestamp == 0u32 && opened.ssrc == 0x11223344u32
+    assert opened.payload == payload
+    let tampered = packet.clone()
+    tampered[12u64] = tampered[12u64] ^ 1u8
+    assert receiver.open_packet(tampered.view_of()) is .Err(MediaTransportError.CryptoFailed)
+    // AES receiver cannot open an XChaCha packet (different key usage/mode).
+    let .Ok(aes_receiver) = MediaTransport.new("aead_aes256_gcm_rtpsize", key.view_of(), 0x11223344u32, 0u16, 0u32) else { assert false; return }
+    assert aes_receiver.open_packet(packet.view_of()) is .Err(MediaTransportError.CryptoFailed)
+}
+
+test "M4 media prerequisites fail closed by default and require explicit opt-in" {
+    let r = MediaReadiness.evaluate(MediaPrerequisites { transport_ready: true, audio_ready: true })
+    assert !r.media_ready && !r.playback_ready && !r.media_transport_enabled
+    let r2 = MediaReadiness.evaluate(MediaPrerequisites { transport_ready: true, audio_ready: true, playback_ready: true, media_transport_enabled: true })
+    assert r2.media_ready
+    let r3 = MediaReadiness.evaluate(MediaPrerequisites { transport_ready: true, dave_required: true, dave_ready: false, audio_ready: true, playback_ready: true, media_transport_enabled: true })
+    assert !r3.media_ready && r3.dave_required && !r3.dave_ready
+}
+
+test "M4 media transport validates mode key frame and wipes state" {
+    let key = key_1_to_32()
+    assert MediaTransport.new("plaintext", key.view_of(), 1u32, 0u16, 0u32) is .Err(MediaTransportError.UnsupportedMode)
+    assert MediaTransport.new("aead_aes256_gcm_rtpsize", [1u8, 2u8], 1u32, 0u16, 0u32) is .Err(MediaTransportError.InvalidKey)
+    let .Ok(t) = MediaTransport.new("aead_aes256_gcm_rtpsize", key.view_of(), 1u32, 5u16, 10u32) else { assert false; return }
+    assert t.seal_opus([], 960u32) is .Err(MediaTransportError.InvalidFrame)
+    assert t.seal_opus([1u8], 0u32) is .Err(MediaTransportError.InvalidFrame)
+    let big: Vec<u8> = []
+    for _ in 0..4080u64 { big.push_byte(1u8) }
+    assert t.seal_opus(big.view_of(), 960u32) is .Err(MediaTransportError.InvalidFrame)
+    assert t.failures == 3u64
+    let shown = ""
+    std.Show.show(t, mut shown)
+    assert shown.contains("<redacted>") && !shown.contains("1, 2, 3")
+    t.wipe()
+    assert t.sequence() == 0u16 && t.timestamp() == 0u32
+    assert t.open_packet([]) is .Err(MediaTransportError.MalformedPacket)
+    assert t.open_packet([0x80u8, 0x78u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]) is .Err(MediaTransportError.CryptoFailed)
+    // Wipe zeroes key material: packets after wipe use the zero key, not the old key.
+    let .Ok(after_wipe) = t.seal_opus([0xF8u8, 1u8], 960u32) else { assert false; return }
+    let zero: [u8; 32] = [0u8; 32]
+    let .Ok(zero_rx) = MediaTransport.new("aead_aes256_gcm_rtpsize", zero, 1u32, 0u16, 0u32) else { assert false; return }
+    assert zero_rx.open_packet(after_wipe.view_of()) is .Ok(_)
+    let .Ok(old_rx) = MediaTransport.new("aead_aes256_gcm_rtpsize", key.view_of(), 1u32, 0u16, 0u32) else { assert false; return }
+    assert old_rx.open_packet(after_wipe.view_of()) is .Err(MediaTransportError.CryptoFailed)
+}
+
+
+
+
+
+
+
+
+
+
+// ---------------------------------------------------------------------------------------------
+// AudioTrack and AudioPlayer tests
+// ---------------------------------------------------------------------------------------------
+
+test "M4 AudioTrack validates frames propagates missing encoder and applies volume through encoder" {
+    assert AudioTrack.from_opus_frames([]) is .Err(PlaybackError.InvalidAudio)
+    let bad_frame: Vec<OpusFrame> = []
+    bad_frame.push(OpusFrame { bytes: [], samples: 960u32 })
+    assert AudioTrack.from_opus_frames(bad_frame) is .Err(PlaybackError.InvalidAudio)
+    let bad_samples: Vec<OpusFrame> = []
+    bad_samples.push(OpusFrame { bytes: [0xF8u8, 1u8], samples: 6000u32 })
+    assert AudioTrack.from_opus_frames(bad_samples) is .Err(PlaybackError.InvalidAudio)
+    let .Ok(track) = frames_track(3u64) else { assert false; return }
+    assert track.kind == "opus_frames" && track.total_samples == 2880u64 && track.duration_ms == 60u64
+
+    // Missing optional encoder surfaces MissingDependency, not a generic decode failure.
+    let wav = wav_pcm16(48000u32, 2u16, [100i16, -100i16, 200i16, -200i16])
+    let missing: Result<AudioTrack, PlaybackError> = provide { AudioEncoder.Unavailable } { AudioTrack.from_wav(wav.view_of()) }
+    assert missing is .Err(PlaybackError.MissingDependency)
+    let missing_pcm: Result<AudioTrack, PlaybackError> = provide { AudioEncoder.Unavailable } { AudioTrack.from_pcm16(48000u32, 1u16, [1i16, 2i16]) }
+    assert missing_pcm is .Err(PlaybackError.MissingDependency)
+
+    provide { TestAudioEncoder } {
+        let .Ok(wav_track) = AudioTrack.from_wav(wav.view_of()) else { assert false; return }
+        assert wav_track.kind == "wav" && wav_track.source_sample_rate == 48000u32 && wav_track.source_channels == 2u16
+        assert wav_track.frames.len() == 1u64 && wav_track.duration_ms == 0u64
+        let .Ok(scaled_track) = AudioTrack.from_pcm16(48000u32, 2u16, [1000i16, -1000i16]) else { assert false; return }
+        let .Ok(t) = AudioTrack.from_pcm16(48000u32, 2u16, [1000i16, -1000i16]) else { assert false; return }
+        assert t.apply_volume(0.5f32) is .Ok(_)
+        let .Ok(pcm_half) = AudioEncoder.decode_opus_48k_stereo(t.frames[0u64].bytes.view_of(), 960u32) else { assert false; return }
+        assert pcm_half.len() == 2u64 && pcm_half[0u64] == 500i16 && pcm_half[1u64] == -500i16
+        assert t.apply_volume(2.0f32) is .Ok(_)
+        let .Ok(pcm_full) = AudioEncoder.decode_opus_48k_stereo(t.frames[0u64].bytes.view_of(), 960u32) else { assert false; return }
+        assert pcm_full[0u64] == 1000i16 && pcm_full[1u64] == -1000i16
+        assert t.apply_volume(-0.1f32) is .Err(PlaybackError.InvalidVolume)
+        assert t.apply_volume(2.1f32) is .Err(PlaybackError.InvalidVolume)
+        let _ = scaled_track
+    }
+    let missing_volume: Result<(), PlaybackError> = provide { AudioEncoder.Unavailable } { AudioTrack.apply_volume(mut track, 0.5f32) }
+    assert missing_volume is .Err(PlaybackError.MissingDependency)
+}
+
+test "M4 AudioPlayer schedules frames at 20ms cadence tracks drift and completes" {
+    provide { TestAudioEncoder, TestAudioSink, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        let .Ok(track) = frames_track(5u64) else { assert false; return }
+        let p = AudioPlayer.new(AudioPlayerConfig { volume: 1.0f32, buffer_capacity_frames: 4u64, initial_buffer_frames: 2u64, max_frames_per_pump: 1u64, max_catchup_ms: 200u64 })
+        assert p.load(track) is .Ok(_)
+        assert p.state() == PlaybackState.Buffering && p.buffered_frames() == 4u64 && p.track_loaded()
+        assert p.track_duration_ms() == 100u64
+        assert p.play(0u64) is .Ok(_) && p.state() == PlaybackState.Playing
+        let report = p.pump(0u64, .None)
+        assert report.frames_sent == 1u64 && report.state == PlaybackState.Playing && report.drift_ms == 0i64
+        assert p.pump(10u64, .None).frames_sent == 0u64
+        assert p.pump(20u64, .None).frames_sent == 1u64
+        assert p.pump(45u64, .None).frames_sent == 1u64 // 5 ms late
+        assert p.metrics().drift_ms == 5i64 && p.metrics().max_drift_ms == 5u64
+        assert p.pump(60u64, .None).frames_sent == 1u64
+        let last = p.pump(80u64, .None)
+        assert last.frames_sent == 1u64 && last.state == PlaybackState.Completed
+        let m = p.metrics()
+        assert m.frames_played == 5u64 && m.frames_enqueued == 5u64 && m.frames_dropped == 0u64
+        assert m.underruns == 0u64 && m.overruns == 0u64 && m.backpressure_events == 0u64
+        assert m.scheduled_ms == 100u64 && m.buffer_high_water == 4u64 && m.bytes_sent == 15u64
+        assert TestSinkCtl.accepted() == 5u64 && TestSinkCtl.pushes() == 5u64
+        let dues = TestSinkCtl.due_times()
+        assert dues.len() == 5u64 && dues[0u64] == 0u64 && dues[1u64] == 20u64 && dues[2u64] == 40u64 && dues[3u64] == 60u64 && dues[4u64] == 80u64
+        assert TestSinkCtl.state_count(PlaybackState.Playing) == 0u64
+        assert TestSinkCtl.state_count(PlaybackState.Completed) == 1u64
+    }
+}
+
+test "M4 AudioPlayer pause resume stop cancel and cancellation token stop cleanly" {
+    provide { TestAudioEncoder, TestAudioSink, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        let .Ok(track) = frames_track(4u64) else { assert false; return }
+        let p = AudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64 })
+        assert p.load(track) is .Ok(_)
+        assert p.play(0u64) is .Ok(_)
+        assert p.pump(0u64, .None).frames_sent == 1u64
+        assert p.pause(10u64) is .Ok(_) && p.state() == PlaybackState.Paused
+        assert p.pump(100u64, .None).frames_sent == 0u64
+        assert p.pause(100u64) is .Err(PlaybackError.InvalidState)
+        assert p.play(100u64) is .Ok(_) && p.state() == PlaybackState.Playing
+        assert p.pump(100u64, .None).frames_sent == 1u64
+        let stopped = p.stop(110u64)
+        assert stopped.frames_played == 2u64 && p.state() == PlaybackState.Stopped && !p.track_loaded()
+        assert p.buffered_frames() == 0u64 && p.play(120u64) is .Err(PlaybackError.NotLoaded)
+        assert p.pump(120u64, .None).frames_sent == 0u64
+
+        // Cancel token stops playback before the next frame.
+        let .Ok(track2) = frames_track(4u64) else { assert false; return }
+        assert p.load(track2) is .Ok(_)
+        assert p.play(0u64) is .Ok(_)
+        assert p.pump(0u64, .None).frames_sent == 1u64
+        let src = std.tasks.CancelSource.new()
+        let tok = src.token()
+        src.cancel()
+        let cancelled = p.pump(20u64, .Some(tok))
+        src.close()
+        assert cancelled.frames_sent == 0u64 && cancelled.state == PlaybackState.Stopped
+        assert p.state() == PlaybackState.Stopped && !p.track_loaded()
+        assert p.metrics().cancellations == 1u64
+
+        // Explicit cancel API.
+        let .Ok(track3) = frames_track(2u64) else { assert false; return }
+        assert p.load(track3) is .Ok(_)
+        assert p.cancel(30u64).cancellations == 1u64
+        assert p.state() == PlaybackState.Stopped && !p.track_loaded()
+    }
+}
+
+test "M4 AudioPlayer volume validation missing encoder and WAV/Ogg source loading" {
+    provide { TestAudioEncoder, TestAudioSink, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        let p = AudioPlayer.new(AudioPlayerConfig.default())
+        assert p.set_volume(0.5f32) is .Ok(_) && p.volume() == 0.5f32
+        assert p.set_volume(-1.0f32) is .Err(PlaybackError.InvalidVolume)
+        assert p.set_volume(2.5f32) is .Err(PlaybackError.InvalidVolume)
+
+        // WAV source through the test encoder.
+        let samples: Vec<i16> = []
+        for i in 0..1920u64 {
+            samples.push(((i % 100u64) * 100u64).to_i16())
+        }
+        let wav = wav_pcm16(48000u32, 2u16, samples)
+        assert p.load_source(AudioSource.wav(wav.clone())) is .Ok(_)
+        assert p.track_loaded() && p.track_duration_ms() == 20u64
+        assert p.set_volume(0.5f32) is .Ok(_) && p.volume() == 0.5f32
+        assert p.play(0u64) is .Ok(_)
+        let completed = p.pump(0u64, .None)
+        assert completed.state == PlaybackState.Completed && completed.frames_sent == 1u64
+        assert p.metrics().frames_played == 1u64
+
+        // Ogg Opus source loads without decoding at unity volume.
+        assert p.set_volume(1.0f32) is .Ok(_)
+        let frames: Vec<Vec<u8>> = []
+        frames.push([0xF8u8, 0x11u8, 0x22u8])
+        frames.push([0xF8u8, 0x33u8, 0x44u8])
+        let ogg = build_ogg_opus(99u32, 2u8, 0u16, 48000u32, frames)
+        assert p.load_source(AudioSource.ogg_opus(ogg.clone())) is .Ok(_)
+        assert p.track_duration_ms() == 40u64
+
+        // Invalid inputs fail with specific errors.
+        assert p.load_source(AudioSource.wav({ let v: Vec<u8> = [1u8, 2u8]; v })) is .Err(PlaybackError.InvalidAudio)
+        assert p.load_source(AudioSource.ogg_opus({ let v: Vec<u8> = [1u8, 2u8]; v })) is .Err(PlaybackError.InvalidAudio)
+        assert p.load_source(AudioSource.pcm16(48000u32, 1u16, [1i16])) is .Ok(_) // partial frame accepted
+        let bad_cfg = AudioPlayerConfig { volume: 9.0f32 }
+        assert AudioPlayerConfig.validate(bad_cfg) is .Err(PlaybackError.InvalidVolume)
+        assert AudioPlayerConfig.validate(AudioPlayerConfig { buffer_capacity_frames: 0u64 }) is .Err(PlaybackError.InvalidAudio)
+        let fallback = AudioPlayer.new(bad_cfg)
+        assert fallback.config().volume == 1.0f32
+    }
+    // Missing encoder source load propagates MissingDependency.
+    let missing: Result<(), PlaybackError> = provide { AudioEncoder.Unavailable } {
+        let p = AudioPlayer.new(AudioPlayerConfig.default())
+        p.load_source(AudioSource.wav(wav_pcm16(48000u32, 1u16, [1i16, 2i16])))
+    }
+    assert missing is .Err(PlaybackError.MissingDependency)
+}
+
+test "M4 AudioPlayer handles backpressure sink failure overruns and drift bounds" {
+    provide { TestAudioEncoder, TestAudioSink, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        TestSinkCtl.set_backpressure_every(2u64)
+        let .Ok(track) = frames_track(4u64) else { assert false; return }
+        let p = AudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64, max_catchup_ms: 50u64 })
+        assert p.load(track) is .Ok(_)
+        assert p.play(0u64) is .Ok(_)
+        assert p.pump(0u64, .None).frames_sent == 1u64
+        // Second push gets backpressure; frame stays queued and is retried later.
+        let bp = p.pump(20u64, .None)
+        assert bp.frames_sent == 0u64 && bp.state == PlaybackState.Playing
+        assert p.metrics().backpressure_events == 1u64 && p.metrics().underruns == 1u64
+        assert p.buffered_frames() > 0u64
+        let retry = p.pump(40u64, .None)
+        assert retry.frames_sent == 1u64 && retry.state == PlaybackState.Playing
+        TestSinkCtl.set_backpressure_every(0u64)
+        // Large jump exceeds max_catchup_ms: counted as overrun, scheduler re-anchors.
+        let late = p.pump(500u64, .None)
+        assert late.frames_sent == 1u64 && p.metrics().overruns == 1u64
+        assert p.metrics().drift_ms == 0i64
+        assert p.pump(520u64, .None).state == PlaybackState.Completed
+
+        // Sink failure moves player to Failed, counts a dropped frame and retains no invalid state.
+        TestSinkCtl.reset()
+        TestSinkCtl.set_fail_at(1u64)
+        let .Ok(track2) = frames_track(2u64) else { assert false; return }
+        assert p.load(track2.clone()) is .Ok(_)
+        assert p.play(0u64) is .Ok(_)
+        let failed = p.pump(0u64, .None)
+        assert failed.state == PlaybackState.Failed && failed.frames_sent == 0u64
+        assert p.state() == PlaybackState.Failed && p.metrics().underruns == 1u64 && p.metrics().frames_dropped == 1u64
+        // Failed player can be reloaded and played again; reload counts discarded queued frames.
+        assert p.load(track2) is .Ok(_)
+        assert p.play(0u64) is .Ok(_)
+        let _ = p.pump(0u64, .None)
+        assert p.metrics().frames_played == 1u64
+        let stopped = p.stop(20u64)
+        assert stopped.frames_skipped == 3u64 && p.buffered_frames() == 0u64
+    }
+}
+
+test "M4 AudioPlayer bounded continuous playback stress repeated lifecycle and multi-guild isolation" {
+    provide { TestAudioEncoder, TestAudioSink, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        let .Ok(track) = frames_track(1000u64) else { assert false; return } // 20 seconds at 20 ms/frame
+        let p = AudioPlayer.new(AudioPlayerConfig { buffer_capacity_frames: 25u64, initial_buffer_frames: 2u64, max_frames_per_pump: 1u64, max_catchup_ms: 200u64 })
+        p.bind_guild("guild-stress")
+        assert p.load(track) is .Ok(_)
+        assert p.play(0u64) is .Ok(_)
+        let now = 0u64
+        let sent_total = 0u64
+        for _ in 0..1000u64 {
+            let r = p.pump(now, .None)
+            sent_total += r.frames_sent
+            assert r.frames_sent <= 1u64 && r.overruns == 0u64 && r.buffer_len <= 25u64
+            now += 20u64
+        }
+        let m = p.metrics()
+        assert sent_total == 1000u64 && m.frames_played == 1000u64 && m.frames_enqueued == 1000u64
+        assert m.underruns == 0u64 && m.overruns == 0u64 && m.max_drift_ms == 0u64
+        assert m.scheduled_ms == 20_000u64 && m.bytes_sent == 3000u64 && m.buffer_high_water == 25u64
+        assert p.state() == PlaybackState.Completed && p.buffered_frames() == 0u64
+
+        // Repeated load/play/stop lifecycle with no leaked buffered frames.
+        for round in 0..20u64 {
+            let .Ok(short) = frames_track(3u64) else { assert false; return }
+            assert p.load(short) is .Ok(_)
+            assert p.play(round * 100u64) is .Ok(_)
+            let _ = p.pump(round * 100u64, .None)
+            let _ = p.stop(round * 100u64 + 10u64)
+            assert p.state() == PlaybackState.Stopped && p.buffered_frames() == 0u64 && !p.track_loaded()
+        }
+        // Two players/guilds are independent.
+        let .Ok(t1) = frames_track(2u64) else { assert false; return }
+        let .Ok(t2) = frames_track(3u64) else { assert false; return }
+        let p1 = AudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64 })
+        let p2 = AudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64 })
+        p1.bind_guild("guild-a")
+        p2.bind_guild("guild-b")
+        assert p1.load(t1) is .Ok(_) && p2.load(t2) is .Ok(_)
+        assert p1.play(0u64) is .Ok(_) && p2.play(0u64) is .Ok(_)
+        assert p1.pump(0u64, .None).frames_sent == 1u64
+        assert p2.pump(0u64, .None).frames_sent == 1u64
+        assert p1.pump(20u64, .None).state == PlaybackState.Completed
+        assert p2.pump(20u64, .None).state == PlaybackState.Playing
+        assert p2.pump(40u64, .None).state == PlaybackState.Completed
+        assert p1.guild_id() == "guild-a" && p2.guild_id() == "guild-b"
+    }
+}
+
+test "M5.6 AudioPlayer lifecycle opens resets and closes isolated codec contexts" {
+    provide { TestAudioEncoder, TestAudioSink, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        TestCodecCtl.reset()
+        let p = AudioPlayer.new(AudioPlayerConfig { volume: 0.5f32, max_frames_per_pump: 1u64 })
+        let .Ok(t1) = test_pcm_track(2u64) else { assert false; return }
+        assert p.load(t1) is .Ok(_)
+        assert TestCodecCtl.active() == 1u64 && TestCodecCtl.opened() == 1u64
+        // Loading another track closes the old context before opening a new one.
+        let .Ok(t2) = test_pcm_track(2u64) else { assert false; return }
+        assert p.load(t2) is .Ok(_)
+        assert TestCodecCtl.active() == 1u64 && TestCodecCtl.opened() == 2u64 && TestCodecCtl.closed() == 1u64
+        // Volume change resets and reuses the owned context.
+        assert p.set_volume(0.25f32) is .Ok(_)
+        assert TestCodecCtl.active() == 1u64 && TestCodecCtl.resets() >= 1u64
+        assert TestCodecCtl.decodes() >= 2u64 && TestCodecCtl.encodes() >= 2u64
+        assert p.play(0u64) is .Ok(_)
+        assert p.pump(0u64, .None).frames_sent == 1u64
+        assert p.pump(20u64, .None).state == PlaybackState.Completed
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.closed() == 2u64
+        // Explicit cancel and destroy close owned contexts.
+        let .Ok(t3) = test_pcm_track(2u64) else { assert false; return }
+        assert p.load(t3) is .Ok(_) && TestCodecCtl.active() == 1u64
+        let _ = p.cancel(30u64)
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.closed() == 3u64
+        let .Ok(t4) = test_pcm_track(2u64) else { assert false; return }
+        assert p.load(t4) is .Ok(_) && TestCodecCtl.active() == 1u64
+        p.destroy(40u64)
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.closed() == 4u64
+        // Cancellation token during pump closes the context.
+        let .Ok(t5) = test_pcm_track(2u64) else { assert false; return }
+        assert p.load(t5) is .Ok(_)
+        assert p.play(50u64) is .Ok(_)
+        let src = std.tasks.CancelSource.new()
+        let tok = src.token()
+        src.cancel()
+        let stopped = p.pump(50u64, .Some(tok))
+        src.close()
+        assert stopped.state == PlaybackState.Stopped && TestCodecCtl.active() == 0u64
+        // Context open failure propagates and leaves no active context.
+        let .Ok(t6) = test_pcm_track(2u64) else { assert false; return }
+        TestCodecCtl.fail_next_open()
+        assert p.load(t6) is .Err(PlaybackError.EncoderFailed)
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+    }
+}
+
+test "M5.6 StreamingAudioPlayer isolates contexts across sources and concurrent players" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        TestCodecCtl.reset()
+        let p = StreamingAudioPlayer.new(AudioPlayerConfig { volume: 0.5f32, max_frames_per_pump: 1u64 })
+        assert p.load_source(AudioSourceSpec.synthetic(1920u64, 440u32, 6000i16)) is .Ok(_)
+        // Provider slot owns its own encoding context before the player opens its volume context.
+        assert TestCodecCtl.active() == 1u64
+        assert p.play(0u64) is .Ok(_)
+        let first = p.pump(0u64, .None)
+        assert first.frames_sent == 1u64 && TestCodecCtl.active() == 2u64 && TestCodecCtl.max_active() >= 2u64
+        let handles = TestCodecCtl.active_handles()
+        assert handles.len() == 2u64 && handles[0u64] != handles[1u64]
+        let resets_before = TestCodecCtl.resets()
+        assert p.seek(0u64, 20u64) is .Ok(_)
+        assert TestCodecCtl.resets() > resets_before && TestCodecCtl.active() == 2u64
+        // Switching to an in-memory Opus source closes the old stream and volume contexts.
+        let .Ok(frames) = frames_track(2u64) else { assert false; return }
+        assert p.load_source(AudioSourceSpec.OpusFrames { frames: frames.frames }) is .Ok(_)
+        assert TestCodecCtl.active() == 0u64 && p.loaded()
+        p.destroy()
+        assert TestCodecCtl.active() == 0u64
+
+        // Two players each own a stream-slot context and a volume context.
+        let a = StreamingAudioPlayer.new(AudioPlayerConfig { volume: 0.5f32, max_frames_per_pump: 1u64 })
+        let b = StreamingAudioPlayer.new(AudioPlayerConfig { volume: 0.5f32, max_frames_per_pump: 1u64 })
+        assert a.load_source(AudioSourceSpec.synthetic(1920u64, 440u32, 6000i16)) is .Ok(_)
+        assert b.load_source(AudioSourceSpec.synthetic(1920u64, 660u32, 6000i16)) is .Ok(_)
+        assert a.play(0u64) is .Ok(_) && b.play(0u64) is .Ok(_)
+        assert a.pump(0u64, .None).frames_sent == 1u64
+        assert b.pump(0u64, .None).frames_sent == 1u64
+        assert TestCodecCtl.active() == 4u64
+        let live = TestCodecCtl.active_handles()
+        for i in 0..live.len() {
+            for j in (i + 1u64)..live.len() {
+                assert live[i] != live[j]
+            }
+        }
+        let _ = a.cancel(10u64)
+        assert TestCodecCtl.active() == 2u64
+        let _ = b.stop(10u64)
+        assert TestCodecCtl.active() == 0u64
+        assert TestCodecCtl.opened() == TestCodecCtl.closed()
+    }
+}
+
+
+
+
+
+test "M5.7 audio players fail predictably on codec context exhaustion and release resources" {
+    provide { std.sys.MemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        TestCodecCtl.set_capacity(1u64)
+        let p1 = AudioPlayer.new(AudioPlayerConfig { volume: 0.5f32, max_frames_per_pump: 1u64 })
+        let .Ok(t1) = test_pcm_track(2u64) else { assert false; return }
+        assert p1.load(t1) is .Ok(_)
+        assert TestCodecCtl.active() == 1u64
+        let p2 = AudioPlayer.new(AudioPlayerConfig { volume: 0.5f32, max_frames_per_pump: 1u64 })
+        let .Ok(t2) = test_pcm_track(2u64) else { assert false; return }
+        assert p2.load(t2) is .Err(PlaybackError.BufferFull)
+        assert !p2.track_loaded() && TestCodecCtl.active() == 1u64
+        let _ = p1.cancel(10u64)
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+
+        // Streaming player needs a slot context plus a volume context; exhaustion fails closed
+        // during pump and closes both the stream slot and any owned context.
+        TestCodecCtl.set_capacity(1u64)
+        let sp = StreamingAudioPlayer.new(AudioPlayerConfig { volume: 0.5f32, max_frames_per_pump: 1u64 })
+        assert sp.load_source(AudioSourceSpec.synthetic(1920u64, 440u32, 6000i16)) is .Ok(_)
+        assert sp.play(0u64) is .Ok(_)
+        let failed = sp.pump(0u64, .None)
+        assert failed.state == PlaybackState.Failed && failed.frames_sent == 0u64 && !sp.loaded()
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+        // Unity-volume streaming needs only the slot context and succeeds at capacity 1.
+        let sp2 = StreamingAudioPlayer.new(AudioPlayerConfig { volume: 1.0f32, max_frames_per_pump: 1u64 })
+        assert sp2.load_source(AudioSourceSpec.synthetic(1920u64, 440u32, 6000i16)) is .Ok(_)
+        assert sp2.play(0u64) is .Ok(_)
+        assert sp2.pump(0u64, .None).frames_sent == 1u64
+        let _ = sp2.stop(10u64)
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+    }
+}
+
+test "M5.7 partial-trim Ogg volume conversion fails closed across streaming and music players" {
+    provide { std.sys.MemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        // Two 480-sample packets encoded in the test encoder's decodable wire shape; the EOS
+        // granule trims the second boundary packet to 240 samples (metadata-trimmed).
+        let packet1: Vec<u8> = []
+        packet1.push_byte(0xAAu8)
+        packet1.push_byte(0x55u8)
+        for _ in 2..90u64 { packet1.push_byte(0u8) }
+        let packet2: Vec<u8> = []
+        packet2.push_byte(0xAAu8)
+        packet2.push_byte(0x55u8)
+        for _ in 2..90u64 { packet2.push_byte(1u8) }
+        let trimmed_ogg: Vec<u8> = []
+        trimmed_ogg.push_bytes(ogg_page_granule(55u32, 0u32, 0x02u8, 0u64, opus_head_packet(2u8, 0u16, 48000u32)).view_of())
+        trimmed_ogg.push_bytes(ogg_page_granule(55u32, 1u32, 0x00u8, 0u64, opus_tags_packet()).view_of())
+        trimmed_ogg.push_bytes(ogg_page_granule(55u32, 2u32, 0x00u8, 480u64, packet1).view_of())
+        trimmed_ogg.push_bytes(ogg_page_granule(55u32, 3u32, 0x04u8, 720u64, packet2).view_of())
+
+        // Streaming player: partial boundary packet cannot be re-encoded per packet at volume != 1.
+        let sp = StreamingAudioPlayer.new(AudioPlayerConfig { volume: 0.5f32, max_frames_per_pump: 1u64 })
+        assert sp.load_source(AudioSourceSpec.OggOpusBytes { bytes: trimmed_ogg.clone() }) is .Ok(_)
+        assert sp.play(0u64) is .Ok(_)
+        let first = sp.pump(0u64, .None)
+        assert first.frames_sent == 1u64 && sp.state() == PlaybackState.Playing
+        let failed = sp.pump(20u64, .None)
+        assert failed.state == PlaybackState.Failed && failed.frames_sent == 0u64 && !sp.loaded()
+        assert sp.metrics().frames_dropped >= 1u64
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+
+        // Unity volume needs no re-encode and plays the metadata-trimmed frames.
+        let sp_unity = StreamingAudioPlayer.new(AudioPlayerConfig { volume: 1.0f32, max_frames_per_pump: 1u64 })
+        assert sp_unity.load_source(AudioSourceSpec.OggOpusBytes { bytes: trimmed_ogg.clone() }) is .Ok(_)
+        assert sp_unity.play(0u64) is .Ok(_)
+        assert sp_unity.pump(0u64, .None).frames_sent == 1u64
+        let done = sp_unity.pump(20u64, .None)
+        assert done.state == PlaybackState.Completed && done.frames_sent == 1u64
+
+        // MusicPlayer uses StreamingAudioPlayer: the valid first frame plays, then the trimmed
+        // boundary frame fails the track clearly with TrackFailed and no incorrect output.
+        let p = MusicPlayer.new(MusicPlayerConfig { volume: 0.5f32, audio: AudioPlayerConfig { max_frames_per_pump: 1u64 } }, "990")
+        let track = MusicTrack { title: "partial-trim", source: AudioSourceSpec.OggOpusBytes { bytes: trimmed_ogg.clone() }, duration_ms: 15u64, seekable: true }
+        assert p.play(track, 0u64) is .Ok(_)
+        let _ = p.tick(0u64)
+        assert p.snapshot().metrics.frames_played == 1u64
+        let _ = p.tick(20u64)
+        let evs = p.take_events()
+        let failed_events = 0u64
+        for e in evs.view_of() {
+            if PlayerEvent.kind(e) == "track_failed" { failed_events += 1u64 }
+        }
+        assert failed_events == 1u64
+        assert p.snapshot().metrics.frames_played == 1u64
+        p.destroy(40u64)
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+    }
+}
+
+test "M6.1 AudioPlayer timing preserves original deadline lateness catch-up bursts and overrun re-anchor" {
+    provide { TestAudioEncoder, TestAudioSink, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        let .Ok(track) = frames_track(8u64) else { assert false; return }
+        let p = AudioPlayer.new(AudioPlayerConfig { buffer_capacity_frames: 8u64, initial_buffer_frames: 2u64, max_frames_per_pump: 4u64, max_catchup_ms: 50u64 })
+        assert p.load(track) is .Ok(_)
+        assert p.play(0u64) is .Ok(_)
+        assert p.pump(0u64, .None).frames_sent == 1u64
+        // A 30 ms late pump catches up two frames within max_catchup_ms without overrun.
+        let burst = p.pump(50u64, .None)
+        assert burst.frames_sent == 2u64
+        let m1 = p.metrics()
+        assert m1.overruns == 0u64 && m1.catch_up_bursts == 1u64 && m1.max_catch_up_frames == 2u64
+        assert m1.deadline_lateness_ms == 10u64 && m1.max_deadline_lateness_ms == 30u64
+        assert m1.late_frames == 2u64 && m1.missed_deadlines == 1u64 && m1.max_consecutive_late_frames == 2u64
+        assert m1.delayed_frames == 0u64
+        // A large late pump exceeds max_catchup_ms: overrun re-anchors scheduling drift to zero,
+        // but original deadline lateness is retained and the sink sees the original deadline.
+        let over = p.pump(200u64, .None)
+        assert over.frames_sent == 1u64
+        let m2 = p.metrics()
+        assert m2.overruns == 1u64 && m2.drift_ms == 0i64
+        assert m2.deadline_lateness_ms == 140u64 && m2.max_deadline_lateness_ms == 140u64
+        assert m2.late_frames == 3u64 && m2.missed_deadlines == 2u64 && m2.max_consecutive_late_frames == 3u64
+        assert m2.max_delivery_gap_ms == 150u64
+        let dues = TestSinkCtl.due_times()
+        assert dues.len() == 4u64 && dues[3u64] == 60u64
+        // On-time delivery resets the consecutive-late streak.
+        assert p.pump(220u64, .None).frames_sent == 1u64
+        let m3 = p.metrics()
+        assert m3.deadline_lateness_ms == 0u64 && m3.late_frames == 3u64
+        assert p.pump(240u64, .None).frames_sent == 1u64
+        assert p.pump(260u64, .None).frames_sent == 1u64
+        assert p.pump(280u64, .None).state == PlaybackState.Completed
+        let m4 = p.metrics()
+        assert m4.frames_played == 8u64 && m4.overruns == 1u64 && m4.max_consecutive_late_frames == 3u64
+        assert m4.max_deadline_lateness_ms == 140u64
+    }
+}
+
+test "M6.1 StreamingAudioPlayer timing preserves original deadline lateness and overrun re-anchor" {
+    provide { std.sys.MemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        TestCodecCtl.reset()
+        let sp = StreamingAudioPlayer.new(AudioPlayerConfig { buffer_capacity_frames: 8u64, initial_buffer_frames: 2u64, max_frames_per_pump: 4u64, max_catchup_ms: 50u64 })
+        assert sp.load_source(AudioSourceSpec.synthetic(7680u64, 440u32, 6000i16)) is .Ok(_)
+        assert sp.play(0u64) is .Ok(_)
+        assert sp.pump(0u64, .None).frames_sent == 1u64
+        let burst = sp.pump(50u64, .None)
+        assert burst.frames_sent == 2u64
+        let m1 = sp.metrics()
+        assert m1.catch_up_bursts == 1u64 && m1.max_catch_up_frames == 2u64
+        assert m1.max_deadline_lateness_ms == 30u64 && m1.late_frames == 2u64 && m1.missed_deadlines == 1u64
+        let over = sp.pump(200u64, .None)
+        assert over.frames_sent == 1u64
+        let m2 = sp.metrics()
+        assert m2.overruns == 1u64 && m2.drift_ms == 0i64
+        assert m2.deadline_lateness_ms == 140u64 && m2.max_deadline_lateness_ms == 140u64
+        assert m2.missed_deadlines == 2u64 && m2.max_delivery_gap_ms == 150u64
+        let dues = TestSinkCtl.due_times()
+        assert dues.len() == 4u64 && dues[3u64] == 60u64
+        let _ = sp.stop(220u64)
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+    }
+}

@@ -1,0 +1,443 @@
+﻿/// Independently compiling offline voice recovery example. It drives the real bdiscord_voice
+/// VoiceManager with deterministic in-memory VoiceTransport/VoiceUdp layers: multiple guilds,
+/// move, resume after interruption, cancellation, DAVE-required failure, bounded stress cycles,
+/// resource cleanup, redacted logs and diagnostics. No sockets or Discord services are used.
+namespace voice_recovery;
+
+@derive(Eq, Show)
+priv enum DemoStep { Text { text: str }, TransportError, Closed { code: u16 }, ProtocolError }
+
+priv fn demo_transport_shutdown(move state: std.sync.Mutex<DemoTransportState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv struct DemoTransportState {
+    next_id: u64 = 1u64,
+    connects: u64 = 0u64,
+    active: u64 = 0u64,
+    sent: Vec<(u64, str)> = [],
+    queues: Vec<(u64, Vec<DemoStep>)> = [],
+}
+
+priv fn demo_queue_index(s: DemoTransportState, id: u64) -> Option<u64> {
+    for i in 0..s.queues.len() {
+        if s.queues[i].0 == id { return .Some(i) }
+    }
+    .None
+}
+
+priv service DemoTransportCtl {
+    fn push_text(id: u64, text: str);
+    fn push_transport_error(id: u64);
+    fn push_closed(id: u64, code: u16);
+    fn next_id() -> u64;
+    fn connects() -> u64;
+    fn active() -> u64;
+    fn sent_text() -> Vec<str>;
+    fn sent_count() -> u64;
+    fn clear_logs();
+}
+
+priv fn demo_transport_state_new() -> std.sync.Mutex<DemoTransportState> {
+    std.sync.Mutex.new(DemoTransportState {})
+}
+
+priv layer DemoTransport: bdiscord_voice.VoiceTransport, DemoTransportCtl {
+    let state: std.sync.Mutex<DemoTransportState> = demo_transport_state_new()
+    defer demo_transport_shutdown(move state)
+
+    fn connect(url: str, now_ms: u64) -> Result<u64, bdiscord_voice.VoiceTransportError> {
+        let _ = url
+        let _ = now_ms
+        std.sync.Mutex.with<DemoTransportState, Result<u64, bdiscord_voice.VoiceTransportError>>(state, |mut s: DemoTransportState| -> Result<u64, bdiscord_voice.VoiceTransportError> {
+            let id = s.next_id
+            s.next_id += 1u64
+            s.connects += 1u64
+            s.active += 1u64
+            .Ok(id)
+        })
+    }
+
+    fn send_text(id: u64, text: str, deadline_ms: u64) -> Result<(), bdiscord_voice.VoiceTransportError> {
+        let _ = deadline_ms
+        std.sync.Mutex.with<DemoTransportState, Result<(), bdiscord_voice.VoiceTransportError>>(state, |mut s: DemoTransportState| -> Result<(), bdiscord_voice.VoiceTransportError> {
+            if s.active == 0u64 { return .Err(bdiscord_voice.VoiceTransportError { kind: .Closed, detail: "demo transport closed" }) }
+            s.sent.push((id, text.clone()))
+            .Ok(())
+        })
+    }
+
+    fn send_binary(id: u64, bytes: [u8], deadline_ms: u64) -> Result<(), bdiscord_voice.VoiceTransportError> {
+        let _ = id
+        let _ = bytes
+        let _ = deadline_ms
+        .Ok(())
+    }
+
+    fn next_event(id: u64, deadline_ms: u64) -> Result<Option<bdiscord_voice.VoiceEvent>, bdiscord_voice.VoiceTransportError> {
+        let _ = deadline_ms
+        std.sync.Mutex.with<DemoTransportState, Result<Option<bdiscord_voice.VoiceEvent>, bdiscord_voice.VoiceTransportError>>(state, |mut s: DemoTransportState| -> Result<Option<bdiscord_voice.VoiceEvent>, bdiscord_voice.VoiceTransportError> {
+            if s.active == 0u64 { return .Err(bdiscord_voice.VoiceTransportError { kind: .Closed, detail: "demo transport closed" }) }
+            let .Some(qi) = demo_queue_index(s, id) else { return .Err(bdiscord_voice.VoiceTransportError { kind: .Timeout, detail: "demo timeout" }) }
+            let .Some(step) = s.queues[qi].1.try_remove(0u64) else { return .Err(bdiscord_voice.VoiceTransportError { kind: .Timeout, detail: "demo timeout" }) }
+            match move step {
+                .Text { text } => .Ok(Option.Some(bdiscord_voice.VoiceEvent.Text { text })),
+                .TransportError => .Err(bdiscord_voice.VoiceTransportError { kind: .Transport, detail: "demo transport error" }),
+                .Closed { code } => .Ok(Option.Some(bdiscord_voice.VoiceEvent.Closed { code })),
+                .ProtocolError => .Err(bdiscord_voice.VoiceTransportError { kind: .Protocol, detail: "demo protocol error" }),
+            }
+        })
+    }
+
+    fn close(id: u64, code: u16, timeout_ms: u64) {
+        let _ = id
+        let _ = code
+        let _ = timeout_ms
+        std.sync.Mutex.with<DemoTransportState, ()>(state, |mut s: DemoTransportState| { if s.active > 0u64 { s.active -= 1u64 } })
+    }
+
+    fn abort(id: u64) {
+        let _ = id
+        std.sync.Mutex.with<DemoTransportState, ()>(state, |mut s: DemoTransportState| { if s.active > 0u64 { s.active -= 1u64 } })
+    }
+
+    fn push_text(id: u64, text: str) {
+        std.sync.Mutex.with<DemoTransportState, ()>(state, |mut s: DemoTransportState| {
+            if demo_queue_index(s, id) is .Some(qi) {
+                s.queues[qi].1.push(DemoStep.Text { text: text.clone() })
+            } else {
+                let q: Vec<DemoStep> = [DemoStep.Text { text: text.clone() }]
+                s.queues.push((id, q))
+            }
+        })
+    }
+    fn push_transport_error(id: u64) {
+        std.sync.Mutex.with<DemoTransportState, ()>(state, |mut s: DemoTransportState| {
+            if demo_queue_index(s, id) is .Some(qi) {
+                s.queues[qi].1.push(DemoStep.TransportError)
+            } else {
+                let q: Vec<DemoStep> = [DemoStep.TransportError]
+                s.queues.push((id, q))
+            }
+        })
+    }
+    fn push_closed(id: u64, code: u16) {
+        std.sync.Mutex.with<DemoTransportState, ()>(state, |mut s: DemoTransportState| {
+            if demo_queue_index(s, id) is .Some(qi) {
+                s.queues[qi].1.push(DemoStep.Closed { code })
+            } else {
+                let q: Vec<DemoStep> = [DemoStep.Closed { code }]
+                s.queues.push((id, q))
+            }
+        })
+    }
+    fn next_id() -> u64 {
+        std.sync.Mutex.with<DemoTransportState, u64>(state, |mut s: DemoTransportState| -> u64 { s.next_id })
+    }
+    fn connects() -> u64 {
+        std.sync.Mutex.with<DemoTransportState, u64>(state, |mut s: DemoTransportState| -> u64 { s.connects })
+    }
+    fn active() -> u64 {
+        std.sync.Mutex.with<DemoTransportState, u64>(state, |mut s: DemoTransportState| -> u64 { s.active })
+    }
+    fn sent_text() -> Vec<str> {
+        std.sync.Mutex.with<DemoTransportState, Vec<str>>(state, |mut s: DemoTransportState| -> Vec<str> {
+            let out: Vec<str> = []
+            for pair in s.sent { out.push(pair.1.clone()) }
+            out
+        })
+    }
+    fn sent_count() -> u64 {
+        std.sync.Mutex.with<DemoTransportState, u64>(state, |mut s: DemoTransportState| -> u64 { s.sent.len() })
+    }
+    fn clear_logs() {
+        std.sync.Mutex.with<DemoTransportState, ()>(state, |mut s: DemoTransportState| { s.sent.clear() })
+    }
+}
+
+priv struct DemoUdpState {
+    next_id: u64 = 1u64,
+    opened: u64 = 0u64,
+    closed: u64 = 0u64,
+    active: u64 = 0u64,
+    sent: Vec<Vec<u8>> = [],
+    recv_queue: Vec<Vec<u8>> = [],
+}
+
+priv fn demo_udp_shutdown(move state: std.sync.Mutex<DemoUdpState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv service DemoUdpCtl {
+    fn opened() -> u64;
+    fn closed() -> u64;
+    fn active() -> u64;
+    fn sent_count() -> u64;
+    fn clear_logs();
+}
+
+priv fn demo_udp_state_new() -> std.sync.Mutex<DemoUdpState> {
+    std.sync.Mutex.new(DemoUdpState {})
+}
+
+priv layer DemoUdp: bdiscord_voice.VoiceUdp, DemoUdpCtl {
+    let state: std.sync.Mutex<DemoUdpState> = demo_udp_state_new()
+    defer demo_udp_shutdown(move state)
+
+    fn open() -> Result<u64, bdiscord_voice.VoiceUdpError> {
+        std.sync.Mutex.with<DemoUdpState, Result<u64, bdiscord_voice.VoiceUdpError>>(state, |mut s: DemoUdpState| -> Result<u64, bdiscord_voice.VoiceUdpError> {
+            let id = s.next_id
+            s.next_id += 1u64
+            s.opened += 1u64
+            s.active += 1u64
+            .Ok(id)
+        })
+    }
+    fn open_for(address: str) -> Result<u64, bdiscord_voice.VoiceUdpError> {
+        let _ = address
+        std.sync.Mutex.with<DemoUdpState, Result<u64, bdiscord_voice.VoiceUdpError>>(state, |mut s: DemoUdpState| -> Result<u64, bdiscord_voice.VoiceUdpError> {
+            let id = s.next_id
+            s.next_id += 1u64
+            s.opened += 1u64
+            s.active += 1u64
+            .Ok(id)
+        })
+    }
+
+    fn send_to(id: u64, address: str, port: u16, bytes: [u8]) -> Result<(), bdiscord_voice.VoiceUdpError> {
+        let _ = id
+        let _ = address
+        let _ = port
+        std.sync.Mutex.with<DemoUdpState, Result<(), bdiscord_voice.VoiceUdpError>>(state, |mut s: DemoUdpState| -> Result<(), bdiscord_voice.VoiceUdpError> {
+            s.sent.push(std.slice.to_vec(bytes))
+            let parsed = bdiscord_voice.parse_discovery_request(bytes) catch { e => { let _ = e.kind; return .Ok(()) } }
+            let response = bdiscord_voice.build_discovery_response(parsed, "203.0.113.9", 40000u16) catch { e => { let _ = e.kind; return .Ok(()) } }
+            s.recv_queue.push(response)
+            .Ok(())
+        })
+    }
+
+    fn recv_from(id: u64, max_bytes: u64, timeout_ms: u64) -> Result<Option<Vec<u8>>, bdiscord_voice.VoiceUdpError> {
+        let _ = id
+        let _ = max_bytes
+        let _ = timeout_ms
+        std.sync.Mutex.with<DemoUdpState, Result<Option<Vec<u8>>, bdiscord_voice.VoiceUdpError>>(state, |mut s: DemoUdpState| -> Result<Option<Vec<u8>>, bdiscord_voice.VoiceUdpError> {
+            let .Some(item) = s.recv_queue.try_remove(0u64) else { return .Ok(Option.None) }
+            .Ok(Option.Some(item))
+        })
+    }
+
+    fn close(id: u64) {
+        let _ = id
+        std.sync.Mutex.with<DemoUdpState, ()>(state, |mut s: DemoUdpState| {
+            if s.active > 0u64 { s.active -= 1u64 }
+            s.closed += 1u64
+        })
+    }
+
+    fn opened() -> u64 { std.sync.Mutex.with<DemoUdpState, u64>(state, |mut s: DemoUdpState| -> u64 { s.opened }) }
+    fn closed() -> u64 { std.sync.Mutex.with<DemoUdpState, u64>(state, |mut s: DemoUdpState| -> u64 { s.closed }) }
+    fn active() -> u64 { std.sync.Mutex.with<DemoUdpState, u64>(state, |mut s: DemoUdpState| -> u64 { s.active }) }
+    fn sent_count() -> u64 { std.sync.Mutex.with<DemoUdpState, u64>(state, |mut s: DemoUdpState| -> u64 { s.sent.len() }) }
+    fn clear_logs() { std.sync.Mutex.with<DemoUdpState, ()>(state, |mut s: DemoUdpState| { s.sent.clear() }) }
+}
+
+priv fn hello(interval_ms: u64) -> str {
+    "{\"op\":8,\"d\":{\"heartbeat_interval\":${interval_ms},\"v\":8}}"
+}
+
+priv fn ready(ssrc: u32) -> str {
+    "{\"op\":2,\"d\":{\"ssrc\":${ssrc},\"ip\":\"127.0.0.1\",\"port\":5000,\"modes\":[\"aead_aes256_gcm_rtpsize\",\"aead_xchacha20_poly1305_rtpsize\"]}}"
+}
+
+priv fn session(mode: str, dave: u16) -> str {
+    let key = "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32]"
+    "{\"op\":4,\"d\":{\"mode\":\"${mode}\",\"secret_key\":${key},\"dave_protocol_version\":${dave}}}"
+}
+
+priv fn state_event(guild: str, channel: str, session_id: str) -> bdiscord.GatewayVoiceEvent {
+    bdiscord.GatewayVoiceEvent.VoiceState { guild: guild.clone(), channel: channel.clone(), user_id: "1000", session_id: session_id.clone(), self_mute: false, self_deaf: false }
+}
+
+priv fn server_event(guild: str, token: str) -> bdiscord.GatewayVoiceEvent {
+    bdiscord.GatewayVoiceEvent.VoiceServer { guild: guild.clone(), token: token.clone(), endpoint: "voice-${guild}.example.test:443".clone() }
+}
+
+priv fn finish_handshake(mut m: bdiscord_voice.VoiceManager, guild: str, channel: str, token: str, ssrc: u32, now_ms: u64) needs { bdiscord_voice.VoiceTransport, bdiscord_voice.VoiceUdp, DemoTransportCtl } {
+    let _ = m.join_at(guild, channel, bdiscord_voice.JoinOptions { permissions: .Some(bdiscord_voice.PERMISSION_CONNECT) }, now_ms)
+    let conn = DemoTransportCtl.next_id()
+    // Deliberately deliver VOICE_SERVER_UPDATE before VOICE_STATE_UPDATE.
+    m.on_gateway_event(server_event(guild, token), now_ms + 1u64)
+    m.on_gateway_event(state_event(guild, channel, "sess-${guild}"), now_ms + 2u64)
+    DemoTransportCtl.push_text(conn, hello(1_000u64))
+    DemoTransportCtl.push_text(conn, ready(ssrc))
+    m.pump_at(now_ms + 3u64)
+    DemoTransportCtl.push_text(conn, session("aead_aes256_gcm_rtpsize", 1u16))
+    m.pump_at(now_ms + 4u64)
+}
+
+priv fn count_selects() -> u64 needs { DemoTransportCtl } {
+    let n = 0u64
+    for text in DemoTransportCtl.sent_text() {
+        if text.contains("\"op\":1,") { n += 1u64 }
+    }
+    n
+}
+
+priv fn log_line(event: str, guild: str, detail: str) -> str {
+    let r = bdiscord_voice.VoiceLogRecord { level: "info", event: event.clone(), guild_id: guild.clone(), phase: "ready", code: "", detail: detail.clone() }
+    bdiscord_voice.VoiceLogRecord.json(r)
+}
+
+pub struct DemoSummary {
+    pub ok: bool = false,
+    pub multi_guild_active_peak: u64 = 0u64,
+    pub resume_succeeded: u64 = 0u64,
+    pub selects_after_resume: u64 = 0u64,
+    pub cancel_cleaned: bool = false,
+    pub fatal_dave_error: str = "",
+    pub media_blocked: u64 = 0u64,
+    pub stress_cycles: u64 = 0u64,
+    pub transport_connects: u64 = 0u64,
+    pub transport_active: u64 = 0u64,
+    pub udp_opened: u64 = 0u64,
+    pub udp_active: u64 = 0u64,
+    pub active_sessions: u64 = 0u64,
+    pub open_ws: u64 = 0u64,
+    pub open_udp: u64 = 0u64,
+    pub unfinished: u64 = 0u64,
+    pub threads: u64 = 1u64,
+    pub heap_before: u64 = 0u64,
+    pub heap_after: u64 = 0u64,
+    pub rss_before: u64 = 0u64,
+    pub rss_after: u64 = 0u64,
+    pub diagnostics_json: str = "",
+    pub log_json: str = "",
+}
+
+pub fn DemoSummary.json(s: DemoSummary) -> str {
+    let out = std.text.with_capacity(1024u64)
+    out.push("{\"ok\":${if s.ok { "true" } else { "false" }}")
+    out.push(",\"multi_guild_active_peak\":${s.multi_guild_active_peak},\"resume_succeeded\":${s.resume_succeeded},\"selects_after_resume\":${s.selects_after_resume}")
+    out.push(",\"cancel_cleaned\":${if s.cancel_cleaned { "true" } else { "false" }},\"fatal_dave_error\":${bdiscord.json_string(s.fatal_dave_error)},\"media_blocked\":${s.media_blocked}")
+    out.push(",\"stress_cycles\":${s.stress_cycles},\"transport_connects\":${s.transport_connects},\"transport_active\":${s.transport_active}")
+    out.push(",\"udp_opened\":${s.udp_opened},\"udp_active\":${s.udp_active},\"active_sessions\":${s.active_sessions},\"open_ws\":${s.open_ws},\"open_udp\":${s.open_udp}")
+    out.push(",\"unfinished\":${s.unfinished},\"threads\":${s.threads},\"heap_before\":${s.heap_before},\"heap_after\":${s.heap_after},\"rss_before\":${s.rss_before},\"rss_after\":${s.rss_after}")
+    out.push(",\"diagnostics\":${s.diagnostics_json},\"logs\":[${s.log_json}]}")
+    out
+}
+
+pub fn run_demo() -> DemoSummary needs { bdiscord_voice.VoiceTransport, bdiscord_voice.VoiceUdp, DemoTransportCtl, DemoUdpCtl } {
+    let heap_before = std.perf.heap_bytes()
+    let rss_before = std.perf.rss_bytes() ?? 0u64
+    let m = bdiscord_voice.VoiceManager.new(bdiscord_voice.VoiceConfig { reconnect_base_ms: 10u64, reconnect_max_ms: 50u64, ..bdiscord_voice.VoiceConfig.default() })
+    let summary = DemoSummary {}
+
+    // Guild 10: full handshake and speaking state.
+    finish_handshake(mut m, "10", "20", "token-10", 10u32, 0u64)
+    assert m.request_speaking_at("10", true, 5u64) is .Ok(_)
+    m.pump_at(6u64)
+    // Guild 11: second independent session.
+    finish_handshake(mut m, "11", "30", "token-11", 11u32, 100u64)
+    if m.diagnostics().active_sessions == 2u64 { summary.multi_guild_active_peak = 2u64 }
+    // Move guild 10 to channel 21 (fresh handshake, guild 11 unaffected).
+    let _ = m.move_channel_at("10", "21", bdiscord_voice.JoinOptions {}, 200u64)
+    let conn_move = DemoTransportCtl.next_id()
+    m.on_gateway_event(server_event("10", "token-10b"), 201u64)
+    m.on_gateway_event(state_event("10", "21", "sess-10b"), 202u64)
+    DemoTransportCtl.push_text(conn_move, hello(1_000u64))
+    DemoTransportCtl.push_text(conn_move, ready(10u32))
+    m.pump_at(203u64)
+    DemoTransportCtl.push_text(conn_move, session("aead_aes256_gcm_rtpsize", 1u16))
+    m.pump_at(204u64)
+    // Interruption + successful resume: preserve Select Protocol and UDP.
+    DemoTransportCtl.push_transport_error(conn_move)
+    m.pump_at(210u64)
+    let conn_resume = DemoTransportCtl.next_id()
+    DemoTransportCtl.push_text(conn_resume, hello(1_000u64))
+    m.pump_at(220u64)
+    m.pump_at(221u64)
+    DemoTransportCtl.push_text(conn_resume, "{\"op\":9,\"d\":null}")
+    m.pump_at(222u64)
+    summary.resume_succeeded = m.diagnostics().resumes_succeeded
+    summary.selects_after_resume = count_selects()
+    // Cancel guild 11 while active.
+    let _ = m.leave_at("11", 230u64)
+    summary.cancel_cleaned = m.status("11") is .None && m.diagnostics().active_sessions == 1u64
+    // DAVE-required close: fail closed and block audio.
+    DemoTransportCtl.push_closed(conn_resume, 4017u16)
+    m.pump_at(240u64)
+    let fatal = match m.status("10") { .Some(st) => st.last_error.clone(), .None => "missing" }
+    summary.fatal_dave_error = fatal
+    let _ = m.send_audio("10", [0u8, 0u8, 0u8])
+    summary.media_blocked = m.diagnostics().media_sends_blocked
+    let _ = m.take_gateway_requests()
+    DemoTransportCtl.clear_logs()
+    DemoUdpCtl.clear_logs()
+
+    // Bounded stress cycles.
+    let cycles = 100u64
+    for i in 0..cycles {
+        let guild = "${5000u64 + i}"
+        let channel = "${6000u64 + i}"
+        let t = 1000u64 + i * 100u64
+        let _ = m.join_at(guild, channel, bdiscord_voice.JoinOptions {}, t)
+        let conn = DemoTransportCtl.next_id()
+        m.on_gateway_event(state_event(guild, channel, "stress-${i}"), t + 1u64)
+        m.on_gateway_event(server_event(guild, "stress-token-${i}"), t + 2u64)
+        DemoTransportCtl.push_text(conn, hello(1_000u64))
+        DemoTransportCtl.push_text(conn, ready(100u32))
+        m.pump_at(t + 3u64)
+        DemoTransportCtl.push_text(conn, session("aead_aes256_gcm_rtpsize", 1u16))
+        m.pump_at(t + 4u64)
+        let _ = m.leave_at(guild, t + 5u64)
+        let _ = m.take_gateway_requests()
+        DemoTransportCtl.clear_logs()
+        DemoUdpCtl.clear_logs()
+    }
+    summary.stress_cycles = cycles
+    let diag = m.diagnostics()
+    let final_diag = m.shutdown(cycles * 100u64 + 10_000u64)
+    summary.ok = summary.multi_guild_active_peak == 2u64 && summary.resume_succeeded == 1u64 && summary.selects_after_resume == 3u64
+        && summary.cancel_cleaned && summary.fatal_dave_error == "dave_unavailable" && summary.media_blocked >= 1u64
+        && final_diag.active_sessions == 0u64 && final_diag.open_ws == 0u64 && final_diag.open_udp == 0u64
+    summary.transport_connects = DemoTransportCtl.connects()
+    summary.transport_active = DemoTransportCtl.active()
+    summary.udp_opened = DemoUdpCtl.opened()
+    summary.udp_active = DemoUdpCtl.active()
+    summary.active_sessions = final_diag.active_sessions
+    summary.open_ws = final_diag.open_ws
+    summary.open_udp = final_diag.open_udp
+    summary.unfinished = final_diag.queued_outbound
+    summary.heap_before = heap_before
+    summary.heap_after = std.perf.heap_bytes()
+    summary.rss_before = rss_before
+    summary.rss_after = std.perf.rss_bytes() ?? 0u64
+    summary.diagnostics_json = bdiscord_voice.VoiceDiagnostics.json(final_diag)
+    summary.log_json = "${log_line("lifecycle", "10", "transport_ready media_ready=false token=<redacted>")},${log_line("recovery", "10", "resume preserved select_protocol")}"
+    let _ = diag
+    summary
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { DemoTransport, DemoUdp } {
+        let summary = run_demo()
+        std.sys.Stdio.write_out("${DemoSummary.json(summary)}\n")?
+    }
+}
+
+test "offline recovery demo reports cleanup, resume, DAVE fail-closed and bounded metrics" {
+    provide { DemoTransport, DemoUdp } {
+        let s = run_demo()
+        assert s.ok
+        assert s.multi_guild_active_peak == 2u64
+        assert s.resume_succeeded == 1u64 && s.selects_after_resume == 3u64
+        assert s.cancel_cleaned
+        assert s.fatal_dave_error == "dave_unavailable" && s.media_blocked >= 1u64
+        assert s.transport_active == 0u64 && s.udp_active == 0u64
+        assert s.active_sessions == 0u64 && s.open_ws == 0u64 && s.open_udp == 0u64 && s.unfinished == 0u64
+        assert s.stress_cycles == 100u64
+        let j = DemoSummary.json(s)
+        assert j.contains("\"ok\":true") && !j.contains("token-10") && !j.contains("stress-token")
+    }
+}

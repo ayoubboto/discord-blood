@@ -1,0 +1,832 @@
+/// Deterministic offline tests for guild-scoped production command deployment, journal lifecycle,
+/// interruption/ambiguity reconciliation, manifest failure handling, guarded cleanup apply,
+/// preview/JSON output and destination validation. All REST traffic is injected through
+/// http.Client.Stub; no Discord API request or real deployment is performed.
+namespace music_bot_production;
+
+priv fn deploy_test_reply(e: bdiscord.Event) -> bdiscord.Reply {
+    let _ = e
+    bdiscord.reply("ok")
+}
+
+priv fn deploy_test_cmd(id: str, name: str, desc: str, kind: u64) -> str {
+    "{\"id\":\"${id}\",\"application_id\":\"9\",\"guild_id\":\"10\",\"name\":\"${name}\",\"description\":\"${desc}\",\"type\":${kind},\"version\":\"1\"}"
+}
+
+priv fn deploy_test_remote(id: str, name: str, kind: u64) -> bdiscord.ApplicationCommand {
+    bdiscord.ApplicationCommand {
+        id: id.clone(),
+        application_id: "9",
+        guild_id: "10",
+        kind,
+        name: name.clone(),
+        description: "Remote",
+    }
+}
+
+priv fn deploy_test_entry(name: str, kind: str, id: str) -> ProductionDeploymentManifestEntry {
+    ProductionDeploymentManifestEntry { name: name.clone(), kind: kind.clone(), id: id.clone() }
+}
+
+priv fn deploy_test_manifest(mode: str) -> ProductionDeploymentManifest {
+    ProductionDeploymentManifest {
+        application_id: "9",
+        guild_id: "10",
+        mode: mode.clone(),
+        status: "applying",
+    }
+}
+
+priv fn faulty_writer_state() -> std.sync.Mutex<u64> {
+    std.sync.Mutex.new<u64>(0u64)
+}
+
+priv fn faulty_writer_shutdown(move state: std.sync.Mutex<u64>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv layer ProductionManifestWriter.Faulty(fail_at: u64): ProductionManifestWriter needs { std.sys.Fs } {
+    let state: std.sync.Mutex<u64> = faulty_writer_state()
+    defer faulty_writer_shutdown(move state)
+
+    fn write(path: str, manifest: ProductionDeploymentManifest) -> Result<(), str> {
+        let n = std.sync.Mutex.with<u64, u64>(state, |mut s: u64| -> u64 {
+            s += 1u64
+            s
+        })
+        if n == fail_at { return .Err("manifest_write_failed") }
+        production_write_manifest_file(path, manifest)
+    }
+}
+
+test "M7-A production deployment request parsing requires explicit preview or apply and conservative modes" {
+    let plan = match production_parse_deploy_request(["plan"]) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert !plan.apply && plan.mode == "create-only" && !plan.json
+    let plan_update = match production_parse_deploy_request(["plan", "--mode", "update-only", "--json"]) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert !plan_update.apply && plan_update.mode == "update-only" && plan_update.json
+    let preview = match production_parse_deploy_request(["deploy", "--preview"]) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert !preview.apply && preview.mode == "create-only"
+    let apply_create = match production_parse_deploy_request(["deploy", "--apply", "--mode", "create-only", "--manifest", "local-manifest.json"]) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert apply_create.apply && apply_create.mode == "create-only" && apply_create.manifest_path == "local-manifest.json"
+    let apply_update = match production_parse_deploy_request(["deploy", "--apply", "--mode", "update-only"]) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert apply_update.apply && apply_update.mode == "update-only"
+
+    // Missing apply/preview, ambiguous combinations and unsafe modes are rejected without network.
+    assert production_parse_deploy_request(["deploy"]) is .Err(_)
+    assert production_parse_deploy_request(["deploy", "--apply"]) is .Err(_)
+    assert production_parse_deploy_request(["deploy", "--preview", "--apply"]) is .Err(_)
+    assert production_parse_deploy_request(["plan", "--apply"]) is .Err(_)
+    assert production_parse_deploy_request(["deploy", "--apply", "--mode", "replace"]) is .Err(_)
+    assert production_parse_deploy_request(["deploy", "--preview", "--mode", "replace"]) is .Err(_)
+    assert production_parse_deploy_request(["deploy", "--preview", "--mode"]) is .Err(_)
+    assert production_parse_deploy_request(["deploy", "--preview", "--unknown"]) is .Err(_)
+    assert production_parse_deploy_request([]) is .Err(_)
+
+    let preview_cfg = match production_deployment_config(preview) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; return },
+    }
+    assert preview_cfg.apply == false && preview_cfg.prune == false && preview_cfg.bulk_replace == false && preview_cfg.mode is bdiscord.CommandDeploymentMode.CreateOnly
+    let apply_cfg = match production_deployment_config(apply_update) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; return },
+    }
+    assert apply_cfg.apply && !apply_cfg.prune && !apply_cfg.bulk_replace && apply_cfg.mode is bdiscord.CommandDeploymentMode.UpdateOnly
+}
+
+test "M7-A production deployment preview is read-only guild-scoped and rejects global scope" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, ProductionManifestWriter.File } {
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/9/guilds/10/commands?with_localizations=true" }, 200, "[]")
+        let api = bdiscord.Rest.new("fixture-token")
+        let bot = music_bot.app()
+        let request = ProductionDeployRequest { apply: false, mode: "create-only", manifest_path: "" }
+        let report = match production_command_deploy(bot, mut api, "9", "10", request) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert report.planned && report.created_count == 17u64 && report.written == 0u64
+        assert report.planned_operations == 17u64
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64 && reqs[0u64].method is http.Method.Get
+        assert reqs[0u64].url.contains("/applications/9/guilds/10/commands")
+        assert !reqs[0u64].url.contains("/applications/9/commands?")
+        // Global/empty guild scope is rejected before any HTTP request.
+        let before = http.ClientStubCtrl.request_count()
+        let api2 = bdiscord.Rest.new("fixture-token")
+        let bot2 = music_bot.app()
+        let bad = ProductionDeployRequest { apply: false, mode: "create-only", manifest_path: "" }
+        assert production_command_deploy(bot2, mut api2, "9", "", bad) is .Err(_)
+        assert http.ClientStubCtrl.request_count() == before
+    }
+}
+
+test "M7-A production deployment CreateOnly apply writes only missing commands and preserves unrelated commands" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    std.test.with_temp_dir("m7a-deploy-create-", |dir| {
+        let manifest_path = "${dir}/manifest.json"
+        let cfg = http.ClientStubConfig.empty()
+        provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, ProductionManifestWriter.File } {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            let remote = "[${deploy_test_cmd("12", "extra", "Extra", 1u64)}]"
+            http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/9/guilds/10/commands?with_localizations=true" }, 200, remote)
+            http.ClientStubCtrl.on_post("/api/v10/applications/9/guilds/10/commands", 201, deploy_test_cmd("13", "new", "New", 1u64))
+            let bot = bdiscord.Client {}
+            bot.command("new", "New", deploy_test_reply)
+            let api = bdiscord.Rest.new("fixture-token")
+            let request = ProductionDeployRequest { apply: true, mode: "create-only", manifest_path: manifest_path.clone() }
+            let report = match production_command_deploy(bot, mut api, "9", "10", request) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            assert !report.planned && report.ok() && report.written == 1u64 && report.confirmed == 1u64
+            assert report.created.len() == 1u64 && report.created[0u64].remote_id == "13"
+            assert report.preserved.len() == 1u64 && report.preserved[0u64].remote_id == "12"
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs.len() == 3u64
+            let mutates = 0u64
+            for req in reqs.view_of() {
+                if req.method is http.Method.Get { () }
+                else if req.method is http.Method.Post { mutates += 1u64 }
+                else { assert false }
+                assert !req.url.contains("/applications/9/commands")
+            }
+            assert mutates == 1u64
+
+            let text = std.sys.Fs.read_text(manifest_path) ?? ""
+            let parsed = match production_deployment_manifest_parse(text) {
+                .Ok(m) => m,
+                .Err(_) => { assert false; return },
+            }
+            assert parsed.status == "completed"
+            assert parsed.created.len() == 1u64 && parsed.created[0u64].id == "13" && parsed.created[0u64].schema.len() > 0u64
+            assert parsed.baseline.len() == 1u64 && parsed.baseline[0u64].id == "12" && parsed.baseline[0u64].schema.len() > 0u64
+            assert parsed.operations.len() == 1u64 && parsed.operations[0u64].status == "confirmed" && parsed.operations[0u64].cleanup_eligible
+
+            let remote_before: Vec<bdiscord.ApplicationCommand> = [deploy_test_remote("12", "extra", 1u64), deploy_test_remote("13", "new", 1u64)]
+            let cleanup = production_cleanup_plan(parsed, remote_before)
+            assert cleanup.deletions.len() == 1u64 && cleanup.deletions[0u64].id == "13" && cleanup.deletions[0u64].reason == "owned_created"
+            assert cleanup.preserved.len() == 1u64 && cleanup.preserved[0u64].id == "12" && cleanup.preserved[0u64].reason == "baseline_protected"
+            assert !production_baseline_matches(parsed, remote_before)
+            let remote_after: Vec<bdiscord.ApplicationCommand> = [deploy_test_remote("12", "extra", 1u64)]
+            assert production_baseline_matches(parsed, remote_after)
+            // A created id that also appears in the baseline is never deleted.
+            let protected = deploy_test_manifest("create-only")
+            protected.created = [deploy_test_entry("new", "slash", "13")]
+            protected.baseline = [deploy_test_entry("new", "slash", "13")]
+            let protected_plan = production_cleanup_plan(protected, remote_before)
+            assert protected_plan.deletions.len() == 0u64 && protected_plan.preserved.len() == 2u64
+            // Renamed/reused remote id is preserved rather than deleted.
+            let reused: Vec<bdiscord.ApplicationCommand> = [deploy_test_remote("13", "someone-else", 1u64)]
+            let reused_plan = production_cleanup_plan(parsed, reused)
+            assert reused_plan.deletions.len() == 0u64 && reused_plan.preserved.len() == 1u64 && reused_plan.preserved[0u64].reason == "identity_mismatch"
+        }
+    })?;
+    }
+}
+
+test "M7-A production deployment UpdateOnly apply patches only existing commands and never creates or deletes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    std.test.with_temp_dir("m7a-deploy-update-", |dir| {
+        let manifest_path = "${dir}/manifest.json"
+        let cfg = http.ClientStubConfig.empty()
+        provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, ProductionManifestWriter.File } {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            let remote = "[${deploy_test_cmd("10", "a", "Old A", 1u64)},${deploy_test_cmd("12", "extra", "Extra", 1u64)}]"
+            http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/9/guilds/10/commands?with_localizations=true" }, 200, remote)
+            http.ClientStubCtrl.on_patch("/api/v10/applications/9/guilds/10/commands/10", 200, deploy_test_cmd("10", "a", "New A", 1u64))
+            let bot = bdiscord.Client {}
+            bot.command("a", "New A", deploy_test_reply)
+            bot.command("b", "New B", deploy_test_reply)
+            let api = bdiscord.Rest.new("fixture-token")
+            let request = ProductionDeployRequest { apply: true, mode: "update-only", manifest_path: manifest_path.clone() }
+            let report = match production_command_deploy(bot, mut api, "9", "10", request) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            assert !report.planned && report.ok() && report.written == 1u64 && report.confirmed == 1u64
+            assert report.created.len() == 0u64
+            assert report.updated.len() == 1u64 && report.updated[0u64].remote_id == "10"
+            assert report.collisions.len() == 1u64 && report.collisions[0u64].reason == "missing_remote" && report.collisions[0u64].name == "b"
+            assert report.preserved.len() == 1u64 && report.preserved[0u64].remote_id == "12"
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs.len() == 3u64
+            let mutates = 0u64
+            for req in reqs.view_of() {
+                if req.method is http.Method.Get { () }
+                else if req.method is http.Method.Patch { mutates += 1u64 }
+                else { assert false }
+            }
+            assert mutates == 1u64
+            let text = std.sys.Fs.read_text(manifest_path) ?? ""
+            let manifest = match production_deployment_manifest_parse(text) {
+                .Ok(m) => m,
+                .Err(_) => { assert false; return },
+            }
+            assert manifest.status == "completed" && manifest.created.len() == 0u64 && manifest.updated.len() == 1u64
+            // Updated pre-existing command and preserved unrelated command are both baseline ids.
+            assert manifest.baseline.len() == 2u64
+            let update_remote: Vec<bdiscord.ApplicationCommand> = [deploy_test_remote("10", "a", 1u64), deploy_test_remote("12", "extra", 1u64)]
+            let cleanup = production_cleanup_plan(manifest, update_remote)
+            assert cleanup.deletions.len() == 0u64 && cleanup.preserved.len() == 2u64
+        }
+    })?;
+    }
+}
+
+test "M7-C production manifest destination validation rejects unsafe locations and verifies parent writability" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    std.test.with_temp_dir("m7a-manifest-dest-", |dir| {
+        provide { std.sys.SystemFs, std.sys.SystemProcess } {
+            assert production_validate_manifest_destination("relative-manifest.json") is .Err(_)
+            assert production_validate_manifest_destination("") is .Err(_)
+            assert production_validate_manifest_destination(" ${dir}/manifest.json") is .Err(_)
+            assert production_validate_manifest_destination("${dir}/../manifest.json") is .Err(_)
+            assert production_validate_manifest_destination("${dir}/.git/manifest.json") is .Err(_)
+            assert production_validate_manifest_destination("${dir}/missing/manifest.json") is .Err(_)
+            let root = try { std.path.resolve(".")? } catch { std.sys.IoError { .. } => { assert false; return } }
+            assert production_validate_manifest_destination("${root}/m7a-manifest.json") is .Err(_)
+            let subdir = "${dir}/subdir"
+            std.sys.Fs.make_dir_all(subdir) catch { std.sys.IoError { .. } => { assert false; return } }
+            assert production_validate_manifest_destination(subdir) is .Err(_)
+            let valid = "${dir}/manifest.json"
+            assert production_validate_manifest_destination(valid) is .Ok(_)
+            std.sys.Fs.write(valid, std.bytes.of_str("{}")) catch { std.sys.IoError { .. } => { assert false; return } }
+            assert production_validate_manifest_destination(valid) is .Ok(_)
+            // Portable path coverage: redundant separators and '.' segments normalize to the
+            // same destination on every host.
+            let dot_path = "${dir}/./manifest.json"
+            assert production_validate_manifest_destination(dot_path) is .Ok(_)
+            let nested = "${dir}//nested-manifest.json"
+            assert production_validate_manifest_destination(nested) is .Ok(_)
+            // Native Windows backslash paths must validate identically (regression: parent
+            // lookup failed when std.path.parent only saw '/' separators). POSIX treats a
+            // backslash as an ordinary filename character, so this case is Windows-only.
+            if std.os.windows() {
+                let win_dir = dir.replace("/", "\\")
+                let win_valid = "${win_dir}\\manifest.json"
+                assert production_validate_manifest_destination(win_valid) is .Ok(_)
+                std.sys.Fs.write(win_valid, std.bytes.of_str("{}")) catch { std.sys.IoError { .. } => { assert false; return } }
+                assert production_validate_manifest_destination(win_valid) is .Ok(_)
+            }
+        }
+    })?;
+    }
+}
+
+test "M7-C production deployment rejects initial journal write failure before any remote mutation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    std.test.with_temp_dir("m7a-journal-fail-pre-", |dir| {
+        let manifest_path = "${dir}/manifest.json"
+        let cfg = http.ClientStubConfig.empty()
+        provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, ProductionManifestWriter.Faulty(1u64) } {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            let remote = "[${deploy_test_cmd("12", "extra", "Extra", 1u64)}]"
+            http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/9/guilds/10/commands?with_localizations=true" }, 200, remote)
+            let bot = bdiscord.Client {}
+            bot.command("new", "New", deploy_test_reply)
+            let api = bdiscord.Rest.new("fixture-token")
+            let request = ProductionDeployRequest { apply: true, mode: "create-only", manifest_path: manifest_path.clone() }
+            let result = production_command_deploy(bot, mut api, "9", "10", request)
+            assert result is .Err(_)
+            match result {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.kind == "manifest_write",
+            }
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs.len() == 2u64
+            for req in reqs.view_of() { assert req.method is http.Method.Get }
+            let still_exists = try { std.sys.Fs.exists(manifest_path)? } catch { std.sys.IoError { .. } => true }
+            assert !still_exists
+        }
+    })?;
+    }
+}
+
+test "M7-C production deployment manifest write failure after mutation is recovered via journal reconciliation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    std.test.with_temp_dir("m7a-journal-fail-post-", |dir| {
+        let manifest_path = "${dir}/manifest.json"
+        let cfg = http.ClientStubConfig.empty()
+        provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, ProductionManifestWriter.Faulty(3u64) } {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            let remote = "[${deploy_test_cmd("12", "extra", "Extra", 1u64)}]"
+            http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/9/guilds/10/commands?with_localizations=true" }, 200, remote)
+            http.ClientStubCtrl.on_post("/api/v10/applications/9/guilds/10/commands", 201, deploy_test_cmd("13", "new", "New", 1u64))
+            let bot = bdiscord.Client {}
+            bot.command("new", "New", deploy_test_reply)
+            let api = bdiscord.Rest.new("fixture-token")
+            let request = ProductionDeployRequest { apply: true, mode: "create-only", manifest_path: manifest_path.clone() }
+            let report = match production_command_deploy(bot, mut api, "9", "10", request) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            assert report.confirmed == 1u64 && report.written == 1u64 && !report.ok() && report.error == "manifest_write_failed"
+            let journal_text = std.sys.Fs.read_text(manifest_path) ?? ""
+            let journal = match production_deployment_manifest_parse(journal_text) {
+                .Ok(m) => m,
+                .Err(_) => { assert false; return },
+            }
+            assert journal.status == "applying" && journal.created.len() == 0u64
+            assert journal.operations.len() == 1u64 && journal.operations[0u64].status == "in_flight"
+        }
+        // Repeated invocation after process termination: remote command exists but journal did not
+        // confirm it, so reconciliation must not re-POST or claim automatic cleanup ownership.
+        let cfg2 = http.ClientStubConfig.empty()
+        provide { http.Client.Stub(move cfg2), std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, ProductionManifestWriter.File } {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            let remote = "[${deploy_test_cmd("12", "extra", "Extra", 1u64)},${deploy_test_cmd("13", "new", "New", 1u64)}]"
+            http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/9/guilds/10/commands?with_localizations=true" }, 200, remote)
+            let bot = bdiscord.Client {}
+            bot.command("new", "New", deploy_test_reply)
+            let api = bdiscord.Rest.new("fixture-token")
+            let request = ProductionDeployRequest { apply: true, mode: "create-only", manifest_path: manifest_path.clone() }
+            let report = match production_command_deploy(bot, mut api, "9", "10", request) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            assert !report.ok() && report.error == "reconciliation_required" && report.written == 0u64
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs.len() == 2u64
+            for req in reqs.view_of() { assert req.method is http.Method.Get }
+            let text = std.sys.Fs.read_text(manifest_path) ?? ""
+            let manifest = match production_deployment_manifest_parse(text) {
+                .Ok(m) => m,
+                .Err(_) => { assert false; return },
+            }
+            assert manifest.status == "reconciled_attention_required"
+            assert manifest.created.len() == 0u64
+            let op = manifest.operations[manifest.operations.len() - 1u64]
+            assert op.status == "ambiguous_present_unowned" && !op.cleanup_eligible
+            let remote_now: Vec<bdiscord.ApplicationCommand> = [deploy_test_remote("12", "extra", 1u64), deploy_test_remote("13", "new", 1u64)]
+            let cleanup = production_cleanup_plan(manifest, remote_now)
+            assert cleanup.deletions.len() == 0u64
+            assert cleanup.preserved.len() == 2u64
+            assert cleanup.preserved[1u64].reason == "ambiguous_or_unowned"
+        }
+    })?;
+    }
+}
+
+test "M7-C production deployment recovers interrupted partial create and reconciles ambiguous update" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    std.test.with_temp_dir("m7a-recover-partial-", |dir| {
+        let manifest_path = "${dir}/manifest.json"
+        let cfg = http.ClientStubConfig.empty()
+        provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, ProductionManifestWriter.File } {
+            let interrupted = deploy_test_manifest("create-only")
+            interrupted.baseline = [deploy_test_entry("extra", "slash", "12")]
+            interrupted.created = [deploy_test_entry("first", "slash", "13")]
+            interrupted.operations = [
+                ProductionDeploymentOperation { name: "first", kind: "slash", action: "create", remote_id: "13", status: "confirmed", reason: "created", cleanup_eligible: true },
+                ProductionDeploymentOperation { name: "second", kind: "slash", action: "create", remote_id: "", status: "in_flight" },
+            ]
+            assert production_write_manifest_file(manifest_path, interrupted) is .Ok(_)
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            let remote = "[${deploy_test_cmd("12", "extra", "Extra", 1u64)},${deploy_test_cmd("13", "first", "First", 1u64)}]"
+            http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/9/guilds/10/commands?with_localizations=true" }, 200, remote)
+            http.ClientStubCtrl.on_post("/api/v10/applications/9/guilds/10/commands", 201, deploy_test_cmd("14", "second", "Second", 1u64))
+            let bot = bdiscord.Client {}
+            bot.command("first", "First", deploy_test_reply)
+            bot.command("second", "Second", deploy_test_reply)
+            let api = bdiscord.Rest.new("fixture-token")
+            let request = ProductionDeployRequest { apply: true, mode: "create-only", manifest_path: manifest_path.clone() }
+            let report = match production_command_deploy(bot, mut api, "9", "10", request) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            assert report.ok() && report.confirmed == 1u64 && report.written == 1u64
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs.len() == 3u64
+            let posts = 0u64
+            for req in reqs.view_of() {
+                if req.method is http.Method.Post { posts += 1u64 }
+                else if !(req.method is http.Method.Get) { assert false }
+            }
+            assert posts == 1u64
+            let text = std.sys.Fs.read_text(manifest_path) ?? ""
+            let manifest = match production_deployment_manifest_parse(text) {
+                .Ok(m) => m,
+                .Err(_) => { assert false; return },
+            }
+            assert manifest.status == "completed" && manifest.created.len() == 2u64
+            assert manifest.created[0u64].id == "13" && manifest.created[1u64].id == "14"
+        }
+        // Ambiguous update reconciled against remote desired schema without re-PATCH.
+        let update_path = "${dir}/update-manifest.json"
+        let cfg2 = http.ClientStubConfig.empty()
+        provide { http.Client.Stub(move cfg2), std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, ProductionManifestWriter.File } {
+            let interrupted = deploy_test_manifest("update-only")
+            interrupted.baseline = [deploy_test_entry("a", "slash", "10"), deploy_test_entry("extra", "slash", "12")]
+            interrupted.operations = [
+                ProductionDeploymentOperation { name: "a", kind: "slash", action: "update", remote_id: "10", status: "in_flight" },
+            ]
+            assert production_write_manifest_file(update_path, interrupted) is .Ok(_)
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            let remote = "[${deploy_test_cmd("10", "a", "New A", 1u64)},${deploy_test_cmd("12", "extra", "Extra", 1u64)}]"
+            http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/9/guilds/10/commands?with_localizations=true" }, 200, remote)
+            let bot = bdiscord.Client {}
+            bot.command("a", "New A", deploy_test_reply)
+            let api = bdiscord.Rest.new("fixture-token")
+            let request = ProductionDeployRequest { apply: true, mode: "update-only", manifest_path: update_path.clone() }
+            let report = match production_command_deploy(bot, mut api, "9", "10", request) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            assert report.ok() && report.written == 0u64
+            assert http.ClientStubCtrl.request_count() == 2u64
+            let text = std.sys.Fs.read_text(update_path) ?? ""
+            let manifest = match production_deployment_manifest_parse(text) {
+                .Ok(m) => m,
+                .Err(_) => { assert false; return },
+            }
+            assert manifest.updated.len() == 1u64 && manifest.updated[0u64].id == "10"
+            assert manifest.operations[0u64].status == "reconciled_confirmed"
+        }
+    })?;
+    }
+}
+
+test "M7-C production deployment treats server/parse errors as ambiguous and retries only after reconciliation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    std.test.with_temp_dir("m7a-ambiguous-", |dir| {
+        let manifest_path = "${dir}/manifest.json"
+        let cfg = http.ClientStubConfig.empty()
+        provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, ProductionManifestWriter.File } {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            let remote = "[${deploy_test_cmd("12", "extra", "Extra", 1u64)}]"
+            http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/9/guilds/10/commands?with_localizations=true" }, 200, remote)
+            http.ClientStubCtrl.on_post("/api/v10/applications/9/guilds/10/commands", 503, "{\"message\":\"temporary\"}")
+            let bot = bdiscord.Client {}
+            bot.command("new", "New", deploy_test_reply)
+            let api = bdiscord.Rest.new("fixture-token")
+            let request = ProductionDeployRequest { apply: true, mode: "create-only", manifest_path: manifest_path.clone() }
+            let report = match production_command_deploy(bot, mut api, "9", "10", request) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            assert report.ambiguous == 1u64 && report.failed == 0u64 && report.written == 0u64
+            assert report.error == "http 503"
+            let text = std.sys.Fs.read_text(manifest_path) ?? ""
+            let manifest = match production_deployment_manifest_parse(text) {
+                .Ok(m) => m,
+                .Err(_) => { assert false; return },
+            }
+            assert manifest.status == "ambiguous" && manifest.created.len() == 0u64
+            assert manifest.operations[0u64].status == "ambiguous"
+        }
+        // Remote was not changed; repeated invocation reconciles absent and safely retries.
+        let cfg2 = http.ClientStubConfig.empty()
+        provide { http.Client.Stub(move cfg2), std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, ProductionManifestWriter.File } {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            let remote = "[${deploy_test_cmd("12", "extra", "Extra", 1u64)}]"
+            http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/9/guilds/10/commands?with_localizations=true" }, 200, remote)
+            http.ClientStubCtrl.on_post("/api/v10/applications/9/guilds/10/commands", 201, deploy_test_cmd("13", "new", "New", 1u64))
+            let bot = bdiscord.Client {}
+            bot.command("new", "New", deploy_test_reply)
+            let api = bdiscord.Rest.new("fixture-token")
+            let request = ProductionDeployRequest { apply: true, mode: "create-only", manifest_path: manifest_path.clone() }
+            let report = match production_command_deploy(bot, mut api, "9", "10", request) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            assert report.ok() && report.confirmed == 1u64 && report.written == 1u64
+            let text = std.sys.Fs.read_text(manifest_path) ?? ""
+            let manifest = match production_deployment_manifest_parse(text) {
+                .Ok(m) => m,
+                .Err(_) => { assert false; return },
+            }
+            assert manifest.status == "completed" && manifest.created.len() == 1u64 && manifest.created[0u64].id == "13"
+            let ops = manifest.operations
+            let saw_absent = false
+            let saw_confirmed = false
+            for i in 0..ops.len() {
+                if ops[i].status == "failed_not_applied" { saw_absent = true }
+                if ops[i].status == "confirmed" { saw_confirmed = true }
+            }
+            assert saw_absent && saw_confirmed
+        }
+        // Malformed 201 success is ambiguous (not confirmed) and 400 is a definite failure.
+        let parse_path = "${dir}/parse-manifest.json"
+        let cfg3 = http.ClientStubConfig.empty()
+        provide { http.Client.Stub(move cfg3), std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, ProductionManifestWriter.File } {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            let remote = "[${deploy_test_cmd("12", "extra", "Extra", 1u64)}]"
+            http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/9/guilds/10/commands?with_localizations=true" }, 200, remote)
+            http.ClientStubCtrl.on_post("/api/v10/applications/9/guilds/10/commands", 201, "not-json")
+            let bot = bdiscord.Client {}
+            bot.command("new", "New", deploy_test_reply)
+            let api = bdiscord.Rest.new("fixture-token")
+            let request = ProductionDeployRequest { apply: true, mode: "create-only", manifest_path: parse_path.clone() }
+            let report = match production_command_deploy(bot, mut api, "9", "10", request) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            assert report.ambiguous == 1u64 && report.confirmed == 0u64 && report.written == 0u64 && report.error == "parse"
+        }
+        let bad_path = "${dir}/bad-manifest.json"
+        let cfg4 = http.ClientStubConfig.empty()
+        provide { http.Client.Stub(move cfg4), std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, ProductionManifestWriter.File } {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            let remote = "[${deploy_test_cmd("12", "extra", "Extra", 1u64)}]"
+            http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/9/guilds/10/commands?with_localizations=true" }, 200, remote)
+            http.ClientStubCtrl.on_post("/api/v10/applications/9/guilds/10/commands", 400, "{\"message\":\"bad\"}")
+            let bot = bdiscord.Client {}
+            bot.command("a", "A", deploy_test_reply)
+            bot.command("b", "B", deploy_test_reply)
+            let api = bdiscord.Rest.new("fixture-token")
+            let request = ProductionDeployRequest { apply: true, mode: "create-only", manifest_path: bad_path.clone() }
+            let report = match production_command_deploy(bot, mut api, "9", "10", request) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            assert report.failed == 1u64 && report.ambiguous == 0u64 && report.unattempted == 1u64 && report.error == "http 400"
+            let text = std.sys.Fs.read_text(bad_path) ?? ""
+            let manifest = match production_deployment_manifest_parse(text) {
+                .Ok(m) => m,
+                .Err(_) => { assert false; return },
+            }
+            assert manifest.status == "partial"
+            let unattempted = for i in 0..manifest.operations.len() { if manifest.operations[i].status == "unattempted" { break true } } else { false }
+            assert unattempted
+        }
+    })?;
+    }
+}
+
+test "M7-C production deployment repeated completed invocation is idempotent and preserves ownership journal" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    std.test.with_temp_dir("m7a-repeat-", |dir| {
+        let manifest_path = "${dir}/manifest.json"
+        let cfg = http.ClientStubConfig.empty()
+        provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, ProductionManifestWriter.File } {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            let remote = "[${deploy_test_cmd("12", "extra", "Extra", 1u64)}]"
+            http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/9/guilds/10/commands?with_localizations=true" }, 200, remote)
+            http.ClientStubCtrl.on_post("/api/v10/applications/9/guilds/10/commands", 201, deploy_test_cmd("13", "new", "New", 1u64))
+            let bot = bdiscord.Client {}
+            bot.command("new", "New", deploy_test_reply)
+            let api = bdiscord.Rest.new("fixture-token")
+            let request = ProductionDeployRequest { apply: true, mode: "create-only", manifest_path: manifest_path.clone() }
+            let first = match production_command_deploy(bot, mut api, "9", "10", request) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            assert first.ok() && first.written == 1u64
+        }
+        let cfg2 = http.ClientStubConfig.empty()
+        provide { http.Client.Stub(move cfg2), std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, ProductionManifestWriter.File } {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            let remote = "[${deploy_test_cmd("12", "extra", "Extra", 1u64)},${deploy_test_cmd("13", "new", "New", 1u64)}]"
+            http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/9/guilds/10/commands?with_localizations=true" }, 200, remote)
+            let bot = bdiscord.Client {}
+            bot.command("new", "New", deploy_test_reply)
+            let api = bdiscord.Rest.new("fixture-token")
+            let request = ProductionDeployRequest { apply: true, mode: "create-only", manifest_path: manifest_path.clone() }
+            let second = match production_command_deploy(bot, mut api, "9", "10", request) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            assert second.ok() && second.written == 0u64 && second.created_count == 0u64
+            assert http.ClientStubCtrl.request_count() == 2u64
+            let text = std.sys.Fs.read_text(manifest_path) ?? ""
+            let manifest = match production_deployment_manifest_parse(text) {
+                .Ok(m) => m,
+                .Err(_) => { assert false; return },
+            }
+            assert manifest.status == "completed" && manifest.created.len() == 1u64 && manifest.created[0u64].id == "13"
+        }
+    })?;
+    }
+}
+
+test "M7-C production deployment CreateOnly apply preserves schema-diff collisions without mutation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    std.test.with_temp_dir("m7a-collision-", |dir| {
+        let manifest_path = "${dir}/manifest.json"
+        let cfg = http.ClientStubConfig.empty()
+        provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, ProductionManifestWriter.File } {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            let remote = "[${deploy_test_cmd("10", "a", "Old A", 1u64)},${deploy_test_cmd("12", "extra", "Extra", 1u64)}]"
+            http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/9/guilds/10/commands?with_localizations=true" }, 200, remote)
+            let bot = bdiscord.Client {}
+            bot.command("a", "New A", deploy_test_reply)
+            let api = bdiscord.Rest.new("fixture-token")
+            let request = ProductionDeployRequest { apply: true, mode: "create-only", manifest_path: manifest_path.clone() }
+            let report = match production_command_deploy(bot, mut api, "9", "10", request) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            assert report.written == 0u64 && report.confirmed == 0u64 && report.collisions.len() == 1u64
+            assert report.collisions[0u64].reason == "schema_diff" && report.collisions[0u64].remote_id == "10"
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs.len() == 2u64
+            for req in reqs.view_of() { assert req.method is http.Method.Get }
+            let text = std.sys.Fs.read_text(manifest_path) ?? ""
+            let manifest = match production_deployment_manifest_parse(text) {
+                .Ok(m) => m,
+                .Err(_) => { assert false; return },
+            }
+            assert manifest.created.len() == 0u64 && manifest.updated.len() == 0u64
+            let baseline_ids: Vec<str> = []
+            for i in 0..manifest.baseline.len() { baseline_ids.push(manifest.baseline[i].id.clone()) }
+            assert baseline_ids.contains("10") && baseline_ids.contains("12")
+            let remote_now: Vec<bdiscord.ApplicationCommand> = [deploy_test_remote("10", "a", 1u64), deploy_test_remote("12", "extra", 1u64)]
+            let cleanup = production_cleanup_plan(manifest, remote_now)
+            assert cleanup.deletions.len() == 0u64 && cleanup.preserved.len() == 2u64
+        }
+    })?;
+    }
+}
+
+test "M7-C production cleanup apply treats delete failure/ambiguity safely and keeps ownership for reconciliation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    std.test.with_temp_dir("m7a-cleanup-ambig-", |dir| {
+        let manifest_path = "${dir}/manifest.json"
+        let cfg = http.ClientStubConfig.empty()
+        provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, ProductionManifestWriter.File } {
+            let manifest = deploy_test_manifest("create-only")
+            manifest.baseline = [deploy_test_entry("extra", "slash", "12")]
+            manifest.created = [deploy_test_entry("new", "slash", "13")]
+            assert production_write_manifest_file(manifest_path, manifest) is .Ok(_)
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            let remote = "[${deploy_test_cmd("12", "extra", "Extra", 1u64)},${deploy_test_cmd("13", "new", "New", 1u64)}]"
+            http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/9/guilds/10/commands?with_localizations=true" }, 200, remote)
+            http.ClientStubCtrl.on_delete("/api/v10/applications/9/guilds/10/commands/13", 503, "{\"message\":\"temporary\"}")
+            let api = bdiscord.Rest.new("fixture-token")
+            let report = match production_cleanup_apply(mut api, "9", "10", manifest_path, manifest, 1u64) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            assert !report.ok && report.ambiguous == 1u64 && report.failed == 0u64 && report.error == "http 503"
+            assert report.manifest.cleanup_status == "ambiguous" && report.manifest.created.len() == 1u64
+            assert report.manifest.cleanup_deleted.len() == 0u64
+            let text = std.sys.Fs.read_text(manifest_path) ?? ""
+            let persisted = match production_deployment_manifest_parse(text) {
+                .Ok(m) => m,
+                .Err(_) => { assert false; return },
+            }
+            assert persisted.cleanup_status == "ambiguous" && persisted.created.len() == 1u64
+            // Remote still has id 13; a fresh preview still sees it as eligible for an explicitly
+            // confirmed retry (it was never assumed deleted).
+            let remote_now: Vec<bdiscord.ApplicationCommand> = [deploy_test_remote("12", "extra", 1u64), deploy_test_remote("13", "new", 1u64)]
+            let preview = production_cleanup_preview(persisted, remote_now)
+            assert preview.deletions.len() == 1u64 && preview.deletions[0u64].id == "13"
+        }
+    })?;
+    }
+}
+
+test "M7-C production deployment preview table and JSON show actions collisions preservation cleanup eligibility and recovery" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, ProductionManifestWriter.File } {
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let remote = "[${deploy_test_cmd("10", "a", "Old A", 1u64)},${deploy_test_cmd("12", "extra", "Extra", 1u64)}]"
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/9/guilds/10/commands?with_localizations=true" }, 200, remote)
+        let bot = bdiscord.Client {}
+        bot.command("a", "New A", deploy_test_reply)
+        let api = bdiscord.Rest.new("fixture-token")
+        let request = ProductionDeployRequest { apply: false, mode: "create-only", manifest_path: "" }
+        let report = match production_command_deploy(bot, mut api, "9", "10", request) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let rows = production_deployment_preview_rows(report)
+        let table = production_preview_table(rows, "preview")
+        assert table.contains("NAME") && table.contains("EXISTING_ID") && table.contains("CLEANUP") && table.contains("RECOVERY")
+        assert table.contains("private operational output")
+        assert table.contains("collision") && table.contains("schema_diff") && table.contains("10") && table.contains("12")
+        let json = production_deployment_preview_json(report, rows)
+        assert json.contains("\"private_operational\":true") && json.contains("\"contains_resource_ids\":true")
+        assert json.contains("\"existing_id\":\"10\"") && json.contains("\"collision_reason\":\"schema_diff\"")
+        assert json.contains("\"preservation\":\"preexisting_preserved\"")
+        assert json.contains("\"cleanup_eligibility\":\"not_eligible_preexisting\"")
+        assert json.contains("\"recovery_status\":\"requires_manual_decision\"")
+        // Cleanup preview rows expose ownership eligibility and baseline protection.
+        let manifest = deploy_test_manifest("create-only")
+        manifest.baseline = [deploy_test_entry("extra", "slash", "12")]
+        manifest.created = [deploy_test_entry("new", "slash", "13")]
+        let remote_now: Vec<bdiscord.ApplicationCommand> = [deploy_test_remote("12", "extra", 1u64), deploy_test_remote("13", "new", 1u64)]
+        let preview = production_cleanup_preview(manifest, remote_now)
+        let crows = production_cleanup_preview_rows(preview)
+        let ctable = production_preview_table(crows, "cleanup")
+        assert ctable.contains("owned_created") && ctable.contains("baseline_protected")
+        let cjson = production_cleanup_preview_json(preview, crows)
+        assert cjson.contains("\"private_operational\":true") && cjson.contains("\"baseline_matches_after\":true")
+        assert cjson.contains("\"existing_id\":\"13\"") && cjson.contains("\"cleanup_eligibility\":\"eligible_owned_created\"")
+    }
+}
+
+test "M7-C production cleanup apply requires preview confirmation ownership and never deletes protected resources" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    std.test.with_temp_dir("m7a-cleanup-apply-", |dir| {
+        let manifest_path = "${dir}/manifest.json"
+        let cfg = http.ClientStubConfig.empty()
+        provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, ProductionManifestWriter.File } {
+            let manifest = deploy_test_manifest("create-only")
+            manifest.baseline = [deploy_test_entry("extra", "slash", "12")]
+            manifest.created = [deploy_test_entry("new", "slash", "13")]
+            assert production_write_manifest_file(manifest_path, manifest) is .Ok(_)
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            let remote = "[${deploy_test_cmd("12", "extra", "Extra", 1u64)},${deploy_test_cmd("13", "new", "New", 1u64)}]"
+            http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/9/guilds/10/commands?with_localizations=true" }, 200, remote)
+            http.ClientStubCtrl.on_delete("/api/v10/applications/9/guilds/10/commands/13", 204, "")
+            // Wrong confirmation count performs no delete.
+            let api0 = bdiscord.Rest.new("fixture-token")
+            let wrong = match production_cleanup_apply(mut api0, "9", "10", manifest_path, manifest, 0u64) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            assert !wrong.ok && wrong.error == "confirmation_count_mismatch" && wrong.attempted == 0u64
+            assert http.ClientStubCtrl.request_count() == 1u64
+            // Mismatched app/guild fails before HTTP.
+            let api1 = bdiscord.Rest.new("fixture-token")
+            assert production_cleanup_apply(mut api1, "8", "10", manifest_path, manifest, 1u64) is .Err(_)
+            assert http.ClientStubCtrl.request_count() == 1u64
+            // Correct confirmation deletes only run-created id 13 and persists cleanup state.
+            let api2 = bdiscord.Rest.new("fixture-token")
+            let report = match production_cleanup_apply(mut api2, "9", "10", manifest_path, manifest, 1u64) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            assert report.ok && report.confirmed == 1u64 && report.failed == 0u64 && report.ambiguous == 0u64
+            assert report.baseline_matches_after && report.manifest.cleanup_status == "completed"
+            assert report.manifest.created.len() == 0u64 && report.manifest.cleanup_deleted.len() == 1u64
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs.len() == 3u64
+            let deletes = 0u64
+            for req in reqs.view_of() {
+                if req.method is http.Method.Delete {
+                    deletes += 1u64
+                    assert req.url.ends_with("/guilds/10/commands/13")
+                }
+            }
+            assert deletes == 1u64
+            let text = std.sys.Fs.read_text(manifest_path) ?? ""
+            let persisted = match production_deployment_manifest_parse(text) {
+                .Ok(m) => m,
+                .Err(_) => { assert false; return },
+            }
+            assert persisted.cleanup_status == "completed" && persisted.cleanup_deleted.len() == 1u64 && persisted.created.len() == 0u64
+        }
+        // Ambiguous/unowned remote command is preserved and baseline mismatch reported; no DELETE.
+        let unowned_path = "${dir}/unowned.json"
+        let cfg2 = http.ClientStubConfig.empty()
+        provide { http.Client.Stub(move cfg2), std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemProcess, ProductionManifestWriter.File } {
+            let manifest = deploy_test_manifest("create-only")
+            manifest.baseline = [deploy_test_entry("extra", "slash", "12")]
+            manifest.operations = [
+                ProductionDeploymentOperation { name: "new", kind: "slash", action: "create", remote_id: "13", status: "ambiguous_present_unowned", reason: "reconciled_present_ownership_unverified", cleanup_eligible: false },
+            ]
+            assert production_write_manifest_file(unowned_path, manifest) is .Ok(_)
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            let remote = "[${deploy_test_cmd("12", "extra", "Extra", 1u64)},${deploy_test_cmd("13", "new", "New", 1u64)}]"
+            http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/9/guilds/10/commands?with_localizations=true" }, 200, remote)
+            let api = bdiscord.Rest.new("fixture-token")
+            let report = match production_cleanup_apply(mut api, "9", "10", unowned_path, manifest, 0u64) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            assert !report.ok && report.confirmed == 0u64 && !report.baseline_matches_after
+            assert report.preview.deletions.len() == 0u64 && report.preview.preserved.len() == 2u64
+            assert http.ClientStubCtrl.request_count() == 1u64
+            for req in http.ClientStubCtrl.requests().view_of() { assert req.method is http.Method.Get }
+        }
+    })?;
+    }
+}

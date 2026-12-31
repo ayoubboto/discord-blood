@@ -354,7 +354,7 @@ priv fn deliveries(token: str, jobs: std.sync.Channel<Delivery>) needs { RateLim
 
 pub fn Client.run(bot: Client, token: str, seconds: u64) -> Result<str,str> needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
-    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls
 } {
     let gate = std.sync.Channel.new<StartGate>(1)
     let _ = gate.send(StartGate.new(SessionStartLimit {remaining:std.u64.MAX,max_concurrency:1}))
@@ -365,7 +365,7 @@ pub fn Client.run(bot: Client, token: str, seconds: u64) -> Result<str,str> need
 
 pub fn Client.run_managed(bot: Client, token: str, seconds: u64,gate: std.sync.Channel<StartGate>) -> Result<str,str> needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
-    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls
 } {
     let report = bot.run_report(token, seconds, gate)
     if report.ok { .Ok(report.transcript) } else { .Err(report.transcript) }
@@ -377,7 +377,7 @@ pub fn Client.run_managed(bot: Client, token: str, seconds: u64,gate: std.sync.C
 /// non-ok with the reason in `transcript`.
 pub fn Client.run_report(bot: Client, token: str, seconds: u64, gate: std.sync.Channel<StartGate>) -> RunReport needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
-    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls
 } {
     let control = RunControl.new()
     bot.run_report_controlled(token,seconds,gate,control)
@@ -385,6 +385,14 @@ pub fn Client.run_report(bot: Client, token: str, seconds: u64, gate: std.sync.C
 
 priv fn run_report_with_limits_transport_presence(bot: Client, token: str, seconds: u64, gate: std.sync.Channel<StartGate>, control: RunControl) -> RunReport needs {
     std.sys.Clock, std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks, RateLimits, GatewayTransport, GatewayPresence, HttpPoolMetrics
+} {
+    provide { GatewayBridgeService.None } {
+        run_report_with_limits_transport_presence_bridge(bot, token, seconds, gate, control)
+    }
+}
+
+priv fn run_report_with_limits_transport_presence_bridge(bot: Client, token: str, seconds: u64, gate: std.sync.Channel<StartGate>, control: RunControl) -> RunReport needs {
+    std.sys.Clock, std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks, RateLimits, GatewayTransport, GatewayPresence, HttpPoolMetrics, GatewayBridgeService
 } {
     if bot.shard_count == 0 || bot.shard_id >= bot.shard_count { return RunReport { invalid: true, transcript: "invalid shard configuration" } }
     if token.len() == 0 || seconds == 0 || seconds > 315_360_000 { return RunReport { invalid: true, transcript: "invalid token or duration" } }
@@ -396,7 +404,7 @@ priv fn run_report_with_limits_transport_presence(bot: Client, token: str, secon
         let merged = scope {
             let sender = fork { deliveries_controlled(token,jobs,control) }
             let acker = fork { callbacks_measured(token,urgent,jobs) }
-            let outcome = listen_loop_controlled_presence(bot,token,seconds,urgent,jobs,gate,control)
+            let outcome = listen_loop_controlled_presence_bridge(bot,token,seconds,urgent,jobs,gate,control)
             urgent.close()
             let acks = std.tasks.Task.join(move acker)
             if acks.is_err() { DeliveryCount.unfinished_acks(urgent.len()) }
@@ -429,7 +437,7 @@ priv fn run_report_with_limits_transport(bot: Client, token: str, seconds: u64, 
 
 priv fn run_report_with_limits(bot: Client, token: str, seconds: u64, gate: std.sync.Channel<StartGate>, control: RunControl) -> RunReport needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
-    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, RateLimits, HttpPoolMetrics
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, RateLimits, HttpPoolMetrics, tls.Tls
 } {
     provide { GatewayTransport.Live } {
         run_report_with_limits_transport(bot, token, seconds, gate, control)
@@ -441,7 +449,7 @@ priv fn run_report_with_limits(bot: Client, token: str, seconds: u64, gate: std.
 /// job; remaining jobs are reported in `delivery.unfinished_jobs`.
 pub fn Client.run_report_controlled(bot: Client, token: str, seconds: u64, gate: std.sync.Channel<StartGate>, control: RunControl) -> RunReport needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
-    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls
 } {
     provide { RunLimits, HttpPoolMetrics.Noop } {
         run_report_with_limits(bot, token, seconds, gate, control)
@@ -453,7 +461,7 @@ pub fn Client.run_report_controlled(bot: Client, token: str, seconds: u64, gate:
 /// [[RateLimits.Shared]] (or [[RateLimits.Local]]) around the call.
 pub fn Client.run_report_controlled_shared(bot: Client, token: str, seconds: u64, gate: std.sync.Channel<StartGate>, control: RunControl) -> RunReport needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
-    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, RateLimits
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, RateLimits, tls.Tls
 } {
     provide { HttpPoolMetrics.Noop } {
         run_report_with_limits(bot, token, seconds, gate, control)
@@ -488,10 +496,30 @@ pub fn Client.run_report_controlled_shared_with_transport_presence(bot: Client, 
     }
 }
 
+/// Pure run with caller-provided [[GatewayTransport]] and local run limits plus an optional
+/// [[GatewayBridge]] for voice integration. The supplied bridge handle is consumed by the run.
+pub fn Client.run_report_controlled_shared_with_transport_and_bridge(bot: Client, token: str, seconds: u64, gate: std.sync.Channel<StartGate>, control: RunControl, move bridge: GatewayBridge) -> RunReport needs {
+    std.sys.Clock, std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks, GatewayTransport
+} {
+    provide { RunLimits, HttpPoolMetrics.Noop, GatewayPresence.Noop, GatewayBridgeService.Shared(move bridge) } {
+        run_report_with_limits_transport_presence_bridge(bot, token, seconds, gate, control)
+    }
+}
+
+/// Live run with a [[GatewayBridge]] for voice integration. The supplied bridge handle is consumed.
+pub fn Client.run_report_controlled_with_bridge(bot: Client, token: str, seconds: u64, gate: std.sync.Channel<StartGate>, control: RunControl, move bridge: GatewayBridge) -> RunReport needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls
+} {
+    provide { RunLimits, HttpPoolMetrics.Noop, GatewayPresence.Noop, GatewayTransport.Live, GatewayBridgeService.Shared(move bridge) } {
+        run_report_with_limits_transport_presence_bridge(bot, token, seconds, gate, control)
+    }
+}
+
 /// Run with a cooperative stop handle and a single-shard start gate.
 pub fn Client.run_controlled(bot: Client, token: str, seconds: u64, control: RunControl) -> RunReport needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
-    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls
 } {
     let gate = std.sync.Channel.new<StartGate>(1)
     let _ = gate.send(StartGate.new(SessionStartLimit {remaining:std.u64.MAX,max_concurrency:1}))
@@ -503,7 +531,7 @@ pub fn Client.run_controlled(bot: Client, token: str, seconds: u64, control: Run
 /// Like [[Client.run_controlled]], using a caller-provided [[RateLimits]] service.
 pub fn Client.run_controlled_shared(bot: Client, token: str, seconds: u64, control: RunControl) -> RunReport needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
-    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, RateLimits
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, RateLimits, tls.Tls
 } {
     let gate = std.sync.Channel.new<StartGate>(1)
     let _ = gate.send(StartGate.new(SessionStartLimit {remaining:std.u64.MAX,max_concurrency:1}))
@@ -522,6 +550,14 @@ priv fn run_report_with_limits_effectful(bot: Client, token: str, seconds: u64, 
 
 priv fn run_report_with_limits_effectful_presence(bot: Client, token: str, seconds: u64, gate: std.sync.Channel<StartGate>, control: RunControl) -> RunReport needs {
     std.sys.Clock, std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks, RateLimits, AppHandlers, HandlerRuntime, GatewayTransport, GatewayPresence, BackgroundScheduler, HttpPoolMetrics
+} {
+    provide { GatewayBridgeService.None } {
+        run_report_with_limits_effectful_presence_bridge(bot, token, seconds, gate, control)
+    }
+}
+
+priv fn run_report_with_limits_effectful_presence_bridge(bot: Client, token: str, seconds: u64, gate: std.sync.Channel<StartGate>, control: RunControl) -> RunReport needs {
+    std.sys.Clock, std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks, RateLimits, AppHandlers, HandlerRuntime, GatewayTransport, GatewayPresence, GatewayBridgeService, BackgroundScheduler, HttpPoolMetrics
 } {
     if bot.shard_count == 0 || bot.shard_id >= bot.shard_count { return RunReport { invalid: true, transcript: "invalid shard configuration" } }
     if token.len() == 0 || seconds == 0 || seconds > 315_360_000 { return RunReport { invalid: true, transcript: "invalid token or duration" } }
@@ -620,7 +656,7 @@ priv fn run_report_with_limits_effectful_presence(bot: Client, token: str, secon
             }
             scheduler_ready.close()
             let outcome = if scheduler_ok {
-                listen_loop_effectful_controlled_presence(bot, token, seconds, urgent, jobs, effect_jobs, autocomplete_jobs, effect_state, config, gate, control)
+                listen_loop_effectful_controlled_presence_bridge(bot, token, seconds, urgent, jobs, effect_jobs, autocomplete_jobs, effect_state, config, gate, control)
             } else if control.is_stopping() {
                 RunReport.stopped()
             } else {
@@ -691,7 +727,7 @@ priv fn run_report_with_limits_effectful_presence(bot: Client, token: str, secon
 /// rate-limit state with preflight REST calls.
 pub fn Client.run_report_controlled_effectful(bot: Client, token: str, seconds: u64, gate: std.sync.Channel<StartGate>, control: RunControl) -> RunReport needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
-    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, AppHandlers, HandlerRuntime
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, AppHandlers, HandlerRuntime, tls.Tls
 } {
     provide { RunLimits, GatewayTransport.Live, BackgroundScheduler.Noop, HttpPoolMetrics.Noop } {
         run_report_with_limits_effectful(bot, token, seconds, gate, control)
@@ -701,7 +737,7 @@ pub fn Client.run_report_controlled_effectful(bot: Client, token: str, seconds: 
 /// Effectful run using a caller-provided [[RateLimits]] service shared with preflight REST calls.
 pub fn Client.run_report_controlled_effectful_shared(bot: Client, token: str, seconds: u64, gate: std.sync.Channel<StartGate>, control: RunControl) -> RunReport needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
-    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, RateLimits, AppHandlers, HandlerRuntime
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, RateLimits, AppHandlers, HandlerRuntime, tls.Tls
 } {
     provide { GatewayTransport.Live, BackgroundScheduler.Noop, HttpPoolMetrics.Noop } {
         run_report_with_limits_effectful(bot, token, seconds, gate, control)
@@ -715,6 +751,27 @@ pub fn Client.run_report_controlled_effectful_with_transport(bot: Client, token:
 } {
     provide { BackgroundScheduler.Noop, HttpPoolMetrics.Noop } {
         run_report_with_limits_effectful(bot, token, seconds, gate, control)
+    }
+}
+
+/// Effectful run with caller-provided [[RateLimits]], [[GatewayTransport]] and [[GatewayBridge]].
+/// The supplied bridge handle is consumed by the run.
+pub fn Client.run_report_controlled_effectful_with_transport_and_bridge(bot: Client, token: str, seconds: u64, gate: std.sync.Channel<StartGate>, control: RunControl, move bridge: GatewayBridge) -> RunReport needs {
+    std.sys.Clock, std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks, RateLimits, AppHandlers, HandlerRuntime, GatewayTransport
+} {
+    provide { GatewayPresence.Noop, BackgroundScheduler.Noop, HttpPoolMetrics.Noop, GatewayBridgeService.Shared(move bridge) } {
+        run_report_with_limits_effectful_presence_bridge(bot, token, seconds, gate, control)
+    }
+}
+
+/// Live effectful run with a [[GatewayBridge]] for voice integration. The supplied bridge handle
+/// is consumed. Uses live Gateway transport, local rate limits and no background scheduler.
+pub fn Client.run_report_controlled_effectful_with_bridge(bot: Client, token: str, seconds: u64, gate: std.sync.Channel<StartGate>, control: RunControl, move bridge: GatewayBridge) -> RunReport needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, AppHandlers, HandlerRuntime, tls.Tls
+} {
+    provide { RunLimits, GatewayTransport.Live, GatewayPresence.Noop, BackgroundScheduler.Noop, HttpPoolMetrics.Noop, GatewayBridgeService.Shared(move bridge) } {
+        run_report_with_limits_effectful_presence_bridge(bot, token, seconds, gate, control)
     }
 }
 
@@ -741,7 +798,7 @@ pub fn Client.run_report_controlled_effectful_with_pool_metrics(bot: Client, tok
 /// [[RateLimits]] and the live Gateway transport.
 pub fn Client.run_report_controlled_effectful_jobs(bot: Client, token: str, seconds: u64, gate: std.sync.Channel<StartGate>, control: RunControl) -> RunReport needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
-    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, AppHandlers, HandlerRuntime, BackgroundScheduler
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, AppHandlers, HandlerRuntime, BackgroundScheduler, tls.Tls
 } {
     provide { RunLimits, GatewayTransport.Live, HttpPoolMetrics.Noop } {
         run_report_with_limits_effectful(bot, token, seconds, gate, control)
@@ -751,7 +808,7 @@ pub fn Client.run_report_controlled_effectful_jobs(bot: Client, token: str, seco
 /// Effectful run with caller-provided [[BackgroundScheduler]] and shared [[RateLimits]].
 pub fn Client.run_report_controlled_effectful_jobs_shared(bot: Client, token: str, seconds: u64, gate: std.sync.Channel<StartGate>, control: RunControl) -> RunReport needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
-    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, RateLimits, AppHandlers, HandlerRuntime, BackgroundScheduler
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, RateLimits, AppHandlers, HandlerRuntime, BackgroundScheduler, tls.Tls
 } {
     provide { GatewayTransport.Live, HttpPoolMetrics.Noop } {
         run_report_with_limits_effectful(bot, token, seconds, gate, control)
@@ -782,7 +839,7 @@ pub fn Client.run_controlled_effectful_with_transport(bot: Client, token: str, s
 /// Effectful run with a cooperative stop handle and a single-shard start gate.
 pub fn Client.run_controlled_effectful(bot: Client, token: str, seconds: u64, control: RunControl) -> RunReport needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
-    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, AppHandlers, HandlerRuntime
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, AppHandlers, HandlerRuntime, tls.Tls
 } {
     let gate = std.sync.Channel.new<StartGate>(1)
     let _ = gate.send(StartGate.new(SessionStartLimit {remaining:std.u64.MAX,max_concurrency:1}))
@@ -794,7 +851,7 @@ pub fn Client.run_controlled_effectful(bot: Client, token: str, seconds: u64, co
 /// Effectful run with a cooperative stop handle using a caller-provided [[RateLimits]] service.
 pub fn Client.run_controlled_effectful_shared(bot: Client, token: str, seconds: u64, control: RunControl) -> RunReport needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
-    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, RateLimits, AppHandlers, HandlerRuntime
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, RateLimits, AppHandlers, HandlerRuntime, tls.Tls
 } {
     let gate = std.sync.Channel.new<StartGate>(1)
     let _ = gate.send(StartGate.new(SessionStartLimit {remaining:std.u64.MAX,max_concurrency:1}))
@@ -806,7 +863,7 @@ pub fn Client.run_controlled_effectful_shared(bot: Client, token: str, seconds: 
 /// Effectful run returning the transcript, like [[Client.run]].
 pub fn Client.run_effectful(bot: Client, token: str, seconds: u64) -> Result<str, str> needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
-    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, AppHandlers, HandlerRuntime
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, AppHandlers, HandlerRuntime, tls.Tls
 } {
     let control = RunControl.new()
     let report = bot.run_controlled_effectful(token, seconds, control)
@@ -816,7 +873,7 @@ pub fn Client.run_effectful(bot: Client, token: str, seconds: u64) -> Result<str
 /// Effectful run returning a structured [[RunReport]].
 pub fn Client.run_report_effectful(bot: Client, token: str, seconds: u64, gate: std.sync.Channel<StartGate>) -> RunReport needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
-    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, AppHandlers, HandlerRuntime
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, AppHandlers, HandlerRuntime, tls.Tls
 } {
     let control = RunControl.new()
     bot.run_report_controlled_effectful(token, seconds, gate, control)
@@ -825,7 +882,7 @@ pub fn Client.run_report_effectful(bot: Client, token: str, seconds: u64, gate: 
 /// Effectful run with caller-provided [[BackgroundScheduler]] and a cooperative stop handle.
 pub fn Client.run_controlled_effectful_jobs(bot: Client, token: str, seconds: u64, control: RunControl) -> RunReport needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
-    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, AppHandlers, HandlerRuntime, BackgroundScheduler
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, AppHandlers, HandlerRuntime, BackgroundScheduler, tls.Tls
 } {
     let gate = std.sync.Channel.new<StartGate>(1)
     let _ = gate.send(StartGate.new(SessionStartLimit {remaining:std.u64.MAX,max_concurrency:1}))
@@ -837,7 +894,7 @@ pub fn Client.run_controlled_effectful_jobs(bot: Client, token: str, seconds: u6
 /// Effectful run with caller-provided [[BackgroundScheduler]] and shared [[RateLimits]].
 pub fn Client.run_controlled_effectful_jobs_shared(bot: Client, token: str, seconds: u64, control: RunControl) -> RunReport needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
-    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, RateLimits, AppHandlers, HandlerRuntime, BackgroundScheduler
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, RateLimits, AppHandlers, HandlerRuntime, BackgroundScheduler, tls.Tls
 } {
     let gate = std.sync.Channel.new<StartGate>(1)
     let _ = gate.send(StartGate.new(SessionStartLimit {remaining:std.u64.MAX,max_concurrency:1}))
@@ -861,7 +918,7 @@ pub fn Client.run_controlled_effectful_jobs_with_transport(bot: Client, token: s
 /// Effectful run with background jobs returning the transcript.
 pub fn Client.run_effectful_jobs(bot: Client, token: str, seconds: u64) -> Result<str, str> needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
-    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, AppHandlers, HandlerRuntime, BackgroundScheduler
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, AppHandlers, HandlerRuntime, BackgroundScheduler, tls.Tls
 } {
     let control = RunControl.new()
     let report = bot.run_controlled_effectful_jobs(token, seconds, control)
@@ -870,7 +927,7 @@ pub fn Client.run_effectful_jobs(bot: Client, token: str, seconds: u64) -> Resul
 
 pub fn gateway_run(token: str, seconds: u64) -> Result<str, str> needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
-    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls
 } {
     let bot = Client { intents: GATEWAY_INTENTS, builtins: true }
     bot.run(token,seconds)

@@ -1,0 +1,145 @@
+/// Native offline regression tests for the M6 real-provider workload, multi-guild scaling and
+/// provider-aware capacity checks. These use the official vendor libopus/libdave libraries and
+/// controlled fake transports; no Discord connection or real network traffic is made.
+namespace bdiscord_voice_workload;
+
+@tag("native")
+test "M6 real libopus+libdave offline workload covers sequential tracks pause resume queue cancel and cleanup" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        bdiscord_voice_opus.LibOpusShim,
+        bdiscord_voice_dave.LibDaveShim,
+    } {
+        let opus_cfg = wl_opus_config()
+        let dave_cfg = wl_dave_config()
+        provide {
+            bdiscord_voice_opus.LibOpus.Live(opus_cfg),
+            bdiscord_voice_dave.LibDave.Live(dave_cfg),
+            bdiscord_voice.AudioStreamProvider.Builtin,
+            WorkloadSink,
+        } {
+            assert bdiscord_voice_opus.LibOpusDiagnostics.info().available
+            assert bdiscord_voice.DaveProvider.info().available
+            let r = run_native_workload()
+            assert r.ok
+            assert r.guilds == 3u64 && r.frames_verified > 0u64
+            assert r.tracks_started == 6u64 && r.tracks_ended == 6u64 && r.queue_finished == 3u64 && r.tracks_failed == 0u64
+            assert r.pause_isolated && r.queue_progressed && r.cancel_ok
+            assert r.dave_frames_encrypted >= r.frames_verified && r.dave_frames_decrypted >= r.frames_verified
+            assert r.opus_frames_decoded == r.frames_verified
+            assert r.contexts_active_final == 0u64 && r.contexts_opened == r.contexts_closed
+            assert r.dave_active_sessions_final == 0u64 && r.dave_sessions_created == 6u64 && r.dave_sessions_destroyed == 6u64
+            let json = WorkloadNativeReport.json(r)
+            assert json.contains("\"ok\":true") && json.contains("\"guilds\":3")
+        }
+    }
+}
+
+@tag("native")
+test "M6 multi-guild real libopus MusicRuntime scale case isolates pause and cleans up" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        bdiscord_voice_opus.LibOpusShim,
+    } {
+        let opus_cfg = wl_opus_config()
+        provide { bdiscord_voice_opus.LibOpus.Live(opus_cfg) } {
+            assert bdiscord_voice_opus.LibOpusDiagnostics.info().available
+            let r = run_scale_case(3u64)
+            assert r.ok
+            assert r.guilds == 3u64 && r.frames_sent > 0u64 && r.tracks_ended == 6u64
+            assert r.pause_isolated && r.fairness_spread_ms <= 200u64
+            assert r.contexts_active_final == 0u64 && r.contexts_opened == r.contexts_closed
+            assert r.sessions_final == 0u64 && r.transport_active_final == 0u64 && r.udp_active_final == 0u64
+            assert ScaleCaseReport.json(r).contains("\"ok\":true")
+        }
+    }
+}
+
+@tag("native")
+test "M6 provider-aware capacity rejects 32nd player and recovers after leave" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        bdiscord_voice_opus.LibOpusShim,
+    } {
+        let opus_cfg = wl_opus_config()
+        provide { bdiscord_voice_opus.LibOpus.Live(opus_cfg) } {
+            let r = run_capacity_case()
+            assert r.ok
+            assert r.effective_max_players == 31u64 && r.joined == 31u64 && r.rejected_at_capacity && r.recovery_join_ok
+            assert r.players_final == 0u64 && r.sessions_final == 0u64 && r.contexts_active_final == 0u64
+            assert CapacityReport.json(r).contains("\"ok\":true")
+        }
+    }
+}
+
+@tag("native")
+test "M6 bounded resource stress cleans up contexts sessions streams and memory" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        bdiscord_voice_opus.LibOpusShim,
+    } {
+        let opus_cfg = wl_opus_config()
+        provide { bdiscord_voice_opus.LibOpus.Live(opus_cfg) } {
+            assert bdiscord_voice_opus.LibOpusDiagnostics.info().available
+            let r = run_resource_stress_case()
+            assert r.ok
+            assert r.cycles == 32u64 && r.guilds_per_cycle == 2u64
+            assert r.joins == 64u64 && r.leaves == 64u64 && r.player_destroys == 64u64
+            assert r.tracks_started > 0u64 && r.tracks_failed == 0u64 && r.frames_sent > 0u64
+            assert r.queue_replace_ops == 64u64 && r.queue_clear_ops == 32u64 && r.track_switch_ops == 32u64
+            assert r.streams_opened == 64u64 && r.streams_closed == 64u64
+            assert r.source_failures == 64u64 && r.cancellations == 11u64 && r.context_cycles == 64u64
+            assert r.contexts_active_final == 0u64 && r.contexts_opened == r.contexts_closed
+            assert r.sessions_final == 0u64 && r.players_final == 0u64
+            assert r.transport_active_final == 0u64 && r.udp_active_final == 0u64
+            assert r.rss_after_warmup_bytes > 0u64 && r.rss_peak_bytes >= r.rss_start_bytes
+            assert r.heap_delta_bytes > 0u64
+            assert ResourceStressReport.json(r).contains("\"ok\":true")
+        }
+    }
+}
+
+@tag("native")
+test "M6.1 native provider contention completes safely with clean counters and resources" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        bdiscord_voice_opus.LibOpusShim,
+        bdiscord_voice_dave.LibDaveShim,
+    } {
+        let opus_cfg = wl_opus_config()
+        let dave_cfg = wl_dave_config()
+        provide {
+            bdiscord_voice_opus.LibOpus.Live(opus_cfg),
+            bdiscord_voice_dave.LibDave.Live(dave_cfg),
+        } {
+            assert bdiscord_voice_opus.LibOpusDiagnostics.info().available
+            assert bdiscord_voice.DaveProvider.info().available
+            let r = run_concurrency_case()
+            assert r.ok && r.completed
+            assert r.workers == 4u64 && r.iterations == 64u64 && r.dave_iterations == 32u64
+            assert r.baseline_opus_errors == 0u64 && r.contended_opus_errors == 0u64
+            assert r.baseline_dave_errors == 0u64 && r.contended_dave_errors == 0u64
+            assert r.contexts_active_final == 0u64 && r.contexts_opened == r.contexts_closed
+            assert r.dave_active_sessions_final == 0u64 && r.dave_sessions_created == r.dave_sessions_destroyed
+            assert ConcurrencyReport.json(r).contains("\"ok\":true")
+        }
+    }
+}

@@ -1,0 +1,28 @@
+/// `bdiscord_voice_opus`: optional official Xiph.Org libopus 1.6.1 provider for `bdiscord_voice`.
+///
+/// The package compiles a small C ABI shim that dynamically loads the official libopus shared
+/// library at runtime. No libopus binary is linked into core `bdiscord` or pure-Blood
+/// `bdiscord_voice`. The provider verifies the installed library's SHA-256 and fails closed when
+/// the library is missing, incompatible or fails to encode/decode.
+Package {
+    name: "bdiscord_voice_opus"
+    version: "0.17.0"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep {
+            name: "bdiscord"
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "bdiscord_voice"
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+    ]
+    ffi: Ffi {
+        symbols: ["bopus_*"]
+        common: Link {
+            c_sources: ["shim.c"]
+        }
+    }
+}

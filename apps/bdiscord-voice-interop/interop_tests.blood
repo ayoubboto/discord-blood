@@ -1,0 +1,214 @@
+/// Offline full-pipeline integration tests using the official libdave v1.3.0 and libopus 1.6.1
+/// shared libraries, pure-Blood transport encryption and real localhost UDP sockets.
+namespace bdiscord_voice_interop;
+
+priv fn dave_config() -> bdiscord_voice_dave.LibDaveConfig {
+    bdiscord_voice_dave.LibDaveConfig.official("apps/bdiscord-voice-dave/vendor/${bdiscord_voice_dave.libdave_platform_filename()}")
+}
+
+priv fn opus_config() -> bdiscord_voice_opus.LibOpusConfig needs { std.sys.Env } {
+    let .Some(path) = std.sys.Env.var_non_empty("BDISCORD_LIBOPUS_PATH") else {
+        return bdiscord_voice_opus.LibOpusConfig.official("apps/bdiscord-voice-opus/vendor/${bdiscord_voice_opus.libopus_platform_filename()}")
+    }
+    let expected = match std.sys.Env.var_non_empty("BDISCORD_LIBOPUS_SHA256") {
+        .Some(hash) => hash,
+        .None => bdiscord_voice_opus.libopus_official_sha256(),
+    }
+    bdiscord_voice_opus.LibOpusConfig { library_path: path, expected_sha256: expected }
+}
+
+priv fn hex_value(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 { return b - 48u8 }
+    if b >= 97u8 && b <= 102u8 { return b - 97u8 + 10u8 }
+    if b >= 65u8 && b <= 70u8 { return b - 65u8 + 10u8 }
+    255u8
+}
+
+priv fn hex_encode(bytes: [u8]) -> str {
+    let out = std.text.with_capacity(bytes.len() * 2u64)
+    for i in 0..bytes.len() {
+        let v = bytes[i]
+        let hi = (v >> 4u8) & 0x0fu8
+        let lo = v & 0x0fu8
+        out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+        out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+    }
+    out
+}
+
+priv fn hex_decode(text: str) -> Option<Vec<u8>> {
+    if text.len() == 0u64 || text.len() % 2u64 != 0u64 { return .None }
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < text.len() {
+        let hi = hex_value(text.byte(i))
+        let lo = hex_value(text.byte(i + 1u64))
+        if hi == 255u8 || lo == 255u8 { return .None }
+        out.push_byte((hi << 4u8) | lo)
+        i += 2u64
+    }
+    .Some(out)
+}
+
+priv fn fixture_run(args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.command("node")
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = 10_000_000_000u64
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    if out.timed_out { return .None }
+    if out.status is .Code { code: 0 } { .Some(out) } else { .None }
+}
+
+priv fn fixture_field(out: std.sys.Output, key: str) -> Option<str> {
+    let prefix = "${key}="
+    for line in out.stdout.lines() {
+        if line.starts_with(prefix) { return .Some(line[prefix.len()..].clone()) }
+    }
+    .None
+}
+
+priv fn pcm_pattern(frames: u64) -> Vec<i16> {
+    let pcm: Vec<i16> = []
+    for i in 0..frames {
+        let phase = (i % 160u64).to_i32()
+        let tri = if phase < 80i32 { phase * 200i32 } else { (160i32 - phase) * 200i32 }
+        pcm.push((tri - 8000i32).to_i16())
+        pcm.push((tri / 2i32 - 4000i32).to_i16())
+    }
+    pcm
+}
+
+priv fn pcm_energy(pcm: [i16]) -> u64 {
+    let sum = 0u64
+    for s in pcm {
+        let v = s.to_i32()
+        sum += if v < 0i32 { (-v).to_u64() } else { v.to_u64() }
+    }
+    sum
+}
+
+priv fn udp_roundtrip(packet: [u8]) -> Result<Vec<u8>, bdiscord_voice.PlaybackError> needs { std.sys.Net, std.sys.Clock } {
+    let srv: std.os.Fd = try { std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))? } catch { std.sys.IoError { .. } => return .Err(.Io) }
+    defer std.sys.Net.close_quiet(move srv)
+    let port: u16 = try { std.sys.Net.local_port(srv)? } catch { std.sys.IoError { .. } => return .Err(.Io) }
+    let cli: std.os.Fd = try { std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))? } catch { std.sys.IoError { .. } => return .Err(.Io) }
+    defer std.sys.Net.close_quiet(move cli)
+    let sent: u64 = try { std.sys.Net.send_to(cli, std.sys.SocketAddr.localhost(port), packet)? } catch { std.sys.IoError { .. } => return .Err(.Io) }
+    if sent != packet.len() { return .Err(.Io) }
+    let nonblock = try { std.sys.Net.set_nonblocking(srv, true)?; true } catch { std.sys.IoError { .. } => false }
+    if !nonblock { return .Err(.Io) }
+    let deadline = std.sys.Clock.now() / 1_000_000u64 + 1_000u64
+    while std.sys.Clock.now() / 1_000_000u64 <= deadline {
+        let buf = std.bytes.Bytes.new()
+        let got: Result<u64, bdiscord_voice.PlaybackError> = try {
+            let info = std.sys.Net.recv_from(srv, mut buf, 4096u64)?
+            .Ok(info.len)
+        } catch {
+            e => if e.kind is std.sys.IoKind.WouldBlock { .Ok(0u64) } else { .Err(bdiscord_voice.PlaybackError.Io) },
+        }
+        match got {
+            .Ok(n) => {
+                if n > 0u64 { return .Ok(std.bytes.Bytes.into_vec(move buf)) }
+                std.sys.Clock.sleep(std.time.millis(1i64))
+            },
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Err(.Io)
+}
+
+@tag("native")
+test "full offline pipeline: PCM -> libopus -> libdave -> transport -> localhost UDP -> decrypt -> decode" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks, bdiscord_voice_dave.LibDaveShim, bdiscord_voice_opus.LibOpusShim } {
+      let dcfg = dave_config()
+      let ocfg = opus_config()
+      provide { bdiscord_voice_dave.LibDave.Live(dcfg), bdiscord_voice_opus.LibOpus.Live(ocfg) } {
+        let dave_info = bdiscord_voice.DaveProvider.info()
+        let opus_info = bdiscord_voice_opus.LibOpusDiagnostics.info()
+        assert dave_info.available && opus_info.available
+        let group_id = 987654321u64
+        let user_a = "1111222233334444"
+        let user_b = "5555666677778888"
+        let .Ok(a) = bdiscord_voice.DaveProvider.create_session(group_id, 1u16, user_a, .None) else { assert false; return }
+        let .Ok(b) = bdiscord_voice.DaveProvider.create_session(group_id, 1u16, user_b, .None) else { assert false; return }
+        let .Ok(kp_b) = bdiscord_voice.DaveProvider.key_package(b) else { assert false; return }
+        let add_args: Vec<str> = ["scripts/libdave-interop-fixture.mjs", "add", "987654321", hex_encode(kp_b.view_of())]
+        let .Some(add_out) = fixture_run(add_args) else { assert false; return }
+        let .Some(ext_hex) = fixture_field(add_out, "external_sender") else { assert false; return }
+        let .Some(prop_hex) = fixture_field(add_out, "proposal") else { assert false; return }
+        let .Some(ext_bytes) = hex_decode(ext_hex) else { assert false; return }
+        let .Some(prop_bytes) = hex_decode(prop_hex) else { assert false; return }
+        assert bdiscord_voice.DaveProvider.set_external_sender(a, ext_bytes.view_of()) is .Ok(_)
+        assert bdiscord_voice.DaveProvider.set_external_sender(b, ext_bytes.view_of()) is .Ok(_)
+        assert bdiscord_voice.DaveProvider.add_recognized_user(a, user_b) is .Ok(_)
+        assert bdiscord_voice.DaveProvider.add_recognized_user(b, user_a) is .Ok(_)
+        let .Ok(.Some(commit_welcome)) = bdiscord_voice.DaveProvider.process_proposals(a, prop_bytes.view_of()) else { assert false; return }
+        let split_args: Vec<str> = ["scripts/libdave-interop-fixture.mjs", "split", hex_encode(commit_welcome.view_of())]
+        let .Some(split_out) = fixture_run(split_args) else { assert false; return }
+        let .Some(commit_hex) = fixture_field(split_out, "commit") else { assert false; return }
+        let .Some(welcome_hex) = fixture_field(split_out, "welcome") else { assert false; return }
+        let .Some(commit_bytes) = hex_decode(commit_hex) else { assert false; return }
+        let .Some(welcome_bytes) = hex_decode(welcome_hex) else { assert false; return }
+        assert bdiscord_voice.DaveProvider.process_commit(a, commit_bytes.view_of()) is .Ok(bdiscord_voice.DaveCommitOutcome.Applied)
+        assert bdiscord_voice.DaveProvider.process_welcome(b, welcome_bytes.view_of()) is .Ok(bdiscord_voice.DaveWelcomeOutcome.Joined)
+        assert bdiscord_voice.DaveProvider.prepare_media(a, user_a) is .Ok(_)
+        assert bdiscord_voice.DaveProvider.prepare_media(b, user_b) is .Ok(_)
+
+        // Stage 1: synthetic PCM -> official libopus.
+        let pcm = pcm_pattern(960u64)
+        let .Ok(frames) = bdiscord_voice.AudioEncoder.encode_pcm_48k_stereo(pcm.view_of(), 960u32) else { assert false; return }
+        assert frames.len() == 1u64 && frames[0u64].samples == 960u32
+        let opus_bytes = frames[0u64].bytes.clone()
+        let key: [u8; 32] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8]
+        let modes: [str; 2] = ["aead_aes256_gcm_rtpsize", "aead_xchacha20_poly1305_rtpsize"]
+        for mi in 0..2u64 {
+            let mode = modes[mi]
+            // Stage 2: official libdave frame encryption.
+            let .Ok(ciphertext) = bdiscord_voice.DaveProvider.encrypt_media(a, 0x11223344u32, opus_bytes.view_of()) else { assert false; return }
+            assert ciphertext.len() > opus_bytes.len()
+            // Stage 3: RTP/transport protection.
+            let .Ok(sender) = bdiscord_voice.MediaTransport.new(mode, key, 0x11223344u32, 7u16, 1000u32) else { assert false; return }
+            let .Ok(packet) = sender.seal_opus(ciphertext.view_of(), 960u32) else { assert false; return }
+            // Stage 4: real localhost UDP send/receive.
+            let .Ok(received) = udp_roundtrip(packet.view_of()) else { assert false; return }
+            assert received.len() == packet.len()
+            // Stage 5: receive-side transport verification.
+            let .Ok(receiver) = bdiscord_voice.MediaTransport.new(mode, key, 0x11223344u32, 7u16, 1000u32) else { assert false; return }
+            let .Ok(opened) = receiver.open_packet(received.view_of()) else { assert false; return }
+            assert opened.ssrc == 0x11223344u32 && opened.sequence == 7u16 && opened.timestamp == 1000u32
+            assert opened.payload == ciphertext
+            // Stage 6: official libdave decryption by the peer session.
+            let .Ok(plain) = bdiscord_voice.DaveProvider.decrypt_media(b, user_a, opened.payload.view_of()) else { assert false; return }
+            assert plain == opus_bytes
+            // Stage 7: official libopus decode back to PCM.
+            let .Ok(decoded) = bdiscord_voice.AudioEncoder.decode_opus_48k_stereo(plain.view_of(), 960u32) else { assert false; return }
+            assert decoded.len() == 1920u64 && pcm_energy(decoded.view_of()) > 100_000u64
+            // Tampered transport packet is rejected before DAVE decryption.
+            let tampered = received.clone()
+            tampered[12u64] = tampered[12u64] ^ 1u8
+            assert receiver.open_packet(tampered.view_of()) is .Err(bdiscord_voice.MediaTransportError.CryptoFailed)
+        }
+        assert bdiscord_voice.DaveProvider.destroy_session(a) is .Ok(_)
+        assert bdiscord_voice.DaveProvider.destroy_session(b) is .Ok(_)
+        assert bdiscord_voice.DaveProvider.diagnostics().active_sessions == 0u64
+      }
+    }
+}
+
+test "media transport handles RTP sequence and timestamp rollover" {
+    let key: [u8; 32] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8]
+    let .Ok(t) = bdiscord_voice.MediaTransport.new("aead_aes256_gcm_rtpsize", key, 99u32, 0xffffu16, 0xffff_ff00u32) else { assert false; return }
+    let payload: Vec<u8> = [0xF8u8, 1u8, 2u8, 3u8]
+    let .Ok(p1) = t.seal_opus(payload.view_of(), 960u32) else { assert false; return }
+    assert p1[2u64] == 0xffu8 && p1[3u64] == 0xffu8
+    assert p1[4u64] == 0xffu8 && p1[5u64] == 0xffu8 && p1[6u64] == 0xffu8 && p1[7u64] == 0x00u8
+    let .Ok(p2) = t.seal_opus(payload.view_of(), 960u32) else { assert false; return }
+    assert p2[2u64] == 0u8 && p2[3u64] == 0u8
+    assert p2[4u64] == 0u8 && p2[5u64] == 0u8 && p2[6u64] == 0x02u8 && p2[7u64] == 0xc0u8
+    assert t.sequence() == 1u16 && t.timestamp() == 0x0000_0680u32
+    let .Ok(rx) = bdiscord_voice.MediaTransport.new("aead_aes256_gcm_rtpsize", key, 99u32, 0u16, 0u32) else { assert false; return }
+    let .Ok(opened) = rx.open_packet(p2.view_of()) else { assert false; return }
+    assert opened.sequence == 0u16 && opened.timestamp == 0x0000_02c0u32 && opened.payload == payload
+}
+
+

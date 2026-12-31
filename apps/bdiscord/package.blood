@@ -2,12 +2,15 @@
 /// WebSocket loop that identifies, heartbeats and answers messages.
 Package {
     name: "bdiscord"
-    version: "0.16.0"
+    version: "0.17.0"
     src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     test_deps: [
         Dep { name: "verify", source: .Blood }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
     ]
 }

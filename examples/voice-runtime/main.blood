@@ -1,0 +1,265 @@
+/// Offline effectful command-to-manager integration example.
+///
+/// `VoiceRuntimeApp` is a normal `bdiscord.AppHandlers` layer (no second command framework).
+/// Its handlers validate typed options, check the runtime cancellation token and submit a typed
+/// `VoiceCommand` to `bdiscord_voice.VoiceCommandRuntime`. The runtime owns the real
+/// `VoiceManager`; a bounded pump executes queued commands and drives the manager. Gateway
+/// credentials still arrive only through `bdiscord.GatewayBridge`.
+namespace voice_runtime;
+
+// Minimal offline transport/UDP seams. No sockets are opened; the manager can reach
+// AwaitingGateway/AwaitingHello without any live Discord connection.
+priv layer DemoTransport: bdiscord_voice.VoiceTransport {
+    fn connect(url: str, now_ms: u64) -> Result<u64, bdiscord_voice.VoiceTransportError> {
+        let _ = url
+        let _ = now_ms
+        .Ok(1u64)
+    }
+    fn send_text(id: u64, text: str, deadline_ms: u64) -> Result<(), bdiscord_voice.VoiceTransportError> {
+        let _ = id
+        let _ = text
+        let _ = deadline_ms
+        .Ok(())
+    }
+    fn send_binary(id: u64, bytes: [u8], deadline_ms: u64) -> Result<(), bdiscord_voice.VoiceTransportError> {
+        let _ = id
+        let _ = bytes
+        let _ = deadline_ms
+        .Ok(())
+    }
+    fn next_event(id: u64, deadline_ms: u64) -> Result<Option<bdiscord_voice.VoiceEvent>, bdiscord_voice.VoiceTransportError> {
+        let _ = id
+        let _ = deadline_ms
+        .Err(bdiscord_voice.VoiceTransportError { kind: .Timeout, detail: "offline demo timeout" })
+    }
+    fn close(id: u64, code: u16, timeout_ms: u64) {
+        let _ = id
+        let _ = code
+        let _ = timeout_ms
+    }
+    fn abort(id: u64) { let _ = id }
+}
+
+priv layer DemoUdp: bdiscord_voice.VoiceUdp {
+    fn open() -> Result<u64, bdiscord_voice.VoiceUdpError> { .Ok(1u64) }
+    fn open_for(address: str) -> Result<u64, bdiscord_voice.VoiceUdpError> {
+        let _ = address
+        .Ok(1u64)
+    }
+    fn send_to(id: u64, address: str, port: u16, bytes: [u8]) -> Result<(), bdiscord_voice.VoiceUdpError> {
+        let _ = id
+        let _ = address
+        let _ = port
+        let _ = bytes
+        .Ok(())
+    }
+    fn recv_from(id: u64, max_bytes: u64, timeout_ms: u64) -> Result<Option<Vec<u8>>, bdiscord_voice.VoiceUdpError> {
+        let _ = id
+        let _ = max_bytes
+        let _ = timeout_ms
+        .Ok(.None)
+    }
+    fn close(id: u64) { let _ = id }
+}
+
+/// Minimal offline HandlerRuntime for the example. No HTTP requests are issued.
+priv layer OfflineRuntime(now: u64): bdiscord.HandlerRuntime needs { std.tasks.Tasks } {
+    fn config() -> bdiscord.RuntimeConfig { bdiscord.RuntimeConfig.default() }
+    fn config_valid() -> bool { true }
+    fn request(method: str, path: str, body: str) -> bdiscord.RestResult {
+        let _ = method
+        let _ = path
+        let _ = body
+        bdiscord.RestResult { outcome: .NotSent, error: "offline" }
+    }
+    fn request_reason(method: str, path: str, body: str, reason: str) -> bdiscord.RestResult {
+        let _ = reason
+        bdiscord.RestResult { outcome: .NotSent, error: "offline" }
+    }
+    fn now_ms() -> u64 { now }
+    fn log(level: bdiscord.LogLevel, target: str, message: str, fields: Vec<(str, str)>) {
+        let _ = level
+        let _ = target
+        let _ = message
+        let _ = fields
+    }
+    fn is_cancelled(token: Option<std.tasks.CancelToken>) -> bool {
+        match token {
+            .Some(t) => t.is_cancelled(),
+            .None => false,
+        }
+    }
+    fn metrics() -> bdiscord.HandlerMetrics { bdiscord.HandlerMetrics {} }
+}
+
+priv fn reply_submitted(result: Result<u64, bdiscord_voice.VoiceError>, label: str) -> Result<bdiscord.Reply, bdiscord.CommandError> {
+    match result {
+        .Ok(id) => .Ok(bdiscord.reply("${label} queued request=${id}")),
+        .Err(e) => {
+            if e is .Cancelled { return .Err(bdiscord.CommandError.cancelled()) }
+            if e is .QueueFull { return .Err(bdiscord.CommandError.capacity()) }
+            if e is .InvalidGuild || e is .InvalidChannel {
+                return .Err(bdiscord.CommandError.validation("channel", bdiscord_voice.VoiceError.message(e)))
+            }
+            .Err(bdiscord.CommandError.internal())
+        },
+    }
+}
+
+priv fn require_connect(ctx: bdiscord.CommandContext) -> Result<(), bdiscord.CommandError> {
+    if (ctx.event.permissions & bdiscord_voice.PERMISSION_CONNECT) == 0u64 {
+        return .Err(bdiscord.CommandError.permission("CONNECT permission is required"))
+    }
+    .Ok(())
+}
+
+/// The real effectful command router for the example. Handlers never call VoiceManager directly
+/// and never touch sockets; they only submit typed commands to the bounded runtime queue.
+priv layer VoiceRuntimeApp: bdiscord.AppHandlers needs { bdiscord.HandlerRuntime, bdiscord_voice.VoiceCommandRuntime, std.tasks.Tasks } {
+    fn slash(ctx: bdiscord.CommandContext) -> Result<bdiscord.Reply, bdiscord.CommandError> {
+        if bdiscord.HandlerRuntime.is_cancelled(ctx.cancel) { return .Err(bdiscord.CommandError.cancelled()) }
+        let name = ctx.command.clone()
+        let guild = ctx.event.guild.clone()
+        if name == "voice-join" {
+            require_connect(ctx)?
+            let channel = (ctx.options.optional_text("channel") ?? ctx.event.channel).clone()
+            match bdiscord_voice.validate_channel_id(channel) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(bdiscord.CommandError.validation("channel", bdiscord_voice.VoiceError.message(e))),
+            }
+            let cmd = bdiscord_voice.VoiceCommand.Join {
+                guild_id: guild,
+                channel_id: channel,
+                options: bdiscord_voice.JoinOptions { self_mute: false, self_deaf: false },
+            }
+            return reply_submitted(bdiscord_voice.VoiceCommandRuntime.submit(cmd, ctx.deadline_ms, ctx.cancel), "voice join")
+        }
+        if name == "voice-move" {
+            require_connect(ctx)?
+            let channel = ctx.options.text("channel")?
+            match bdiscord_voice.validate_channel_id(channel) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(bdiscord.CommandError.validation("channel", bdiscord_voice.VoiceError.message(e))),
+            }
+            let cmd = bdiscord_voice.VoiceCommand.Move {
+                guild_id: guild,
+                channel_id: channel,
+                options: bdiscord_voice.JoinOptions { self_mute: false, self_deaf: false },
+            }
+            return reply_submitted(bdiscord_voice.VoiceCommandRuntime.submit(cmd, ctx.deadline_ms, ctx.cancel), "voice move")
+        }
+        if name == "voice-leave" {
+            let cmd = bdiscord_voice.VoiceCommand.Leave { guild_id: guild }
+            return reply_submitted(bdiscord_voice.VoiceCommandRuntime.submit(cmd, ctx.deadline_ms, ctx.cancel), "voice leave")
+        }
+        if name == "voice-cancel" {
+            let cmd = bdiscord_voice.VoiceCommand.Cancel { guild_id: guild }
+            return reply_submitted(bdiscord_voice.VoiceCommandRuntime.submit(cmd, ctx.deadline_ms, ctx.cancel), "voice cancel")
+        }
+        if name == "voice-status" {
+            match bdiscord_voice.VoiceCommandRuntime.status(guild) {
+                .Some(st) => .Ok(bdiscord.reply("voice status: channel=${st.channel_id} phase=${st.phase.name()} media_ready=${st.readiness.media_ready} dave_ready=${st.readiness.dave_ready}")),
+                .None => .Ok(bdiscord.reply("voice status: disconnected")),
+            }
+        } else {
+            .Err(bdiscord.CommandError.user("unknown voice command"))
+        }
+    }
+}
+
+priv fn slash_event(name: str, channel: str, permissions: u64) -> bdiscord.CommandContext {
+    let e = bdiscord.Event { kind: "slash", name: name.clone(), guild: "10", channel: channel.clone(), user_id: "1000", permissions }
+    bdiscord.CommandContext {
+        event: e.clone(),
+        command: name.clone(),
+        options: bdiscord.CommandOptions { event: e.clone() },
+        now_ms: 0u64,
+        cancel: .None,
+        deadline_ms: 5_000u64,
+    }
+}
+
+priv fn demo_summary() -> str needs { std.tasks.Tasks, bdiscord_voice.VoiceTransport, bdiscord_voice.VoiceUdp } {
+    let bridge = bdiscord.GatewayBridge.new()
+    let shared = bdiscord.GatewayBridge.share(bridge)
+    let manager = bdiscord_voice.VoiceManager.with_bridge(bdiscord_voice.VoiceConfig.default(), move shared)
+    let out = std.text.with_capacity(512u64)
+    provide { bdiscord_voice.VoiceCommandRuntime.Live(move manager), OfflineRuntime(0u64), VoiceRuntimeApp } {
+        let joined = bdiscord.AppHandlers.slash(slash_event("voice-join", "20", bdiscord_voice.PERMISSION_CONNECT))
+        match joined {
+            .Ok(r) => out.push("join_reply=${r.data} "),
+            .Err(_) => out.push("join_failed "),
+        }
+        let _ = bdiscord_voice.VoiceCommandRuntime.pump(10u64)
+        bdiscord.GatewayBridge.push_voice_event(bridge, bdiscord.GatewayVoiceEvent.VoiceState {
+            guild: "10", channel: "20", user_id: "1000", session_id: "demo-session", self_mute: false, self_deaf: false,
+        })
+        bdiscord.GatewayBridge.push_voice_event(bridge, bdiscord.GatewayVoiceEvent.VoiceServer {
+            guild: "10", token: "demo-voice-token", endpoint: "voice.example.test:443",
+        })
+        let _ = bdiscord_voice.VoiceCommandRuntime.pump(20u64)
+        let status = bdiscord.AppHandlers.slash(slash_event("voice-status", "20", bdiscord_voice.PERMISSION_CONNECT))
+        match status {
+            .Ok(r) => out.push("status_reply=${r.data} "),
+            .Err(_) => out.push("status_failed "),
+        }
+        let cancelled = bdiscord.AppHandlers.slash(slash_event("voice-cancel", "20", bdiscord_voice.PERMISSION_CONNECT))
+        match cancelled {
+            .Ok(r) => out.push("cancel_reply=${r.data} "),
+            .Err(_) => out.push("cancel_failed "),
+        }
+        let _ = bdiscord_voice.VoiceCommandRuntime.pump(30u64)
+        let after = bdiscord_voice.VoiceCommandRuntime.status("10")
+        if after is .None { out.push("after_cancel=disconnected ") } else { out.push("after_cancel=still_active ") }
+        let diag = bdiscord_voice.VoiceCommandRuntime.diagnostics()
+        out.push("accepted=${diag.metrics.accepted} processed=${diag.metrics.processed} active=${diag.manager.active_sessions}")
+        let _ = bdiscord_voice.VoiceCommandRuntime.shutdown(40u64)
+    }
+    bdiscord.GatewayBridge.close(move bridge)
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let summary = provide { DemoTransport, DemoUdp, std.tasks.Tasks = std.tasks.PoolTasks } { demo_summary() }
+    std.sys.Stdio.write_out("${summary}\n") ?? return 1u8
+    0u8
+}
+
+test "effectful AppHandlers submits to the bounded runtime and executes against VoiceManager" {
+    provide { DemoTransport, DemoUdp, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let summary = demo_summary()
+        assert summary.contains("voice join queued request=1")
+        assert summary.contains("phase=awaiting_hello") && summary.contains("media_ready=false") && summary.contains("dave_ready=false")
+        assert summary.contains("voice cancel queued request=2")
+        assert summary.contains("after_cancel=disconnected")
+        assert summary.contains("active=0")
+    }
+}
+
+test "effectful handler checks permission and cancellation before queueing" {
+    provide { DemoTransport, DemoUdp, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let bridge = bdiscord.GatewayBridge.new()
+        let shared = bdiscord.GatewayBridge.share(bridge)
+        let manager = bdiscord_voice.VoiceManager.with_bridge(bdiscord_voice.VoiceConfig.default(), move shared)
+        provide { bdiscord_voice.VoiceCommandRuntime.Live(move manager), OfflineRuntime(0u64), VoiceRuntimeApp } {
+            let denied = bdiscord.AppHandlers.slash(slash_event("voice-join", "20", 0u64))
+            assert denied is .Err(_)
+            let src = std.tasks.CancelSource.new()
+            src.cancel()
+            let e = bdiscord.Event { kind: "slash", name: "voice-join", guild: "10", channel: "20", user_id: "1000", permissions: bdiscord_voice.PERMISSION_CONNECT }
+            let ctx = bdiscord.CommandContext {
+                event: e.clone(), command: "voice-join", options: bdiscord.CommandOptions { event: e.clone() },
+                now_ms: 0u64, cancel: .Some(src.token()), deadline_ms: 5_000u64,
+            }
+            let cancelled = bdiscord.AppHandlers.slash(ctx)
+            assert cancelled is .Err(_)
+            std.tasks.CancelSource.close(move src)
+            let diag = bdiscord_voice.VoiceCommandRuntime.diagnostics()
+            assert diag.metrics.submitted == 0u64 && diag.metrics.accepted == 0u64
+            let _ = bdiscord_voice.VoiceCommandRuntime.shutdown(10u64)
+        }
+        bdiscord.GatewayBridge.close(move bridge)
+    }
+}
+
+

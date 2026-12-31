@@ -1,0 +1,38 @@
+Package {
+    name: "music_bot_production"
+    version: "0.17.0"
+    entry: "music_bot_production.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep {
+            name: "bdiscord"
+            source: .Path { path: "../../apps/bdiscord" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "bdiscord_voice"
+            source: .Path { path: "../../apps/bdiscord-voice" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "bdiscord_voice_opus"
+            source: .Path { path: "../../apps/bdiscord-voice-opus" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+            allow_ffi: true
+        }
+        Dep {
+            name: "bdiscord_voice_dave"
+            source: .Path { path: "../../apps/bdiscord-voice-dave" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+            allow_ffi: true
+        }
+        Dep {
+            name: "music_bot"
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+    ]
+    ffi: Ffi {
+        symbols: ["bdave_*", "bopus_*"]
+    }
+}

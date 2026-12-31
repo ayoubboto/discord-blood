@@ -203,7 +203,7 @@ pub fn Client.register_global(bot: Client, mut api: Rest, app: str) -> Result<u6
 /// Start a live bot with standard Blood providers. Register only when explicitly requested.
 pub fn Client.start(bot: Client, seconds: u64, register: bool) -> u8 needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
-    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls
 } {
     let control = RunControl.new()
     bot.start_controlled(seconds,register,control)
@@ -213,7 +213,7 @@ pub fn Client.start(bot: Client, seconds: u64, register: bool) -> u8 needs {
 /// Gateway and therefore does not consume the stop handle.
 pub fn Client.start_controlled(bot: Client, seconds: u64, register: bool, control: RunControl) -> u8 needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env,
-    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks, tls.Tls
 } {
     let .Some(token) = std.sys.Env.var_non_empty(bot.token_env) else {
         std.sys.Stdio.eprintln("Set ${bot.token_env}")

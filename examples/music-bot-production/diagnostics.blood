@@ -1,0 +1,394 @@
+/// Opt-in, bounded, sanitized production diagnostics. Only fixed enum/status names and numeric
+/// counters are emitted; tokens, session credentials, keys, raw payloads, private ids, paths and
+/// user audio are never accepted or rendered here.
+namespace music_bot_production;
+
+@derive(Copy, Eq, Show)
+pub struct ProductionDiagnosticsConfig {
+    pub enabled: bool = false,
+    pub interval_ms: u64 = 10_000u64,
+}
+
+pub fn ProductionDiagnosticsConfig.default() -> ProductionDiagnosticsConfig {
+    ProductionDiagnosticsConfig {}
+}
+
+pub fn ProductionDiagnosticsConfig.validate(c: ProductionDiagnosticsConfig) -> Result<(), str> {
+    if c.interval_ms < 1_000u64 || c.interval_ms > 600_000u64 {
+        return .Err("diagnostics interval_ms must be between 1000 and 600000")
+    }
+    .Ok(())
+}
+
+/// Parse diagnostics opt-in and interval from environment. Disabled by default; malformed
+/// values fail closed to disabled/default without echoing raw values.
+pub fn production_diagnostics_config_from_env() -> Result<ProductionDiagnosticsConfig, str> needs { std.sys.Env } {
+    let cfg = ProductionDiagnosticsConfig.default()
+    if std.sys.Env.var_non_empty("MUSIC_BOT_DIAGNOSTICS") is .Some(raw) {
+        let v = raw.trim()
+        if v == "1" || v == "true" || v == "on" || v == "json" {
+            cfg.enabled = true
+        } else if v == "0" || v == "false" || v == "off" || v == "none" {
+            cfg.enabled = false
+        } else {
+            return .Err("MUSIC_BOT_DIAGNOSTICS must be off/0/false or on/1/true/json")
+        }
+    }
+    if std.sys.Env.var_non_empty("MUSIC_BOT_DIAGNOSTICS_INTERVAL_MS") is .Some(text) {
+        let ms = std.num.parse_u64(text.trim()) ?? 0u64
+        if ms == 0u64 { return .Err("MUSIC_BOT_DIAGNOSTICS_INTERVAL_MS must be a positive unsigned integer") }
+        cfg.interval_ms = ms
+    }
+    match ProductionDiagnosticsConfig.validate(cfg) {
+        .Ok(_) => .Ok(cfg),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn production_safe_stop_reason(raw: str) -> str {
+    if raw == "none" || raw == "unauthorized_participant" || raw == "no_authorized_participant"
+        || raw == "unexpected_voice_channel" || raw == "participant_state_stale" {
+        return raw.clone()
+    }
+    "other"
+}
+
+pub fn production_safe_mode(raw: str) -> str {
+    if raw == "aead_aes256_gcm_rtpsize" || raw == "aead_xchacha20_poly1305_rtpsize" {
+        return raw.clone()
+    }
+    if raw.len() == 0u64 { return "none" }
+    "unknown"
+}
+
+pub fn production_safe_label(raw: str) -> str {
+    if raw == "periodic" || raw == "final" || raw == "startup_failure" || raw == "shutdown_timeout"
+        || raw == "idle" || raw == "awaiting_gateway" || raw == "connecting" || raw == "awaiting_hello"
+        || raw == "awaiting_ready" || raw == "awaiting_discovery" || raw == "awaiting_session"
+        || raw == "ready" || raw == "resuming" || raw == "awaiting_resumed" || raw == "reconnecting"
+        || raw == "closing" || raw == "closed" || raw == "failed" || raw == "buffering"
+        || raw == "playing" || raw == "paused" || raw == "stopped" || raw == "completed"
+        || raw == "off" || raw == "one" || raw == "all" {
+        return raw.clone()
+    }
+    "unknown"
+}
+
+pub fn production_safe_failure(raw: str) -> str {
+    if raw.len() == 0u64 { return "none" }
+    // Fixed allowlist of stable, credential-free error names from bdiscord_voice VoiceError,
+    // DaveError, provider integrity diagnostics and voice-manager DAVE failure codes. Unknown
+    // or caller-supplied values still fail closed to "other".
+    if raw == "reconnect_exhausted" || raw == "transport_unavailable" || raw == "transport_protocol"
+        || raw == "connection_timeout" || raw == "heartbeat_timeout" || raw == "protocol_error"
+        || raw == "dave_unavailable" || raw == "unsupported_encryption_mode" || raw == "invalid_endpoint"
+        || raw == "invalid_user_id" || raw == "gateway_unavailable" || raw == "cancelled"
+        || raw == "queue_full" || raw == "media_not_ready" || raw == "not_ready" || raw == "not_in_voice"
+        || raw == "discovery_timeout" || raw == "invalid_guild" || raw == "invalid_channel"
+        || raw == "missing_voice_intent" || raw == "missing_permission" || raw == "already_in_voice"
+        || raw == "session_limit" || raw == "internal" || raw == "dave_error"
+        || raw == "library_path_missing" || raw == "library_load_failed" || raw == "library_unreadable"
+        || raw == "library_path_mismatch" || raw == "integrity_mismatch" || raw == "integrity_failed"
+        || raw == "incompatible_protocol" || raw == "incompatible_library" || raw == "missing_symbols"
+        || raw == "provider_unavailable" || raw == "unsupported_platform" || raw == "init_failed"
+        || raw == "not_initialized" || raw == "invalid_state" || raw == "invalid_argument"
+        || raw == "mls_failure" || raw == "key_package_failed" || raw == "commit_failed"
+        || raw == "welcome_failed" || raw == "key_ratchet_failed" || raw == "crypto_failed"
+        || raw == "native_failure" || raw == "dave_frame_error" || raw == "invalid_external_sender"
+        || raw == "missing_self_user" || raw == "none" {
+        return raw.clone()
+    }
+    "other"
+}
+
+@derive(Eq, Show)
+pub struct ProductionDiagnosticsSnapshot {
+    pub event: str = "periodic",
+    pub elapsed_ms: u64 = 0u64,
+    pub connection_phase: str = "idle",
+    pub transport_ready: bool = false,
+    pub transport_encryption_ready: bool = false,
+    pub dave_required: bool = false,
+    pub dave_ready: bool = false,
+    pub dave_protocol_version: u16 = 0u16,
+    pub dave_provider_available: bool = false,
+    pub dave_provider_integrity_verified: bool = false,
+    pub dave_provider_library_loaded: bool = false,
+    pub dave_provider_max_protocol_version: u16 = 0u16,
+    pub dave_provider_error: str = "none",
+    pub media_frames_encrypted: u64 = 0u64,
+    pub media_frames_decrypted: u64 = 0u64,
+    pub media_encrypt_failures: u64 = 0u64,
+    pub media_frames_sent: u64 = 0u64,
+    pub media_frames_blocked: u64 = 0u64,
+    pub media_send_failures: u64 = 0u64,
+    pub media_bytes_sent: u64 = 0u64,
+    pub selected_mode: str = "none",
+    pub audio_ready: bool = false,
+    pub playback_ready: bool = false,
+    pub media_transport_enabled: bool = false,
+    pub media_ready: bool = false,
+    pub playback_state: str = "idle",
+    pub queue_depth: u64 = 0u64,
+    pub upcoming_depth: u64 = 0u64,
+    pub position_ms: u64 = 0u64,
+    pub duration_ms: u64 = 0u64,
+    pub volume: f32 = 1.0f32,
+    pub repeat_mode: str = "off",
+    pub timing_drift_ms: i64 = 0i64,
+    pub timing_max_drift_ms: u64 = 0u64,
+    pub timing_jitter_ms: u64 = 0u64,
+    pub timing_max_deadline_lateness_ms: u64 = 0u64,
+    pub timing_late_frames: u64 = 0u64,
+    pub timing_missed_deadlines: u64 = 0u64,
+    pub timing_max_consecutive_late_frames: u64 = 0u64,
+    pub timing_overruns: u64 = 0u64,
+    pub timing_underruns: u64 = 0u64,
+    pub timing_catch_up_bursts: u64 = 0u64,
+    pub timing_max_catch_up_frames: u64 = 0u64,
+    pub timing_max_delivery_gap_ms: u64 = 0u64,
+    pub timing_frames_played: u64 = 0u64,
+    pub timing_frames_dropped: u64 = 0u64,
+    pub timing_frames_skipped: u64 = 0u64,
+    pub timing_delayed_frames: u64 = 0u64,
+    pub lifetime: bdiscord_voice.PlaybackLifetimeMetrics = bdiscord_voice.PlaybackLifetimeMetrics {},
+    pub reconnects: u64 = 0u64,
+    pub reconnect_attempts: u64 = 0u64,
+    pub resumes_sent: u64 = 0u64,
+    pub resumes_succeeded: u64 = 0u64,
+    pub timeouts: u64 = 0u64,
+    pub failures: u64 = 0u64,
+    pub failure_category: str = "none",
+    pub dave_failure_category: str = "none",
+    pub active_sessions: u64 = 0u64,
+    pub open_ws: u64 = 0u64,
+    pub open_udp: u64 = 0u64,
+    pub active_players: u64 = 0u64,
+    pub active_contexts: u64 = 0u64,
+    pub contexts_opened: u64 = 0u64,
+    pub contexts_closed: u64 = 0u64,
+    pub dave_sessions_created: u64 = 0u64,
+    pub dave_sessions_destroyed: u64 = 0u64,
+    pub dave_active_sessions: u64 = 0u64,
+    pub dave_key_packages_sent: u64 = 0u64,
+    pub dave_external_senders: u64 = 0u64,
+    pub dave_proposals_sent: u64 = 0u64,
+    pub dave_commits_processed: u64 = 0u64,
+    pub dave_welcomes_processed: u64 = 0u64,
+    pub dave_transition_ready_sent: u64 = 0u64,
+    pub dave_invalid_commit_welcome_sent: u64 = 0u64,
+    pub dave_execute_transitions: u64 = 0u64,
+    pub dave_ready_events: u64 = 0u64,
+    pub dave_external_sender_seen: bool = false,
+    pub dave_recognized_users: u64 = 0u64,
+    pub native_logs_discarded: u64 = 0u64,
+    pub cleanup_complete: bool = false,
+    pub shutdown_duration_ms: u64 = 0u64,
+    pub shutdown_bounded: bool = false,
+    pub safety_known: bool = false,
+    pub safety_authorized_present: u64 = 0u64,
+    pub safety_unauthorized_present: u64 = 0u64,
+    pub safety_blocked_playback: u64 = 0u64,
+    pub safety_denied_interactions: u64 = 0u64,
+    pub safety_denied_joins: u64 = 0u64,
+    pub safety_stop_reason: str = "none",
+}
+
+pub fn ProductionDiagnosticsSnapshot.json(s: ProductionDiagnosticsSnapshot) -> str {
+    let out = std.text.with_capacity(2048u64)
+    out.push("{\"event\":\"${production_safe_label(s.event)}\"")
+    out.push(",\"elapsed_ms\":${s.elapsed_ms}")
+    out.push(",\"connection_phase\":\"${production_safe_label(s.connection_phase)}\"")
+    out.push(",\"transport_ready\":${if s.transport_ready { "true" } else { "false" }}")
+    out.push(",\"transport_encryption_ready\":${if s.transport_encryption_ready { "true" } else { "false" }}")
+    out.push(",\"dave_required\":${if s.dave_required { "true" } else { "false" }}")
+    out.push(",\"dave_ready\":${if s.dave_ready { "true" } else { "false" }}")
+    out.push(",\"dave_protocol_version\":${s.dave_protocol_version}")
+    out.push(",\"dave_provider_available\":${if s.dave_provider_available { "true" } else { "false" }}")
+    out.push(",\"dave_provider_integrity_verified\":${if s.dave_provider_integrity_verified { "true" } else { "false" }}")
+    out.push(",\"dave_provider_library_loaded\":${if s.dave_provider_library_loaded { "true" } else { "false" }}")
+    out.push(",\"dave_provider_max_protocol_version\":${s.dave_provider_max_protocol_version}")
+    out.push(",\"dave_provider_error\":\"${production_safe_failure(s.dave_provider_error)}\"")
+    out.push(",\"media\":{\"frames_encrypted\":${s.media_frames_encrypted},\"frames_decrypted\":${s.media_frames_decrypted},\"encrypt_failures\":${s.media_encrypt_failures},\"frames_sent\":${s.media_frames_sent},\"frames_blocked\":${s.media_frames_blocked},\"send_failures\":${s.media_send_failures},\"bytes_sent\":${s.media_bytes_sent}}")
+    out.push(",\"selected_mode\":\"${production_safe_mode(s.selected_mode)}\"")
+    out.push(",\"audio_ready\":${if s.audio_ready { "true" } else { "false" }}")
+    out.push(",\"playback_ready\":${if s.playback_ready { "true" } else { "false" }}")
+    out.push(",\"media_transport_enabled\":${if s.media_transport_enabled { "true" } else { "false" }}")
+    out.push(",\"media_ready\":${if s.media_ready { "true" } else { "false" }}")
+    out.push(",\"playback_state\":\"${production_safe_label(s.playback_state)}\"")
+    out.push(",\"queue_depth\":${s.queue_depth},\"upcoming_depth\":${s.upcoming_depth}")
+    out.push(",\"position_ms\":${s.position_ms},\"duration_ms\":${s.duration_ms},\"volume\":${s.volume}")
+    out.push(",\"repeat_mode\":\"${production_safe_label(s.repeat_mode)}\"")
+    out.push(",\"timing\":{\"drift_ms\":${s.timing_drift_ms},\"max_drift_ms\":${s.timing_max_drift_ms},\"jitter_ms\":${s.timing_jitter_ms}")
+    out.push(",\"max_deadline_lateness_ms\":${s.timing_max_deadline_lateness_ms},\"late_frames\":${s.timing_late_frames}")
+    out.push(",\"missed_deadlines\":${s.timing_missed_deadlines},\"max_consecutive_late_frames\":${s.timing_max_consecutive_late_frames}")
+    out.push(",\"overruns\":${s.timing_overruns},\"underruns\":${s.timing_underruns}")
+    out.push(",\"catch_up_bursts\":${s.timing_catch_up_bursts},\"max_catch_up_frames\":${s.timing_max_catch_up_frames}")
+    out.push(",\"max_delivery_gap_ms\":${s.timing_max_delivery_gap_ms},\"frames_played\":${s.timing_frames_played}")
+    out.push(",\"frames_dropped\":${s.timing_frames_dropped},\"frames_skipped\":${s.timing_frames_skipped},\"delayed_frames\":${s.timing_delayed_frames}}")
+    out.push(",\"lifetime\":${bdiscord_voice.PlaybackLifetimeMetrics.json(s.lifetime)}")
+    out.push(",\"reconnects\":${s.reconnects},\"reconnect_attempts\":${s.reconnect_attempts}")
+    out.push(",\"resumes_sent\":${s.resumes_sent},\"resumes_succeeded\":${s.resumes_succeeded}")
+    out.push(",\"timeouts\":${s.timeouts},\"failures\":${s.failures}")
+    out.push(",\"failure_category\":\"${production_safe_failure(s.failure_category)}\"")
+    out.push(",\"dave_failure_category\":\"${production_safe_failure(s.dave_failure_category)}\"")
+    out.push(",\"active_sessions\":${s.active_sessions},\"open_ws\":${s.open_ws},\"open_udp\":${s.open_udp}")
+    out.push(",\"active_players\":${s.active_players},\"active_contexts\":${s.active_contexts}")
+    out.push(",\"contexts_opened\":${s.contexts_opened},\"contexts_closed\":${s.contexts_closed}")
+    out.push(",\"dave_sessions_created\":${s.dave_sessions_created},\"dave_sessions_destroyed\":${s.dave_sessions_destroyed}")
+    out.push(",\"dave_active_sessions\":${s.dave_active_sessions},\"dave_key_packages_sent\":${s.dave_key_packages_sent},\"dave_external_senders\":${s.dave_external_senders}")
+    out.push(",\"dave_proposals_sent\":${s.dave_proposals_sent},\"dave_commits_processed\":${s.dave_commits_processed},\"dave_welcomes_processed\":${s.dave_welcomes_processed}")
+    out.push(",\"dave_transition_ready_sent\":${s.dave_transition_ready_sent},\"dave_invalid_commit_welcome_sent\":${s.dave_invalid_commit_welcome_sent}")
+    out.push(",\"dave_execute_transitions\":${s.dave_execute_transitions},\"dave_ready_events\":${s.dave_ready_events}")
+    out.push(",\"dave_external_sender_seen\":${if s.dave_external_sender_seen { "true" } else { "false" }},\"dave_recognized_users\":${s.dave_recognized_users}")
+    out.push(",\"native_logs_discarded\":${s.native_logs_discarded}")
+    out.push(",\"cleanup_complete\":${if s.cleanup_complete { "true" } else { "false" }}")
+    out.push(",\"shutdown_duration_ms\":${s.shutdown_duration_ms},\"shutdown_bounded\":${if s.shutdown_bounded { "true" } else { "false" }}")
+    out.push(",\"safety\":{\"participants_known\":${if s.safety_known { "true" } else { "false" }},\"authorized_present\":${s.safety_authorized_present},\"unauthorized_present\":${s.safety_unauthorized_present},\"blocked_playback\":${s.safety_blocked_playback},\"denied_interactions\":${s.safety_denied_interactions},\"denied_joins\":${s.safety_denied_joins},\"stop_reason\":\"${production_safe_stop_reason(s.safety_stop_reason)}\"}}")
+    out
+}
+
+/// Build a sanitized snapshot from the current runtime state for one configured guild. The guild
+/// id is used only for lookups and is never emitted.
+pub fn production_diagnostics_snapshot(
+    guild_id: str,
+    event: str,
+    elapsed_ms: u64,
+    opus: bdiscord_voice_opus.LibOpusInfo,
+    dave_info: bdiscord_voice.DaveProviderInfo,
+    dave: bdiscord_voice.DaveDiagnostics,
+) -> ProductionDiagnosticsSnapshot needs { bdiscord_voice.MusicRuntime, ProductionSafety } {
+    let safety = ProductionSafety.status()
+    let d = bdiscord_voice.MusicRuntime.diagnostics()
+    let snap = bdiscord_voice.MusicRuntime.snapshot(guild_id)
+    let lifetime = bdiscord_voice.MusicRuntime.lifetime_metrics(guild_id)
+    let voice = bdiscord_voice.MusicRuntime.voice_status(guild_id)
+    let phase = match voice {
+        .Some(st) => bdiscord_voice.ConnectionPhase.name(st.phase),
+        .None => "idle",
+    }
+    let readiness = match voice {
+        .Some(st) => st.readiness,
+        .None => bdiscord_voice.MediaReadiness {},
+    }
+    let selected_mode = match voice { .Some(st) => st.selected_mode.clone(), .None => "" }
+    let transport_encryption_ready = readiness.transport_ready && (selected_mode == "aead_aes256_gcm_rtpsize" || selected_mode == "aead_xchacha20_poly1305_rtpsize")
+    let dave_version = match voice { .Some(st) => st.dave_protocol_version, .None => 0u16 }
+    let reconnect_attempts = match voice { .Some(st) => st.reconnect_attempts, .None => 0u64 }
+    let last_error = match voice { .Some(st) => st.last_error.clone(), .None => "" }
+    let dave_error = match voice { .Some(st) => st.dave_error.clone(), .None => "" }
+    let state_name = match snap { .Some(s) => bdiscord_voice.PlaybackState.name(s.state), .None => "idle" }
+    let queue_len = match snap { .Some(s) => s.queue_len, .None => 0u64 }
+    let upcoming = match snap { .Some(s) => s.upcoming_len, .None => 0u64 }
+    let pos = match snap { .Some(s) => s.position_ms, .None => 0u64 }
+    let dur = match snap { .Some(s) => s.duration_ms, .None => 0u64 }
+    let vol = match snap { .Some(s) => s.volume, .None => 1.0f32 }
+    let repeat = match snap { .Some(s) => bdiscord_voice.RepeatMode.name(s.repeat_mode), .None => "off" }
+    let metrics = match snap { .Some(s) => s.metrics, .None => bdiscord_voice.PlaybackMetrics {} }
+    let active_sessions = d.voice.active_sessions
+    let open_ws = d.voice.open_ws
+    let open_udp = d.voice.open_udp
+    let active_players = d.players.players
+    let cleanup = active_sessions == 0u64 && open_ws == 0u64 && open_udp == 0u64 && active_players == 0u64 && opus.active_contexts == 0u64 && dave.active_sessions == 0u64
+    let provider_error = if dave_info.error.len() == 0u64 { "none" } else { dave_info.error.clone() }
+    let dave_external_sender_seen = match voice { .Some(st) => st.dave_external_sender_seen, .None => false }
+    let dave_recognized_users = match voice { .Some(st) => st.dave_recognized_users, .None => 0u64 }
+    ProductionDiagnosticsSnapshot {
+        event: event.clone(),
+        elapsed_ms,
+        connection_phase: phase,
+        transport_ready: readiness.transport_ready,
+        transport_encryption_ready,
+        dave_required: readiness.dave_required,
+        dave_ready: readiness.dave_ready,
+        dave_protocol_version: dave_version,
+        dave_provider_available: dave_info.available,
+        dave_provider_integrity_verified: dave_info.integrity_verified,
+        dave_provider_library_loaded: dave_info.library_loaded,
+        dave_provider_max_protocol_version: dave_info.max_protocol_version,
+        dave_provider_error: provider_error,
+        media_frames_encrypted: dave.media_frames_encrypted,
+        media_frames_decrypted: dave.media_frames_decrypted,
+        media_encrypt_failures: dave.media_encrypt_failures,
+        media_frames_sent: d.voice.media_frames_sent,
+        media_frames_blocked: d.voice.media_sends_blocked,
+        media_send_failures: d.voice.media_send_failures,
+        media_bytes_sent: d.voice.media_bytes_sent,
+        selected_mode,
+        audio_ready: readiness.audio_ready,
+        playback_ready: readiness.playback_ready,
+        media_transport_enabled: readiness.media_transport_enabled,
+        media_ready: readiness.media_ready,
+        playback_state: state_name,
+        queue_depth: queue_len,
+        upcoming_depth: upcoming,
+        position_ms: pos,
+        duration_ms: dur,
+        volume: vol,
+        repeat_mode: repeat,
+        timing_drift_ms: metrics.drift_ms,
+        timing_max_drift_ms: metrics.max_drift_ms,
+        timing_jitter_ms: metrics.jitter_ms,
+        timing_max_deadline_lateness_ms: metrics.max_deadline_lateness_ms,
+        timing_late_frames: metrics.late_frames,
+        timing_missed_deadlines: metrics.missed_deadlines,
+        timing_max_consecutive_late_frames: metrics.max_consecutive_late_frames,
+        timing_overruns: metrics.overruns,
+        timing_underruns: metrics.underruns,
+        timing_catch_up_bursts: metrics.catch_up_bursts,
+        timing_max_catch_up_frames: metrics.max_catch_up_frames,
+        timing_max_delivery_gap_ms: metrics.max_delivery_gap_ms,
+        timing_frames_played: metrics.frames_played,
+        timing_frames_dropped: metrics.frames_dropped,
+        timing_frames_skipped: metrics.frames_skipped,
+        timing_delayed_frames: metrics.delayed_frames,
+        lifetime: lifetime,
+        reconnects: d.voice.reconnects,
+        reconnect_attempts,
+        resumes_sent: d.voice.resumes_sent,
+        resumes_succeeded: d.voice.resumes_succeeded,
+        timeouts: d.voice.timeouts,
+        failures: d.voice.failures,
+        failure_category: last_error,
+        dave_failure_category: dave_error,
+        active_sessions,
+        open_ws,
+        open_udp,
+        active_players,
+        active_contexts: opus.active_contexts,
+        contexts_opened: opus.contexts_opened,
+        contexts_closed: opus.contexts_closed,
+        dave_sessions_created: dave.sessions_created,
+        dave_sessions_destroyed: dave.sessions_destroyed,
+        dave_active_sessions: dave.active_sessions,
+        dave_key_packages_sent: d.voice.dave_key_packages_sent,
+        dave_external_senders: d.voice.dave_external_senders,
+        dave_proposals_sent: d.voice.dave_proposals_sent,
+        dave_commits_processed: d.voice.dave_commits_processed,
+        dave_welcomes_processed: d.voice.dave_welcomes_processed,
+        dave_transition_ready_sent: d.voice.dave_transition_ready_sent,
+        dave_invalid_commit_welcome_sent: d.voice.dave_invalid_commit_welcome_sent,
+        dave_execute_transitions: d.voice.dave_execute_transitions,
+        dave_ready_events: d.voice.dave_ready_events,
+        dave_external_sender_seen,
+        dave_recognized_users,
+        native_logs_discarded: dave.native_logs_discarded,
+        cleanup_complete: cleanup,
+        safety_known: safety.known,
+        safety_authorized_present: safety.authorized_present,
+        safety_unauthorized_present: safety.unauthorized_present,
+        safety_blocked_playback: safety.blocked_playback,
+        safety_denied_interactions: safety.denied_interactions,
+        safety_denied_joins: safety.denied_joins,
+        safety_stop_reason: safety.stop_reason,
+    }
+}
+
+pub fn production_emit_diagnostics(enabled: bool, json: str) needs { std.sys.Stdio } {
+    if !enabled { return }
+    let out = std.text.with_capacity(json.len() + 32u64)
+    out.push("MUSIC_BOT_DIAGNOSTICS ")
+    out.push(json)
+    out.push("\n")
+    std.sys.Stdio.write_out(out) ?? ()
+}

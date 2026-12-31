@@ -1,0 +1,389 @@
+/// Bounded multi-guild music player manager with typed event history and runtime integration.
+namespace bdiscord_voice;
+
+pub const DEFAULT_MAX_MUSIC_PLAYERS: u64 = 16u64;
+pub const MAX_MUSIC_PLAYERS_LIMIT: u64 = 64u64;
+
+@derive(Eq, Show)
+pub struct PlayerManagerDiagnostics {
+    pub players: u64 = 0u64,
+    pub playing: u64 = 0u64,
+    pub paused: u64 = 0u64,
+    pub queued_tracks: u64 = 0u64,
+    pub events_pending: u64 = 0u64,
+    pub event_history_limit: u64 = 0u64,
+    pub max_players: u64 = 0u64,
+    pub tracks_started: u64 = 0u64,
+    pub tracks_ended: u64 = 0u64,
+    pub tracks_failed: u64 = 0u64,
+    pub tracks_skipped: u64 = 0u64,
+    pub queue_finished: u64 = 0u64,
+    pub disconnects: u64 = 0u64,
+    pub players_destroyed: u64 = 0u64,
+    pub ticks: u64 = 0u64,
+}
+
+pub fn PlayerManagerDiagnostics.json(d: PlayerManagerDiagnostics) -> str {
+    "{\"players\":${d.players},\"playing\":${d.playing},\"paused\":${d.paused},\"queued_tracks\":${d.queued_tracks},\"events_pending\":${d.events_pending},\"event_history_limit\":${d.event_history_limit},\"max_players\":${d.max_players},\"tracks_started\":${d.tracks_started},\"tracks_ended\":${d.tracks_ended},\"tracks_failed\":${d.tracks_failed},\"tracks_skipped\":${d.tracks_skipped},\"queue_finished\":${d.queue_finished},\"disconnects\":${d.disconnects},\"players_destroyed\":${d.players_destroyed},\"ticks\":${d.ticks}}"
+}
+
+priv struct GuildLifetimeMetricsRecord {
+    guild_id: str = "",
+    lifetime: PlaybackLifetimeMetrics = PlaybackLifetimeMetrics {},
+}
+
+pub struct PlayerManager {
+    priv config: MusicPlayerConfig = MusicPlayerConfig {},
+    priv max_players: u64 = DEFAULT_MAX_MUSIC_PLAYERS,
+    priv players: Vec<MusicPlayer> = [],
+    priv events: Vec<PlayerEvent> = [],
+    priv diagnostics: PlayerManagerDiagnostics = PlayerManagerDiagnostics {},
+    // Bounded per-guild lifetime counters retained after player destruction so final session
+    // diagnostics do not lose overruns/timing evidence at stop/leave/shutdown.
+    priv retired_lifetimes: Vec<GuildLifetimeMetricsRecord> = [],
+}
+
+pub fn PlayerManager.new(config: MusicPlayerConfig) -> PlayerManager {
+    PlayerManager.new_with_limit(config, DEFAULT_MAX_MUSIC_PLAYERS)
+}
+
+pub fn PlayerManager.new_with_limit(config: MusicPlayerConfig, max_players: u64) -> PlayerManager {
+    let cfg = if MusicPlayerConfig.validate(config) is .Ok(_) { config } else { MusicPlayerConfig.default() }
+    let lim = if max_players == 0u64 || max_players > MAX_MUSIC_PLAYERS_LIMIT { DEFAULT_MAX_MUSIC_PLAYERS } else { max_players }
+    let d = PlayerManagerDiagnostics { event_history_limit: cfg.event_history_limit, max_players: lim }
+    PlayerManager { config: cfg, max_players: lim, diagnostics: d }
+}
+
+pub fn PlayerManager.config(pm: PlayerManager) -> MusicPlayerConfig { pm.config }
+pub fn PlayerManager.player_count(pm: PlayerManager) -> u64 { pm.players.len() }
+pub fn PlayerManager.max_players(pm: PlayerManager) -> u64 { pm.max_players }
+pub fn PlayerManager.has_player(pm: PlayerManager, guild_id: str) -> bool { player_index(pm, guild_id) is .Some(_) }
+pub fn PlayerManager.events(pm: PlayerManager) -> Vec<PlayerEvent> { pm.events.clone() }
+pub fn PlayerManager.pending_events(pm: PlayerManager) -> u64 { pm.events.len() }
+
+pub fn PlayerManager.take_events(mut pm: PlayerManager) -> Vec<PlayerEvent> {
+    let old = std.mem.replace(mut pm.events, [])
+    old
+}
+
+priv fn player_index(pm: PlayerManager, guild_id: str) -> Option<u64> {
+    for i in 0..pm.players.len() {
+        if pm.players[i].guild_id() == guild_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn manager_retired_lifetime(pm: PlayerManager, guild_id: str) -> PlaybackLifetimeMetrics {
+    for i in 0..pm.retired_lifetimes.len() {
+        if pm.retired_lifetimes[i].guild_id == guild_id {
+            return pm.retired_lifetimes[i].lifetime.clone()
+        }
+    }
+    PlaybackLifetimeMetrics {}
+}
+
+priv fn manager_record_retired_lifetime(mut pm: PlayerManager, guild_id: str, lifetime: PlaybackLifetimeMetrics) {
+    for i in 0..pm.retired_lifetimes.len() {
+        if pm.retired_lifetimes[i].guild_id == guild_id {
+            let combined = PlaybackLifetimeMetrics.merge(pm.retired_lifetimes[i].lifetime.clone(), lifetime.clone())
+            pm.retired_lifetimes[i].lifetime = combined
+            return
+        }
+    }
+    if pm.retired_lifetimes.len() >= pm.max_players {
+        pm.retired_lifetimes.drop_front(1u64)
+    }
+    pm.retired_lifetimes.push(GuildLifetimeMetricsRecord { guild_id: guild_id.clone(), lifetime: lifetime.clone() })
+}
+
+/// Lifetime playback counters for a guild, including players retired by leave/destroy/shutdown.
+pub fn PlayerManager.lifetime_metrics(pm: PlayerManager, guild_id: str) -> PlaybackLifetimeMetrics {
+    let retired = manager_retired_lifetime(pm, guild_id)
+    match player_index(pm, guild_id) {
+        .Some(i) => PlaybackLifetimeMetrics.merge(retired, pm.players[i].snapshot().lifetime),
+        .None => retired,
+    }
+}
+
+priv fn manager_push_event(mut pm: PlayerManager, move e: PlayerEvent) {
+    let kind = e.kind()
+    if kind == "track_started" { pm.diagnostics.tracks_started += 1u64 }
+    else if kind == "track_ended" { pm.diagnostics.tracks_ended += 1u64 }
+    else if kind == "track_failed" { pm.diagnostics.tracks_failed += 1u64 }
+    else if kind == "track_skipped" { pm.diagnostics.tracks_skipped += 1u64 }
+    else if kind == "queue_finished" { pm.diagnostics.queue_finished += 1u64 }
+    else if kind == "player_disconnected" { pm.diagnostics.disconnects += 1u64 }
+    else if kind == "player_destroyed" { pm.diagnostics.players_destroyed += 1u64 }
+    if pm.events.len() >= pm.config.event_history_limit { pm.events.drop_front(1u64) }
+    pm.events.push(move e)
+}
+
+priv fn manager_merge_player_events(mut pm: PlayerManager, idx: u64) {
+    let evs = pm.players[idx].take_events()
+    for e in move evs {
+        manager_push_event(mut pm, move e)
+    }
+}
+
+pub fn PlayerManager.create_player(mut pm: PlayerManager, guild_id: str) -> Result<(), PlayerError> {
+    if !bdiscord.valid_id(guild_id) { return .Err(.InvalidState) }
+    if player_index(pm, guild_id) is .Some(_) { return .Err(.DuplicatePlayer) }
+    if pm.players.len() >= pm.max_players { return .Err(.Capacity) }
+    pm.players.push(MusicPlayer.new(pm.config, guild_id))
+    .Ok(())
+}
+
+pub fn PlayerManager.ensure_player(mut pm: PlayerManager, guild_id: str) -> Result<(), PlayerError> {
+    if player_index(pm, guild_id) is .Some(_) { return .Ok(()) }
+    pm.create_player(guild_id)
+}
+
+pub fn PlayerManager.player_snapshot(pm: PlayerManager, guild_id: str) -> Option<PlaybackSnapshot> {
+    let .Some(i) = player_index(pm, guild_id) else { return .None }
+    .Some(pm.players[i].snapshot())
+}
+
+pub fn PlayerManager.queue(pm: PlayerManager, guild_id: str) -> Option<MusicQueue> {
+    let .Some(i) = player_index(pm, guild_id) else { return .None }
+    .Some(pm.players[i].queue())
+}
+
+pub fn PlayerManager.queue_page(pm: PlayerManager, guild_id: str, offset: u64, limit: u64) -> Option<QueuePage> {
+    let .Some(i) = player_index(pm, guild_id) else { return .None }
+    .Some(pm.players[i].queue_page(offset, limit))
+}
+
+pub fn PlayerManager.history(pm: PlayerManager, guild_id: str) -> Vec<MusicTrack> {
+    let .Some(i) = player_index(pm, guild_id) else { return [] }
+    pm.players[i].history()
+}
+
+pub fn PlayerManager.enqueue(mut pm: PlayerManager, guild_id: str, move track: MusicTrack) -> Result<MusicTrack, PlayerError> {
+    pm.ensure_player(guild_id)?
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    let result = pm.players[i].enqueue(move track)
+    manager_merge_player_events(mut pm, i)
+    result
+}
+
+pub fn PlayerManager.enqueue_many(mut pm: PlayerManager, guild_id: str, move tracks: Vec<MusicTrack>) -> Result<Vec<MusicTrack>, PlayerError> {
+    pm.ensure_player(guild_id)?
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    let result = pm.players[i].enqueue_many(move tracks)
+    manager_merge_player_events(mut pm, i)
+    result
+}
+
+pub fn PlayerManager.insert(mut pm: PlayerManager, guild_id: str, position: u64, move track: MusicTrack) -> Result<MusicTrack, PlayerError> {
+    pm.ensure_player(guild_id)?
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    let result = pm.players[i].insert(position, move track)
+    manager_merge_player_events(mut pm, i)
+    result
+}
+
+pub fn PlayerManager.play_next(mut pm: PlayerManager, guild_id: str, move track: MusicTrack) -> Result<MusicTrack, PlayerError> {
+    pm.ensure_player(guild_id)?
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    let result = pm.players[i].play_next(move track)
+    manager_merge_player_events(mut pm, i)
+    result
+}
+
+pub fn PlayerManager.play(mut pm: PlayerManager, guild_id: str, move track: MusicTrack, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
+    pm.ensure_player(guild_id)?
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    let result = pm.players[i].play(move track, now_ms)
+    manager_merge_player_events(mut pm, i)
+    result
+}
+
+pub fn PlayerManager.start_queued(mut pm: PlayerManager, guild_id: str, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    let result = pm.players[i].start_queued(now_ms)
+    manager_merge_player_events(mut pm, i)
+    result
+}
+
+pub fn PlayerManager.remove(mut pm: PlayerManager, guild_id: str, id: str) -> Result<MusicTrack, PlayerError> {
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    let result = pm.players[i].remove(id)
+    manager_merge_player_events(mut pm, i)
+    result
+}
+
+pub fn PlayerManager.move_track(mut pm: PlayerManager, guild_id: str, from: u64, to: u64) -> Result<(), PlayerError> {
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    pm.players[i].move_track(from, to)
+}
+
+pub fn PlayerManager.move_track_checked(mut pm: PlayerManager, guild_id: str, from: u64, to: u64, expected_id: str) -> Result<(), PlayerError> {
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    pm.players[i].move_track_checked(from, to, expected_id)
+}
+
+pub fn PlayerManager.clear_upcoming(mut pm: PlayerManager, guild_id: str) -> Result<u64, PlayerError> {
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    .Ok(pm.players[i].clear_upcoming())
+}
+
+pub fn PlayerManager.clear_queue(mut pm: PlayerManager, guild_id: str, now_ms: u64) -> Result<u64, PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    let n = pm.players[i].clear_queue(now_ms)
+    manager_merge_player_events(mut pm, i)
+    .Ok(n)
+}
+
+pub fn PlayerManager.pause(mut pm: PlayerManager, guild_id: str, now_ms: u64) -> Result<(), PlayerError> {
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    let result = pm.players[i].pause(now_ms)
+    manager_merge_player_events(mut pm, i)
+    result
+}
+
+pub fn PlayerManager.resume(mut pm: PlayerManager, guild_id: str, now_ms: u64) -> Result<(), PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    let result = pm.players[i].resume(now_ms)
+    manager_merge_player_events(mut pm, i)
+    result
+}
+
+pub fn PlayerManager.stop(mut pm: PlayerManager, guild_id: str, now_ms: u64) -> Result<(), PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    let result = pm.players[i].stop(now_ms)
+    manager_merge_player_events(mut pm, i)
+    result
+}
+
+pub fn PlayerManager.skip(mut pm: PlayerManager, guild_id: str, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    let result = pm.players[i].skip(now_ms)
+    manager_merge_player_events(mut pm, i)
+    result
+}
+
+pub fn PlayerManager.previous(mut pm: PlayerManager, guild_id: str, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    let result = pm.players[i].previous(now_ms)
+    manager_merge_player_events(mut pm, i)
+    result
+}
+
+pub fn PlayerManager.seek(mut pm: PlayerManager, guild_id: str, position_ms: u64, now_ms: u64) -> Result<(), PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    pm.players[i].seek(position_ms, now_ms)
+}
+
+pub fn PlayerManager.set_volume(mut pm: PlayerManager, guild_id: str, volume: f32) -> Result<(), PlayerError> {
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    pm.players[i].set_volume(volume)
+}
+
+pub fn PlayerManager.set_repeat(mut pm: PlayerManager, guild_id: str, mode: RepeatMode) -> Result<(), PlayerError> {
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    pm.players[i].set_repeat(mode)
+    .Ok(())
+}
+
+pub fn PlayerManager.cycle_repeat(mut pm: PlayerManager, guild_id: str) -> Result<RepeatMode, PlayerError> {
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    .Ok(pm.players[i].cycle_repeat())
+}
+
+pub fn PlayerManager.shuffle(mut pm: PlayerManager, guild_id: str) -> Result<(), PlayerError> {
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    pm.players[i].shuffle()
+    .Ok(())
+}
+
+pub fn PlayerManager.destroy_player(mut pm: PlayerManager, guild_id: str, now_ms: u64) -> Result<(), PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    pm.players[i].destroy(now_ms)
+    let final_lifetime = pm.players[i].snapshot().lifetime
+    manager_merge_player_events(mut pm, i)
+    manager_record_retired_lifetime(mut pm, guild_id, final_lifetime)
+    let _ = pm.players.remove(i) catch { std.NotFound { .. } => return .Err(.NotFound) }
+    .Ok(())
+}
+
+pub fn PlayerManager.tick(mut pm: PlayerManager, now_ms: u64) needs { AudioStreamProvider, AudioCodecContexts, AudioSink, std.tasks.Tasks } {
+    pm.diagnostics.ticks += 1u64
+    let i = 0u64
+    while i < pm.players.len() {
+        let _ = pm.players[i].tick(now_ms)
+        manager_merge_player_events(mut pm, i)
+        i += 1u64
+    }
+}
+
+pub fn PlayerManager.restore_voice_readiness(mut pm: PlayerManager, mut manager: VoiceManager) {
+    let i = 0u64
+    while i < pm.players.len() {
+        let _ = pm.players[i].restore_voice_readiness(mut manager)
+        i += 1u64
+    }
+}
+
+pub fn PlayerManager.tick_voice(mut pm: PlayerManager, mut manager: VoiceManager, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider, AudioStreamProvider, AudioCodecContexts, std.tasks.Tasks } {
+    pm.diagnostics.ticks += 1u64
+    let i = 0u64
+    while i < pm.players.len() {
+        let _ = pm.players[i].tick_voice(mut manager, now_ms)
+        manager_merge_player_events(mut pm, i)
+        i += 1u64
+    }
+}
+
+pub fn PlayerManager.shutdown(mut pm: PlayerManager, now_ms: u64) needs { AudioStreamProvider, AudioCodecContexts } {
+    let i = 0u64
+    while i < pm.players.len() {
+        let guild_id = pm.players[i].guild_id()
+        pm.players[i].destroy(now_ms)
+        let final_lifetime = pm.players[i].snapshot().lifetime
+        manager_merge_player_events(mut pm, i)
+        manager_record_retired_lifetime(mut pm, guild_id, final_lifetime)
+        i += 1u64
+    }
+    pm.players.clear()
+}
+
+pub fn PlayerManager.shutdown_voice(mut pm: PlayerManager, mut manager: VoiceManager, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider, AudioStreamProvider, AudioCodecContexts } {
+    let i = 0u64
+    while i < pm.players.len() {
+        let guild_id = pm.players[i].guild_id()
+        if pm.players[i].connected() {
+            match VoiceManager.leave_at_with_dave(mut manager, guild_id, now_ms) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        }
+        pm.players[i].destroy(now_ms)
+        let final_lifetime = pm.players[i].snapshot().lifetime
+        manager_merge_player_events(mut pm, i)
+        manager_record_retired_lifetime(mut pm, guild_id, final_lifetime)
+        i += 1u64
+    }
+    pm.players.clear()
+}
+
+pub fn PlayerManager.diagnostics(pm: PlayerManager) -> PlayerManagerDiagnostics {
+    let d = pm.diagnostics.clone()
+    d.players = pm.players.len()
+    let playing = 0u64
+    let paused = 0u64
+    let queued = 0u64
+    for i in 0..pm.players.len() {
+        let s = pm.players[i].snapshot()
+        if s.state is .Playing { playing += 1u64 }
+        if s.state is .Paused { paused += 1u64 }
+        queued += s.queue_len
+    }
+    d.playing = playing
+    d.paused = paused
+    d.queued_tracks = queued
+    d.events_pending = pm.events.len()
+    d.event_history_limit = pm.config.event_history_limit
+    d.max_players = pm.max_players
+    d
+}
+

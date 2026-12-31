@@ -12,7 +12,7 @@ Thanks for helping improve Discord Blood. The SDK, examples and tests are Blood-
 
 ## Ground rules
 
-- Everything in the SDK and tests is Blood: no Python, JavaScript, Rust, Go or extra C.
+- Core SDK, examples and tests are Blood: no Python, JavaScript, Rust, Go or extra C. The optional native `bdiscord_voice_dave` provider has one small C ABI shim (`shim.c`) solely to dynamically load the official libdave shared library and marshal buffers; it contains no protocol or cryptographic implementation and is not linked into core `bdiscord` or pure-Blood `bdiscord_voice`.
 - Keep `blood lint` at 0 findings: every public function must be reached by production code (the example app counts) and covered by a test.
 - Never add a test that needs a real token or hits Discord. Use deterministic Blood-native tests and HTTP/Gateway stubs.
 - Document every limit you enforce in a builder with a constant and a test.
@@ -25,7 +25,7 @@ Thanks for helping improve Discord Blood. The SDK, examples and tests are Blood-
 
 Requirements:
 
-- [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
+- [Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29) for the `v0.17.0-preview` release candidate and `feat/voice-audio-0.17.0` development tree (based on `develop/0.17.0` at `8ce1147`, `origin/main` merged at `4f0edd6`; published `v0.16.0-preview` remains on Blood 0.0.26; rollback branch `rollback/develop-0.17.0-blood-0.0.28` preserves the 0.0.28 baseline)
 - A native linker toolchain (Clang/lld on Linux, MSVC on Windows)
 - Git
 
@@ -34,20 +34,37 @@ Run commands from the workspace root (the directory containing `workspace.blood`
 ## Build and verify
 
 ```sh
-blood check apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-bench
-blood lint apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-bench
-blood test --engine native apps/bdiscord apps/bdiscord-cli apps/hello
+blood check apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-bench apps/bdiscord-voice-dave-bench apps/bdiscord-cli apps/hello apps/bdiscord-bench examples/voice-commands examples/voice-recovery examples/voice-runtime
+blood lint apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-bench apps/bdiscord-voice-dave-bench apps/bdiscord-cli apps/hello apps/bdiscord-bench examples/voice-commands examples/voice-recovery examples/voice-runtime
+blood test --engine native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice apps/bdiscord-voice-dave examples/voice-commands examples/voice-recovery examples/voice-runtime
 blood build --dev apps/bdiscord-cli -o bdiscord
 blood build --dev apps/hello -o showcase
 ./bdiscord --version
 ./showcase --demo
 ```
 
+The optional `apps/bdiscord-voice-dave` tests and `apps/bdiscord-voice-dave-bench` runner require the verified official libdave v1.3.0 library in `apps/bdiscord-voice-dave/vendor/` (`scripts/install-libdave.ps1` on Windows or `sh scripts/install-libdave.sh` on Linux/macOS). Pure-Blood tests and core/voice consumers do not require it.
+
 On Windows use `.\bdiscord.exe` and `.\showcase.exe`. Benchmarks can be run with:
 
 ```sh
 blood bench apps/bdiscord-bench --samples 10 --min-ms 200 --json
+blood bench apps/bdiscord-voice-bench --samples 10 --min-ms 200 --json
 ```
+
+## Continuous integration and external contributions
+
+- `pull_request` CI runs check, lint, pure/offline tests (`--skip-tag native`), builds and the
+  independent consumer smoke test only. It does not download or install native provider libraries
+  and does not run the strict native-provider job.
+- Native-provider installation/execution (libdave download, libopus build, native smoke tests and
+  `native-providers`) is restricted to trusted `push` runs on `main` and manual
+  `workflow_dispatch` runs by maintainers. The workflow keeps `permissions: contents: read`, pins
+  action commits, and does not use `pull_request_target`.
+- External contributor pull requests require manual maintainer review and approval. A maintainer
+  must explicitly dispatch the trusted workflow (or merge to the trusted branch) before
+  native-provider lanes run; do not fetch, execute or merge unrelated external pull-request code
+  as part of local or automated verification.
 
 ## Tests and security fixes
 

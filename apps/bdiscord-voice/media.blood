@@ -1,0 +1,255 @@
+/// Offline media transport packetization and transport encryption for Discord voice.
+///
+/// This module implements only the RTP header and the two current transport encryption modes
+/// from the official Discord voice specification:
+/// - `aead_aes256_gcm_rtpsize` (preferred, using maintained `std.crypto` AES-256-GCM)
+/// - `aead_xchacha20_poly1305_rtpsize` (required, using maintained `std.crypto` ChaCha20/Poly1305
+///   and the standard HChaCha20 key-derivation construction)
+///
+/// DAVE end-to-end frame encryption remains in the official libdave provider. No live Discord
+/// transmission is performed by this module; callers inject the UDP transport.
+namespace bdiscord_voice;
+
+pub const RTP_OPUS_PAYLOAD_TYPE: u8 = 0x78u8;
+pub const RTP_HEADER_BYTES: u64 = 12u64;
+pub const TRANSPORT_TAG_BYTES: u64 = 16u64;
+pub const TRANSPORT_NONCE_SUFFIX_BYTES: u64 = 4u64;
+pub const MAX_MEDIA_PACKET_BYTES: u64 = 4096u64;
+
+@derive(Copy, Eq, Show)
+pub enum MediaTransportError {
+    UnsupportedMode,
+    InvalidKey,
+    InvalidFrame,
+    NonceExhausted,
+    CryptoFailed,
+    MalformedPacket,
+}
+
+pub fn MediaTransportError.name(e: MediaTransportError) -> str {
+    match e {
+        .UnsupportedMode => "unsupported_mode",
+        .InvalidKey => "invalid_key",
+        .InvalidFrame => "invalid_frame",
+        .NonceExhausted => "nonce_exhausted",
+        .CryptoFailed => "crypto_failed",
+        .MalformedPacket => "malformed_packet",
+    }
+}
+
+/// Decoded RTP header plus decrypted Opus payload (no transport nonce suffix).
+@derive(Eq, Show)
+pub struct MediaPacket {
+    pub version_flags: u8 = 0x80u8,
+    pub payload_type: u8 = RTP_OPUS_PAYLOAD_TYPE,
+    pub sequence: u16 = 0u16,
+    pub timestamp: u32 = 0u32,
+    pub ssrc: u32 = 0u32,
+    pub payload: Vec<u8> = [],
+}
+
+pub fn MediaPacket.header_bytes(p: MediaPacket) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_byte(p.version_flags)
+    out.push_byte(p.payload_type)
+    out.push_byte(((p.sequence >> 8u16) & 0xffu16).to_u8())
+    out.push_byte((p.sequence & 0xffu16).to_u8())
+    out.push_byte(((p.timestamp >> 24u32) & 0xffu32).to_u8())
+    out.push_byte(((p.timestamp >> 16u32) & 0xffu32).to_u8())
+    out.push_byte(((p.timestamp >> 8u32) & 0xffu32).to_u8())
+    out.push_byte((p.timestamp & 0xffu32).to_u8())
+    out.push_byte(((p.ssrc >> 24u32) & 0xffu32).to_u8())
+    out.push_byte(((p.ssrc >> 16u32) & 0xffu32).to_u8())
+    out.push_byte(((p.ssrc >> 8u32) & 0xffu32).to_u8())
+    out.push_byte((p.ssrc & 0xffu32).to_u8())
+    out
+}
+
+/// Stateful RTP packetizer and transport encryptor for one guild session.
+/// The key and nonce state are never included in `Show` output.
+pub struct MediaTransport {
+    priv mode: str,
+    priv key: [u8; 32],
+    priv ssrc: u32,
+    priv sequence: u16,
+    priv timestamp: u32,
+    priv nonce_counter: u32,
+    pub packets_sealed: u64 = 0u64,
+    pub packets_opened: u64 = 0u64,
+    pub failures: u64 = 0u64,
+}
+
+impl std.Show for MediaTransport {
+    fn show(t: MediaTransport, mut s: str) {
+        s.push("MediaTransport { mode: ${t.mode}, ssrc: ${t.ssrc}, sequence: ${t.sequence}, timestamp: ${t.timestamp}, packets_sealed: ${t.packets_sealed}, packets_opened: ${t.packets_opened}, failures: ${t.failures}, key: <redacted> }")
+    }
+}
+
+pub fn MediaTransport.new(mode: str, secret_key: [u8], ssrc: u32, initial_sequence: u16, initial_timestamp: u32) -> Result<MediaTransport, MediaTransportError> {
+    if mode != "aead_aes256_gcm_rtpsize" && mode != "aead_xchacha20_poly1305_rtpsize" {
+        return .Err(.UnsupportedMode)
+    }
+    if secret_key.len() != 32u64 { return .Err(.InvalidKey) }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { key[i] = secret_key[i] }
+    .Ok(MediaTransport {
+        mode: mode.clone(), key, ssrc, sequence: initial_sequence, timestamp: initial_timestamp,
+        nonce_counter: 0u32, packets_sealed: 0u64, packets_opened: 0u64, failures: 0u64,
+    })
+}
+
+pub fn MediaTransport.mode(t: MediaTransport) -> str { t.mode.clone() }
+pub fn MediaTransport.ssrc(t: MediaTransport) -> u32 { t.ssrc }
+pub fn MediaTransport.sequence(t: MediaTransport) -> u16 { t.sequence }
+pub fn MediaTransport.timestamp(t: MediaTransport) -> u32 { t.timestamp }
+
+/// Wipe key material and reset counters. Call on session cleanup.
+pub fn MediaTransport.wipe(mut t: MediaTransport) {
+    std.mem.volatile_zero(mut t.key)
+    t.nonce_counter = 0u32
+    t.sequence = 0u16
+    t.timestamp = 0u32
+}
+
+/// Seal one Opus frame into a complete RTP packet: header || ciphertext || 16-byte tag || 4-byte nonce.
+pub fn MediaTransport.seal_opus(mut t: MediaTransport, opus_frame: [u8], samples: u32) -> Result<Vec<u8>, MediaTransportError> {
+    if opus_frame.len() == 0u64 || opus_frame.len() + RTP_HEADER_BYTES + TRANSPORT_TAG_BYTES + TRANSPORT_NONCE_SUFFIX_BYTES > MAX_MEDIA_PACKET_BYTES {
+        t.failures += 1u64
+        return .Err(.InvalidFrame)
+    }
+    if samples == 0u32 {
+        t.failures += 1u64
+        return .Err(.InvalidFrame)
+    }
+    if t.nonce_counter == 0xffff_ffffu32 {
+        t.failures += 1u64
+        return .Err(.NonceExhausted)
+    }
+    t.nonce_counter += 1u32
+    let packet = MediaPacket { sequence: t.sequence, timestamp: t.timestamp, ssrc: t.ssrc, payload: [] }
+    let header = MediaPacket.header_bytes(packet)
+    let nonce24: [u8; 24] = [0u8; 24]
+    nonce24[0u8] = ((t.nonce_counter >> 24u32) & 0xffu32).to_u8()
+    nonce24[1u8] = ((t.nonce_counter >> 16u32) & 0xffu32).to_u8()
+    nonce24[2u8] = ((t.nonce_counter >> 8u32) & 0xffu32).to_u8()
+    nonce24[3u8] = (t.nonce_counter & 0xffu32).to_u8()
+    let sealed = std.bytes.Bytes.with_capacity(opus_frame.len() + 16u64)
+    let seal_result: Result<(), MediaTransportError> = if t.mode == "aead_aes256_gcm_rtpsize" {
+        let nonce12: [u8; 12] = [0u8; 12]
+        for i in 0..4u64 { nonce12[i] = nonce24[i] }
+        let key = std.crypto.AesGcmKey.new(t.key[0u64..32u64]) catch { _ => { t.failures += 1u64; return .Err(.CryptoFailed) } }
+        key.seal(nonce12, header.view_of(), opus_frame, mut sealed) catch { _ => { t.failures += 1u64; return .Err(.CryptoFailed) } }
+        .Ok(())
+    } else {
+        xchacha20_poly1305_seal(t.key, nonce24, header.view_of(), opus_frame, mut sealed)
+    }
+    if seal_result is .Err(_) {
+        t.failures += 1u64
+        return .Err(.CryptoFailed)
+    }
+    let out = std.bytes.Bytes.with_capacity(RTP_HEADER_BYTES + sealed.len() + 4u64)
+    out.push_bytes(header.view_of())
+    out.push_bytes(sealed.view_of())
+    out.push_byte(nonce24[0u8])
+    out.push_byte(nonce24[1u8])
+    out.push_byte(nonce24[2u8])
+    out.push_byte(nonce24[3u8])
+    t.sequence = t.sequence.wrapping_add(1u16)
+    t.timestamp = t.timestamp.wrapping_add(samples)
+    t.packets_sealed += 1u64
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Open one local/controlled RTP packet with the configured transport key. This is used by
+/// offline fixtures and tests; live receive is not implemented in M4.
+pub fn MediaTransport.open_packet(mut t: MediaTransport, packet: [u8]) -> Result<MediaPacket, MediaTransportError> {
+    if packet.len() < RTP_HEADER_BYTES + TRANSPORT_TAG_BYTES + TRANSPORT_NONCE_SUFFIX_BYTES || packet.len() > MAX_MEDIA_PACKET_BYTES {
+        t.failures += 1u64
+        return .Err(.MalformedPacket)
+    }
+    if packet[0u8] != 0x80u8 || packet[1u8] != RTP_OPUS_PAYLOAD_TYPE {
+        t.failures += 1u64
+        return .Err(.MalformedPacket)
+    }
+    let sequence = (packet[2u8].to_u16() << 8u16) | packet[3u8].to_u16()
+    let timestamp = (packet[4u8].to_u32() << 24u32) | (packet[5u8].to_u32() << 16u32) | (packet[6u8].to_u32() << 8u32) | packet[7u8].to_u32()
+    let ssrc = (packet[8u8].to_u32() << 24u32) | (packet[9u8].to_u32() << 16u32) | (packet[10u8].to_u32() << 8u32) | packet[11u8].to_u32()
+    let nonce_at = packet.len() - 4u64
+    let nonce24: [u8; 24] = [0u8; 24]
+    for i in 0..4u64 { nonce24[i] = packet[nonce_at + i] }
+    let sealed = packet[RTP_HEADER_BYTES..nonce_at]
+    let header = packet[0u64..RTP_HEADER_BYTES]
+    let plain = std.bytes.Bytes.with_capacity(sealed.len())
+    let open_result: Result<(), MediaTransportError> = if t.mode == "aead_aes256_gcm_rtpsize" {
+        let nonce12: [u8; 12] = [0u8; 12]
+        for i in 0..4u64 { nonce12[i] = nonce24[i] }
+        let key = std.crypto.AesGcmKey.new(t.key[0u64..32u64]) catch { _ => { t.failures += 1u64; return .Err(.CryptoFailed) } }
+        key.open(nonce12, header, sealed, mut plain) catch { _ => { t.failures += 1u64; return .Err(.CryptoFailed) } }
+        .Ok(())
+    } else {
+        xchacha20_poly1305_open(t.key, nonce24, header, sealed, mut plain)
+    }
+    if open_result is .Err(_) {
+        t.failures += 1u64
+        return .Err(.CryptoFailed)
+    }
+    t.packets_opened += 1u64
+    .Ok(MediaPacket { sequence, timestamp, ssrc, payload: std.bytes.Bytes.into_vec(move plain) })
+}
+
+// ---------------------------------------------------------------------------------------------
+// XChaCha20-Poly1305-IETF using maintained std.crypto ChaCha20/Poly1305 primitives.
+// HChaCha20 is the standard subkey derivation; the AEAD is std.crypto.chacha20_poly1305_*.
+// ---------------------------------------------------------------------------------------------
+
+priv fn le32(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32) | (bytes[at + 2u64].to_u32() << 16u32) | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn hchacha20(key: [u8; 32], nonce16: [u8; 16]) -> [u8; 32] {
+    let rest: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 { rest[i] = nonce16[4u64 + i] }
+    let block: [u8; 64] = [0u8; 64]
+    let nonce_view = nonce16[0u64..16u64]
+    std.crypto.chacha20_block(key, le32(nonce_view, 0u64), rest, mut block)
+    let start: [u32; 8] = [
+        0x61707865u32, 0x3320646eu32, 0x79622d32u32, 0x6b206574u32,
+        le32(nonce_view, 0u64), le32(nonce_view, 4u64),
+        le32(nonce_view, 8u64), le32(nonce_view, 12u64),
+    ]
+    let out: [u8; 32] = [0u8; 32]
+    let block_view = block[0u64..64u64]
+    for i in 0..8u64 {
+        let off = if i < 4u64 { 4u64 * i } else { 32u64 + 4u64 * i }
+        let word = le32(block_view, off).wrapping_sub(start[i])
+        for j in 0..4u64 { out[4u64 * i + j] = ((word >> (8u64 * j).to_u32()) & 255u32).to_u8() }
+    }
+    out
+}
+
+priv fn xchacha_nonce12(nonce24: [u8; 24]) -> [u8; 12] {
+    let out: [u8; 12] = [0u8; 12]
+    for i in 0..8u64 { out[4u64 + i] = nonce24[16u64 + i] }
+    out
+}
+
+priv fn xchacha_subkey(key: [u8; 32], nonce24: [u8; 24]) -> [u8; 32] {
+    let prefix: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { prefix[i] = nonce24[i] }
+    hchacha20(key, prefix)
+}
+
+priv fn xchacha20_poly1305_seal(key: [u8; 32], nonce24: [u8; 24], aad: [u8], plain: [u8], mut out: std.bytes.Bytes) -> Result<(), MediaTransportError> {
+    let subkey = xchacha_subkey(key, nonce24)
+    let nonce12 = xchacha_nonce12(nonce24)
+    std.crypto.chacha20_poly1305_seal(subkey, nonce12, aad, plain, mut out) catch { _ => return .Err(.CryptoFailed) }
+    .Ok(())
+}
+
+priv fn xchacha20_poly1305_open(key: [u8; 32], nonce24: [u8; 24], aad: [u8], sealed: [u8], mut out: std.bytes.Bytes) -> Result<(), MediaTransportError> {
+    let subkey = xchacha_subkey(key, nonce24)
+    let nonce12 = xchacha_nonce12(nonce24)
+    std.crypto.chacha20_poly1305_open(subkey, nonce12, aad, sealed, mut out) catch { _ => return .Err(.CryptoFailed) }
+    .Ok(())
+}
+

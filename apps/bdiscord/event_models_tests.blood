@@ -23,6 +23,13 @@ test "guild channel and message delete events expose typed snapshots" {
     let .Ok(mrd) = decode_json(r#"{"guild_id":"1","user":{"id":"7","username":"bob"}}"#) else { assert false; return }
     let .Some(mre) = event_from("GUILD_MEMBER_REMOVE", mrd, "!") else { assert false; return }
     assert mre.guild == "1" && mre.user_id == "7" && mre.member() is .Some(_)
+    // GUILD_CREATE initial voice_states snapshot is parsed for production safety checks.
+    let .Ok(gvs) = decode_json(r#"{"id":"1","name":"Guild","owner_id":"9","voice_states":[{"user_id":"3","channel_id":"20","session_id":"s1"},{"user_id":"4","channel_id":"21","session_id":"s2"}]}"#) else { assert false; return }
+    let .Some(gvse) = event_from("GUILD_CREATE", gvs, "!") else { assert false; return }
+    let .Some(gvsnap) = gvse.guild_snapshot() else { assert false; return }
+    assert gvsnap.voice_states.len() == 2u64
+    assert gvsnap.voice_states[0u64].guild == "1" && gvsnap.voice_states[0u64].user_id == "3" && gvsnap.voice_states[0u64].channel == "20"
+    assert gvsnap.voice_states[1u64].user_id == "4" && gvsnap.voice_states[1u64].channel == "21"
 }
 
 test "ban and scheduled event events expose typed models" {

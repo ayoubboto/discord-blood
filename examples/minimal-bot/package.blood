@@ -4,15 +4,10 @@ Package {
     entry: "mybot.main"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep {
             name: "bdiscord"
-            source: .Git { url: "https://github.com/ayoubboto/discord-blood.git", tag: "v0.16.0-preview", path: "apps/bdiscord" }
+            source: .Path { path: "../../apps/bdiscord" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
-    ]
-    grants: [
-        Grant { via: ["bdiscord", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["bdiscord", "http", "tls"], caps: [.Fs] }
-        Grant { via: ["bdiscord", "http", "tls.io"], caps: [.Fs, .Net] }
-    ]
-}
+    ]}

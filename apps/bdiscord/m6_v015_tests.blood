@@ -77,7 +77,7 @@ priv fn m6v15_temp(name: str) -> str needs { std.sys.Env } {
 }
 
 test "m6v15 pooled reactor reuses one local keep-alive connection" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)), HttpPoolMetrics.Reactor } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, tls.Unaudited, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)), HttpPoolMetrics.Reactor } {
         let port_ch = std.sync.Channel.new<u16>(1)
         defer { let _ = std.sync.Channel.into_vec(move port_ch) }
         let server_ok_flag = std.sync.Atomic.new<bool>(false)

@@ -4,7 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
+# Least privilege. Native provider installation/execution (libdave download, libopus build,
+# strict native tests) is restricted to trusted push/workflow_dispatch runs and never runs on
+# untrusted pull_request events. No pull_request_target trigger is used.
 permissions:
   contents: read
 
@@ -17,19 +21,31 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install the Blood toolchain
         run: |
-          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz -o "$RUNNER_TEMP/blood.tgz"
-          echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  $RUNNER_TEMP/blood.tgz" | sha256sum -c -
+          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.29/blood-0.0.29-linux-x86_64.tar.gz -o "$RUNNER_TEMP/blood.tgz"
+          echo "9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083  $RUNNER_TEMP/blood.tgz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/blood-sdk"
           tar -xzf "$RUNNER_TEMP/blood.tgz" -C "$RUNNER_TEMP/blood-sdk"
           echo "$RUNNER_TEMP/blood-sdk" >> "$GITHUB_PATH"
       - name: Install a native linker toolchain
         run: sudo apt-get update && sudo apt-get install -y clang lld
       - name: Check
-        run: blood check apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-bench
+        run: blood check apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg apps/bdiscord-voice-interop apps/bdiscord-voice-workload apps/bdiscord-voice-bench apps/bdiscord-voice-dave-bench apps/bdiscord-voice-audio-bench apps/bdiscord-voice-soak apps/bdiscord-cli apps/hello apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler examples/commands-tour examples/dx-tour examples/feature-tour examples/management-tour examples/minimal-bot examples/m52-ping examples/m52-user-info examples/m52-options examples/m52-moderation examples/m52-panel examples/m52-workflow examples/m52-groups examples/m52-help examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot-core examples/music-bot examples/music-bot-production
       - name: Lint
-        run: blood lint apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-bench
-      - name: Test (native engine)
-        run: blood test --engine native apps/bdiscord apps/bdiscord-cli apps/hello
+        run: blood lint apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg apps/bdiscord-voice-interop apps/bdiscord-voice-workload apps/bdiscord-voice-bench apps/bdiscord-voice-dave-bench apps/bdiscord-voice-audio-bench apps/bdiscord-voice-soak apps/bdiscord-cli apps/hello apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler examples/commands-tour examples/dx-tour examples/feature-tour examples/management-tour examples/minimal-bot examples/m52-ping examples/m52-user-info examples/m52-options examples/m52-moderation examples/m52-panel examples/m52-workflow examples/m52-groups examples/m52-help examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot-core examples/music-bot examples/music-bot-production
+      - name: Install official libdave v1.3.0 (verified, trusted runs only)
+        if: github.event_name != 'pull_request'
+        shell: bash
+        run: sh scripts/install-libdave.sh
+      - name: Test (native engine, pure/offline lane)
+        run: blood test --engine native --skip-tag native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg apps/bdiscord-voice-interop apps/bdiscord-voice-workload examples/m52-help examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot-core examples/music-bot examples/music-bot-production
+      - name: Test (music-bot-core pure example, explicit coverage)
+        run: blood test --engine native --skip-tag native examples/music-bot-core
+      - name: Native libdave measurement smoke test (trusted runs only)
+        if: github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          blood build --dev apps/bdiscord-voice-dave-bench -o voice-dave-bench
+          ./voice-dave-bench | grep -q '"ok":true'
       - name: Build CLI
         run: blood build --dev apps/bdiscord-cli -o bdiscord
       - name: Build example
@@ -42,6 +58,11 @@ jobs:
         run: |
           blood check examples/commands-tour
           blood run examples/commands-tour
+          blood run examples/dx-tour
+          blood run examples/feature-tour
+          blood run examples/management-tour
+      - name: Offline music-bot simulator
+        run: blood run examples/music-bot
       - name: Independent consumer install smoke test
         shell: bash
         run: |
@@ -55,7 +76,7 @@ jobs:
           git config user.name ci
           git add -A
           git commit -q -m "ci package snapshot"
-          git tag v0.16.0-preview-ci
+          git tag v0.17.0-preview-ci
           cd "$RUNNER_TEMP"
           blood new mybot
           cd mybot
@@ -65,14 +86,13 @@ jobs:
               version: "0.1.0"
               entry: "mybot.main"
               grants: [
-                  Grant { via: ["bdiscord", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-                  Grant { via: ["bdiscord", "http", "schedule"], caps: [.Clock] }
-                  Grant { via: ["bdiscord", "http", "tls"], caps: [.Fs] }
-                  Grant { via: ["bdiscord", "http", "tls.io"], caps: [.Fs, .Net] }
+                  Grant { source: .Blood, via: ["bdiscord", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+                  Grant { source: .Blood, via: ["bdiscord", "http", "schedule"], caps: [.Clock] }
+                  Grant { source: .Blood, via: ["bdiscord", "http", "tls.io"], caps: [.Fs, .Net] }
               ]
           }
           EOF
-          blood pkg add "file://$RUNNER_TEMP/pkg-src" --tag v0.16.0-preview-ci --path apps/bdiscord
+          blood pkg add "file://$RUNNER_TEMP/pkg-src" --tag v0.17.0-preview-ci --path apps/bdiscord
           cat > package.blood <<EOF
           Package {
               name: "mybot"
@@ -80,12 +100,12 @@ jobs:
               entry: "mybot.main"
               deps: [
                   Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-                  Dep { name: "bdiscord", source: .Git { url: "file://$RUNNER_TEMP/pkg-src", tag: "v0.16.0-preview-ci", path: "apps/bdiscord" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+                  Dep { name: "tls", source: .Blood, caps: [.Fs] }
+                  Dep { name: "bdiscord", source: .Git { url: "file://$RUNNER_TEMP/pkg-src", tag: "v0.17.0-preview-ci", path: "apps/bdiscord" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
               ]
               grants: [
-                  Grant { via: ["bdiscord", "http", "schedule"], caps: [.Clock] }
-                  Grant { via: ["bdiscord", "http", "tls"], caps: [.Fs] }
-                  Grant { via: ["bdiscord", "http", "tls.io"], caps: [.Fs, .Net] }
+                  Grant { source: .Blood, via: ["bdiscord", "http", "schedule"], caps: [.Clock] }
+                  Grant { source: .Blood, via: ["bdiscord", "http", "tls.io"], caps: [.Fs, .Net] }
               ]
           }
           EOF
@@ -102,7 +122,7 @@ jobs:
                   std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.SystemStdio,
                   std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live,
                   std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, http.DnsLookup,
-                  http.ClientFetch(http.ClientFetchConfig.default()), std.tasks.Tasks = std.tasks.PoolTasks,
+                  tls.Unaudited, http.ClientFetch(http.ClientFetchConfig.default()), std.tasks.Tasks = std.tasks.PoolTasks,
               } {
                   let client = bdiscord.Client.new(bdiscord.ClientConfig.default())
                   client.command("ping", "Reply with Pong", ping)
@@ -128,19 +148,32 @@ jobs:
         shell: pwsh
         run: |
           $zip = Join-Path $env:RUNNER_TEMP "blood.zip"
-          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-windows-x86_64.zip" -OutFile $zip
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v0.0.29/blood-0.0.29-windows-x86_64.zip" -OutFile $zip
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($hash -ne "99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb") {
+          if ($hash -ne "d171ec135ccffc0ef69a218c25bcb349578775ad614adc26799cbc832d1388bb") {
             throw "Blood toolchain hash mismatch: $hash"
           }
           Expand-Archive -Path $zip -DestinationPath (Join-Path $env:RUNNER_TEMP "blood-sdk") -Force
           (Join-Path $env:RUNNER_TEMP "blood-sdk\bin") | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Check
-        run: blood check apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-bench
+        run: blood check apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg apps/bdiscord-voice-interop apps/bdiscord-voice-workload apps/bdiscord-voice-bench apps/bdiscord-voice-dave-bench apps/bdiscord-voice-audio-bench apps/bdiscord-voice-soak apps/bdiscord-cli apps/hello apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler examples/commands-tour examples/dx-tour examples/feature-tour examples/management-tour examples/minimal-bot examples/m52-ping examples/m52-user-info examples/m52-options examples/m52-moderation examples/m52-panel examples/m52-workflow examples/m52-groups examples/m52-help examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot-core examples/music-bot examples/music-bot-production
       - name: Lint
-        run: blood lint apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-bench
-      - name: Test (native engine)
-        run: blood test --engine native apps/bdiscord apps/bdiscord-cli apps/hello
+        run: blood lint apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg apps/bdiscord-voice-interop apps/bdiscord-voice-workload apps/bdiscord-voice-bench apps/bdiscord-voice-dave-bench apps/bdiscord-voice-audio-bench apps/bdiscord-voice-soak apps/bdiscord-cli apps/hello apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler examples/commands-tour examples/dx-tour examples/feature-tour examples/management-tour examples/minimal-bot examples/m52-ping examples/m52-user-info examples/m52-options examples/m52-moderation examples/m52-panel examples/m52-workflow examples/m52-groups examples/m52-help examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot-core examples/music-bot examples/music-bot-production
+      - name: Install official libdave v1.3.0 (verified, trusted runs only)
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-libdave.ps1
+      - name: Test (native engine, pure/offline lane)
+        run: blood test --engine native --skip-tag native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg apps/bdiscord-voice-interop apps/bdiscord-voice-workload examples/m52-help examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot-core examples/music-bot examples/music-bot-production
+      - name: Test (music-bot-core pure example, explicit coverage)
+        run: blood test --engine native --skip-tag native examples/music-bot-core
+      - name: Native libdave measurement smoke test (trusted runs only)
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        run: |
+          blood build --dev apps/bdiscord-voice-dave-bench -o voice-dave-bench
+          $out = .\voice-dave-bench.exe
+          if ($LASTEXITCODE -ne 0 -or $out -notmatch '"ok":true') { throw "native libdave measurement failed" }
       - name: Build CLI
         run: blood build --dev apps/bdiscord-cli -o bdiscord
       - name: Build example
@@ -153,6 +186,11 @@ jobs:
         run: |
           blood check examples/commands-tour
           blood run examples/commands-tour
+          blood run examples/dx-tour
+          blood run examples/feature-tour
+          blood run examples/management-tour
+      - name: Offline music-bot simulator
+        run: blood run examples/music-bot
       - name: Independent consumer install smoke test
         shell: pwsh
         run: |
@@ -167,7 +205,7 @@ jobs:
           git config user.name ci
           git add -A
           git commit -q -m "ci package snapshot"
-          git tag v0.16.0-preview-ci
+          git tag v0.17.0-preview-ci
           Pop-Location
           $bot = Join-Path $env:RUNNER_TEMP "mybot"
           blood new $bot
@@ -178,15 +216,14 @@ jobs:
               version: "0.1.0"
               entry: "mybot.main"
               grants: [
-                  Grant { via: ["bdiscord", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-                  Grant { via: ["bdiscord", "http", "schedule"], caps: [.Clock] }
-                  Grant { via: ["bdiscord", "http", "tls"], caps: [.Fs] }
-                  Grant { via: ["bdiscord", "http", "tls.io"], caps: [.Fs, .Net] }
+                  Grant { source: .Blood, via: ["bdiscord", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+                  Grant { source: .Blood, via: ["bdiscord", "http", "schedule"], caps: [.Clock] }
+                  Grant { source: .Blood, via: ["bdiscord", "http", "tls.io"], caps: [.Fs, .Net] }
               ]
           }
           '@ | Set-Content package.blood -Encoding utf8
           $url = "file:///" + ($pkg -replace '\\', '/')
-          blood pkg add $url --tag v0.16.0-preview-ci --path apps/bdiscord
+          blood pkg add $url --tag v0.17.0-preview-ci --path apps/bdiscord
           @"
           Package {
               name: "mybot"
@@ -194,12 +231,12 @@ jobs:
               entry: "mybot.main"
               deps: [
                   Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-                  Dep { name: "bdiscord", source: .Git { url: "$url", tag: "v0.16.0-preview-ci", path: "apps/bdiscord" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+                  Dep { name: "tls", source: .Blood, caps: [.Fs] }
+                  Dep { name: "bdiscord", source: .Git { url: "$url", tag: "v0.17.0-preview-ci", path: "apps/bdiscord" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
               ]
               grants: [
-                  Grant { via: ["bdiscord", "http", "schedule"], caps: [.Clock] }
-                  Grant { via: ["bdiscord", "http", "tls"], caps: [.Fs] }
-                  Grant { via: ["bdiscord", "http", "tls.io"], caps: [.Fs, .Net] }
+                  Grant { source: .Blood, via: ["bdiscord", "http", "schedule"], caps: [.Clock] }
+                  Grant { source: .Blood, via: ["bdiscord", "http", "tls.io"], caps: [.Fs, .Net] }
               ]
           }
           "@ | Set-Content package.blood -Encoding utf8
@@ -216,7 +253,7 @@ jobs:
                   std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.SystemStdio,
                   std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live,
                   std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, http.DnsLookup,
-                  http.ClientFetch(http.ClientFetchConfig.default()), std.tasks.Tasks = std.tasks.PoolTasks,
+                  tls.Unaudited, http.ClientFetch(http.ClientFetchConfig.default()), std.tasks.Tasks = std.tasks.PoolTasks,
               } {
                   let client = bdiscord.Client.new(bdiscord.ClientConfig.default())
                   client.command("ping", "Reply with Pong", ping)
@@ -234,6 +271,32 @@ jobs:
           $ErrorActionPreference = "Stop"
           if ($code -ne 2) { throw "expected exit 2 without token, got $code" }
 
+  native-providers:
+    name: strict native provider verification (Linux, trusted runs only)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install the Blood toolchain
+        run: |
+          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.29/blood-0.0.29-linux-x86_64.tar.gz -o "$RUNNER_TEMP/blood.tgz"
+          echo "9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083  $RUNNER_TEMP/blood.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/blood-sdk"
+          tar -xzf "$RUNNER_TEMP/blood.tgz" -C "$RUNNER_TEMP/blood-sdk"
+          echo "$RUNNER_TEMP/blood-sdk" >> "$GITHUB_PATH"
+      - name: Install native tools and FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y clang lld cmake ninja-build ffmpeg
+      - name: Install official libdave v1.3.0 (verified)
+        run: sh scripts/install-libdave.sh
+      - name: Build official libopus 1.6.1 and report its actual hash
+        run: |
+          sh scripts/install-libopus.sh --build
+          echo "BDISCORD_LIBOPUS_PATH=$PWD/apps/bdiscord-voice-opus/vendor/libopus.so" >> "$GITHUB_ENV"
+          echo "BDISCORD_LIBOPUS_SHA256=$(sha256sum apps/bdiscord-voice-opus/vendor/libopus.so | cut -d ' ' -f 1)" >> "$GITHUB_ENV"
+      - name: Strict native provider tests (no early-return passes)
+        run: sh scripts/test-native-providers.sh
+
   bench:
     name: benchmarks (report-only, Linux)
     runs-on: ubuntu-latest
@@ -243,8 +306,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install the Blood toolchain
         run: |
-          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz -o "$RUNNER_TEMP/blood.tgz"
-          echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  $RUNNER_TEMP/blood.tgz" | sha256sum -c -
+          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.29/blood-0.0.29-linux-x86_64.tar.gz -o "$RUNNER_TEMP/blood.tgz"
+          echo "9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083  $RUNNER_TEMP/blood.tgz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/blood-sdk"
           tar -xzf "$RUNNER_TEMP/blood.tgz" -C "$RUNNER_TEMP/blood-sdk"
           echo "$RUNNER_TEMP/blood-sdk" >> "$GITHUB_PATH"
@@ -259,4 +322,5 @@ jobs:
           name: bench-results
           path: bench-results.json
           if-no-files-found: ignore
+
 

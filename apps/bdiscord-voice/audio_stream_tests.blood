@@ -1,0 +1,365 @@
+/// M4.1 bounded streaming source and wall-clock playback tests.
+namespace bdiscord_voice;
+
+priv fn stream_test_pcm_frames(frames: u64) -> Vec<i16> {
+    let out: Vec<i16> = []
+    for i in 0..frames {
+        let phase = (i % 160u64).to_i32()
+        let tri = if phase < 80i32 { phase * 200i32 } else { (160i32 - phase) * 200i32 }
+        out.push((tri - 8000i32).to_i16())
+        out.push((tri / 2i32 - 4000i32).to_i16())
+    }
+    out
+}
+
+test "M4.1 streaming WAV file source yields bounded chunks supports seek and fails safely" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, TestAudioEncoder, AudioStreamProvider.Builtin } {
+        let wav = wav_pcm16(48000u32, 2u16, stream_test_pcm_frames(48000u64)) // 1 second stereo
+        std.test.with_temp_dir("bdiscord-stream-wav-", |dir| {
+            let path = "${dir}/long.wav"
+            std.sys.Fs.write(path, wav.clone()) catch { std.sys.IoError { .. } => { assert false; return } }
+            let .Ok(h) = AudioStreamProvider.open(AudioSourceSpec.wav_file(path)) else { assert false; return }
+            let .Ok(info) = AudioStreamProvider.info(h) else { assert false; return }
+            assert info.kind == "wav_file" && info.duration_ms == 1000u64 && info.total_samples == 48000u64 && info.seekable
+            let total = 0u64
+            let chunks = 0u64
+            let ended = false
+            while !ended && chunks < 100u64 {
+                let .Ok(chunk) = AudioStreamProvider.next_frames(h, 8u64) else { assert false; return }
+                assert chunk.frames.len() <= 8u64
+                total += chunk.frames.len()
+                chunks += 1u64
+                ended = chunk.ended
+                if chunk.frames.len() == 0u64 && !chunk.ended { assert false; return }
+            }
+            assert ended && total == 50u64 && chunks == 7u64
+            assert AudioStreamProvider.seek(h, 500u64) is .Ok(_)
+            let .Ok(after_seek) = AudioStreamProvider.next_frames(h, 1u64) else { assert false; return }
+            assert after_seek.frames.len() == 1u64 && after_seek.position_ms >= 500u64
+            assert AudioStreamProvider.seek(h, 1001u64) is .Err(PlaybackError.InvalidAudio)
+            AudioStreamProvider.close(h)
+            assert AudioStreamProvider.info(h) is .Err(PlaybackError.InvalidState)
+
+            // Missing and truncated files fail closed.
+            assert AudioStreamProvider.open(AudioSourceSpec.wav_file("${dir}/missing.wav")) is .Err(PlaybackError.Io)
+            let truncated = "${dir}/truncated.wav"
+            let short = std.slice.to_vec(wav[0u64..100u64])
+            std.sys.Fs.write(truncated, short) catch { std.sys.IoError { .. } => { assert false; return } }
+            assert AudioStreamProvider.open(AudioSourceSpec.wav_file(truncated)) is .Err(PlaybackError.InvalidAudio)
+            let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => { assert false } }
+            let _ = std.sys.Fs.remove(truncated) catch { std.sys.IoError { .. } => { assert false } }
+        })?;
+    }
+}
+
+test "M4.1 streaming synthetic Ogg file and variable-duration in-memory sources" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, TestAudioEncoder, AudioStreamProvider.Builtin } {
+        // Synthetic source generates frames on demand.
+        let .Ok(sh) = AudioStreamProvider.open(AudioSourceSpec.synthetic(2880u64, 440u32, 8000i16)) else { assert false; return }
+        let .Ok(sinfo) = AudioStreamProvider.info(sh) else { assert false; return }
+        assert sinfo.kind == "synthetic" && sinfo.duration_ms == 60u64 && sinfo.total_samples == 2880u64 && sinfo.seekable
+        let .Ok(s1) = AudioStreamProvider.next_frames(sh, 2u64) else { assert false; return }
+        assert s1.frames.len() == 2u64 && !s1.ended
+        let .Ok(s2) = AudioStreamProvider.next_frames(sh, 2u64) else { assert false; return }
+        assert s2.frames.len() == 1u64 && s2.ended
+        assert AudioStreamProvider.seek(sh, 20u64) is .Ok(_)
+        let .Ok(s3) = AudioStreamProvider.next_frames(sh, 1u64) else { assert false; return }
+        assert s3.frames.len() == 1u64
+        AudioStreamProvider.close(sh)
+        // Incremental Ogg Opus file source.
+        let raw_frames: Vec<Vec<u8>> = []
+        raw_frames.push([0xF8u8, 1u8, 2u8])
+        raw_frames.push([0xF8u8, 3u8, 4u8])
+        let ogg = build_ogg_opus(42u32, 2u8, 0u16, 48000u32, raw_frames)
+        std.test.with_temp_dir("bdiscord-stream-ogg-", |dir| {
+            let path = "${dir}/clip.ogg"
+            std.sys.Fs.write(path, ogg.clone()) catch { std.sys.IoError { .. } => { assert false; return } }
+            let .Ok(oh) = AudioStreamProvider.open(AudioSourceSpec.ogg_opus_file(path)) else { assert false; return }
+            let .Ok(oinfo) = AudioStreamProvider.info(oh) else { assert false; return }
+            assert oinfo.kind == "ogg_opus_file" && !oinfo.seekable
+            let .Ok(o1) = AudioStreamProvider.next_frames(oh, 8u64) else { assert false; return }
+            assert o1.frames.len() == 2u64 && o1.ended
+            assert AudioStreamProvider.seek(oh, 10u64) is .Err(PlaybackError.UnsupportedFormat)
+            AudioStreamProvider.close(oh)
+            let trunc = "${dir}/trunc.ogg"
+            let partial = std.slice.to_vec(ogg[0u64..40u64])
+            std.sys.Fs.write(trunc, partial) catch { std.sys.IoError { .. } => { assert false; return } }
+            let .Ok(th) = AudioStreamProvider.open(AudioSourceSpec.ogg_opus_file(trunc)) else { assert false; return }
+            assert AudioStreamProvider.next_frames(th, 2u64) is .Err(PlaybackError.InvalidAudio)
+            AudioStreamProvider.close(th)
+            let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => { assert false } }
+            let _ = std.sys.Fs.remove(trunc) catch { std.sys.IoError { .. } => { assert false } }
+        })?;
+
+        // Variable-duration in-memory Opus frames.
+        let frames: Vec<OpusFrame> = []
+        let .Ok(f1) = OpusFrame.new([0xF8u8, 1u8], 480u32) else { assert false; return }
+        let .Ok(f2) = OpusFrame.new([0xF8u8, 2u8], 960u32) else { assert false; return }
+        let .Ok(f3) = OpusFrame.new([0xF8u8, 3u8], 1920u32) else { assert false; return }
+        frames.push(f1)
+        frames.push(f2)
+        frames.push(f3)
+        let .Ok(vh) = AudioStreamProvider.open(AudioSourceSpec.OpusFrames { frames }) else { assert false; return }
+        let .Ok(vinfo) = AudioStreamProvider.info(vh) else { assert false; return }
+        assert vinfo.duration_ms == 70u64 && vinfo.total_samples == 3360u64 && vinfo.seekable
+        let .Ok(v1) = AudioStreamProvider.next_frames(vh, 1u64) else { assert false; return }
+        assert v1.frames.len() == 1u64 && v1.frames[0u64].samples == 480u32
+        let .Ok(v2) = AudioStreamProvider.next_frames(vh, 2u64) else { assert false; return }
+        assert v2.frames.len() == 2u64 && v2.ended
+        assert AudioStreamProvider.seek(vh, 20u64) is .Ok(_)
+        AudioStreamProvider.close(vh)
+    }
+}
+
+test "M4.1 streaming Ogg file trims pre-skip and rejects missing EOS plus playback failure recovery" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        let raw_frames: Vec<Vec<u8>> = []
+        raw_frames.push([0xF8u8, 1u8])
+        raw_frames.push([0xF8u8, 2u8])
+        let ogg = build_ogg_opus(43u32, 2u8, 312u16, 48000u32, raw_frames)
+        std.test.with_temp_dir("bdiscord-stream-ogg-trim-", |dir| {
+            let path = "${dir}/trim.ogg"
+            std.sys.Fs.write(path, ogg.clone()) catch { std.sys.IoError { .. } => { assert false; return } }
+            let .Ok(oh) = AudioStreamProvider.open(AudioSourceSpec.ogg_opus_file(path)) else { assert false; return }
+            let .Ok(chunk) = AudioStreamProvider.next_frames(oh, 8u64) else { assert false; return }
+            assert chunk.frames.len() == 2u64 && chunk.frames[0u64].samples == 648u32 && chunk.frames[1u64].samples == 960u32 && chunk.ended
+            AudioStreamProvider.close(oh)
+            let no_eos: Vec<u8> = []
+            no_eos.push_bytes(ogg_page_granule(43u32, 0u32, 0x02u8, 0u64, opus_head_packet(2u8, 0u16, 48000u32)).view_of())
+            no_eos.push_bytes(ogg_page_granule(43u32, 1u32, 0x00u8, 0u64, opus_tags_packet()).view_of())
+            no_eos.push_bytes(ogg_page_granule(43u32, 2u32, 0x00u8, 960u64, [0xF8u8, 1u8]).view_of())
+            let bad = "${dir}/no-eos.ogg"
+            std.sys.Fs.write(bad, no_eos) catch { std.sys.IoError { .. } => { assert false; return } }
+            let .Ok(bh) = AudioStreamProvider.open(AudioSourceSpec.ogg_opus_file(bad)) else { assert false; return }
+            assert AudioStreamProvider.next_frames(bh, 4u64) is .Err(PlaybackError.InvalidAudio)
+            AudioStreamProvider.close(bh)
+            let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => { assert false } }
+            let _ = std.sys.Fs.remove(bad) catch { std.sys.IoError { .. } => { assert false } }
+        })?;
+
+        // Sink failure closes the stream and counts the dropped frame; the player can reload.
+        TestSinkCtl.set_fail_at(1u64)
+        let p = StreamingAudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64 })
+        let .Ok(track) = frames_track(2u64) else { assert false; return }
+        assert p.load_source(AudioSourceSpec.OpusFrames { frames: track.frames }) is .Ok(_)
+        assert p.play(0u64) is .Ok(_)
+        let failed = p.pump(0u64, .None)
+        assert failed.state == PlaybackState.Failed && p.metrics().frames_dropped == 1u64 && !p.loaded()
+        TestSinkCtl.set_fail_at(0u64)
+        let .Ok(track2) = frames_track(1u64) else { assert false; return }
+        assert p.load_source(AudioSourceSpec.OpusFrames { frames: track2.frames }) is .Ok(_)
+        assert p.play(10u64) is .Ok(_)
+        let recovered = p.pump(10u64, .None)
+        assert recovered.state == PlaybackState.Completed && recovered.frames_sent == 1u64
+    }
+}
+
+test "M4.1 StreamingAudioPlayer schedules variable durations pause resume seek cancel and wall-clock loop" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        let .Ok(frames) = frames_track(3u64) else { assert false; return }
+        // frames_track has 3 x 20 ms OpusFrames; verify deterministic 20 ms scheduling.
+        let p = StreamingAudioPlayer.new(AudioPlayerConfig { buffer_capacity_frames: 2u64, initial_buffer_frames: 1u64, max_frames_per_pump: 1u64, max_catchup_ms: 200u64 })
+        p.bind_guild("guild-stream")
+        assert p.load_source(AudioSourceSpec.OpusFrames { frames: frames.frames }) is .Ok(_)
+        assert p.loaded() && p.seekable() && p.duration_ms() == 60u64
+        assert p.play(0u64) is .Ok(_)
+        assert p.pump(0u64, .None).frames_sent == 1u64 && p.position_ms() == 20u64
+        assert p.pause(5u64) is .Ok(_) && p.state() == PlaybackState.Paused
+        assert p.pump(100u64, .None).frames_sent == 0u64
+        assert p.resume(100u64) is .Ok(_) && p.state() == PlaybackState.Playing
+        assert p.pump(100u64, .None).frames_sent == 1u64
+        assert p.seek(0u64, 120u64) is .Ok(_)
+        assert p.pump(120u64, .None).frames_sent == 1u64
+        assert p.stop(140u64).cancellations == 0u64 && !p.loaded() && p.state() == PlaybackState.Stopped
+
+        // Variable durations 10 ms + 20 ms + 40 ms = 70 ms.
+        let vf: Vec<OpusFrame> = []
+        let .Ok(v1f) = OpusFrame.new([0xF8u8, 1u8], 480u32) else { assert false; return }
+        let .Ok(v2f) = OpusFrame.new([0xF8u8, 2u8], 960u32) else { assert false; return }
+        let .Ok(v3f) = OpusFrame.new([0xF8u8, 3u8], 1920u32) else { assert false; return }
+        vf.push(v1f)
+        vf.push(v2f)
+        vf.push(v3f)
+        let pv = StreamingAudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64, max_catchup_ms: 200u64 })
+        assert pv.load_source(AudioSourceSpec.OpusFrames { frames: vf }) is .Ok(_)
+        assert pv.play(0u64) is .Ok(_)
+        assert pv.pump(0u64, .None).frames_sent == 1u64
+        assert pv.pump(10u64, .None).frames_sent == 1u64
+        assert pv.pump(30u64, .None).frames_sent == 1u64
+        assert pv.state() == PlaybackState.Completed && pv.metrics().scheduled_ms == 70u64 && pv.metrics().frames_played == 3u64
+
+        // Cancellation during buffering/playing closes the stream.
+        let .Ok(f2) = frames_track(2u64) else { assert false; return }
+        let pc = StreamingAudioPlayer.new(AudioPlayerConfig.default())
+        assert pc.load_source(AudioSourceSpec.OpusFrames { frames: f2.frames }) is .Ok(_)
+        assert pc.play(0u64) is .Ok(_)
+        let src = std.tasks.CancelSource.new()
+        let tok = src.token()
+        src.cancel()
+        let cr = pc.pump(0u64, .Some(tok))
+        std.tasks.CancelSource.close(move src)
+        assert cr.frames_sent == 0u64 && pc.state() == PlaybackState.Stopped && !pc.loaded() && pc.metrics().cancellations == 1u64
+
+        // Real wall-clock bounded loop: 5 synthetic frames (100 ms) completes without manual pump.
+        let pw = StreamingAudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64 })
+        assert pw.load_source(AudioSourceSpec.synthetic(4800u64, 440u32, 6000i16)) is .Ok(_)
+        let t0 = std.sys.Clock.now() / 1_000_000u64
+        assert pw.play(t0) is .Ok(_)
+        let wr = pw.run_wall_clock(2_000u64, .None)
+        let t1 = std.sys.Clock.now() / 1_000_000u64
+        assert wr.state == PlaybackState.Completed && wr.frames_sent >= 1u64
+        assert pw.metrics().frames_played == 5u64 && pw.metrics().underruns == 0u64 && pw.metrics().overruns == 0u64
+        assert t1 >= t0 + 40u64
+    }
+}
+
+test "M5.6 stream provider 1000 lifecycle cycles reuse no handles and bound memory" {
+    provide { std.sys.MemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        let heap_before = std.perf.heap_bytes()
+        let first_id = 0u64
+        let last_id = 0u64
+        for i in 0..1000u64 {
+            let .Ok(h) = AudioStreamProvider.open(AudioSourceSpec.synthetic(1920u64, 440u32, 6000i16)) else { assert false; return }
+            if i == 0u64 { first_id = h }
+            last_id = h
+            let .Ok(chunk) = AudioStreamProvider.next_frames(h, 1u64) else { assert false; return }
+            assert chunk.frames.len() == 1u64
+            AudioStreamProvider.close(h)
+            AudioStreamProvider.close(h)
+            assert AudioStreamProvider.info(h) is .Err(PlaybackError.InvalidState)
+            assert AudioStreamProvider.next_frames(h, 1u64) is .Err(PlaybackError.InvalidState)
+            assert AudioStreamProvider.seek(h, 0u64) is .Err(PlaybackError.InvalidState)
+        }
+        assert last_id == first_id + 999u64
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == 1000u64
+        assert TestCodecCtl.opened() == TestCodecCtl.closed()
+
+        // WAV file open/read/close cycles exercise descriptor cleanup through the same provider.
+        let wav = wav_pcm16(48000u32, 2u16, stream_test_pcm_frames(4800u64))
+        std.sys.Fs.write("/cycle.wav", wav) catch { std.sys.IoError { .. } => { assert false; return } }
+        let wav_opened = TestCodecCtl.opened()
+        for _ in 0..1000u64 {
+            let .Ok(h) = AudioStreamProvider.open(AudioSourceSpec.wav_file("/cycle.wav")) else { assert false; return }
+            let .Ok(chunk) = AudioStreamProvider.next_frames(h, 2u64) else { assert false; return }
+            assert chunk.frames.len() == 2u64
+            AudioStreamProvider.close(h)
+            assert AudioStreamProvider.info(h) is .Err(PlaybackError.InvalidState)
+        }
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == wav_opened + 1000u64
+        assert TestCodecCtl.opened() == TestCodecCtl.closed()
+
+        // Failed streaming decode leaves no stale slot after close.
+        std.sys.Fs.write("/bad.ogg", [1u8, 2u8, 3u8]) catch { std.sys.IoError { .. } => { assert false; return } }
+        let .Ok(bad) = AudioStreamProvider.open(AudioSourceSpec.ogg_opus_file("/bad.ogg")) else { assert false; return }
+        assert AudioStreamProvider.next_frames(bad, 1u64) is .Err(PlaybackError.InvalidAudio)
+        AudioStreamProvider.close(bad)
+        assert AudioStreamProvider.info(bad) is .Err(PlaybackError.InvalidState)
+        assert TestCodecCtl.active() == 0u64
+        // Heap counters are cumulative allocations, not live RSS: bound the cumulative cost of
+        // 2000 bounded open/read/close cycles while state cleanup is asserted above.
+        let heap_after = std.perf.heap_bytes()
+        assert heap_after <= heap_before + 268_435_456u64
+    }
+}
+
+test "M5.6 long synthetic streaming stays bounded and multi-handle cancellation cleans up" {
+    provide { std.sys.MemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        let heap_before = std.perf.heap_bytes()
+        let total_samples = 28_800_000u64 // 10 minutes at 48 kHz
+        let .Ok(h) = AudioStreamProvider.open(AudioSourceSpec.synthetic(total_samples, 440u32, 6000i16)) else { assert false; return }
+        let .Ok(info) = AudioStreamProvider.info(h) else { assert false; return }
+        assert info.kind == "synthetic" && info.duration_ms == 600_000u64 && info.total_samples == total_samples
+        let pulled = 0u64
+        let chunks = 0u64
+        let max_chunk = 0u64
+        let ended = false
+        let .Ok(first_chunk) = AudioStreamProvider.next_frames(h, 64u64) else { assert false; return }
+        // A 10-minute source must be generated incrementally: opening and pulling the first
+        // bounded chunk cannot allocate the whole 115 MB PCM source up front.
+        let heap_open = std.perf.heap_bytes()
+        assert heap_open <= heap_before + 4_194_304u64
+        if first_chunk.frames.len() > max_chunk { max_chunk = first_chunk.frames.len() }
+        pulled += first_chunk.frames.len()
+        chunks += 1u64
+        ended = first_chunk.ended
+        while !ended && chunks < 10_000u64 {
+            let .Ok(c) = AudioStreamProvider.next_frames(h, 64u64) else { assert false; return }
+            if c.frames.len() > max_chunk { max_chunk = c.frames.len() }
+            pulled += c.frames.len()
+            chunks += 1u64
+            ended = c.ended
+            assert c.frames.len() <= 64u64
+        }
+        assert ended && pulled == 30_000u64 && max_chunk <= 64u64 && chunks <= 10_000u64
+        AudioStreamProvider.close(h)
+        assert TestCodecCtl.active() == 0u64
+
+        // Four independent handles interleaved, closed out of order, stale handles rejected.
+        let handles: Vec<u64> = []
+        for i in 0..4u64 {
+            let .Ok(hi) = AudioStreamProvider.open(AudioSourceSpec.synthetic(9600u64, (440u32 + i.to_u32() * 110u32), 6000i16)) else { assert false; return }
+            handles.push(hi)
+        }
+        for hi in handles.view_of() {
+            let .Ok(c) = AudioStreamProvider.next_frames(hi, 4u64) else { assert false; return }
+            assert c.frames.len() == 4u64
+        }
+        assert TestCodecCtl.active() == 4u64
+        let removed = handles[1u64]
+        AudioStreamProvider.close(removed)
+        assert TestCodecCtl.active() == 3u64
+        assert AudioStreamProvider.info(removed) is .Err(PlaybackError.InvalidState)
+        AudioStreamProvider.close(handles[0u64])
+        AudioStreamProvider.close(handles[2u64])
+        AudioStreamProvider.close(handles[3u64])
+        assert TestCodecCtl.active() == 0u64
+
+        // Cancellation while playing closes both the stream-slot context and the volume context.
+        let p = StreamingAudioPlayer.new(AudioPlayerConfig { volume: 0.5f32, max_frames_per_pump: 1u64 })
+        assert p.load_source(AudioSourceSpec.synthetic(3840u64, 520u32, 6000i16)) is .Ok(_)
+        assert p.play(0u64) is .Ok(_)
+        assert p.pump(0u64, .None).frames_sent == 1u64
+        assert TestCodecCtl.active() == 2u64
+        let _ = p.cancel(20u64)
+        assert TestCodecCtl.active() == 0u64 && !p.loaded()
+        assert TestCodecCtl.opened() == TestCodecCtl.closed()
+    }
+}
+
+
+
+
+
+
+test "M5.7 stream provider slot limit and codec context exhaustion fail predictably" {
+    provide { std.sys.MemFs, TestAudioEncoder, AudioStreamProvider.Builtin } {
+        TestCodecCtl.reset()
+        let handles: Vec<u64> = []
+        for i in 0..MAX_STREAM_PROVIDER_SLOTS {
+            let .Ok(h) = AudioStreamProvider.open(AudioSourceSpec.synthetic(1920u64, 440u32 + i.to_u32(), 6000i16)) else { assert false; return }
+            let .Ok(c) = AudioStreamProvider.next_frames(h, 1u64) else { assert false; return }
+            assert c.frames.len() == 1u64
+            handles.push(h)
+        }
+        assert handles.len() == 63u64 && TestCodecCtl.active() == 63u64
+        assert AudioStreamProvider.open(AudioSourceSpec.synthetic(1920u64, 440u32, 6000i16)) is .Err(PlaybackError.BufferFull)
+        // Closing one slot frees both the slot and its isolated codec context for reuse.
+        let first = handles[0u64]
+        AudioStreamProvider.close(first)
+        assert TestCodecCtl.active() == 62u64
+        assert AudioStreamProvider.info(first) is .Err(PlaybackError.InvalidState)
+        let .Ok(hnew) = AudioStreamProvider.open(AudioSourceSpec.synthetic(1920u64, 880u32, 6000i16)) else { assert false; return }
+        assert hnew > handles[62u64]
+        let .Ok(cn) = AudioStreamProvider.next_frames(hnew, 1u64) else { assert false; return }
+        assert cn.frames.len() == 1u64 && TestCodecCtl.active() == 63u64
+        for i in 1..handles.len() { AudioStreamProvider.close(handles[i]) }
+        AudioStreamProvider.close(hnew)
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+    }
+}

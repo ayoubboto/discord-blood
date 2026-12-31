@@ -2,6 +2,307 @@
 
 This document records reproducible native Blood measurements for the SDK hot paths. It is a baseline, not a cross-machine comparison. Re-run on the same machine and compiler before comparing changes.
 
+## 0.17.0 Blood 0.0.29 migration verification (v0.17.0-preview release candidate)
+
+Windows x86-64, Blood 0.0.29, offline. All **87** benchmarks remain present and pass (`ok=true`;
+**57** core + **30** voice/DAVE/audio/music) with raw files
+[`performance-baseline-0.17.0-0.0.29-core.json`](performance-baseline-0.17.0-0.0.29-core.json)
+and [`performance-baseline-0.17.0-0.0.29-voice.json`](performance-baseline-0.17.0-0.0.29-voice.json)
+(`--samples 5 --min-ms 50 --json`). This was a single host run with wide dispersion: compared
+with the 0.0.28 raw runs, median per-benchmark delta was **+1.52%** on core (24 faster/33 slower)
+and **+9.31%** on voice/DAVE/audio/music (9 faster/21 slower); allocation counters were
+unchanged on 81/87 (six core counters differed). Variance is consistent with host/compiler
+conditions, no benchmark path changed except internal stream FD ownership in pure voice, and
+**no performance improvement is claimed**. The workload/poll-budget runner passed
+(`ok=true`, [workload-0.17.0-0.0.29.json](workload-0.17.0-0.0.29.json), process CPU avg
+**22.754%** over **6.661 s**, native 3-guild 121 frames through official libopus+libdave,
+14 contexts/6 DAVE sessions closed). No new soak was run because no playback scheduling or
+pump-cadence path changed; the corrected 1800 s production-config soak remains historical
+Blood 0.0.28 evidence (see below). No live Discord operation occurred under Blood 0.0.29.
+
+## 0.17.0 Blood 0.0.28 compiler migration comparison (historical checkpoint, locally integrated, unpublished)
+
+Measured Windows x86-64, same host, offline/no Discord network, with official Blood 0.0.26 vs
+verified official Blood 0.0.28; host-load variance applies and no broad speedup claim is made.
+3-run benchmark medians (`--samples 5 --min-ms 50 --json`) from alternating runs are summarized
+here; representative raw runs are in
+[`performance-baseline-0.17.0-migration-0.0.26-core.json`](performance-baseline-0.17.0-migration-0.0.26-core.json),
+[`...-voice.json`](performance-baseline-0.17.0-migration-0.0.26-voice.json),
+[`...0.0.28-core.json`](performance-baseline-0.17.0-migration-0.0.28-core.json) and
+[`...0.0.28-voice.json`](performance-baseline-0.17.0-migration-0.0.28-voice.json). Raw migration
+soak/workload artifacts: [`soak-0.17.0-migration-0.0.26.json`](soak-0.17.0-migration-0.0.26.json),
+[`soak-0.17.0-migration-0.0.28.json`](soak-0.17.0-migration-0.0.28.json),
+[`workload-0.17.0-migration-0.0.26.json`](workload-0.17.0-migration-0.0.26.json) and
+[`workload-0.17.0-migration-0.0.28.json`](workload-0.17.0-migration-0.0.28.json).
+
+| Metric | Blood 0.0.26 | Blood 0.0.28 |
+| --- | --- | --- |
+| Clean CLI build (fresh compiler DB) | 7,212 ms, peak WS 1,088.5 MB | 5,410 ms, peak WS 1,106.5 MB |
+| Incremental CLI build (touch edit) | 2,000 ms, peak WS 139.1 MB | 1,767 ms, peak WS 133.5 MB |
+| CLI `--dev` binary size | 5,752,320 bytes | 5,830,656 bytes (+78,336 / +1.36%) |
+| Showcase `--dev` binary size | 4,743,680 bytes | 4,826,624 bytes (+82,944 / +1.75%) |
+| Warm full pure-test wall time (3 runs) | 14.57 / 16.16 / 14.63 s | 18.47 / 16.88 / 18.31 s |
+| 57 core benchmark medians | baseline | median per-benchmark delta **-2.97%** (42 faster / 15 slower); allocations unchanged 52/57, lower on 5 file/journal/log benchmarks |
+| 30 voice benchmark medians | baseline | median per-benchmark delta **-2.89%** (23 faster / 7 slower); allocations unchanged 30/30 |
+| Workload runner overall | ok, CPU 22.685% / 6.819 s | ok, CPU 21.414% / 6.786 s |
+| Native workload (3 guilds, 121 frames) | ok, 337 ms, 14 contexts / 6 DAVE sessions closed | ok, 338 ms, 14 contexts / 6 DAVE sessions closed |
+| Poll-budget tick median us (1/3/5/10/16/31) | 1754/5022/6904/8214/9605/13531 | 1814/5146/6719/7598/8941/12715 |
+| Poll fairness/deadlines | 0 ms spread, 0 missed, gap 21 ms, drift 1 ms | 0 ms spread, 0 missed, gap 21 ms, drift 1 ms |
+| 600 s soak | `ok=true`, 90,078 frames, 0 underruns, 3 overruns, max drift 359 ms, 840 missed deadlines | `ok=true`, 90,138 frames, **0 underruns/0 overruns**, drift median/p95/p99/max **5/9/10/22 ms**, 3 missed deadlines (0.0033%), 0 dropped/skipped/failed tracks, 726 contexts closed/0 active, CPU 1.095% avg |
+
+Representative in-repo microbenchmarks (3-run medians): `json_decode` 157.0 -> 155.2 ns,
+`json_string` 11.6 -> 10.9 ns, `multipart_build` 338.2 -> 321.7 ns, Gateway
+`event_parse_chunk` 1,892.9 -> 1,943.9 ns, `ingest_message` 1,958.0 -> 1,841.6 ns, voice
+`media_seal_aes` 448.6 -> 438.0 ns, `media_open_aes` 471.6 -> 420.7 ns, `media_seal_xchacha`
+219.3 -> 216.8 ns, `endpoint_validate` 32.1 -> 17.1 ns (host variance; no improvement claim).
+The 5 measured allocation reductions under 0.0.28 were in `bench_log_async_emit_append`,
+`bench_log_file_append`, `bench_state_file_put`, `bench_state_journal_put` and
+`bench_state_journal_put_durable`; allocator counters in the other 82 benchmarks were unchanged.
+The accepted M7-C Phase C short encrypted playback smoke test was performed under Blood 0.0.28
+at `3709e5f` (audible synthetic Demo Tone, equal 938 frames played/encrypted/sent, peer
+submission) and demonstrated the live media path; it is smoke evidence, not a performance
+measurement. The subsequent focused offline correction pass changed production diagnostics JSON
+serialization and lifetime counter retention only—not playback scheduling—so the **87**
+benchmarks remain preserved and no new long soak was required. Broader live controls were not
+performed under Blood 0.0.28.
+
+## 0.17.0 M7-C corrected production-config soak and final offline measurements (Blood 0.0.28, locally integrated)
+
+Final M7-C runs on the integrated `develop/0.17.0` tree under verified Blood 0.0.28 (Windows
+x86-64, offline) preserve all **87** benchmarks (`ok=true`; 57 core + 30 voice/DAVE/audio/music)
+with raw files
+[`performance-baseline-0.17.0-m7c-0.0.28-core.json`](performance-baseline-0.17.0-m7c-0.0.28-core.json)
+and [`...-voice.json`](performance-baseline-0.17.0-m7c-0.0.28-voice.json); no benchmark path
+changed and no performance improvement claim is made. The final workload run
+(`scripts/run-workload.ps1`, raw [`workload-0.17.0-m7c-0.0.28.json`](workload-0.17.0-m7c-0.0.28.json))
+is `ok=true`, process CPU avg **21.271%** over **6.758 s**, with all native
+workload/scale/capacity/stress/concurrency and synthetic poll-budget cases passing; the 1 ms
+idle poll-budget figures are controlled fake-transport measurements, not live network latency
+(see [M7-D-INVESTIGATION-PLAN.md](M7-D-INVESTIGATION-PLAN.md)).
+
+The corrected 30-minute wall-clock offline soak
+(`scripts/run-soak.ps1 -Seconds 1800 -OutFile docs/soak-0.17.0-m7c-0.0.28.json`) exercises the
+effective production player configuration recorded in the JSON (`volume=0.30`,
+`audio.max_frames_per_pump=4`, `audio.max_catchup_ms=200`, frame buffer capacity/initial 25/2):
+`ok=true`, elapsed **1,800,007 ms**, 3 guilds, **269,721** frames played = **270,081** sink
+pushes - **360** cancel ops (exact lifetime match), **0** underruns, **51** overruns,
+original-deadline lateness median/p95/p99/max **5/9/21/503 ms**, post-recovery max drift
+**196 ms**, late frames **244,029**, missed deadlines **2,835** (1.05%), max consecutive late
+**98**, cadence avg/max gap **20/479 ms**, catch-up bursts **1,596** / max catch-up frames **4**,
+max delivery gap **479 ms**, dropped/skipped/delayed **0/0/0**, buffer high-water **25**,
+track-queue high-water **9**, **540** tracks started/537 ended/0 failed; 360 cancel probes avg
+**3,556 ns**/max **89,600 ns**; 360 provider cycles/0 errors; **2,160** contexts
+opened/closed/reset max active **6** final **0**; RSS start/peak/end
+**4,059,136/5,554,176/5,537,792** bytes; process CPU **19.844 s** over 1,800.658 s (**1.102%**
+avg); working set **5,423,104/5,554,176/5,533,696** bytes; private
+**3,039,232/3,043,328/2,953,216** bytes; handles **62/62/62**, threads **4/4/1** over **1,772**
+samples; cumulative heap **13,670,534,960** bytes / **11,758,669** allocations (not live
+memory). Clean final cleanup; the workload is **synthetic deterministic in-process codec/sink +
+synthetic stream provider**, not live Discord/native-provider audio. Observed overruns and
+lateness outliers are reported as measured; no host-scheduling cause is asserted, and no
+improvement over earlier runs is claimed (effective production config and run conditions differ;
+historical artifacts are preserved separately). Earlier Blood 0.0.26/M7-B/M7-C runs below remain
+preserved as historical evidence.
+
+## 0.17.0 M7-B/M7-C offline verification and 600-second soak (historical Blood 0.0.26)
+
+M7-B minimal live verification passed at `ac2734b` (see [TESTING.md](TESTING.md)); M7-C offline
+preparation changed the multi-guild poll scheduling path, production music-bot pump cadence and
+default catch-up budget, and catalog fixtures. Benchmarks were preserved and re-run on Windows
+x86-64, Blood 0.0.26 (`--samples 5 --min-ms 50 --json`): **57/57** core benchmarks
+(`blood bench apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler`) and
+**30/30** voice/DAVE/audio/music benchmarks (`blood bench apps/bdiscord-voice-bench`) passed
+(`ok=true`, 87 total); no benchmark path was rewritten and no performance improvement is claimed
+from these single noisy runs. M7-A raw baseline files remain the detailed timing record.
+
+The synthetic multi-guild poll-budget workload (`scripts/run-workload.ps1`, overall `ok=true`,
+process CPU avg **22.973%** over **6.869 s**) measured a 1 ms idle live-poll model at
+1/3/5/10/16/31 guilds: idle poll calls **40/120/160/160/160/160**, polls per session
+**40/40, 40/40, 32/32, 16/16, 10/10, 5..6**, pump busy **72/208/283/334/404/539 ms**
+(**8/25/32/34/38/41%**), tick median **1840/5207/7010/8367/10114/13862 us**, tick max
+**2193/5710/7841/10460/12332/17429 us**; all cases `ready_guilds=guild_count`,
+`play_failures=0`, 0 missed deadlines, fairness spread 0 ms, max delivery gap 21 ms, max drift
+1 ms. This is a controlled fake-transport model, not a live Discord multi-guild measurement.
+
+A real 600-second wall-clock offline soak was repeated after the scheduling/playback changes
+(`scripts/run-soak.ps1 -Seconds 600`; raw kept outside the repository): `ok=true`, elapsed
+**600,005 ms**, 3 guilds, **90,078** frames played = **90,198** sink pushes - **120** cancel ops,
+**0** underruns, **3** overruns, drift median/p95/p99/max **5/9/19/359 ms**, post-recovery max
+drift **151 ms**, late frames **81,606**, missed deadlines **840** (0.93%), max consecutive late
+**107**, cadence avg/max gap **19/359 ms**, catch-up bursts **603** / max catch-up frames **4**,
+max delivery gap **170 ms**, dropped/skipped/delayed **0/0/0**, frame-buffer high-water **25**,
+track-queue high-water **9**, **183** tracks started/180 ended/0 failed; 120 cancel probes avg
+**3,747 ns**/max **25,900 ns**; 120 provider cycles/0 errors; **726** contexts
+opened/closed/reset, max active **6**, final **0**; RSS start/peak/end
+**4,063,232/5,488,640/5,472,256** bytes; process CPU **7.672 s** over 600.384 s (**1.278%** avg);
+working set **5,378,048/5,488,640/5,472,256** bytes; private
+**3,022,848/3,026,944/2,928,640** bytes; handles **59/59/59**, threads **4/4/1** over **592**
+samples; cumulative heap **4,566,700,056** bytes / **3,928,117** allocations (not live memory).
+The 359 ms original-deadline lateness (legacy `drift_max_ms` field name) / 151 ms post-recovery
+drift outlier and 3 overruns are recorded as observed outliers (0.93% missed deadlines, zero
+underruns/dropped/failed tracks, clean final cleanup); the historical run does not establish a
+host-scheduling cause (controlled delay injection reproduces a similar signature but does not
+prove the cause of this event). The M6.1 30-minute soak remains preserved as historical evidence; no live
+Discord playback, production CPU/RSS or cross-machine claim is made.
+
+## 0.17.0 M7-A benchmark preservation and targeted lifetime-counter soak
+
+M7-A preserves all **87** existing benchmarks (57 core + 30 voice/DAVE/audio/music) with 0 lint
+findings; raw M7-A runs are in
+[`performance-baseline-0.17.0-m7a-core.json`](performance-baseline-0.17.0-m7a-core.json) and
+[`performance-baseline-0.17.0-m7a-voice.json`](performance-baseline-0.17.0-m7a-voice.json)
+(`--samples 5 --min-ms 50 --json`, Windows x86-64, Blood 0.0.26; host variance applies and no
+performance improvement is claimed). M6.1 benchmark artifacts remain preserved separately.
+
+Final live-readiness corrections (sanitized diagnostics, journaled deployment/recovery, preview
+and guarded cleanup, initial-snapshot presence, stale/reconnect handling) changed no benchmark,
+audio timing or playback path; the **87** benchmarks and M7-A raw baseline files remain the
+record and no new performance run or improvement claim is made. The correction pass did not rerun
+a soak.
+
+A targeted 12-second wall-clock offline soak was run only to verify the lifetime delivery
+counter fix across track resets (`scripts/run-soak.ps1 -Seconds 12 -OutFile
+docs/soak-0.17.0-m7a-short.json`): `ok=true`, elapsed **12,005 ms**, 3 guilds, **1,803** frames
+played = **1,806** sink pushes − **3** cancellation probe pushes (exact match), 6 tracks started /
+3 ended / 0 failed, 0 underruns/overruns, 0 dropped/skipped/delayed frames, 21 contexts
+opened/closed/final 0, process CPU 0.188 s / 1.521% avg. The full 30-minute soak was intentionally
+not repeated because no scheduling/timing behavior changed; the M6.1 30-minute artifact remains
+preserved as historical evidence.
+
+## 0.17.0 M6.1 timing correction, native contention and corrected wall-clock soak
+
+M6.1 preserves all **87** existing benchmarks (57 core + 30 voice/DAVE/audio/music); raw M6.1
+runs are in [`performance-baseline-0.17.0-m6.1-core.json`](performance-baseline-0.17.0-m6.1-core.json)
+and [`performance-baseline-0.17.0-m6.1-voice.json`](performance-baseline-0.17.0-m6.1-voice.json).
+M6 benchmark artifacts remain preserved separately.
+
+**Corrected audio timing:** `AudioPlayer`/`StreamingAudioPlayer` now record original deadline
+lateness before overrun re-anchor and separately record post-recovery scheduling drift,
+missed deadlines, consecutive late frames, catch-up bursts, max catch-up frames, max delivery
+gap and delayed frames. Soak reports per-guild timing and bounded outlier diagnostics. Short 30 s
+direct vs external-monitor runs were equivalent (drift median/p95/p99/max **5/9/10/11 ms**,
+overruns/missed deadlines **0**, cadence avg/max gap **19/22 ms**, outliers 0; monitor CPU
+~1.08%, working-set peak 5,402,624 bytes, private peak 2,998,272 bytes). Controlled 250 ms delay
+injection every 1 s reproduced **24 overruns**, **24 missed deadlines**, original lateness max
+**260 ms**, cadence max gap **271 ms**, post-recovery drift max **10 ms**, and outliers with
+`sleep_overshoot_ms` ~250 ms. The original M6 soak (including its 197 ms drift max, 42 overruns,
+1,815 missed deadlines and 521 ms cadence gap) remains preserved as historical evidence; its
+exact root cause is not proven beyond the recorded host evidence, while controlled injection
+demonstrates the mechanism that produces this signature.
+
+**Native concurrency:** 4-worker contention with official libopus/libdave and blocking
+`SRWLOCK`/`pthread_mutex_t` shim locks completed with zero errors/deadlocks: opus baseline
+64 ops vs contended 256 ops; dave baseline 32 ops vs contended 128 ops; contexts 954/954 final 0;
+dave sessions 166/166 final 0; native logs discarded 1,706. Isolated concurrency run CPU ~75%
+(short single-core-equivalent sample); max operation latency increased under 4-worker
+contention as expected (reported in `workload-0.17.0-m6.1-concurrency.json`).
+
+**Corrected 30-minute wall-clock soak:** `scripts/run-soak.ps1 -Seconds 1800 -OutFile docs/soak-0.17.0-m6.1.json`: `ok=true`, elapsed **1,800,000 ms**, 3 guilds, **270,744** sink pushes / **270,384** drift samples, **269,394** frames played, **0** underruns, **0** overruns, original-deadline drift median/p95/p99/max **5/9/11/112 ms**, late frames **245,382**, missed deadlines **2,031** (0.75%), max consecutive late **74**, cadence avg/max gap **19/122 ms**, catch-up bursts **762**, max catch-up frames **4**, max delivery gap **122 ms**, dropped/skipped/delayed **0/0/0**, frame-buffer high-water **25**, track-queue high-water **9**, **543** tracks started/540 ended/0 failed; **360** cancellation probes avg **3,238 ns**/max **12,500 ns**; **360** provider cycles/0 errors; **2,166** contexts opened/closed/reset, max active **6**, final **0**; RSS start/peak/end **4,083,712/5,496,832/5,464,064** bytes; process CPU **18.516 s** over 1,800.493 s (**1.028%** avg); working set **5,406,720/5,496,832/5,455,872** bytes; private **3,014,656/3,018,752/2,908,160** bytes; handles **59/59/59**; threads **4/4/1** over **1,776** samples; cumulative heap **13,703,699,232** bytes / **11,787,800** allocations (not live memory). Bounded outliers (16) show `late_frame` recoveries with sleep overshoot ~87–112 ms and tick duration up to ~20 ms, consistent with short host pauses and within the 200 ms re-anchor threshold (hence zero overruns). Original M6 soak remains preserved at [`soak-0.17.0-m6.json`](soak-0.17.0-m6.json). Corrected raw: [`soak-0.17.0-m6.1.json`](soak-0.17.0-m6.1.json). These are bounded offline synthetic/local-host measurements, not live Discord or production claims.
+
+## 0.17.0 M6 reliability/performance/resource-management checkpoint (57 core + 30 voice pure benchmarks; real-provider workload and 30-minute wall-clock soak)
+
+M6 preserved all **83** existing pure benchmarks and added **4** additive reliability benchmarks in `apps/bdiscord-voice-bench` (57 core + 30 voice/DAVE/audio/music = **87** total). Raw results: [`performance-baseline-0.17.0-m6-core.json`](performance-baseline-0.17.0-m6-core.json) and [`performance-baseline-0.17.0-m6-voice.json`](performance-baseline-0.17.0-m6-voice.json) (`blood bench --samples 5 --min-ms 50 --json`, Windows x86-64, Blood 0.0.26; host variance visible, no performance improvement is claimed). New reliability benchmarks (single-run medians; allocations are per iteration):
+
+| M6 benchmark | Median ns/iter | Allocs/iter |
+| --- | ---: | ---: |
+| `bench_voice_outbound_queue_backpressure` | 17.32 | 1 |
+| `bench_voice_media_open_reordered` | 1,215.42 | 3 |
+| `bench_voice_music_runtime_diagnostics_json` | 1,070.68 | 36 |
+| `bench_music_checked_move_stale_reject` | 0.44 | 0 |
+
+**M6.1 drift investigation:** alternating 30-second M5.6/M5.7 runs (3 pairs each, same host) using the enhanced soak instrumentation measured both median **5 ms**, p95 **9 ms**, p99 **10 ms**, max **11–12 ms**, missed deadlines **0**, underruns/overruns **0**, cadence average **19 ms** / max gap **22 ms**. The earlier M5.7 long-soak maximum of 43 ms was not reproduced; the cause was not established, so no scheduling code was changed and no variance improvement is claimed. Raw: [`drift-0.17.0-m6.json`](drift-0.17.0-m6.json).
+
+**M6.2/M6.3/M6.5 real-provider workload, scaling and stress** (`scripts/run-workload.ps1`, raw [`workload-0.17.0-m6.json`](workload-0.17.0-m6.json), official libopus 1.6.1 + libdave 1.3.0, synthetic audio, controlled fake transports): native workload 3 guilds, 6 tracks started/ended/0 failed, 121 verified frames, 14 contexts opened/closed/0 active, 6 libdave sessions created/destroyed/0 active, pause isolated/queue progressed/cancel clean. Scale cases 1/3/5/10/16 guilds: frames sent 40/120/200/400/640, tracks ended 2/6/10/20/32, tick median 116/356/653/1313/1869 µs, p95 145/593/1472/2976/3339 µs, p99 328/2214/3771/4478/4834 µs, max 1.9/4.4/10.0/19.9/29.8 ms, fairness spread 0/60/60/60/60 ms, pause isolated true, contexts opened==closed 18/30/50/90/154, final sessions/transport/UDP 0. Provider-aware capacity: 31 effective players with libopus (63 contexts / worst-case 2 per player), 32nd join rejected `Capacity`, leave recovers without restart. Bounded stress (32 cycles × 2 guilds): 64 joins/leaves/player destroys, 192 tracks started/160 ended/0 failed/32 skipped, 64 stream opens/closes, 64 source failures, 11 cancellations, 64 context cycles; max active contexts 4, contexts 634/634/0 final; sessions/players/transport/UDP final 0; queued tracks high-water 3, buffer frames high-water 4; RSS start/after-warmup/peak/end 8.61/8.60/8.88/8.60 MB (flat after warm-up); cumulative heap delta 24.78 MB / 28,183 allocations (cumulative allocation, not live memory); process working set 7.09/11.0/8.81 MB, private memory 4.12/6.69/4.44 MB, handles 85/85/80, threads 4/4/4 over 13 samples.
+
+**M6.8 real 30-minute wall-clock soak:** `scripts/run-soak.ps1 -Seconds 1800 -OutFile docs/soak-0.17.0-m6.json` (Windows x86-64, Blood 0.0.26, synthetic deterministic in-process codec/sink + synthetic stream provider; no Discord connection; independent real official libopus+libdave workload/stress and audio/dave measurement runners cover the native providers): `ok=true`, elapsed **1,800,002 ms**, 3 guilds, **270,099** sink pushes (**269,739** drift samples), **268,761** frames played, **0** underruns, **42** overruns, drift median/p95/p99/max **5/9/11/197 ms**, late frames **244,149**, missed deadlines **1,815** (0.67% of samples), max consecutive late **57**, cadence avg **20 ms**/max gap **521 ms**, frame-buffer high-water **25**, track-queue high-water **9**, **540** tracks started/537 ended/0 failed; **360** cancellation probes avg **3,272 ns**/max **5,900 ns**; **360** provider cycles/0 errors; **2,160** contexts opened/closed/reset, max active **6**, final **0**; RSS start/peak/end **4,059,136/5,439,488/5,398,528** bytes; process CPU **20.125 s** over 1,800.786 s (**1.118%** average), working set start/peak/end **5,152,768/5,439,488/5,394,432** bytes, private memory **2,867,200/3,006,464/2,887,680** bytes, handles **58/59/59**, threads **4/4/1** over **1,775** monitor samples; cumulative heap **13,671,490,056** bytes / **11,760,288** allocations (cumulative allocation, not live memory). The 197 ms drift outlier and 42 overruns are recorded as observed outliers (0.67% missed deadlines, zero underruns, zero failed tracks, clean final cleanup); the cause is not established by this run and no host-scheduling attribution is made (deterministic M6.4 recovery tests and workload pause/resume/cancel cover recovery). Raw: [`docs/soak-0.17.0-m6.json`](soak-0.17.0-m6.json). These are bounded offline measurements, not live Discord playback or production CPU/RSS claims.
+
+## 0.17.0 M5.7 final correctness/production-provider checkpoint (57 core + 26 voice pure benchmarks preserved; real wall-clock soak)
+
+All **83/83** pure benchmarks are preserved with unchanged allocations on all 83 (`blood bench` samples 5, min-ms 50, Windows x86-64, Blood 0.0.26). Against the M5.6 candidate on the same host the 83-benchmark median delta was **-1.44%** (54 faster / 29 slower; host variance visible; no improvement claim). Native audio/music measurement runner (`apps/bdiscord-voice-audio-bench`, single run): `ok=true`; libopus encode avg **134,797 ns/frame**, decode avg **39,832 ns/frame**, 1000-frame deterministic playback pump avg **406 ns**, cancellation avg **506 ns** (max 800 ns), 100-frame wall-clock runs **1,980 ms** normal / **1,979 ms** loaded with 0 underruns/overruns, max drift 16 ms / 7 ms, jitter 10 ms / 7 ms; 1000 music queue stress operations **438,900 ns**; 100-frame music player pump **757,600 ns**; 4 interleaved guild players 100 frames; 50 create/play/stop/destroy cycles cleaned up; RSS ~4.31 MB -> ~6.50 MB (includes runner layers). Native libdave runner `ok=true`: 181 sessions created/destroyed, 0 active, 1,165 native logs discarded. Real wall-clock offline soak (`apps/bdiscord-voice-soak`, `scripts/run-soak.ps1 -Seconds 600 -OutFile docs/soak-0.17.0-m5.7.json`, Windows x86-64, Blood 0.0.26): `ok=true`, elapsed **600,003 ms**, 3 guilds with repeat-all synthetic 10-second tracks, **90,255** sink pushes (**89,805** sampled guild frames), **0** underruns, **0** overruns, max drift **43 ms**, max jitter **43 ms**, frame-buffer high-water **25**, track-queue high-water **9**, 183 tracks started / 180 ended / 0 failed; 120 cancellation probes avg **2,910 ns** (max **5,900 ns**), 120 provider handle cycles with 0 errors, 726 contexts opened/closed/reset, max active 6, final active 0; RSS **4,063,232** start / **5,427,200** peak / **5,410,816** end bytes; process CPU **5.672 s** over 600.104 s (**0.945%** average), peak working set **5,427,200** bytes. Heap counters are cumulative allocation (4.57 GB over the run) and are not live RSS. Raw result: [`docs/soak-0.17.0-m5.7.json`](soak-0.17.0-m5.7.json). Simulated benchmarks remain separate in `apps/bdiscord-voice-audio-bench`; these are bounded offline measurements, not live Discord playback or production CPU/RSS claims.
+
+## 0.17.0 M5.6 correctness/integration/reliability checkpoint (57 core + 26 voice pure benchmarks preserved; real wall-clock soak)
+
+All **83/83** pure benchmarks are preserved with unchanged allocations on all 83 (`blood bench` samples 5, min-ms 50, Windows x86-64, Blood 0.0.26). Against M5.5 commit `f4ddc06` on the same host the 83-benchmark median delta was **-0.10%** (43 faster / 40 slower; host variance visible; no improvement claimed). In the recorded run `bench_music_queue_enqueue_pagination` was 1,257.86 ns/iter (+7.71% vs M5.5; 5 allocs) and `bench_music_queue_shuffle_move` was 3,311.28 ns/iter (-0.34%; 5 allocs); the queue generated-ID fast path avoids scanning for explicit IDs unless a custom ID is present.
+
+Native audio/music measurement runner (`apps/bdiscord-voice-audio-bench`, single run): `ok=true`; libopus encode avg **110,937 ns/frame**, decode avg **27,652 ns/frame**, 1000-frame deterministic playback pump avg **324 ns**, cancellation avg **277 ns** (max 500 ns), 100-frame wall-clock runs **1,983 ms** normal / **1,982 ms** loaded with 0 underruns/overruns, max drift 5 ms, jitter 4 ms; 1000 music queue stress operations **547,200 ns**; 100-frame music player pump **1,223,700 ns**; 4 interleaved guild players 100 frames; 50 create/play/stop/destroy cycles cleaned up; RSS ~4.31 MB → ~6.52 MB (includes runner layers). Native libdave runner `ok=true`: 181 sessions created/destroyed, 0 active, 1,165 native logs discarded.
+
+Real wall-clock offline soak (`apps/bdiscord-voice-soak`, `scripts/run-soak.ps1 -Seconds 600`, Windows x86-64, Blood 0.0.26): `ok=true`, elapsed **600,001 ms**, 3 guilds with repeat-all synthetic 10-second tracks, **90,261** sink pushes (**89,802** sampled guild frames), **0** underruns, **0** overruns, max drift **12 ms**, max jitter **12 ms**, frame-buffer high-water **25**, track-queue high-water **9**, 183 tracks started / 180 ended / 0 failed; 120 cancellation probes avg **3,268 ns** (max **5,400 ns**), 120 provider handle cycles with 0 errors, 726 contexts opened/closed/reset, max active 6, final active 0; RSS **4,063,232** start / **5,419,008** peak / **5,402,624** end bytes; process CPU **5.812 s** over 600.47 s (**0.968%** average), peak working set **5,419,008** bytes. Heap counters are cumulative allocation (4.57 GB over the run) and are not live RSS. Raw result: [`docs/soak-0.17.0-m5.6.json`](soak-0.17.0-m5.6.json). Simulated benchmarks remain separate in `apps/bdiscord-voice-audio-bench`.
+
+These are bounded offline measurements, not live Discord playback or production CPU/RSS claims.
+
+## 0.17.0 M4.1 + M5 offline music/audio checkpoint (57 core benchmarks preserved + 26 voice/DAVE/audio/music pure benchmarks + native audio measurements)
+
+Pure-Blood benchmarks: `blood bench apps/bdiscord-voice-bench --samples 5 --min-ms 100 --json` exited 0 with **26/26** entries (22 M4 preserved + 4 M5 music). Core suite `blood bench apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler --samples 3 --min-ms 50 --json` exited 0 with **57/57** preserved. Single-run Windows x86-64 medians (host variance applies; no improvement claim):
+
+| M5 music benchmark | Median ns/iter | Allocs/iter |
+| --- | ---: | ---: |
+| `bench_music_queue_enqueue_pagination` | 1,070.12 | 5 |
+| `bench_music_queue_shuffle_move` | 2,667.04 | 5 |
+| `bench_music_policy_authorize` | 21.14 | 0 |
+| `bench_music_snapshot_json` | 569.20 | 23 |
+
+Native audio/music measurement runner (`apps/bdiscord-voice-audio-bench`, Windows x86-64, Blood 0.0.26, official libopus 1.6.1 + FFmpeg 9.0.1, single run): `ok=true`; libopus encode/decode and WAV-to-track timings as recorded in the M4 section below; 1000 music queue stress operations **302,600 ns**; 100-frame music player pump **2,342,600 ns** (100 frames completed, 0 failures); 4 interleaved guild music players x 25 frames **100 frames**; 50 repeated create/play/stop/destroy cycles all cleaned up; `music_player_heap_delta` ~51.8 KB and `music_player_cleanup_delta` ~1.37 MB during the runner (runtime/layer allocations included). M4.1 wall-clock runs: 100 frames (~2 s audio) normal **1,982 ms** and loaded **1,980 ms**, 0 underruns/overruns, max drift **5 ms**, jitter **4 ms**; 60 s WAV (11,520,044 bytes) streamed 100 frames with RSS ~4.30 MB → ~6.46 MB and bounded heap growth; streaming cancellation avg **1.1 us**, max **2.1 us**. These are bounded offline measurements, not live Discord playback or CPU-percentage claims.
+
+## 0.17.0 M4 offline audio/media checkpoint (57 core benchmarks preserved + 22 voice/DAVE/audio pure benchmarks + native audio measurements)
+
+Pure-Blood benchmarks: `blood bench apps/bdiscord-voice-bench --samples 5 --min-ms 50 --json` exited 0 with **22/22** entries (16 M2/M3 preserved + 6 M4). All **57** core benchmarks remain unchanged/preserved. Single-run Windows x86-64 medians (host variance applies; no improvement claim):
+
+| M4 benchmark | Median ns/iter | Allocs/iter |
+| --- | ---: | ---: |
+| `bench_voice_media_seal_aes` | 418.99 | 3 |
+| `bench_voice_media_open_aes` | 427.04 | 1 |
+| `bench_voice_media_seal_xchacha` | 206.37 | 3 |
+| `bench_voice_wav_parse` | 4,938.62 | 10 |
+| `bench_voice_opus_frames_track` | 316.90 | 26 |
+| `bench_voice_playback_metrics_json` | 139.70 | 7 |
+
+Native audio measurement runner (`apps/bdiscord-voice-audio-bench`, Windows x86-64, Blood 0.0.26, official libopus 1.6.1 + FFmpeg 9.0.1, synthetic fixtures, single run): `ok=true`; 200 libopus 20 ms stereo encodes avg **80,944 ns/frame**; 200 decodes avg **18,342 ns/frame**; 20 WAV→AudioTrack conversions of a 200 ms synthetic clip avg **1,069,040 ns**; 1000-frame deterministic continuous playback (20 s simulated, 1 frame/pump at 20 ms cadence) total **291,200 ns**, avg **291 ns/pump**, 0 underruns, 0 overruns, max drift 0 ms, buffer high-water 25 frames; 100 cancellation pumps avg **310 ns**, max **900 ns**; 100 load/play/stop lifecycles total **109,800 ns**; four independent guild players × 100 frames total **138,700 ns**; 3 FFmpeg CLI decodes of a 100 ms synthetic WAV avg **31,576,900 ns** producing 19,278 bytes each; heap 0 → ~13.28 MB and RSS ~4.29 MB → ~6.07 MB during the runner (includes runtime/layer allocations). These are bounded offline measurements, not live Discord playback or CPU-percentage claims.
+
+## 0.17.0 M1–M3 voice/DAVE checkpoint (57 existing benchmarks preserved + 16 voice/DAVE benchmarks + native provider measurements)
+
+Pure-Blood benchmarks: `blood bench apps/bdiscord-voice-bench --samples 10 --min-ms 200 --json` exited 0 with **16/16** entries (11 M2 preserved + 5 M3). Existing suite `blood bench apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler --samples 5 --min-ms 50 --json` exited 0 with all **57** preserved entries. Single-run Windows x86-64 medians (host variance applies; no improvement claim):
+
+| Benchmark | Median ns/iter | Allocs/iter |
+| --- | ---: | ---: |
+| `bench_voice_close_classify` | 0.52 | 0 |
+| `bench_voice_dave_diagnostics_json` | 325.22 | 13 |
+| `bench_voice_dave_frame_parse` | 10.97 | 1 |
+| `bench_voice_dave_provider_info_json` | 218.23 | 6 |
+| `bench_voice_dave_readiness_transition` | 0.40 | 0 |
+| `bench_voice_dave_unavailable_provider` | 0.39 | 0 |
+| `bench_voice_diagnostics_json` | 686.21 | 24 |
+| `bench_voice_discovery_packet` | 83.24 | 4 |
+| `bench_voice_endpoint_validate` | 22.58 | 0 |
+| `bench_voice_heartbeat_payload` | 34.25 | 1 |
+| `bench_voice_identify_payload` | 131.76 | 5 |
+| `bench_voice_lifecycle_transition` | 0.29 | 0 |
+| `bench_voice_log_redacted_json` | 271.26 | 7 |
+| `bench_voice_outbound_queue` | 21.48 | 1 |
+| `bench_voice_resume_payload` | 122.64 | 3 |
+| `bench_voice_select_protocol_payload` | 308.67 | 4 |
+
+Native libdave v1.3.0 measurements (`apps/bdiscord-voice-dave-bench`, Windows x86-64, single run): layer acquire/release (SHA-256 verification + dynamic load + symbol validation + release) avg **2,343,960 ns** over 5 cycles; native session create+init+destroy avg **87,401 ns** over 100 cycles; key-package generation avg **118,812 ns** over 50 calls; four independent guild sessions (create + key package each + destroy) avg **973,555 ns** over 20 cycles; official media missing-key-ratchet fail-closed probe avg **446 ns** over 50 calls. 181 sessions created and destroyed, 0 active sessions, 1,165 native log messages discarded with no raw native output, heap ended ~13.76 MB, RSS ~4.06 MB → ~6.03 MB, single-threaded. These are bounded offline measurements, not live voice/audio performance claims.
+
+## 0.17.0 M1–M2 voice checkpoint (57 existing benchmarks preserved + 11 voice benchmarks)
+
+Raw voice run: `blood bench apps/bdiscord-voice-bench --samples 10 --min-ms 200 --json` on Windows x86-64, Blood 0.0.26. Existing suite: `blood bench apps/bdiscord-bench apps/bdiscord-bench-effect apps/bdiscord-bench-scheduler --samples 5 --min-ms 50 --json` exited 0 with all **57** preserved entries. No existing benchmark path was rewritten. Single-run voice medians (host variance applies; no improvement claim):
+
+| Benchmark | Median ns/iter | Allocs/iter |
+| --- | ---: | ---: |
+| `bench_voice_close_classify` | 0.54 | 0 |
+| `bench_voice_diagnostics_json` | 259.37 | 14 |
+| `bench_voice_discovery_packet` | 65.48 | 4 |
+| `bench_voice_endpoint_validate` | 19.49 | 0 |
+| `bench_voice_heartbeat_payload` | 33.50 | 1 |
+| `bench_voice_identify_payload` | 101.00 | 5 |
+| `bench_voice_lifecycle_transition` | 0.28 | 0 |
+| `bench_voice_log_redacted_json` | 179.93 | 7 |
+| `bench_voice_outbound_queue` | 15.11 | 1 |
+| `bench_voice_resume_payload` | 66.48 | 3 |
+| `bench_voice_select_protocol_payload` | 79.48 | 4 |
+
+Offline stress: `examples/voice-recovery` (100 cycles) ended with zero active transport/UDP handles, zero sessions, zero queued frames, one thread (no voice threads), RSS ~4.07 MB -> ~4.76 MB and heap ~1.16 MB. The package stress test runs 200 cycles and asserts cleanup and bounded heap growth. These are bounded offline measurements, not live voice performance claims.
+
 ## 0.16.0-preview (M7-A/M7-B) checkpoint (57 benchmarks preserved)
 
 M7-A changes are limited to REST path validation, command-permission documentation, standalone bot integration and packaging; no benchmark path was rewritten. All **57** benchmarks remain present and the final offline baseline remains [`performance-baseline-0.16.0-m6.json`](performance-baseline-0.16.0-m6.json) (M6-vs-M5.2 three-run median +2.34% with host variance; M5.2-vs-pre-M5.2 median +0.06%; allocations unchanged except prior logging floating rounding). M7-A did not claim a performance improvement. The final M7-A full-suite run completed all 57 benchmarks: derived registration **2,193.12 ns/iter** (39 allocs; 12,264 heap bytes), derived dispatch **1,823.43 ns/iter** (12 allocs; 1,288 heap bytes), `bench_log_redacted_json` **372.33 ns/iter** (2 allocs; 464 heap bytes); benchmark median RSS **4,423,680** bytes, max RSS **12,038,144**, max peak RSS **25,964,544**. Host-load caveats from M6 still apply. No authenticated live latency measurement was performed.

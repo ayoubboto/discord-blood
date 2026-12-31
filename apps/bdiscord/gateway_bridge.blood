@@ -1,0 +1,217 @@
+﻿/// Optional, credential-safe bridge between the live Gateway loop and an optional voice package.
+///
+/// The bridge is deliberately voice-agnostic at the Client boundary: `Client` remains free of
+/// linear handles and new fields. A caller that wants voice integration creates one
+/// [[GatewayBridge]] handle, shares it with the voice manager, and passes the other handle to a
+/// `run_report_..._with_bridge` entry point. The Gateway loop then delivers raw
+/// `VOICE_STATE_UPDATE`/`VOICE_SERVER_UPDATE` signals (including the voice connection token) only
+/// inside this in-process bridge and drains queued outbound Gateway frames (Opcode 4 voice state
+/// updates). The token never enters `Event`, transcripts, logs or `Show` output.
+namespace bdiscord;
+
+pub const GATEWAY_BRIDGE_MAX_OUTBOUND: u64 = 64u64;
+pub const GATEWAY_BRIDGE_MAX_VOICE_EVENTS: u64 = 256u64;
+
+/// Raw voice-related Gateway signal delivered to the optional voice package. `Show` redacts the
+/// voice connection token and session identifier.
+@derive(std.Eq)
+pub enum GatewayVoiceEvent {
+    VoiceState {
+        guild: str,
+        channel: str,
+        user_id: str,
+        session_id: str,
+        self_mute: bool,
+        self_deaf: bool,
+    },
+    VoiceServer {
+        guild: str,
+        token: str,
+        endpoint: str,
+    },
+}
+
+impl std.Show for GatewayVoiceEvent {
+    fn show(x: GatewayVoiceEvent, mut s: str) {
+        match x {
+            .VoiceState { guild, channel, user_id, self_mute, self_deaf, .. } => {
+                s.push("GatewayVoiceEvent.VoiceState { guild: ")
+                s.push(sanitize_terminal(guild))
+                s.push(", channel: ")
+                s.push(sanitize_terminal(channel))
+                s.push(", user_id: ")
+                s.push(sanitize_terminal(user_id))
+                s.push(", session_id: <redacted>, self_mute: ${self_mute}, self_deaf: ${self_deaf} }")
+            },
+            .VoiceServer { guild, endpoint, .. } => {
+                s.push("GatewayVoiceEvent.VoiceServer { guild: ")
+                s.push(sanitize_terminal(guild))
+                s.push(", endpoint: ")
+                s.push(sanitize_terminal(endpoint))
+                s.push(", token: <redacted> }")
+            },
+        }
+    }
+}
+
+/// Extract a voice signal from a decoded Gateway dispatch. Non-voice events return `.None`.
+pub fn gateway_voice_event(t: str, d: std.json.Value) -> Option<GatewayVoiceEvent> {
+    if t == "VOICE_STATE_UPDATE" {
+        let guild = json_str(d, "guild_id")
+        if !valid_id(guild) { return .None }
+        .Some(GatewayVoiceEvent.VoiceState {
+            guild,
+            channel: json_str(d, "channel_id"),
+            user_id: json_str(d, "user_id"),
+            session_id: json_str(d, "session_id"),
+            self_mute: json_bool(d, "self_mute"),
+            self_deaf: json_bool(d, "self_deaf"),
+        })
+    } else if t == "VOICE_SERVER_UPDATE" {
+        let guild = json_str(d, "guild_id")
+        if !valid_id(guild) { return .None }
+        .Some(GatewayVoiceEvent.VoiceServer {
+            guild,
+            token: json_str(d, "token"),
+            endpoint: json_str(d, "endpoint"),
+        })
+    } else {
+        .None
+    }
+}
+
+priv struct GatewayBridgeState {
+    outbound: Vec<str> = [],
+    voice_events: Vec<GatewayVoiceEvent> = [],
+    dropped_outbound: u64 = 0u64,
+    dropped_voice_events: u64 = 0u64,
+    enqueued_outbound: u64 = 0u64,
+    delivered_voice_events: u64 = 0u64,
+}
+
+/// Linear shared handle used by both the Gateway loop and the optional voice package.
+/// Consumers must call [[GatewayBridge.close]] or hand the handle to a layer that consumes it.
+pub struct GatewayBridge {
+    priv state: std.sync.Shared<std.sync.Mutex<GatewayBridgeState>>,
+}
+
+pub fn GatewayBridge.new() -> GatewayBridge {
+    GatewayBridge { state: std.sync.Shared.new_mutex<GatewayBridgeState>(GatewayBridgeState {}) }
+}
+
+/// Create another handle to the same bridge state. Every handle must be consumed.
+pub fn GatewayBridge.share(b: GatewayBridge) -> GatewayBridge {
+    GatewayBridge { state: std.sync.Shared.share<std.sync.Mutex<GatewayBridgeState>>(b.state) }
+}
+
+pub fn GatewayBridge.close(move b: GatewayBridge) {
+    std.sync.Shared.release_mutex<GatewayBridgeState>(move b.state)
+}
+
+@derive(Copy, Eq, Show)
+pub struct GatewayVoiceFlags {
+    pub self_mute: bool = false,
+    pub self_deaf: bool = false,
+}
+
+/// Queue a Gateway Opcode 4 voice state update. An empty `channel_id` means leave. The payload
+/// is bounded by `GATEWAY_BRIDGE_MAX_OUTBOUND`; when full the request is refused instead of
+/// silently dropping a lifecycle command.
+pub fn GatewayBridge.enqueue_voice_state(
+    b: GatewayBridge,
+    guild_id: str,
+    channel_id: str,
+    flags: GatewayVoiceFlags,
+) -> Result<(), str> {
+    if !valid_id(guild_id) { return .Err("invalid guild id") }
+    if channel_id.len() > 0u64 && !valid_id(channel_id) { return .Err("invalid channel id") }
+    let channel_json = if channel_id.len() == 0u64 { "null" } else { "\"${channel_id}\"" }
+    let payload = "{\"op\":4,\"d\":{\"guild_id\":\"${guild_id}\",\"channel_id\":${channel_json},\"self_mute\":${if flags.self_mute { "true" } else { "false" }},\"self_deaf\":${if flags.self_deaf { "true" } else { "false" }}}}"
+    let accepted = std.sync.Shared.with_mutex<GatewayBridgeState, bool>(b.state, |mut s: GatewayBridgeState| -> bool {
+        if s.outbound.len() >= GATEWAY_BRIDGE_MAX_OUTBOUND {
+            s.dropped_outbound += 1u64
+            return false
+        }
+        s.outbound.push(payload.clone())
+        s.enqueued_outbound += 1u64
+        true
+    })
+    if accepted { .Ok(()) } else { .Err("gateway outbound queue full") }
+}
+
+/// Deliver one raw voice signal from the Gateway loop. Bounded: if the inbox is full the oldest
+/// signal is discarded so the newest server credentials remain available.
+pub fn GatewayBridge.push_voice_event(b: GatewayBridge, event: GatewayVoiceEvent) {
+    std.sync.Shared.with_mutex<GatewayBridgeState, ()>(b.state, |mut s: GatewayBridgeState| {
+        if s.voice_events.len() >= GATEWAY_BRIDGE_MAX_VOICE_EVENTS {
+            s.voice_events.drop_front(1u64)
+            s.dropped_voice_events += 1u64
+        }
+        s.voice_events.push(event.clone())
+        s.delivered_voice_events += 1u64
+    })
+}
+
+pub fn GatewayBridge.take_voice_events(b: GatewayBridge) -> Vec<GatewayVoiceEvent> {
+    std.sync.Shared.with_mutex<GatewayBridgeState, Vec<GatewayVoiceEvent>>(b.state, |mut s: GatewayBridgeState| -> Vec<GatewayVoiceEvent> {
+        std.mem.replace(mut s.voice_events, [])
+    })
+}
+
+pub fn GatewayBridge.take_outbound(b: GatewayBridge) -> Vec<str> {
+    std.sync.Shared.with_mutex<GatewayBridgeState, Vec<str>>(b.state, |mut s: GatewayBridgeState| -> Vec<str> {
+        std.mem.replace(mut s.outbound, [])
+    })
+}
+
+pub fn GatewayBridge.has_outbound(b: GatewayBridge) -> bool {
+    std.sync.Shared.with_mutex<GatewayBridgeState, bool>(b.state, |mut s: GatewayBridgeState| -> bool {
+        s.outbound.len() > 0u64
+    })
+}
+
+pub fn GatewayBridge.pending_outbound(b: GatewayBridge) -> u64 {
+    std.sync.Shared.with_mutex<GatewayBridgeState, u64>(b.state, |mut s: GatewayBridgeState| -> u64 { s.outbound.len() })
+}
+
+pub fn GatewayBridge.dropped_outbound(b: GatewayBridge) -> u64 {
+    std.sync.Shared.with_mutex<GatewayBridgeState, u64>(b.state, |mut s: GatewayBridgeState| -> u64 { s.dropped_outbound })
+}
+
+pub fn GatewayBridge.dropped_voice_events(b: GatewayBridge) -> u64 {
+    std.sync.Shared.with_mutex<GatewayBridgeState, u64>(b.state, |mut s: GatewayBridgeState| -> u64 { s.dropped_voice_events })
+}
+
+pub fn GatewayBridge.enqueued_outbound(b: GatewayBridge) -> u64 {
+    std.sync.Shared.with_mutex<GatewayBridgeState, u64>(b.state, |mut s: GatewayBridgeState| -> u64 { s.enqueued_outbound })
+}
+
+pub fn GatewayBridge.delivered_voice_events(b: GatewayBridge) -> u64 {
+    std.sync.Shared.with_mutex<GatewayBridgeState, u64>(b.state, |mut s: GatewayBridgeState| -> u64 { s.delivered_voice_events })
+}
+
+/// Internal seam between the Gateway loop and an optional bridge layer. Existing run entry
+/// points provide [[GatewayBridgeService.None]] and keep their public signatures unchanged.
+pub service GatewayBridgeService {
+    fn on_voice_event(event: GatewayVoiceEvent);
+    fn take_outbound() -> Vec<str>;
+    fn has_outbound() -> bool;
+    fn active() -> bool;
+}
+
+pub layer GatewayBridgeService.None: GatewayBridgeService {
+    fn on_voice_event(_event: GatewayVoiceEvent) {}
+    fn take_outbound() -> Vec<str> { [] }
+    fn has_outbound() -> bool { false }
+    fn active() -> bool { false }
+}
+
+/// Gateway bridge layer backed by a shared [[GatewayBridge]] handle. The layer consumes its
+/// handle when the enclosing `provide` scope exits.
+pub layer GatewayBridgeService.Shared(move bridge: GatewayBridge): GatewayBridgeService {
+    defer GatewayBridge.close(move bridge)
+    fn on_voice_event(event: GatewayVoiceEvent) { GatewayBridge.push_voice_event(bridge, event) }
+    fn take_outbound() -> Vec<str> { GatewayBridge.take_outbound(bridge) }
+    fn has_outbound() -> bool { GatewayBridge.has_outbound(bridge) }
+    fn active() -> bool { true }
+}

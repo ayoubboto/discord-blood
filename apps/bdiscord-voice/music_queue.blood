@@ -1,0 +1,387 @@
+/// Bounded ergonomic music queue with stable track identifiers, history, shuffle and pagination.
+namespace bdiscord_voice;
+
+pub const DEFAULT_MUSIC_QUEUE_LIMIT: u64 = 100u64;
+pub const DEFAULT_MUSIC_HISTORY_LIMIT: u64 = 25u64;
+pub const MAX_MUSIC_QUEUE_LIMIT: u64 = 1000u64;
+pub const MAX_QUEUE_PAGE_SIZE: u64 = 25u64;
+pub const DEFAULT_MUSIC_SOURCE_BYTES: u64 = 32u64 * 1024u64 * 1024u64;
+pub const MAX_MUSIC_SOURCE_BYTES_LIMIT: u64 = 128u64 * 1024u64 * 1024u64;
+
+@derive(Eq, Show)
+pub struct QueuePage {
+    pub items: Vec<MusicTrack> = [],
+    pub offset: u64 = 0u64,
+    pub limit: u64 = 0u64,
+    pub total: u64 = 0u64,
+    pub has_more: bool = false,
+}
+
+pub fn QueuePage.json(p: QueuePage) -> str {
+    let out = std.text.with_capacity(128u64 + p.items.len() * 160u64)
+    out.push("{\"offset\":${p.offset},\"limit\":${p.limit},\"total\":${p.total},\"has_more\":${if p.has_more { "true" } else { "false" }},\"items\":[")
+    for i in 0..p.items.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(MusicTrack.json(p.items[i]))
+    }
+    out.push("]}")
+    out
+}
+
+pub struct MusicQueue {
+    pub limit: u64 = DEFAULT_MUSIC_QUEUE_LIMIT,
+    pub history_limit: u64 = DEFAULT_MUSIC_HISTORY_LIMIT,
+    pub source_limit: u64 = DEFAULT_MUSIC_SOURCE_BYTES,
+    priv current: Option<MusicTrack> = .None,
+    priv upcoming: Vec<MusicTrack> = [],
+    priv history: Vec<MusicTrack> = [],
+    priv next_id: u64 = 1u64,
+    priv has_custom_ids: bool = false,
+    priv rng: u64 = 0x9e3779b97f4a7c15u64,
+}
+
+pub fn MusicQueue.new(limit: u64, history_limit: u64) -> MusicQueue {
+    let lim = if limit == 0u64 || limit > MAX_MUSIC_QUEUE_LIMIT { DEFAULT_MUSIC_QUEUE_LIMIT } else { limit }
+    let hist = if history_limit > MAX_MUSIC_QUEUE_LIMIT { DEFAULT_MUSIC_HISTORY_LIMIT } else { history_limit }
+    MusicQueue { limit: lim, history_limit: hist }
+}
+
+pub fn MusicQueue.with_seed(mut q: MusicQueue, seed: u64) -> MusicQueue {
+    q.rng = if seed == 0u64 { 0x9e3779b97f4a7c15u64 } else { seed }
+    q.clone()
+}
+
+pub fn MusicQueue.set_shuffle_seed(mut q: MusicQueue, seed: u64) {
+    q.rng = if seed == 0u64 { 0x9e3779b97f4a7c15u64 } else { seed }
+}
+
+pub fn MusicQueue.set_history_limit(mut q: MusicQueue, limit: u64) {
+    q.history_limit = if limit > MAX_MUSIC_QUEUE_LIMIT { MAX_MUSIC_QUEUE_LIMIT } else { limit }
+    while q.history.len() > q.history_limit { q.history.drop_front(1u64) }
+}
+
+pub fn MusicQueue.set_source_limit(mut q: MusicQueue, limit: u64) {
+    q.source_limit = if limit == 0u64 || limit > MAX_MUSIC_SOURCE_BYTES_LIMIT { DEFAULT_MUSIC_SOURCE_BYTES } else { limit }
+    while q.history.len() > 0u64 && MusicQueue.source_bytes(q) > q.source_limit {
+        q.history.drop_front(1u64)
+    }
+}
+
+pub fn MusicQueue.source_bytes(q: MusicQueue) -> u64 {
+    let total = 0u64
+    match q.current {
+        .Some(t) => total += MusicTrack.source_bytes(t),
+        .None => (),
+    }
+    for t in q.upcoming.view_of() { total += MusicTrack.source_bytes(t) }
+    for t in q.history.view_of() { total += MusicTrack.source_bytes(t) }
+    total
+}
+
+priv fn queue_source_within_limit(q: MusicQueue, add_bytes: u64) -> bool {
+    let current = MusicQueue.source_bytes(q)
+    add_bytes <= q.source_limit && current <= q.source_limit - add_bytes
+}
+
+pub fn MusicQueue.total_len(q: MusicQueue) -> u64 {
+    let n = q.upcoming.len()
+    if q.current is .Some(_) { n + 1u64 } else { n }
+}
+
+pub fn MusicQueue.upcoming_len(q: MusicQueue) -> u64 { q.upcoming.len() }
+pub fn MusicQueue.history_len(q: MusicQueue) -> u64 { q.history.len() }
+pub fn MusicQueue.is_empty(q: MusicQueue) -> bool { q.current is .None && q.upcoming.len() == 0u64 }
+pub fn MusicQueue.current(q: MusicQueue) -> Option<MusicTrack> { q.current.clone() }
+pub fn MusicQueue.current_id(q: MusicQueue) -> str {
+    match q.current {
+        .Some(t) => t.id.clone(),
+        .None => "",
+    }
+}
+pub fn MusicQueue.upcoming(q: MusicQueue) -> Vec<MusicTrack> { q.upcoming.clone() }
+pub fn MusicQueue.history(q: MusicQueue) -> Vec<MusicTrack> { q.history.clone() }
+
+pub fn MusicQueue.find(q: MusicQueue, id: str) -> Option<MusicTrack> {
+    match q.current {
+        .Some(t) => if t.id == id { return .Some(t.clone()) },
+        .None => (),
+    }
+    for t in q.upcoming.view_of() {
+        if t.id == id { return .Some(t.clone()) }
+    }
+    .None
+}
+
+priv fn queue_has_id(q: MusicQueue, id: str) -> bool {
+    match q.current {
+        .Some(t) => if t.id == id { return true },
+        .None => (),
+    }
+    for t in q.upcoming.view_of() { if t.id == id { return true } }
+    false
+}
+
+priv fn queue_assigned_has_id(tracks: Vec<MusicTrack>, id: str) -> bool {
+    for i in 0..tracks.len() {
+        if tracks[i].id == id { return true }
+    }
+    false
+}
+
+priv fn queue_assign_id(mut q: MusicQueue, move track: MusicTrack) -> Result<MusicTrack, PlayerError> {
+    if track.id.len() > 0u64 {
+        if queue_has_id(q, track.id) { return .Err(.InvalidTrack) }
+        q.has_custom_ids = true
+        return .Ok(track)
+    }
+    while true {
+        let id = "t-${q.next_id}"
+        q.next_id += 1u64
+        if !q.has_custom_ids || !queue_has_id(q, id) {
+            track.id = id
+            return .Ok(track)
+        }
+    }
+    .Err(.InvalidTrack)
+}
+
+priv fn queue_push_history(mut q: MusicQueue, move track: MusicTrack) {
+    if q.history_limit == 0u64 { return }
+    q.history.push(track)
+    while q.history.len() > q.history_limit { q.history.drop_front(1u64) }
+}
+
+pub fn MusicQueue.enqueue(mut q: MusicQueue, move track: MusicTrack) -> Result<MusicTrack, PlayerError> {
+    MusicTrack.validate(track)?
+    if MusicQueue.total_len(q) >= q.limit { return .Err(.QueueFull) }
+    if !queue_source_within_limit(q, MusicTrack.source_bytes(track)) { return .Err(.QueueFull) }
+    let stored = queue_assign_id(mut q, move track)?
+    let result = stored.clone()
+    if q.current is .None { q.current = .Some(stored) } else { q.upcoming.push(stored) }
+    .Ok(result)
+}
+
+pub fn MusicQueue.enqueue_many(mut q: MusicQueue, move tracks: Vec<MusicTrack>) -> Result<Vec<MusicTrack>, PlayerError> {
+    if tracks.len() == 0u64 { return .Ok([]) }
+    if MusicQueue.total_len(q) + tracks.len() > q.limit { return .Err(.QueueFull) }
+    let add_bytes = 0u64
+    for i in 0..tracks.len() {
+        MusicTrack.validate(tracks[i])?
+        let b = MusicTrack.source_bytes(tracks[i])
+        if add_bytes > q.source_limit || b > q.source_limit - add_bytes { return .Err(.QueueFull) }
+        add_bytes += b
+    }
+    if !queue_source_within_limit(q, add_bytes) { return .Err(.QueueFull) }
+    // Pre-assign and validate every id before mutating the queue so a duplicate id discovered
+    // partway through a batch cannot leave a partial batch behind.
+    let assigned: Vec<MusicTrack> = []
+    let next_id = q.next_id
+    let batch_custom = false
+    for i in 0..tracks.len() {
+        let t = tracks[i].clone()
+        if t.id.len() > 0u64 {
+            if queue_has_id(q, t.id) || queue_assigned_has_id(assigned, t.id) { return .Err(.InvalidTrack) }
+            batch_custom = true
+            assigned.push(t)
+        } else {
+            let chosen = false
+            while !chosen {
+                let candidate = "t-${next_id}"
+                next_id += 1u64
+                if !queue_has_id(q, candidate) && !queue_assigned_has_id(assigned, candidate) {
+                    t.id = candidate
+                    assigned.push(t.clone())
+                    chosen = true
+                }
+            }
+        }
+    }
+    q.next_id = next_id
+    if batch_custom { q.has_custom_ids = true }
+    let out: Vec<MusicTrack> = []
+    for i in 0..assigned.len() {
+        let stored = assigned[i].clone()
+        out.push(stored.clone())
+        if q.current is .None { q.current = .Some(stored) } else { q.upcoming.push(stored) }
+    }
+    .Ok(out)
+}
+
+pub fn MusicQueue.insert(mut q: MusicQueue, position: u64, move track: MusicTrack) -> Result<MusicTrack, PlayerError> {
+    MusicTrack.validate(track)?
+    if position > q.upcoming.len() { return .Err(.NotFound) }
+    if MusicQueue.total_len(q) >= q.limit { return .Err(.QueueFull) }
+    if !queue_source_within_limit(q, MusicTrack.source_bytes(track)) { return .Err(.QueueFull) }
+    let stored = queue_assign_id(mut q, move track)?
+    let result = stored.clone()
+    if q.current is .None && position == 0u64 {
+        q.current = .Some(stored)
+    } else {
+        let _ = q.upcoming.insert(position, stored) catch { std.NotFound { .. } => return .Err(.InvalidState) }
+    }
+    .Ok(result)
+}
+
+pub fn MusicQueue.play_next(mut q: MusicQueue, move track: MusicTrack) -> Result<MusicTrack, PlayerError> {
+    if q.current is .None { return q.enqueue(track) }
+    q.insert(0u64, move track)
+}
+
+pub fn MusicQueue.remove(mut q: MusicQueue, id: str) -> Result<MusicTrack, PlayerError> {
+    if q.current is .Some(t) && t.id == id {
+        let old = std.mem.take(mut q.current)
+        let .Some(removed) = old else { return .Err(.NotFound) }
+        if q.upcoming.len() > 0u64 {
+            let .Some(next) = q.upcoming.try_remove(0u64) else { return .Err(.InvalidState) }
+            q.current = .Some(next)
+        }
+        return .Ok(removed)
+    }
+    for i in 0..q.upcoming.len() {
+        if q.upcoming[i].id == id {
+            let .Some(removed) = q.upcoming.try_remove(i) else { return .Err(.NotFound) }
+            return .Ok(removed)
+        }
+    }
+    .Err(.NotFound)
+}
+
+pub fn MusicQueue.move_track(mut q: MusicQueue, from: u64, to: u64) -> Result<(), PlayerError> {
+    if from >= q.upcoming.len() || to >= q.upcoming.len() { return .Err(.NotFound) }
+    if from == to { return .Ok(()) }
+    let .Some(track) = q.upcoming.try_remove(from) else { return .Err(.NotFound) }
+    let _ = q.upcoming.insert(to, track) catch { std.NotFound { .. } => return .Err(.InvalidState) }
+    .Ok(())
+}
+
+/// Stable-id checked move: fails with StaleControl if the source position no longer holds the
+/// authorized track (for example because another control changed the queue first).
+pub fn MusicQueue.move_track_checked(mut q: MusicQueue, from: u64, to: u64, expected_id: str) -> Result<(), PlayerError> {
+    if from >= q.upcoming.len() || to >= q.upcoming.len() { return .Err(.NotFound) }
+    if q.upcoming[from].id != expected_id { return .Err(.StaleControl) }
+    q.move_track(from, to)
+}
+
+pub fn MusicQueue.upcoming_at(q: MusicQueue, position: u64) -> Option<MusicTrack> {
+    if position >= q.upcoming.len() { return .None }
+    .Some(q.upcoming[position].clone())
+}
+
+pub fn MusicQueue.clear(mut q: MusicQueue) {
+    q.current = .None
+    q.upcoming.clear()
+    q.history.clear()
+}
+
+pub fn MusicQueue.clear_upcoming(mut q: MusicQueue) -> u64 {
+    let n = q.upcoming.len()
+    q.upcoming.clear()
+    n
+}
+
+pub fn MusicQueue.advance(mut q: MusicQueue) -> Option<MusicTrack> {
+    let old = std.mem.take(mut q.current)
+    match move old {
+        .Some(t) => queue_push_history(mut q, move t),
+        .None => (),
+    }
+    if q.upcoming.len() > 0u64 {
+        let .Some(next) = q.upcoming.try_remove(0u64) else { return .None }
+        q.current = .Some(next)
+        return q.current.clone()
+    }
+    q.current = .None
+    .None
+}
+
+/// Repeat-all rotation: move current to the end of upcoming and start the next track.
+pub fn MusicQueue.rotate(mut q: MusicQueue) -> Option<MusicTrack> {
+    let old = std.mem.take(mut q.current)
+    match move old {
+        .Some(t) => {
+            queue_push_history(mut q, t.clone())
+            q.upcoming.push(t)
+        },
+        .None => (),
+    }
+    if q.upcoming.len() > 0u64 {
+        let .Some(next) = q.upcoming.try_remove(0u64) else { return .None }
+        q.current = .Some(next)
+        return q.current.clone()
+    }
+    q.current = .None
+    .None
+}
+
+pub fn MusicQueue.restart_current(q: MusicQueue) -> Option<MusicTrack> { q.current.clone() }
+
+pub fn MusicQueue.previous(mut q: MusicQueue) -> Option<MusicTrack> {
+    if q.history.len() == 0u64 { return .None }
+    let .Some(prev) = q.history.try_pop() else { return .None }
+    let old = std.mem.take(mut q.current)
+    match move old {
+        .Some(cur) => {
+            if q.limit > 1u64 {
+                if q.upcoming.len() + 2u64 > q.limit { let _ = q.upcoming.try_pop() }
+                let _ = q.upcoming.insert(0u64, cur) catch { std.NotFound { .. } => return .None }
+            }
+        },
+        .None => (),
+    }
+    q.current = .Some(prev)
+    q.current.clone()
+}
+
+pub fn MusicQueue.shuffle(mut q: MusicQueue) {
+    let n = q.upcoming.len()
+    if n < 2u64 { return }
+    let i = n - 1u64
+    while i > 0u64 {
+        q.rng = q.rng ^ (q.rng << 13u64)
+        q.rng = q.rng ^ (q.rng >> 7u64)
+        q.rng = q.rng ^ (q.rng << 17u64)
+        let j = q.rng % (i + 1u64)
+        q.upcoming.swap(i, j)
+        i -= 1u64
+    }
+}
+
+pub fn MusicQueue.pagination(q: MusicQueue, offset: u64, limit: u64) -> QueuePage {
+    let lim = if limit == 0u64 || limit > MAX_QUEUE_PAGE_SIZE { MAX_QUEUE_PAGE_SIZE } else { limit }
+    let total = MusicQueue.total_len(q)
+    let items: Vec<MusicTrack> = []
+    if offset < total {
+        let idx = 0u64
+        match q.current {
+            .Some(t) => {
+                if idx >= offset && items.len() < lim { items.push(t.clone()) }
+                idx += 1u64
+            },
+            .None => (),
+        }
+        for i in 0..q.upcoming.len() {
+            if idx >= offset && items.len() < lim { items.push(q.upcoming[i].clone()) }
+            idx += 1u64
+            if items.len() >= lim { break }
+        }
+    }
+    let has_more = offset + items.len() < total
+    QueuePage { items, offset, limit: lim, total, has_more }
+}
+
+pub fn MusicQueue.json(q: MusicQueue) -> str {
+    let out = std.text.with_capacity(128u64 + q.upcoming.len() * 160u64)
+    out.push("{\"total\":${MusicQueue.total_len(q)},\"upcoming\":${q.upcoming.len()},\"history\":${q.history.len()},\"current\":")
+    match q.current {
+        .Some(t) => out.push(MusicTrack.json(t)),
+        .None => out.push("null"),
+    }
+    out.push("}")
+    out
+}
+
+
+
+
+
+

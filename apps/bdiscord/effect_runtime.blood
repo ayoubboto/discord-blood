@@ -380,6 +380,9 @@ priv fn effect_delivery_for_reply(e: Event, r: Reply, app: str, secret: str, now
     .Some(task)
 }
 
+/// Delivery plan for a non-immediate handler result. A reply with only follow-ups (no message
+/// data / edit / delete) leaves the source message untouched and posts private feedback; failure
+/// handling below uses the same preservation rule for deferred component updates.
 priv fn effect_result_delivery(job: EffectJob, r: Reply) -> Option<Delivery> {
     if job.delivery.edit.len() == 0u64 { return .None }
     let task = Delivery {
@@ -400,13 +403,35 @@ priv fn effect_result_delivery(job: EffectJob, r: Reply) -> Option<Delivery> {
     }
     if r.followups.len() > 0u64 { task.followups = r.followups.clone() }
     task.actions = r.actions.clone()
+    if task.edit_original is .None && !task.delete_original {
+        // Preserve the source message; a follow-up/action-only result must never fall back to an
+        // original-response edit (including queue-saturation fallbacks).
+        task.edit = ""
+    }
     if task.edit_original is .None && !task.delete_original && task.followups.len() == 0u64 && task.actions.len() == 0u64 {
         return .None
     }
     .Some(task)
 }
 
+/// Failure feedback after a deferred acknowledgement. Deferred component updates must preserve
+/// the original panel message, so component failures are delivered as an ephemeral follow-up
+/// instead of editing the source message; slash/modal deferred failures keep the existing
+/// private original-response edit behavior.
 priv fn effect_failure_delivery(job: EffectJob, text: str) -> Delivery {
+    if job.ack is .DeferUpdate {
+        let task = Delivery {
+            path: job.delivery.path.clone(),
+            expires: job.delivery.expires,
+            edit: "",
+            followup_path: job.delivery.followup_path.clone(),
+            post: true,
+            deferred: true,
+            post_expires: job.delivery.post_expires,
+        }
+        task.followups.push(Followup { data: ephemeral(text).data, ephemeral: true })
+        return task
+    }
     Delivery {
         path: job.delivery.path.clone(),
         expires: job.delivery.expires,

@@ -1,0 +1,277 @@
+/// Public music-player types shared by the queue, player and manager.
+namespace bdiscord_voice;
+
+@derive(Copy, Eq, Show)
+pub enum RepeatMode { Off, One, All }
+
+pub fn RepeatMode.name(m: RepeatMode) -> str {
+    match m {
+        .Off => "off",
+        .One => "one",
+        .All => "all",
+    }
+}
+
+pub fn RepeatMode.parse(text: str) -> Result<RepeatMode, PlayerError> {
+    if text == "off" { return .Ok(.Off) }
+    if text == "one" || text == "current" || text == "track" { return .Ok(.One) }
+    if text == "all" || text == "queue" { return .Ok(.All) }
+    .Err(.InvalidState)
+}
+
+pub fn RepeatMode.next(m: RepeatMode) -> RepeatMode {
+    match m {
+        .Off => .One,
+        .One => .All,
+        .All => .Off,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlayerError {
+    InvalidTrack,
+    InvalidVolume,
+    QueueFull,
+    QueueEmpty,
+    NotConnected,
+    NotInVoiceChannel,
+    NotSameVoiceChannel,
+    ConfirmationRequired,
+    Cooldown,
+    NotPlaying,
+    NotPaused,
+    UnsupportedSeek,
+    InvalidSeek,
+    NoPrevious,
+    MissingDependency,
+    AudioFailure,
+    TransportFailed,
+    Unauthorized,
+    StaleControl,
+    Cancelled,
+    NotFound,
+    InvalidState,
+    DuplicatePlayer,
+    Capacity,
+    Io,
+}
+
+pub fn PlayerError.name(e: PlayerError) -> str {
+    match e {
+        .InvalidTrack => "invalid_track",
+        .InvalidVolume => "invalid_volume",
+        .QueueFull => "queue_full",
+        .QueueEmpty => "queue_empty",
+        .NotConnected => "not_connected",
+        .NotInVoiceChannel => "not_in_voice_channel",
+        .NotSameVoiceChannel => "not_same_voice_channel",
+        .ConfirmationRequired => "confirmation_required",
+        .Cooldown => "cooldown",
+        .NotPlaying => "not_playing",
+        .NotPaused => "not_paused",
+        .UnsupportedSeek => "unsupported_seek",
+        .InvalidSeek => "invalid_seek",
+        .NoPrevious => "no_previous",
+        .MissingDependency => "missing_dependency",
+        .AudioFailure => "audio_failure",
+        .TransportFailed => "transport_failed",
+        .Unauthorized => "unauthorized",
+        .StaleControl => "stale_control",
+        .Cancelled => "cancelled",
+        .NotFound => "not_found",
+        .InvalidState => "invalid_state",
+        .DuplicatePlayer => "duplicate_player",
+        .Capacity => "capacity",
+        .Io => "io",
+    }
+}
+
+pub fn PlayerError.message(e: PlayerError) -> str {
+    match e {
+        .InvalidTrack => "track metadata or source is invalid",
+        .InvalidVolume => "volume must be between 0.0 and 2.0",
+        .QueueFull => "music queue is full",
+        .QueueEmpty => "music queue is empty",
+        .NotConnected => "player is not connected to a voice channel",
+        .NotInVoiceChannel => "you must be in a voice channel to use music controls",
+        .NotSameVoiceChannel => "you must share the bot voice channel to use music controls",
+        .ConfirmationRequired => "confirmation is required before clearing the queue",
+        .Cooldown => "music control cooldown is active",
+        .NotPlaying => "nothing is playing",
+        .NotPaused => "playback is not paused",
+        .UnsupportedSeek => "this source does not support seeking",
+        .InvalidSeek => "seek position is outside the track",
+        .NoPrevious => "no previous track is available",
+        .MissingDependency => "an optional audio dependency is unavailable",
+        .AudioFailure => "audio source failed to load or play",
+        .TransportFailed => "voice media transport failed",
+        .Unauthorized => "you are not allowed to control this player",
+        .StaleControl => "this control belongs to an older playback session",
+        .Cancelled => "operation was cancelled",
+        .NotFound => "track was not found",
+        .InvalidState => "operation is not valid in the current state",
+        .DuplicatePlayer => "a player already exists for this guild",
+        .Capacity => "player capacity is full",
+        .Io => "audio input/output failed",
+    }
+}
+
+@derive(Eq, Show)
+pub enum PlayerEvent {
+    TrackQueued { guild_id: str, track_id: str, title: str, requester_id: str },
+    TrackStarted { guild_id: str, track_id: str, title: str, duration_ms: u64 },
+    TrackEnded { guild_id: str, track_id: str, title: str },
+    TrackSkipped { guild_id: str, track_id: str, title: str },
+    TrackFailed { guild_id: str, track_id: str, title: str, error: str },
+    PlaybackPaused { guild_id: str, track_id: str },
+    PlaybackResumed { guild_id: str, track_id: str },
+    QueueFinished { guild_id: str },
+    PlayerDisconnected { guild_id: str, reason: str },
+    PlayerDestroyed { guild_id: str },
+    PlaybackError { guild_id: str, error: str },
+}
+
+pub fn PlayerEvent.kind(e: PlayerEvent) -> str {
+    match e {
+        .TrackQueued { .. } => "track_queued",
+        .TrackStarted { .. } => "track_started",
+        .TrackEnded { .. } => "track_ended",
+        .TrackSkipped { .. } => "track_skipped",
+        .TrackFailed { .. } => "track_failed",
+        .PlaybackPaused { .. } => "playback_paused",
+        .PlaybackResumed { .. } => "playback_resumed",
+        .QueueFinished { .. } => "queue_finished",
+        .PlayerDisconnected { .. } => "player_disconnected",
+        .PlayerDestroyed { .. } => "player_destroyed",
+        .PlaybackError { .. } => "playback_error",
+    }
+}
+
+pub fn PlayerEvent.guild_id(e: PlayerEvent) -> str {
+    match e {
+        .TrackQueued { guild_id, .. } | .TrackStarted { guild_id, .. } | .TrackEnded { guild_id, .. }
+        | .TrackSkipped { guild_id, .. } | .TrackFailed { guild_id, .. } | .PlaybackPaused { guild_id, .. }
+        | .PlaybackResumed { guild_id, .. } | .QueueFinished { guild_id } | .PlayerDisconnected { guild_id, .. }
+        | .PlayerDestroyed { guild_id } | .PlaybackError { guild_id, .. } => guild_id.clone(),
+    }
+}
+
+pub fn PlayerEvent.json(e: PlayerEvent) -> str {
+    match e {
+        .TrackQueued { guild_id, track_id, title, requester_id } => "{\"kind\":\"track_queued\",\"guild_id\":${bdiscord.json_string(guild_id)},\"track_id\":${bdiscord.json_string(track_id)},\"title\":${bdiscord.json_string(title)},\"requester_id\":${bdiscord.json_string(requester_id)}}",
+        .TrackStarted { guild_id, track_id, title, duration_ms } => "{\"kind\":\"track_started\",\"guild_id\":${bdiscord.json_string(guild_id)},\"track_id\":${bdiscord.json_string(track_id)},\"title\":${bdiscord.json_string(title)},\"duration_ms\":${duration_ms}}",
+        .TrackEnded { guild_id, track_id, title } => "{\"kind\":\"track_ended\",\"guild_id\":${bdiscord.json_string(guild_id)},\"track_id\":${bdiscord.json_string(track_id)},\"title\":${bdiscord.json_string(title)}}",
+        .TrackSkipped { guild_id, track_id, title } => "{\"kind\":\"track_skipped\",\"guild_id\":${bdiscord.json_string(guild_id)},\"track_id\":${bdiscord.json_string(track_id)},\"title\":${bdiscord.json_string(title)}}",
+        .TrackFailed { guild_id, track_id, title, error } => "{\"kind\":\"track_failed\",\"guild_id\":${bdiscord.json_string(guild_id)},\"track_id\":${bdiscord.json_string(track_id)},\"title\":${bdiscord.json_string(title)},\"error\":${bdiscord.json_string(error)}}",
+        .PlaybackPaused { guild_id, track_id } => "{\"kind\":\"playback_paused\",\"guild_id\":${bdiscord.json_string(guild_id)},\"track_id\":${bdiscord.json_string(track_id)}}",
+        .PlaybackResumed { guild_id, track_id } => "{\"kind\":\"playback_resumed\",\"guild_id\":${bdiscord.json_string(guild_id)},\"track_id\":${bdiscord.json_string(track_id)}}",
+        .QueueFinished { guild_id } => "{\"kind\":\"queue_finished\",\"guild_id\":${bdiscord.json_string(guild_id)}}",
+        .PlayerDisconnected { guild_id, reason } => "{\"kind\":\"player_disconnected\",\"guild_id\":${bdiscord.json_string(guild_id)},\"reason\":${bdiscord.json_string(reason)}}",
+        .PlayerDestroyed { guild_id } => "{\"kind\":\"player_destroyed\",\"guild_id\":${bdiscord.json_string(guild_id)}}",
+        .PlaybackError { guild_id, error } => "{\"kind\":\"playback_error\",\"guild_id\":${bdiscord.json_string(guild_id)},\"error\":${bdiscord.json_string(error)}}",
+    }
+}
+
+@derive(Eq, Show)
+pub struct MusicTrack {
+    pub id: str = "",
+    pub title: str = "",
+    pub artist: str = "",
+    pub requester_id: str = "",
+    pub source: AudioSourceSpec = AudioSourceSpec.Synthetic { frames: 0u64, tone_hz: 440u32, amplitude: 0i16 },
+    pub duration_ms: u64 = 0u64,
+    pub seekable: bool = false,
+}
+
+pub fn MusicTrack.new(title: str, move source: AudioSourceSpec) -> MusicTrack {
+    MusicTrack { title: title.clone(), source }
+}
+
+pub fn MusicTrack.synthetic(title: str, frames: u64, tone_hz: u32, amplitude: i16) -> MusicTrack {
+    MusicTrack { title: title.clone(), source: AudioSourceSpec.synthetic(frames, tone_hz, amplitude) }
+}
+
+pub fn MusicTrack.with_metadata(mut t: MusicTrack, artist: str, requester_id: str, duration_ms: u64, seekable: bool) -> MusicTrack {
+    t.artist = artist.clone()
+    t.requester_id = requester_id.clone()
+    t.duration_ms = duration_ms
+    t.seekable = seekable
+    t.clone()
+}
+
+pub fn MusicTrack.source_kind(t: MusicTrack) -> str {
+    match t.source {
+        .Pcm { .. } => "pcm",
+        .WavBytes { .. } => "wav",
+        .OggOpusBytes { .. } => "ogg_opus",
+        .OpusFrames { .. } => "opus_frames",
+        .WavFile { .. } => "wav_file",
+        .OggOpusFile { .. } => "ogg_opus_file",
+        .Synthetic { .. } => "synthetic",
+        .Custom { .. } => "custom",
+    }
+}
+
+/// Retained in-memory bytes for a track source. File paths, synthetic sources and custom
+/// provider handles retain no decoded audio in the queue; whole-in-memory sources are counted
+/// explicitly so queue-level budgets bound aggregate memory.
+pub fn MusicTrack.source_bytes(t: MusicTrack) -> u64 {
+    match t.source {
+        .Pcm { samples, .. } => samples.len() * 2u64,
+        .WavBytes { bytes } => bytes.len(),
+        .OggOpusBytes { bytes } => bytes.len(),
+        .OpusFrames { frames } => {
+            let total = 0u64
+            for f in frames.view_of() { total += f.bytes.len() }
+            total
+        },
+        .WavFile { .. } | .OggOpusFile { .. } | .Synthetic { .. } | .Custom { .. } => 0u64,
+    }
+}
+
+pub fn MusicTrack.validate(t: MusicTrack) -> Result<(), PlayerError> {
+    let title = t.title.trim()
+    if title.len() == 0u64 || title.len() > 200u64 { return .Err(.InvalidTrack) }
+    if t.artist.len() > 100u64 || t.requester_id.len() > 64u64 || t.id.len() > 80u64 { return .Err(.InvalidTrack) }
+    for i in 0..t.title.len() {
+        let b = t.title.byte(i)
+        if b < 32u8 || b == 127u8 { return .Err(.InvalidTrack) }
+    }
+    for i in 0..t.artist.len() {
+        let b = t.artist.byte(i)
+        if b < 32u8 || b == 127u8 { return .Err(.InvalidTrack) }
+    }
+    for i in 0..t.requester_id.len() {
+        let b = t.requester_id.byte(i)
+        if b < 32u8 || b == 127u8 { return .Err(.InvalidTrack) }
+    }
+    match t.source {
+        .Synthetic { frames, .. } => if frames == 0u64 || frames > STREAM_MAX_SOURCE_FRAMES { return .Err(.InvalidTrack) },
+        .WavFile { path } | .OggOpusFile { path } => if path.len() == 0u64 || path.len() > 4096u64 { return .Err(.InvalidTrack) },
+        .Custom { provider, source_id } => if provider.len() == 0u64 || source_id.len() == 0u64 { return .Err(.InvalidTrack) },
+        .Pcm { format, samples } => {
+            if format.bits_per_sample != 16u16 || format.channels == 0u16 || format.channels > 2u16 || format.sample_rate == 0u32 { return .Err(.InvalidTrack) }
+            if samples.len() == 0u64 || samples.len() % format.channels.to_u64() != 0u64 { return .Err(.InvalidTrack) }
+            if samples.len() * 2u64 > MAX_IN_MEMORY_AUDIO_BYTES { return .Err(.InvalidTrack) }
+        },
+        .WavBytes { bytes } => if bytes.len() == 0u64 || bytes.len() > MAX_IN_MEMORY_AUDIO_BYTES { return .Err(.InvalidTrack) },
+        .OggOpusBytes { bytes } => if bytes.len() == 0u64 || bytes.len() > MAX_IN_MEMORY_AUDIO_BYTES { return .Err(.InvalidTrack) },
+        .OpusFrames { frames } => {
+            if frames.len() == 0u64 || frames.len() > MAX_IN_MEMORY_OPUS_FRAMES { return .Err(.InvalidTrack) }
+            let total_bytes = 0u64
+            let total_samples = 0u64
+            for f in frames.view_of() {
+                if f.bytes.len() == 0u64 || f.bytes.len() > 4096u64 || f.samples == 0u32 || f.samples > MAX_OPUS_FRAME_SAMPLES { return .Err(.InvalidTrack) }
+                total_bytes += f.bytes.len()
+                total_samples += f.samples.to_u64()
+                if total_bytes > MAX_IN_MEMORY_AUDIO_BYTES || total_samples > MAX_IN_MEMORY_OPUS_SAMPLES { return .Err(.InvalidTrack) }
+            }
+        },
+    }
+    .Ok(())
+}
+
+pub fn MusicTrack.json(t: MusicTrack) -> str {
+    "{\"id\":${bdiscord.json_string(t.id)},\"title\":${bdiscord.json_string(t.title)},\"artist\":${bdiscord.json_string(t.artist)},\"requester_id\":${bdiscord.json_string(t.requester_id)},\"duration_ms\":${t.duration_ms},\"seekable\":${if t.seekable { "true" } else { "false" }},\"source_kind\":${bdiscord.json_string(MusicTrack.source_kind(t))}}"
+}
+

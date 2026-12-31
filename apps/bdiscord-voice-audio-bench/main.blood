@@ -1,0 +1,561 @@
+/// M4 native audio measurement runner.
+namespace bdiscord_voice_audio_bench;
+
+priv fn avg_ns(total: u64, count: u64) -> u64 {
+    if count == 0u64 { return 0u64 }
+    total / count
+}
+
+priv fn official_config() -> bdiscord_voice_opus.LibOpusConfig {
+    bdiscord_voice_opus.LibOpusConfig.official("apps/bdiscord-voice-opus/vendor/${bdiscord_voice_opus.libopus_platform_filename()}")
+}
+
+priv fn pcm_pattern(frames: u64) -> Vec<i16> {
+    let pcm: Vec<i16> = []
+    for i in 0..frames {
+        let phase = (i % 160u64).to_i32()
+        let tri = if phase < 80i32 { phase * 200i32 } else { (160i32 - phase) * 200i32 }
+        pcm.push((tri - 8000i32).to_i16())
+        pcm.push((tri / 2i32 - 4000i32).to_i16())
+    }
+    pcm
+}
+
+priv fn push_tag(mut out: Vec<u8>, tag: str) {
+    for i in 0..4u64 { out.push_byte(tag.byte(i)) }
+}
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push_byte((v & 0xffu16).to_u8())
+    out.push_byte(((v >> 8u16) & 0xffu16).to_u8())
+}
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push_byte((v & 0xffu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xffu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xffu32).to_u8())
+    out.push_byte(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn synthetic_wav_48k(frames: u64) -> Vec<u8> {
+    let pcm = pcm_pattern(frames)
+    let data: Vec<u8> = []
+    for s in pcm {
+        push_u16_le(mut data, s.to_u16())
+    }
+    let out: Vec<u8> = []
+    push_tag(mut out, "RIFF")
+    push_u32_le(mut out, (36u64 + data.len()).to_u32())
+    push_tag(mut out, "WAVE")
+    push_tag(mut out, "fmt ")
+    push_u32_le(mut out, 16u32)
+    push_u16_le(mut out, 1u16)
+    push_u16_le(mut out, 2u16)
+    push_u32_le(mut out, 48000u32)
+    push_u32_le(mut out, 192000u32)
+    push_u16_le(mut out, 4u16)
+    push_u16_le(mut out, 16u16)
+    push_tag(mut out, "data")
+    push_u32_le(mut out, data.len().to_u32())
+    out.push_bytes(data.view_of())
+    out
+}
+
+priv fn synthetic_wav_8k_mono() -> Vec<u8> {
+    let data: Vec<u8> = []
+    for i in 0..800u64 {
+        let v = ((i % 80u64).to_i32() * 100i32 - 4000i32).to_i16()
+        push_u16_le(mut data, v.to_u16())
+    }
+    let out: Vec<u8> = []
+    push_tag(mut out, "RIFF")
+    push_u32_le(mut out, (36u64 + data.len()).to_u32())
+    push_tag(mut out, "WAVE")
+    push_tag(mut out, "fmt ")
+    push_u32_le(mut out, 16u32)
+    push_u16_le(mut out, 1u16)
+    push_u16_le(mut out, 1u16)
+    push_u32_le(mut out, 8000u32)
+    push_u32_le(mut out, 16000u32)
+    push_u16_le(mut out, 2u16)
+    push_u16_le(mut out, 16u16)
+    push_tag(mut out, "data")
+    push_u32_le(mut out, data.len().to_u32())
+    out.push_bytes(data.view_of())
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let heap_before = std.perf.heap_bytes()
+    let rss_before = std.perf.rss_bytes() ?? 0u64
+    let ok = true
+    let libopus_available = false
+    let encode_avg_ns = 0u64
+    let decode_avg_ns = 0u64
+    let wav_track_avg_ns = 0u64
+    let pump_total_ns = 0u64
+    let pump_avg_ns = 0u64
+    let cancel_avg_ns = 0u64
+    let lifecycle_total_ns = 0u64
+    let multi_guild_total_ns = 0u64
+    let ffmpeg_available = false
+    let ffmpeg_avg_ns = 0u64
+    let ffmpeg_bytes = 0u64
+    let playback_frames = 0u64
+    let playback_underruns = 0u64
+    let playback_overruns = 0u64
+    let playback_max_drift = 0u64
+    let playback_high_water = 0u64
+    let cancellation_latency_max_ns = 0u64
+    let wall_normal_elapsed_ms = 0u64
+    let wall_normal_frames = 0u64
+    let wall_normal_underruns = 0u64
+    let wall_normal_overruns = 0u64
+    let wall_normal_max_drift = 0u64
+    let wall_normal_jitter = 0u64
+    let wall_normal_startup_ns = 0u64
+    let wall_loaded_elapsed_ms = 0u64
+    let wall_loaded_frames = 0u64
+    let wall_loaded_underruns = 0u64
+    let wall_loaded_overruns = 0u64
+    let wall_loaded_max_drift = 0u64
+    let wall_loaded_jitter = 0u64
+    let stream_cancel_avg_ns = 0u64
+    let stream_cancel_max_ns = 0u64
+    let stream_long_file_bytes = 0u64
+    let stream_long_heap_before = 0u64
+    let stream_long_heap_load = 0u64
+    let stream_long_heap_10 = 0u64
+    let stream_long_heap_after = 0u64
+    let stream_long_frames = 0u64
+    let stream_long_duration_ms = 0u64
+    let player_startup_avg_ns = 0u64
+    let players_heap_delta = 0u64
+    let players_cleanup_delta = 0u64
+    let music_queue_ops = 0u64
+    let music_queue_ops_ns = 0u64
+    let music_player_startup_ns = 0u64
+    let music_player_pump_ns = 0u64
+    let music_player_frames = 0u64
+    let music_player_heap_delta = 0u64
+    let music_player_cleanup_delta = 0u64
+    let music_multi_guild_frames = 0u64
+    let music_stress_cycles = 0u64
+    let music_queue_ok = true
+    let music_player_ok = true
+    let music_multi_ok = true
+    let music_cycles_ok = true
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks, bdiscord_voice.AudioSink.Null, bdiscord_voice.AudioStreamProvider.Builtin, bdiscord_voice_opus.LibOpusShim, bdiscord_voice_opus.LibOpus.Live(official_config()) } {
+        libopus_available = bdiscord_voice_opus.LibOpusDiagnostics.info().available
+        if libopus_available {
+            let pcm = pcm_pattern(960u64)
+            let encode_iters = 200u64
+            let encode_total = 0u64
+            let encoded: Option<bdiscord_voice.OpusFrame> = .None
+            for i in 0..encode_iters {
+                let _ = i
+                let t0 = std.perf.now_ns()
+                match bdiscord_voice.AudioEncoder.encode_pcm_48k_stereo(pcm.view_of(), 960u32) {
+                    .Ok(frames) => {
+                        if frames.len() == 1u64 {
+                            encoded = .Some(frames[0u64].clone())
+                        } else { ok = false }
+                    },
+                    .Err(_) => { ok = false },
+                }
+                let t1 = std.perf.now_ns()
+                encode_total += t1 - t0
+            }
+            encode_avg_ns = avg_ns(encode_total, encode_iters)
+            let .Some(frame) = encoded else { return 1u8 }
+            let decode_iters = 200u64
+            let decode_total = 0u64
+            for i in 0..decode_iters {
+                let _ = i
+                let t0 = std.perf.now_ns()
+                match bdiscord_voice.AudioEncoder.decode_opus_48k_stereo(frame.bytes.view_of(), 960u32) {
+                    .Ok(decoded) => if decoded.len() != 1920u64 { ok = false },
+                    .Err(_) => { ok = false },
+                }
+                let t1 = std.perf.now_ns()
+                decode_total += t1 - t0
+            }
+            decode_avg_ns = avg_ns(decode_total, decode_iters)
+
+            let wav = synthetic_wav_48k(960u64 * 10u64) // 200 ms
+            let wav_iters = 20u64
+            let wav_total = 0u64
+            for i in 0..wav_iters {
+                let _ = i
+                let t0 = std.perf.now_ns()
+                match bdiscord_voice.AudioTrack.from_wav(wav.view_of()) {
+                    .Ok(track) => if track.frames.len() != 10u64 { ok = false },
+                    .Err(_) => { ok = false },
+                }
+                let t1 = std.perf.now_ns()
+                wav_total += t1 - t0
+            }
+            wav_track_avg_ns = avg_ns(wav_total, wav_iters)
+
+            // Bounded offline continuous playback: 1000 frames = 20 seconds of audio, pumped
+            // deterministically at 20 ms cadence without sleeping.
+            let frames: Vec<bdiscord_voice.OpusFrame> = []
+            for _ in 0..1000u64 { frames.push(frame.clone()) }
+            let player = bdiscord_voice.AudioPlayer.new(bdiscord_voice.AudioPlayerConfig { max_frames_per_pump: 1u64 })
+            player.bind_guild("guild-bench")
+            let loaded = player.load_source(bdiscord_voice.AudioSource.opus_frames(frames))
+            if loaded is .Ok(_) && player.play(0u64) is .Ok(_) {
+                let now = 0u64
+                let t0 = std.perf.now_ns()
+                for _ in 0..1000u64 {
+                    let r = player.pump(now, .None)
+                    playback_frames += r.frames_sent
+                    now += 20u64
+                }
+                let t1 = std.perf.now_ns()
+                pump_total_ns = t1 - t0
+                pump_avg_ns = avg_ns(pump_total_ns, 1000u64)
+                let m = player.metrics()
+                playback_underruns = m.underruns
+                playback_overruns = m.overruns
+                playback_max_drift = m.max_drift_ms
+                playback_high_water = m.buffer_high_water
+                if playback_frames != 1000u64 || m.frames_played != 1000u64 || m.underruns != 0u64 || m.overruns != 0u64 || m.max_drift_ms != 0u64 { ok = false }
+            } else { ok = false }
+
+            // Cancellation latency over 100 fresh playback sessions.
+            let cancel_iters = 100u64
+            let cancel_total = 0u64
+            for i in 0..cancel_iters {
+                let _ = i
+                let f2: Vec<bdiscord_voice.OpusFrame> = []
+                for _ in 0..5u64 { f2.push(frame.clone()) }
+                let pc = bdiscord_voice.AudioPlayer.new(bdiscord_voice.AudioPlayerConfig { max_frames_per_pump: 1u64 })
+                pc.bind_guild("guild-cancel")
+                if pc.load_source(bdiscord_voice.AudioSource.opus_frames(f2)) is .Ok(_) && pc.play(0u64) is .Ok(_) {
+                    let _ = pc.pump(0u64, .None)
+                    let src = std.tasks.CancelSource.new()
+                    let tok = src.token()
+                    src.cancel()
+                    let t0 = std.perf.now_ns()
+                    let r = pc.pump(20u64, .Some(tok))
+                    let t1 = std.perf.now_ns()
+                    let dt = t1 - t0
+                    cancel_total += dt
+                    if dt > cancellation_latency_max_ns { cancellation_latency_max_ns = dt }
+                    std.tasks.CancelSource.close(move src)
+                    if r.frames_sent != 0u64 || pc.state() != bdiscord_voice.PlaybackState.Stopped { ok = false }
+                } else { ok = false }
+            }
+            cancel_avg_ns = avg_ns(cancel_total, cancel_iters)
+
+            // Repeated load/play/stop lifecycle.
+            let lifecycle_iters = 100u64
+            let t0 = std.perf.now_ns()
+            for i in 0..lifecycle_iters {
+                let f2: Vec<bdiscord_voice.OpusFrame> = []
+                for _ in 0..3u64 { f2.push(frame.clone()) }
+                let pc = bdiscord_voice.AudioPlayer.new(bdiscord_voice.AudioPlayerConfig { max_frames_per_pump: 1u64 })
+                pc.bind_guild("guild-cycle")
+                if pc.load_source(bdiscord_voice.AudioSource.opus_frames(f2)) is .Ok(_) && pc.play(i * 100u64) is .Ok(_) {
+                    let _ = pc.pump(i * 100u64, .None)
+                    let _ = pc.stop(i * 100u64 + 10u64)
+                    if pc.track_loaded() || pc.buffered_frames() != 0u64 { ok = false }
+                } else { ok = false }
+            }
+            let t1 = std.perf.now_ns()
+            lifecycle_total_ns = t1 - t0
+
+            // Four independent guild players interleaved for 100 frames each.
+            let players: Vec<bdiscord_voice.AudioPlayer> = []
+            for g in 0..4u64 {
+                let p = bdiscord_voice.AudioPlayer.new(bdiscord_voice.AudioPlayerConfig { max_frames_per_pump: 1u64 })
+                p.bind_guild("guild-${g}")
+                let f2: Vec<bdiscord_voice.OpusFrame> = []
+                for _ in 0..100u64 { f2.push(frame.clone()) }
+                if p.load_source(bdiscord_voice.AudioSource.opus_frames(f2)) is .Ok(_) && p.play(0u64) is .Ok(_) {
+                    players.push(p)
+                } else { ok = false }
+            }
+            let t0 = std.perf.now_ns()
+            let now = 0u64
+            for _ in 0..100u64 {
+                for j in 0..players.len() {
+                    let _ = players[j].pump(now, .None)
+                }
+                now += 20u64
+            }
+            let t1 = std.perf.now_ns()
+            multi_guild_total_ns = t1 - t0
+            for j in 0..players.len() {
+                if players[j].metrics().frames_played != 100u64 { ok = false }
+            }
+
+            // M4.1 real wall-clock scheduling: 100 frames = 2 seconds of audio, normal host load.
+            let wall_frames: Vec<bdiscord_voice.OpusFrame> = []
+            for _ in 0..100u64 { wall_frames.push(frame.clone()) }
+            let wp = bdiscord_voice.StreamingAudioPlayer.new(bdiscord_voice.AudioPlayerConfig { max_frames_per_pump: 1u64, buffer_capacity_frames: 25u64, initial_buffer_frames: 2u64, max_catchup_ms: 200u64 })
+            wp.bind_guild("guild-wall-normal")
+            let st0 = std.sys.Clock.now()
+            let load_wall = wp.load_source(bdiscord_voice.AudioSourceSpec.OpusFrames { frames: wall_frames.clone() })
+            wall_normal_startup_ns = std.sys.Clock.now() - st0
+            if load_wall is .Ok(_) && wp.play(std.sys.Clock.now() / 1_000_000u64) is .Ok(_) {
+                let ws = std.sys.Clock.now()
+                let wr = wp.run_wall_clock(5_000u64, .None)
+                let we = std.sys.Clock.now()
+                wall_normal_elapsed_ms = (we - ws) / 1_000_000u64
+                let wm = wp.metrics()
+                wall_normal_frames = wm.frames_played
+                wall_normal_underruns = wm.underruns
+                wall_normal_overruns = wm.overruns
+                wall_normal_max_drift = wm.max_drift_ms
+                wall_normal_jitter = wm.jitter_ms
+                if wr.state != bdiscord_voice.PlaybackState.Completed || wm.frames_played != 100u64 { ok = false }
+            } else { ok = false }
+            let _ = wp.destroy()
+
+            // M4.1 real wall-clock scheduling under concurrent host load (two burner threads).
+            let burner = 2_200_000_000u64
+            let t1_opt: Option<std.sys.Thread<u64>> = match std.sys.Thread.spawn(burner, std.sys.Thread.Options {}, |move dur: u64| -> u64 {
+                let end = std.perf.now_ns() + dur
+                let acc = 0u64
+                while std.perf.now_ns() < end { acc = acc.wrapping_add(1u64) }
+                acc
+            }) { .Ok(t) => .Some(t), .Err(_) => .None }
+            let t2_opt: Option<std.sys.Thread<u64>> = match std.sys.Thread.spawn(burner, std.sys.Thread.Options {}, |move dur: u64| -> u64 {
+                let end = std.perf.now_ns() + dur
+                let acc = 0u64
+                while std.perf.now_ns() < end { acc = acc.wrapping_add(1u64) }
+                acc
+            }) { .Ok(t) => .Some(t), .Err(_) => .None }
+            let wl = bdiscord_voice.StreamingAudioPlayer.new(bdiscord_voice.AudioPlayerConfig { max_frames_per_pump: 1u64, buffer_capacity_frames: 25u64, initial_buffer_frames: 2u64, max_catchup_ms: 200u64 })
+            wl.bind_guild("guild-wall-loaded")
+            if wl.load_source(bdiscord_voice.AudioSourceSpec.OpusFrames { frames: wall_frames }) is .Ok(_) && wl.play(std.sys.Clock.now() / 1_000_000u64) is .Ok(_) {
+                let ws = std.sys.Clock.now()
+                let wr = wl.run_wall_clock(5_000u64, .None)
+                let we = std.sys.Clock.now()
+                wall_loaded_elapsed_ms = (we - ws) / 1_000_000u64
+                let wm = wl.metrics()
+                wall_loaded_frames = wm.frames_played
+                wall_loaded_underruns = wm.underruns
+                wall_loaded_overruns = wm.overruns
+                wall_loaded_max_drift = wm.max_drift_ms
+                wall_loaded_jitter = wm.jitter_ms
+                if wr.state != bdiscord_voice.PlaybackState.Completed || wm.frames_played != 100u64 { ok = false }
+            } else { ok = false }
+            let _ = wl.destroy()
+            match t1_opt { .Some(t) => { let _ = std.sys.Thread.join(move t) }, .None => { ok = false } }
+            match t2_opt { .Some(t) => { let _ = std.sys.Thread.join(move t) }, .None => { ok = false } }
+
+            // Wall-clock cancellation latency for the streaming player.
+            let wc_iters = 20u64
+            let wc_total = 0u64
+            for _ in 0..wc_iters {
+                let wf: Vec<bdiscord_voice.OpusFrame> = []
+                for _ in 0..5u64 { wf.push(frame.clone()) }
+                let wc = bdiscord_voice.StreamingAudioPlayer.new(bdiscord_voice.AudioPlayerConfig { max_frames_per_pump: 1u64 })
+                if wc.load_source(bdiscord_voice.AudioSourceSpec.OpusFrames { frames: wf }) is .Ok(_) && wc.play(std.sys.Clock.now() / 1_000_000u64) is .Ok(_) {
+                    let _ = wc.pump(std.sys.Clock.now() / 1_000_000u64, .None)
+                    let src = std.tasks.CancelSource.new()
+                    let tok = src.token()
+                    src.cancel()
+                    let c0 = std.perf.now_ns()
+                    let r = wc.pump(std.sys.Clock.now() / 1_000_000u64, .Some(tok))
+                    let c1 = std.perf.now_ns()
+                    let dt = c1 - c0
+                    wc_total += dt
+                    if dt > stream_cancel_max_ns { stream_cancel_max_ns = dt }
+                    std.tasks.CancelSource.close(move src)
+                    if r.frames_sent != 0u64 || wc.state() != bdiscord_voice.PlaybackState.Stopped { ok = false }
+                } else { ok = false }
+            }
+            stream_cancel_avg_ns = avg_ns(wc_total, wc_iters)
+
+            // Per-player startup latency and bounded memory per active player.
+            let startup_total = 0u64
+            let heap_p_before = std.perf.heap_bytes()
+            let active_players: Vec<bdiscord_voice.StreamingAudioPlayer> = []
+            for i in 0..8u64 {
+                let pf: Vec<bdiscord_voice.OpusFrame> = []
+                for _ in 0..25u64 { pf.push(frame.clone()) }
+                let ap = bdiscord_voice.StreamingAudioPlayer.new(bdiscord_voice.AudioPlayerConfig { max_frames_per_pump: 1u64 })
+                ap.bind_guild("guild-mem-${i}")
+                let p0 = std.perf.now_ns()
+                let loaded_p = ap.load_source(bdiscord_voice.AudioSourceSpec.OpusFrames { frames: pf })
+                let p1 = std.perf.now_ns()
+                startup_total += p1 - p0
+                if loaded_p is .Ok(_) { active_players.push(ap) } else { ok = false }
+            }
+            let heap_p_after = std.perf.heap_bytes()
+            players_heap_delta = if heap_p_after > heap_p_before { heap_p_after - heap_p_before } else { 0u64 }
+            player_startup_avg_ns = avg_ns(startup_total, 8u64)
+            for i in 0..active_players.len() { let _ = active_players[i].destroy() }
+            let heap_p_clean = std.perf.heap_bytes()
+            players_cleanup_delta = if heap_p_clean > heap_p_after { heap_p_clean - heap_p_after } else { 0u64 }
+
+            // Long local WAV file (20 s, ~3.84 MB) streamed through bounded queue: memory stays small.
+            let long_path = "${std.sys.temp_dir()}/bdiscord-audio-bench-long.wav"
+            let long_wav = synthetic_wav_48k(2_880_000u64)
+            stream_long_file_bytes = long_wav.len()
+            let long_wrote = std.sys.Fs.write(long_path, long_wav) catch { std.sys.IoError { .. } => { ok = false } }
+            let _ = long_wrote
+            stream_long_heap_before = std.perf.heap_bytes()
+            let lp = bdiscord_voice.StreamingAudioPlayer.new(bdiscord_voice.AudioPlayerConfig { max_frames_per_pump: 1u64, buffer_capacity_frames: 8u64, initial_buffer_frames: 2u64 })
+            lp.bind_guild("guild-long")
+            let long_load = lp.load_source(bdiscord_voice.AudioSourceSpec.wav_file(long_path))
+            stream_long_heap_load = std.perf.heap_bytes()
+            if long_load is .Ok(_) {
+                stream_long_duration_ms = lp.duration_ms()
+                let _ = lp.play(0u64)
+                let pnow = 0u64
+                for i in 0..100u64 {
+                    let _ = lp.pump(pnow, .None)
+                    pnow += 20u64
+                    if i == 9u64 { stream_long_heap_10 = std.perf.heap_bytes() }
+                }
+                stream_long_frames = lp.metrics().frames_played
+                if stream_long_frames != 100u64 { ok = false }
+            } else { ok = false }
+            stream_long_heap_after = std.perf.heap_bytes()
+            let _ = lp.destroy()
+            let _ = std.sys.Fs.remove(long_path) catch { std.sys.IoError { .. } => { ok = false } }
+        }
+
+        // M5 music queue and player bounded stress measurements (no live Discord I/O).
+        let mq = bdiscord_voice.MusicQueue.new(128u64, 16u64)
+        let mq0 = std.perf.now_ns()
+        for i in 0..1000u64 {
+            let mt = bdiscord_voice.MusicTrack.synthetic("mq-${i}", 960u64, 440u32, 6000i16)
+            let _ = mq.enqueue(mt)
+            music_queue_ops += 1u64
+            if i % 19u64 == 0u64 { let _ = mq.advance() }
+            if i % 37u64 == 0u64 { mq.shuffle() }
+            if i % 53u64 == 0u64 { let _ = mq.pagination(2u64, 5u64) }
+            if i % 71u64 == 0u64 { let _ = mq.previous() }
+        }
+        let mq1 = std.perf.now_ns()
+        music_queue_ops_ns = mq1 - mq0
+        if mq.total_len() > 128u64 || mq.history_len() > 16u64 { ok = false; music_queue_ok = false }
+
+        let mframes: Vec<bdiscord_voice.OpusFrame> = []
+        for i in 0..100u64 {
+            let bytes: Vec<u8> = [0xF8u8, (i & 0xffu64).to_u8(), 0x5Au8]
+            if bdiscord_voice.OpusFrame.new(bytes, 960u32) is .Ok(f) { mframes.push(f) } else { ok = false }
+        }
+        let mheap_before = std.perf.heap_bytes()
+        let mp = bdiscord_voice.MusicPlayer.new(bdiscord_voice.MusicPlayerConfig { audio: bdiscord_voice.AudioPlayerConfig { max_frames_per_pump: 1u64 } }, "music-bench")
+        let mstart0 = std.perf.now_ns()
+        let mtrack = bdiscord_voice.MusicTrack { title: "music-bench", source: bdiscord_voice.AudioSourceSpec.OpusFrames { frames: mframes.clone() }, duration_ms: 2000u64, seekable: true }
+        let mplay = mp.play(mtrack, 0u64)
+        music_player_startup_ns = std.perf.now_ns() - mstart0
+        music_player_heap_delta = std.perf.heap_bytes() - mheap_before
+        if mplay is .Ok(_) {
+            let mp0 = std.perf.now_ns()
+            let mnow = 0u64
+            for _ in 0..100u64 {
+                let _ = mp.tick(mnow)
+                mnow += 20u64
+            }
+            music_player_pump_ns = std.perf.now_ns() - mp0
+            music_player_frames = mp.snapshot().metrics.frames_played
+            if music_player_frames != 100u64 || mp.state() != bdiscord_voice.PlaybackState.Completed { ok = false; music_player_ok = false }
+        } else { ok = false; music_player_ok = false }
+        mp.destroy(3000u64)
+        let mheap_after = std.perf.heap_bytes()
+        music_player_cleanup_delta = if mheap_after > mheap_before { mheap_after - mheap_before } else { 0u64 }
+
+        // Four interleaved guild music players.
+        let mplayers: Vec<bdiscord_voice.MusicPlayer> = []
+        for g in 0..4u64 {
+            let gframes: Vec<bdiscord_voice.OpusFrame> = []
+            for i in 0..25u64 {
+                let bytes: Vec<u8> = [0xF8u8, ((g * 31u64 + i) & 0xffu64).to_u8(), 0x5Au8]
+                if bdiscord_voice.OpusFrame.new(bytes, 960u32) is .Ok(f) { gframes.push(f) } else { ok = false }
+            }
+            let gp = bdiscord_voice.MusicPlayer.new(bdiscord_voice.MusicPlayerConfig { audio: bdiscord_voice.AudioPlayerConfig { max_frames_per_pump: 1u64 } }, "${400u64 + g}")
+            let gt = bdiscord_voice.MusicTrack { title: "guild-${g}", source: bdiscord_voice.AudioSourceSpec.OpusFrames { frames: gframes }, duration_ms: 500u64, seekable: true }
+            if gp.play(gt, 0u64) is .Ok(_) { mplayers.push(gp) } else { ok = false }
+        }
+        let mnow2 = 0u64
+        for _ in 0..25u64 {
+            for j in 0..mplayers.len() {
+                let _ = mplayers[j].tick(mnow2)
+                music_multi_guild_frames += 1u64
+            }
+            mnow2 += 20u64
+        }
+        for j in 0..mplayers.len() {
+            if mplayers[j].snapshot().metrics.frames_played != 25u64 { ok = false; music_multi_ok = false }
+            mplayers[j].destroy(2000u64)
+        }
+
+        // Repeated create/play/stop/destroy cycles.
+        for c in 0..50u64 {
+            let cframes: Vec<bdiscord_voice.OpusFrame> = []
+            for i in 0..5u64 {
+                let bytes: Vec<u8> = [0xF8u8, ((c + i) & 0xffu64).to_u8(), 0x5Au8]
+                if bdiscord_voice.OpusFrame.new(bytes, 960u32) is .Ok(f) { cframes.push(f) } else { ok = false }
+            }
+            let cp = bdiscord_voice.MusicPlayer.new(bdiscord_voice.MusicPlayerConfig { audio: bdiscord_voice.AudioPlayerConfig { max_frames_per_pump: 1u64 } }, "cycle-${c}")
+            let ct = bdiscord_voice.MusicTrack { title: "cycle", source: bdiscord_voice.AudioSourceSpec.OpusFrames { frames: cframes }, duration_ms: 100u64, seekable: true }
+            if cp.play(ct, 0u64) is .Ok(_) {
+                let _ = cp.tick(0u64)
+                if cp.stop(20u64) is .Ok(_) && cp.queue_len() == 0u64 { music_stress_cycles += 1u64 } else { ok = false }
+            } else { ok = false; music_cycles_ok = false }
+            cp.destroy(40u64)
+        }
+
+        // Optional FFmpeg decode measurement on a synthetic local temp fixture.
+        ffmpeg_available = bdiscord_voice_ffmpeg.Ffmpeg.available("ffmpeg")
+        if ffmpeg_available {
+            let input = "${std.sys.temp_dir()}/bdiscord-audio-bench-fixture.wav"
+            let wav = synthetic_wav_8k_mono()
+            let wrote = std.sys.Fs.write(input, wav) catch { std.sys.IoError { .. } => { ok = false } }
+            let _ = wrote
+            let iters = 3u64
+            let total = 0u64
+            for i in 0..iters {
+                let _ = i
+                let t0 = std.perf.now_ns()
+                match bdiscord_voice_ffmpeg.Ffmpeg.decode_to_wav(bdiscord_voice_ffmpeg.FfmpegConfig.default(), input) {
+                    .Ok(bytes) => { ffmpeg_bytes = bytes.len() },
+                    .Err(_) => { ok = false },
+                }
+                let t1 = std.perf.now_ns()
+                total += t1 - t0
+            }
+            ffmpeg_avg_ns = avg_ns(total, iters)
+            let _ = std.sys.Fs.remove(input) catch { std.sys.IoError { .. } => { ok = false } }
+        }
+    }
+
+    let heap_after = std.perf.heap_bytes()
+    let rss_after = std.perf.rss_bytes() ?? 0u64
+    let out = std.text.with_capacity(1024u64)
+    out.push("{\"ok\":${if ok { "true" } else { "false" }},\"libopus_available\":${if libopus_available { "true" } else { "false" }}")
+    out.push(",\"encode_iters\":200,\"encode_avg_ns\":${encode_avg_ns},\"decode_iters\":200,\"decode_avg_ns\":${decode_avg_ns}")
+    out.push(",\"wav_track_iters\":20,\"wav_track_avg_ns\":${wav_track_avg_ns}")
+    out.push(",\"playback_frames\":${playback_frames},\"pump_total_ns\":${pump_total_ns},\"pump_avg_ns\":${pump_avg_ns}")
+    out.push(",\"playback_underruns\":${playback_underruns},\"playback_overruns\":${playback_overruns},\"playback_max_drift_ms\":${playback_max_drift},\"playback_buffer_high_water\":${playback_high_water}")
+    out.push(",\"cancel_iters\":100,\"cancel_avg_ns\":${cancel_avg_ns},\"cancel_max_ns\":${cancellation_latency_max_ns}")
+    out.push(",\"lifecycle_iters\":100,\"lifecycle_total_ns\":${lifecycle_total_ns}")
+    out.push(",\"multi_guild_players\":4,\"multi_guild_frames_each\":100,\"multi_guild_total_ns\":${multi_guild_total_ns}")
+    out.push(",\"ffmpeg_available\":${if ffmpeg_available { "true" } else { "false" }},\"ffmpeg_iters\":3,\"ffmpeg_avg_ns\":${ffmpeg_avg_ns},\"ffmpeg_bytes\":${ffmpeg_bytes}")
+    out.push(",\"wall_normal_elapsed_ms\":${wall_normal_elapsed_ms},\"wall_normal_frames\":${wall_normal_frames},\"wall_normal_underruns\":${wall_normal_underruns},\"wall_normal_overruns\":${wall_normal_overruns},\"wall_normal_max_drift_ms\":${wall_normal_max_drift},\"wall_normal_jitter_ms\":${wall_normal_jitter},\"wall_normal_startup_ns\":${wall_normal_startup_ns}")
+    out.push(",\"wall_loaded_elapsed_ms\":${wall_loaded_elapsed_ms},\"wall_loaded_frames\":${wall_loaded_frames},\"wall_loaded_underruns\":${wall_loaded_underruns},\"wall_loaded_overruns\":${wall_loaded_overruns},\"wall_loaded_max_drift_ms\":${wall_loaded_max_drift},\"wall_loaded_jitter_ms\":${wall_loaded_jitter}")
+    out.push(",\"stream_cancel_avg_ns\":${stream_cancel_avg_ns},\"stream_cancel_max_ns\":${stream_cancel_max_ns}")
+    out.push(",\"player_startup_avg_ns\":${player_startup_avg_ns},\"players_heap_delta\":${players_heap_delta},\"players_cleanup_delta\":${players_cleanup_delta}")
+    out.push(",\"stream_long_file_bytes\":${stream_long_file_bytes},\"stream_long_heap_before\":${stream_long_heap_before},\"stream_long_heap_load\":${stream_long_heap_load},\"stream_long_heap_10\":${stream_long_heap_10},\"stream_long_heap_after\":${stream_long_heap_after},\"stream_long_frames\":${stream_long_frames},\"stream_long_duration_ms\":${stream_long_duration_ms}")
+    out.push(",\"music_queue_ops\":${music_queue_ops},\"music_queue_ops_ns\":${music_queue_ops_ns},\"music_player_startup_ns\":${music_player_startup_ns},\"music_player_pump_ns\":${music_player_pump_ns},\"music_player_frames\":${music_player_frames},\"music_player_heap_delta\":${music_player_heap_delta},\"music_player_cleanup_delta\":${music_player_cleanup_delta},\"music_multi_guild_frames\":${music_multi_guild_frames},\"music_stress_cycles\":${music_stress_cycles},\"music_queue_ok\":${if music_queue_ok { "true" } else { "false" }},\"music_player_ok\":${if music_player_ok { "true" } else { "false" }},\"music_multi_ok\":${if music_multi_ok { "true" } else { "false" }},\"music_cycles_ok\":${if music_cycles_ok { "true" } else { "false" }}") 
+    out.push(",\"heap_before\":${heap_before},\"heap_after\":${heap_after},\"rss_before\":${rss_before},\"rss_after\":${rss_after}}")
+    std.sys.Stdio.write_out("${out}\n") ?? return 1u8
+    if !ok || (libopus_available && (encode_avg_ns == 0u64 || decode_avg_ns == 0u64)) { return 1u8 }
+    0u8
+}
+
+
+
+
+
+
+
+

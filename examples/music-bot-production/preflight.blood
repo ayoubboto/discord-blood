@@ -1,0 +1,344 @@
+/// Non-authenticated offline preflight for the M7 live-test preparation. It never reads
+/// DISCORD_BOT_TOKEN or other credentials: configuration validation uses synthetic fixtures,
+/// provider checks only read the non-secret provider path/hash overrides, and no Discord network
+/// request is made.
+namespace music_bot_production;
+
+@derive(Eq, Show)
+pub struct ProductionPreflightCheck {
+    pub name: str = "",
+    pub ok: bool = false,
+    pub detail: str = "",
+}
+
+@derive(Eq, Show)
+pub struct ProductionPreflightReport {
+    pub ok: bool = false,
+    pub checks: Vec<ProductionPreflightCheck> = [],
+}
+
+pub fn ProductionPreflightReport.json(r: ProductionPreflightReport) -> str {
+    let out = std.text.with_capacity(1024u64)
+    out.push("{\"ok\":${if r.ok { "true" } else { "false" }},\"checks\":[")
+    for i in 0..r.checks.len() {
+        if i > 0u64 { out.push(",") }
+        let c = r.checks[i]
+        out.push("{\"name\":${bdiscord.json_string(c.name)},\"ok\":${if c.ok { "true" } else { "false" }},\"detail\":${bdiscord.json_string(c.detail)}}")
+    }
+    out.push("]}")
+    out
+}
+
+pub fn production_preflight_blood_version_ok(output: str) -> bool {
+    output.contains("blood 0.0.29")
+}
+
+pub fn production_preflight_version_ok(core_pkg: str, voice_pkg: str, prod_pkg: str) -> bool {
+    core_pkg.contains("version: \"0.17.0\"")
+        && voice_pkg.contains("version: \"0.17.0\"")
+        && prod_pkg.contains("version: \"0.17.0\"")
+}
+
+pub fn production_preflight_commit_ok(actual: str, expected: str) -> bool {
+    if expected.len() < 7u64 || actual.len() < 7u64 { return false }
+    actual == expected || actual.starts_with(expected) || expected.starts_with(actual)
+}
+
+@derive(Eq, Show)
+pub struct ProductionPreflightProviderCheck {
+    pub available: bool = false,
+    pub integrity_verified: bool = false,
+    pub library_loaded: bool = false,
+    pub library_version: str = "",
+    pub expected_version: str = "",
+}
+
+pub fn production_preflight_provider_ok(p: ProductionPreflightProviderCheck) -> bool {
+    p.available && p.integrity_verified && p.library_loaded && p.library_version == p.expected_version
+}
+
+/// Synthetic configuration fixture validation. Uses a fake token and fake ids only; never reads
+/// the real environment or credentials.
+pub fn production_preflight_config_schema_ok() -> bool {
+    let env = try {
+        std.sys.EnvMap.from_in(.Exact, [
+            ("DISCORD_BOT_TOKEN", "fixture-token-not-real"),
+            ("DISCORD_APPLICATION_ID", "100000000000000001"),
+            ("DISCORD_GUILD_ID", "100000000000000002"),
+            ("MUSIC_BOT_VOICE_CHANNEL_ID", "100000000000000003"),
+            ("MUSIC_BOT_INTERACTION_CHANNEL_ID", "100000000000000004"),
+            ("MUSIC_BOT_AUTHORIZED_USER_IDS", "100000000000000005"),
+            ("MUSIC_BOT_INITIAL_VOLUME_PERCENT", "30"),
+            ("MUSIC_BOT_MAX_SESSION_SECONDS", "600"),
+            ("MUSIC_BOT_RUN_SECONDS", "120"),
+            ("MUSIC_BOT_DIAGNOSTICS", "json"),
+            ("MUSIC_BOT_DIAGNOSTICS_INTERVAL_MS", "5000"),
+        ])?
+    } catch {
+        std.Malformed { .. } => return false,
+    }
+    provide { std.sys.Env.Fixed(move env), std.sys.Stdio.Capture } {
+        let .Some((token, config)) = production_config_from_env() else { return false }
+        if token != "fixture-token-not-real" { return false }
+        if ProductionConfig.validate_live(config) is .Err(_) { return false }
+        if config.safety.voice_channel_id != "100000000000000003" { return false }
+        if config.safety.interaction_channel_id != "100000000000000004" { return false }
+        if config.safety.authorized_user_ids.len() != 1u64 { return false }
+        if config.safety.initial_volume_percent != 30u64 || config.safety.max_session_seconds != 600u64 { return false }
+        if config.max_runtime_seconds != 120u64 { return false }
+        // Negative schema cases fail closed without reading any real environment.
+        let bad_env = try {
+            std.sys.EnvMap.from_in(.Exact, [
+                ("DISCORD_BOT_TOKEN", "fixture-token-not-real"),
+                ("DISCORD_APPLICATION_ID", "100000000000000001"),
+                ("DISCORD_GUILD_ID", "100000000000000002"),
+            ])?
+        } catch {
+            std.Malformed { .. } => return false,
+        }
+        provide { std.sys.Env.Fixed(move bad_env), std.sys.Stdio.Capture } {
+            let .Some((_, bad_config)) = production_config_from_env() else { return false }
+            if ProductionConfig.validate_live(bad_config) is .Ok(_) { return false }
+        }
+        true
+    }
+}
+
+pub fn production_preflight_generated_audio_ok() -> bool {
+    let cfg = music_bot.MusicBotConfig.default()
+    if !production_catalog_is_synthetic(cfg) { return false }
+    let mut_check = true
+    for i in 0..cfg.catalog.len() {
+        let e = cfg.catalog[i]
+        if e.duration_ms == 0u64 || e.title.len() == 0u64 || e.key.len() == 0u64 { mut_check = false }
+        match e.source {
+            .Synthetic { frames, tone_hz, amplitude } => {
+                if frames == 0u64 || tone_hz == 0u32 || amplitude == 0i16 { mut_check = false }
+            },
+            _ => mut_check = false,
+        }
+    }
+    mut_check
+}
+
+pub fn production_preflight_redaction_ok() -> bool {
+    let s = ProductionDiagnosticsSnapshot {}
+    s.event = "periodic"
+    s.connection_phase = "ready"
+    s.selected_mode = "fixture-secret-mode"
+    s.failure_category = "fixture-secret-failure"
+    s.dave_failure_category = "fixture-secret-dave"
+    let json = s.json()
+    if json.contains("fixture-secret") { return false }
+    if !json.contains("\"selected_mode\":\"unknown\"") { return false }
+    if !json.contains("\"failure_category\":\"other\"") || !json.contains("\"dave_failure_category\":\"other\"") { return false }
+    if production_safe_failure("integrity_failed") != "integrity_failed" { return false }
+    if production_safe_failure("fixture-secret-token") != "other" { return false }
+    true
+}
+
+pub fn production_preflight_emergency_shutdown_source_ok(live_src: str, readme_src: str) -> bool {
+    live_src.contains("production_signal_watch")
+        && live_src.contains("std.sys.Signal.Int")
+        && live_src.contains("std.sys.Signal.Term")
+        && live_src.contains("RunControl")
+        && readme_src.contains("Graceful and emergency shutdown")
+        && readme_src.contains("recorded start time")
+}
+
+pub fn production_preflight_manifest_ok() -> bool {
+    let manifest = ProductionDeploymentManifest {
+        application_id: "100000000000000001",
+        guild_id: "100000000000000002",
+        mode: "create-only",
+        created: [ProductionDeploymentManifestEntry { name: "join", kind: "slash", id: "100000000000000010" }],
+        updated: [],
+        baseline: [ProductionDeploymentManifestEntry { name: "legacy", kind: "slash", id: "100000000000000009" }],
+    }
+    let json = manifest.json()
+    let parsed = match production_deployment_manifest_parse(json) {
+        .Ok(m) => m,
+        .Err(_) => return false,
+    }
+    if parsed.created.len() != 1u64 || parsed.created[0u64].id != "100000000000000010" { return false }
+    if parsed.baseline.len() != 1u64 || parsed.baseline[0u64].id != "100000000000000009" { return false }
+    if parsed.application_id != manifest.application_id || parsed.guild_id != manifest.guild_id { return false }
+    // Malformed manifests fail closed.
+    if production_deployment_manifest_parse("{}") is .Ok(_) { return false }
+    if production_deployment_manifest_parse(json.replace("\"create-only\"", "\"replace\"")) is .Ok(_) { return false }
+    true
+}
+
+priv fn preflight_run(program: str, args: Vec<str>, timeout_ns: u64) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = timeout_ns
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .Err("process_unavailable") }
+    if out.timed_out { return .Err("process_timeout") }
+    if out.status is .Code { code: 0 } { return .Ok(out) }
+    .Err("process_failed")
+}
+
+priv fn preflight_read(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return .Err("missing_file") }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .Err("unreadable_file") }
+    .Ok(text)
+}
+
+priv fn preflight_read_or_empty(path: str) -> str needs { std.sys.Fs } {
+    match preflight_read(path) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+}
+
+priv fn preflight_provider_configs() -> (bdiscord_voice_opus.LibOpusConfig, bdiscord_voice_dave.LibDaveConfig) needs { std.sys.Env } {
+    let opus = production_opus_config()
+    if std.sys.Env.var_non_empty("BDISCORD_LIBOPUS_PATH") is .Some(v) { opus.library_path = v.trim().clone() }
+    if std.sys.Env.var_non_empty("BDISCORD_LIBOPUS_SHA256") is .Some(v) { opus.expected_sha256 = v.trim().clone() }
+    let dave = production_dave_config()
+    if std.sys.Env.var_non_empty("BDISCORD_LIBDAVE_PATH") is .Some(v) { dave.library_path = v.trim().clone() }
+    if std.sys.Env.var_non_empty("BDISCORD_LIBDAVE_SHA256") is .Some(v) { dave.expected_sha256 = v.trim().clone() }
+    (opus, dave)
+}
+
+priv fn preflight_report(move checks: Vec<ProductionPreflightCheck>) -> u8 needs { std.sys.Stdio } {
+    let all_ok = true
+    for i in 0..checks.len() {
+        let c = checks[i]
+        if !c.ok { all_ok = false }
+        let line = if c.ok {
+            "PREFLIGHT ${c.name} ok${if c.detail.len() > 0u64 { " (${c.detail})" } else { "" }}\n"
+        } else {
+            "PREFLIGHT ${c.name} FAILED: ${c.detail}\n"
+        }
+        std.sys.Stdio.write_out(line) ?? return 1u8
+    }
+    let report = ProductionPreflightReport { ok: all_ok, checks }
+    let summary = std.text.with_capacity(2048u64)
+    summary.push("PREFLIGHT_RESULT ${report.json()}\n")
+    std.sys.Stdio.write_out(summary) ?? return 1u8
+    if all_ok { 0u8 } else { 1u8 }
+}
+
+/// Run all non-authenticated offline preflight checks. Provider checks use the official libraries
+/// with non-secret path/hash overrides; no Discord credentials are read and no network is used.
+pub fn run_production_preflight_main() -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks,
+    bdiscord_voice_opus.LibOpusShim, bdiscord_voice_dave.LibDaveShim,
+} {
+    let checks: Vec<ProductionPreflightCheck> = []
+
+    // 1. Blood compiler compatibility.
+    let blood_exe = match std.sys.Env.var_non_empty("M7_BLOOD_EXE") {
+        .Some(v) => v.trim().clone(),
+        .None => "blood",
+    }
+    match preflight_run(blood_exe, ["--version"], 10_000_000_000u64) {
+        .Ok(out) => {
+            let ok = production_preflight_blood_version_ok(out.stdout)
+            checks.push(ProductionPreflightCheck { name: "blood_compiler", ok, detail: if ok { "blood 0.0.29" } else { "expected Blood 0.0.29; install/use Blood 0.0.29" } })
+        },
+        .Err(kind) => checks.push(ProductionPreflightCheck { name: "blood_compiler", ok: false, detail: "blood --version failed (${kind}); set M7_BLOOD_EXE or add Blood 0.0.29 to PATH" }),
+    }
+
+    // 2. Expected SDK versions from package manifests.
+    let core_pkg = preflight_read_or_empty("apps/bdiscord/package.blood")
+    let voice_pkg = preflight_read_or_empty("apps/bdiscord-voice/package.blood")
+    let prod_pkg = preflight_read_or_empty("examples/music-bot-production/package.blood")
+    let versions_ok = production_preflight_version_ok(core_pkg, voice_pkg, prod_pkg)
+    checks.push(ProductionPreflightCheck {
+        name: "sdk_version",
+        ok: versions_ok,
+        detail: if versions_ok { "core/voice/production 0.17.0" } else { "run from repository root; expected core/voice/production 0.17.0 package versions" },
+    })
+
+    // 3. Expected SDK commit (must be supplied explicitly by the owner/candidate record).
+    let expected_commit = match std.sys.Env.var_non_empty("M7_EXPECTED_SDK_COMMIT") {
+        .Some(v) => v.trim().clone(),
+        .None => "",
+    }
+    if expected_commit.len() == 0u64 {
+        checks.push(ProductionPreflightCheck { name: "sdk_commit", ok: false, detail: "set M7_EXPECTED_SDK_COMMIT to the expected candidate commit hash" })
+    } else {
+        match preflight_run("git", ["rev-parse", "HEAD"], 10_000_000_000u64) {
+            .Ok(out) => {
+                let actual = out.stdout.trim().clone()
+                let ok = production_preflight_commit_ok(actual, expected_commit)
+                checks.push(ProductionPreflightCheck { name: "sdk_commit", ok, detail: if ok { actual } else { "HEAD does not match M7_EXPECTED_SDK_COMMIT; check out the expected candidate commit" } })
+            },
+            .Err(kind) => checks.push(ProductionPreflightCheck { name: "sdk_commit", ok: false, detail: "git rev-parse HEAD failed (${kind}); run from a git checkout" }),
+        }
+    }
+
+    // 4. Production example check/buildability (offline check; preflight itself is the built example).
+    match preflight_run(blood_exe, ["check", "examples/music-bot-production"], 120_000_000_000u64) {
+        .Ok(_) => checks.push(ProductionPreflightCheck { name: "production_build", ok: true, detail: "blood check examples/music-bot-production" }),
+        .Err(kind) => checks.push(ProductionPreflightCheck { name: "production_build", ok: false, detail: "production example check failed (${kind}); fix the build before M7-B" }),
+    }
+
+    // 5. Required configuration schema using synthetic fixtures only.
+    let schema_ok = production_preflight_config_schema_ok()
+    checks.push(ProductionPreflightCheck { name: "config_schema", ok: schema_ok, detail: if schema_ok { "synthetic fixture validated; no real credentials read" } else { "synthetic configuration fixture failed validation; review required env schema" } })
+
+    // 6. Generated synthetic audio availability.
+    let audio_ok = production_preflight_generated_audio_ok()
+    checks.push(ProductionPreflightCheck { name: "generated_audio", ok: audio_ok, detail: if audio_ok { "synthetic catalog entries valid" } else { "default synthetic catalog is missing or invalid" } })
+
+    // 7. Diagnostic redaction.
+    let redact_ok = production_preflight_redaction_ok()
+    checks.push(ProductionPreflightCheck { name: "diagnostic_redaction", ok: redact_ok, detail: if redact_ok { "unknown labels/errors redacted" } else { "diagnostic redaction check failed; do not run live until fixed" } })
+
+    // 8. Emergency shutdown support (source/docs presence + bounded runtime validation above).
+    let live_src = preflight_read_or_empty("examples/music-bot-production/live.blood")
+    let readme_src = preflight_read_or_empty("examples/music-bot-production/README.md")
+    let shutdown_ok = production_preflight_emergency_shutdown_source_ok(live_src, readme_src)
+    checks.push(ProductionPreflightCheck { name: "emergency_shutdown", ok: shutdown_ok, detail: if shutdown_ok { "SIGINT/SIGTERM cooperative watcher and documented emergency fallback present" } else { "signal watcher or emergency shutdown documentation missing" } })
+
+    // 9. Temporary resource manifest format.
+    let manifest_ok = production_preflight_manifest_ok()
+    checks.push(ProductionPreflightCheck { name: "resource_manifest", ok: manifest_ok, detail: if manifest_ok { "deployment manifest roundtrip and fail-closed validation ok" } else { "manifest format validation failed" } })
+
+    // 10-11. Official libopus/libdave availability and integrity.
+    let (opus_cfg, dave_cfg) = preflight_provider_configs()
+    provide { bdiscord_voice_opus.LibOpus.Live(opus_cfg), bdiscord_voice_dave.LibDave.Live(dave_cfg) } {
+        let oi = bdiscord_voice_opus.LibOpusDiagnostics.info()
+        let opus_check = ProductionPreflightProviderCheck {
+            available: oi.available,
+            integrity_verified: oi.integrity_verified,
+            library_loaded: oi.library_loaded,
+            library_version: oi.library_version.clone(),
+            expected_version: bdiscord_voice_opus.LIBOPUS_VERSION.clone(),
+        }
+        let opus_ok = production_preflight_provider_ok(opus_check)
+        let opus_detail = if opus_ok {
+            "official libopus ${oi.library_version} available and integrity verified"
+        } else if oi.error.len() > 0u64 {
+            "official libopus unavailable (${oi.error}); install libopus ${bdiscord_voice_opus.LIBOPUS_VERSION} locally and verify BDISCORD_LIBOPUS_PATH/SHA256"
+        } else {
+            "official libopus unavailable or version mismatch; install libopus ${bdiscord_voice_opus.LIBOPUS_VERSION}"
+        }
+        checks.push(ProductionPreflightCheck { name: "libopus", ok: opus_ok, detail: opus_detail })
+
+        let di = bdiscord_voice.DaveProvider.info()
+        let dave_check = ProductionPreflightProviderCheck {
+            available: di.available,
+            integrity_verified: di.integrity_verified,
+            library_loaded: di.library_loaded,
+            library_version: di.library_version.clone(),
+            expected_version: bdiscord_voice_dave.LIBDAVE_VERSION.clone(),
+        }
+        let dave_ok = production_preflight_provider_ok(dave_check)
+        let dave_detail = if dave_ok {
+            "official libdave ${di.library_version} available and integrity verified"
+        } else if di.error.len() > 0u64 {
+            "official libdave unavailable (${di.error}); install libdave ${bdiscord_voice_dave.LIBDAVE_VERSION} locally and verify BDISCORD_LIBDAVE_PATH/SHA256"
+        } else {
+            "official libdave unavailable or version mismatch; install libdave ${bdiscord_voice_dave.LIBDAVE_VERSION}"
+        }
+        checks.push(ProductionPreflightCheck { name: "libdave", ok: dave_ok, detail: dave_detail })
+    }
+
+    preflight_report(checks)
+}

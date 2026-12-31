@@ -1,0 +1,197 @@
+/// Offline native-provider contention measurements: multiple worker tasks share the official
+/// libopus and libdave provider layers and process-wide shim locks. No Discord connection.
+namespace bdiscord_voice_workload;
+
+@derive(Eq, Show)
+pub struct ConcurrencyReport {
+    pub ok: bool = false,
+    pub workers: u64 = 0u64,
+    pub iterations: u64 = 0u64,
+    pub dave_iterations: u64 = 0u64,
+    pub baseline_opus_ops: u64 = 0u64,
+    pub baseline_opus_errors: u64 = 0u64,
+    pub baseline_opus_elapsed_ms: u64 = 0u64,
+    pub baseline_opus_max_op_us: u64 = 0u64,
+    pub baseline_dave_ops: u64 = 0u64,
+    pub baseline_dave_errors: u64 = 0u64,
+    pub baseline_dave_elapsed_ms: u64 = 0u64,
+    pub baseline_dave_max_op_us: u64 = 0u64,
+    pub contended_opus_ops: u64 = 0u64,
+    pub contended_opus_errors: u64 = 0u64,
+    pub contended_opus_elapsed_ms: u64 = 0u64,
+    pub contended_opus_max_op_us: u64 = 0u64,
+    pub contended_dave_ops: u64 = 0u64,
+    pub contended_dave_errors: u64 = 0u64,
+    pub contended_dave_elapsed_ms: u64 = 0u64,
+    pub contended_dave_max_op_us: u64 = 0u64,
+    pub contexts_opened: u64 = 0u64,
+    pub contexts_closed: u64 = 0u64,
+    pub contexts_active_final: u64 = 0u64,
+    pub dave_sessions_created: u64 = 0u64,
+    pub dave_sessions_destroyed: u64 = 0u64,
+    pub dave_active_sessions_final: u64 = 0u64,
+    pub native_logs_discarded: u64 = 0u64,
+    pub completed: bool = false,
+}
+
+pub fn ConcurrencyReport.json(r: ConcurrencyReport) -> str {
+    "{\"ok\":${if r.ok { "true" } else { "false" }},\"workers\":${r.workers},\"iterations\":${r.iterations},\"dave_iterations\":${r.dave_iterations},\"baseline_opus_ops\":${r.baseline_opus_ops},\"baseline_opus_errors\":${r.baseline_opus_errors},\"baseline_opus_elapsed_ms\":${r.baseline_opus_elapsed_ms},\"baseline_opus_max_op_us\":${r.baseline_opus_max_op_us},\"baseline_dave_ops\":${r.baseline_dave_ops},\"baseline_dave_errors\":${r.baseline_dave_errors},\"baseline_dave_elapsed_ms\":${r.baseline_dave_elapsed_ms},\"baseline_dave_max_op_us\":${r.baseline_dave_max_op_us},\"contended_opus_ops\":${r.contended_opus_ops},\"contended_opus_errors\":${r.contended_opus_errors},\"contended_opus_elapsed_ms\":${r.contended_opus_elapsed_ms},\"contended_opus_max_op_us\":${r.contended_opus_max_op_us},\"contended_dave_ops\":${r.contended_dave_ops},\"contended_dave_errors\":${r.contended_dave_errors},\"contended_dave_elapsed_ms\":${r.contended_dave_elapsed_ms},\"contended_dave_max_op_us\":${r.contended_dave_max_op_us},\"contexts_opened\":${r.contexts_opened},\"contexts_closed\":${r.contexts_closed},\"contexts_active_final\":${r.contexts_active_final},\"dave_sessions_created\":${r.dave_sessions_created},\"dave_sessions_destroyed\":${r.dave_sessions_destroyed},\"dave_active_sessions_final\":${r.dave_active_sessions_final},\"native_logs_discarded\":${r.native_logs_discarded},\"completed\":${if r.completed { "true" } else { "false" }}}"
+}
+
+priv fn conc_opus_worker(worker: u64, iterations: u64) -> (u64, u64, u64) needs {
+    bdiscord_voice.AudioCodecContexts,
+} {
+    let _ = worker
+    let pcm: Vec<i16> = Vec.filled(1920u64, 1000i16)
+    let ops = 0u64
+    let errors = 0u64
+    let max_us = 0u64
+    for _ in 0..iterations {
+        let t0 = std.perf.now_ns()
+        let ok = true
+        match bdiscord_voice.AudioCodecContexts.contexts_open() {
+            .Ok(h) => {
+                match bdiscord_voice.AudioCodecContexts.contexts_encode(h, pcm.view_of(), 960u32) {
+                    .Ok(frames) => {
+                        if frames.len() == 0u64 { ok = false }
+                        else {
+                            match bdiscord_voice.AudioCodecContexts.contexts_decode(h, frames[0u64].bytes.view_of(), 960u32) {
+                                .Ok(decoded) => if decoded.len() != 1920u64 { ok = false },
+                                .Err(_) => ok = false,
+                            }
+                        }
+                    },
+                    .Err(_) => ok = false,
+                }
+                bdiscord_voice.AudioCodecContexts.contexts_close(h)
+            },
+            .Err(_) => ok = false,
+        }
+        let t1 = std.perf.now_ns()
+        let us = (t1 - t0) / 1000u64
+        if us > max_us { max_us = us }
+        ops += 1u64
+        if !ok { errors += 1u64 }
+    }
+    (ops, errors, max_us)
+}
+
+priv fn conc_dave_worker(worker: u64, iterations: u64) -> (u64, u64, u64) needs {
+    bdiscord_voice.DaveProvider,
+} {
+    let ops = 0u64
+    let errors = 0u64
+    let max_us = 0u64
+    for i in 0..iterations {
+        let t0 = std.perf.now_ns()
+        let ok = true
+        let group_id = 500000u64 + worker * 1000u64 + i
+        match bdiscord_voice.DaveProvider.create_session(group_id, 1u16, "1111222233334444", .None) {
+            .Ok(session) => {
+                match bdiscord_voice.DaveProvider.key_package(session) {
+                    .Ok(kp) => if kp.len() == 0u64 { ok = false },
+                    .Err(_) => ok = false,
+                }
+                if bdiscord_voice.DaveProvider.destroy_session(session) is .Err(_) { ok = false }
+            },
+            .Err(_) => ok = false,
+        }
+        let t1 = std.perf.now_ns()
+        let us = (t1 - t0) / 1000u64
+        if us > max_us { max_us = us }
+        ops += 1u64
+        if !ok { errors += 1u64 }
+    }
+    (ops, errors, max_us)
+}
+
+pub fn run_concurrency_case() -> ConcurrencyReport needs {
+    bdiscord_voice.AudioCodecContexts,
+    bdiscord_voice_opus.LibOpusDiagnostics, bdiscord_voice.DaveProvider,
+    std.tasks.Tasks,
+} {
+    let report = ConcurrencyReport { workers: 4u64, iterations: 64u64, dave_iterations: 32u64 }
+    // Single-worker baseline for comparable operation latency.
+    let b0 = std.perf.now_ns()
+    let (bo, be, bm) = conc_opus_worker(0u64, report.iterations)
+    let b1 = std.perf.now_ns()
+    report.baseline_opus_ops = bo
+    report.baseline_opus_errors = be
+    report.baseline_opus_elapsed_ms = (b1 - b0) / 1_000_000u64
+    report.baseline_opus_max_op_us = bm
+    let d0 = std.perf.now_ns()
+    let (bdo, bde, bdm) = conc_dave_worker(0u64, report.dave_iterations)
+    let d1 = std.perf.now_ns()
+    report.baseline_dave_ops = bdo
+    report.baseline_dave_errors = bde
+    report.baseline_dave_elapsed_ms = (d1 - d0) / 1_000_000u64
+    report.baseline_dave_max_op_us = bdm
+
+    // Four concurrent workers contend on provider Shared mutexes and process-wide shim locks.
+    let c0 = std.perf.now_ns()
+    scope {
+        let t0 = fork { conc_opus_worker(1u64, report.iterations) }
+        let t1 = fork { conc_opus_worker(2u64, report.iterations) }
+        let t2 = fork { conc_opus_worker(3u64, report.iterations) }
+        let t3 = fork { conc_opus_worker(4u64, report.iterations) }
+        let (o0, e0, m0) = std.tasks.Task.join_ok(move t0)
+        let (o1, e1, m1) = std.tasks.Task.join_ok(move t1)
+        let (o2, e2, m2) = std.tasks.Task.join_ok(move t2)
+        let (o3, e3, m3) = std.tasks.Task.join_ok(move t3)
+        report.contended_opus_ops = o0 + o1 + o2 + o3
+        report.contended_opus_errors = e0 + e1 + e2 + e3
+        let m = m0
+        if m1 > m { m = m1 }
+        if m2 > m { m = m2 }
+        if m3 > m { m = m3 }
+        report.contended_opus_max_op_us = m
+    }
+    let c1 = std.perf.now_ns()
+    report.contended_opus_elapsed_ms = (c1 - c0) / 1_000_000u64
+
+    let cd0 = std.perf.now_ns()
+    scope {
+        let t0 = fork { conc_dave_worker(1u64, report.dave_iterations) }
+        let t1 = fork { conc_dave_worker(2u64, report.dave_iterations) }
+        let t2 = fork { conc_dave_worker(3u64, report.dave_iterations) }
+        let t3 = fork { conc_dave_worker(4u64, report.dave_iterations) }
+        let (o0, e0, m0) = std.tasks.Task.join_ok(move t0)
+        let (o1, e1, m1) = std.tasks.Task.join_ok(move t1)
+        let (o2, e2, m2) = std.tasks.Task.join_ok(move t2)
+        let (o3, e3, m3) = std.tasks.Task.join_ok(move t3)
+        report.contended_dave_ops = o0 + o1 + o2 + o3
+        report.contended_dave_errors = e0 + e1 + e2 + e3
+        let m = m0
+        if m1 > m { m = m1 }
+        if m2 > m { m = m2 }
+        if m3 > m { m = m3 }
+        report.contended_dave_max_op_us = m
+    }
+    let cd1 = std.perf.now_ns()
+    report.contended_dave_elapsed_ms = (cd1 - cd0) / 1_000_000u64
+    report.completed = true
+
+    let opus = bdiscord_voice_opus.LibOpusDiagnostics.info()
+    report.contexts_opened = opus.contexts_opened
+    report.contexts_closed = opus.contexts_closed
+    report.contexts_active_final = opus.active_contexts
+    let dave = bdiscord_voice.DaveProvider.diagnostics()
+    report.dave_sessions_created = dave.sessions_created
+    report.dave_sessions_destroyed = dave.sessions_destroyed
+    report.dave_active_sessions_final = dave.active_sessions
+    report.native_logs_discarded = dave.native_logs_discarded
+    let expected_opus = (report.workers + 1u64) * report.iterations
+    let expected_dave = (report.workers + 1u64) * report.dave_iterations
+    report.ok = report.completed
+        && report.baseline_opus_ops == report.iterations && report.baseline_opus_errors == 0u64
+        && report.baseline_dave_ops == report.dave_iterations && report.baseline_dave_errors == 0u64
+        && report.contended_opus_ops == report.workers * report.iterations && report.contended_opus_errors == 0u64
+        && report.contended_dave_ops == report.workers * report.dave_iterations && report.contended_dave_errors == 0u64
+        && report.contexts_opened == report.contexts_closed
+        && report.contexts_active_final == 0u64
+        && report.dave_sessions_created == report.dave_sessions_destroyed
+        && report.dave_active_sessions_final == 0u64
+        && report.contexts_opened >= expected_opus
+        && report.dave_sessions_created >= expected_dave
+    report
+}

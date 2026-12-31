@@ -3,10 +3,11 @@
 /// provides the process entry point and forwards arguments to `bdiscord.exec_words`.
 Package {
     name: "bdiscord_cli"
-    version: "0.16.0"
+    version: "0.17.0"
     entry: "bdiscord_cli.main"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "bdiscord", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
     ffi: Ffi {}

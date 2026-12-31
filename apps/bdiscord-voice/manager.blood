@@ -1,0 +1,2049 @@
+/// VoiceManager: per-guild lifecycle, Gateway bridge integration and M2 transport/session state
+/// machine. Deterministic tests drive the same state machine through injectable VoiceTransport
+/// and VoiceUdp services; no live Discord connection is required.
+namespace bdiscord_voice;
+
+priv const OUTBOUND_SEND_TIMEOUT_MS: u64 = 5_000u64;
+priv const MAX_EVENTS_PER_PUMP: u64 = 64u64;
+/// Shared per-pump WebSocket poll budget. A live voice poll may block up to 1 ms when no frame
+/// is ready; limiting how many sessions are polled per pump bounds multi-guild pump latency while
+/// round-robin rotation keeps event latency fair across sessions.
+priv const MAX_WS_POLL_SESSIONS_PER_PUMP: u64 = 4u64;
+priv const MAX_GATEWAY_REQUESTS: u64 = 64u64;
+priv const MAX_DAVE_USERS: u64 = 1024u64;
+priv const MAX_DAVE_EXTERNAL_SENDER_BYTES: u64 = 16384u64;
+priv const MAX_DAVE_PENDING_TRANSITIONS: u64 = 32u64;
+
+@derive(Copy, Eq, Show)
+priv struct DavePendingTransition {
+    id: u16 = 0u16,
+    protocol_version: u16 = 0u16,
+}
+
+@derive(Eq, Show)
+priv struct GatewayRequest {
+    guild_id: str = "",
+    channel_id: str = "",
+    self_mute: bool = false,
+    self_deaf: bool = false,
+}
+
+priv struct Session {
+    guild_id: str = "",
+    channel_id: str = "",
+    phase: ConnectionPhase = .Idle,
+    generation: u64 = 0u64,
+    self_mute: bool = false,
+    self_deaf: bool = false,
+    self_user_id: str = "",
+    gateway_state_seen: bool = false,
+    gateway_server_seen: bool = false,
+    gateway_session_id: str = "",
+    gateway_user_id: str = "",
+    token: str = "",
+    endpoint: str = "",
+    ws_url: str = "",
+    ws_id: Option<u64> = .None,
+    udp_id: Option<u64> = .None,
+    ssrc: u32 = 0u32,
+    udp_ip: str = "",
+    udp_port: u16 = 0u16,
+    discovered_ip: str = "",
+    discovered_port: u16 = 0u16,
+    selected_mode: str = "",
+    select_protocol_sent: bool = false,
+    media: Option<MediaTransport> = .None,
+    dave_protocol_version: u16 = 0u16,
+    dave_required: bool = false,
+    dave_ready: bool = false,
+    audio_ready: bool = false,
+    playback_ready: bool = false,
+    speaking_sent: bool = false,
+    speaking_flag: u8 = 0u8,
+    seq_ack: i64 = -1i64,
+    heartbeat_interval_ms: u64 = 0u64,
+    next_heartbeat_ms: u64 = 0u64,
+    heartbeat_nonce: u64 = 0u64,
+    awaiting_ack: bool = false,
+    ack_deadline_ms: u64 = 0u64,
+    connect_deadline_ms: u64 = 0u64,
+    discovery_deadline_ms: u64 = 0u64,
+    reconnect_attempts: u64 = 0u64,
+    reconnect_at_ms: u64 = 0u64,
+    resume_on_hello: bool = false,
+    last_close_code: u16 = 0u16,
+    last_error: Option<VoiceError> = .None,
+    outbound: VoiceOutboundQueue = VoiceOutboundQueue.new(64u64),
+    discovery_requested: bool = false,
+    dave_session: Option<u64> = .None,
+    dave_external_sender_seen: bool = false,
+    dave_external_sender_pending: Vec<u8> = [],
+    dave_users: Vec<str> = [],
+    dave_transitions: Vec<DavePendingTransition> = [],
+    dave_epoch: u64 = 0u64,
+    dave_error: str = "",
+}
+
+pub struct VoiceManager {
+    priv config: VoiceConfig,
+    priv sessions: Vec<Session>,
+    priv gateway_requests: Vec<GatewayRequest>,
+    priv diagnostics: VoiceDiagnostics,
+    priv bridge: Option<bdiscord.GatewayBridge>,
+    priv next_generation: u64 = 1u64,
+    priv recognized_users: Vec<(str, str)> = [],
+    priv pump_cursor: u64 = 0u64,
+}
+
+pub fn VoiceManager.new(config: VoiceConfig) -> VoiceManager {
+    VoiceManager { config: config.clone(), sessions: [], gateway_requests: [], diagnostics: VoiceDiagnostics {}, bridge: .None, recognized_users: [], pump_cursor: 0u64 }
+}
+
+pub fn VoiceManager.with_bridge(config: VoiceConfig, move bridge: bdiscord.GatewayBridge) -> VoiceManager {
+    VoiceManager { config: config.clone(), sessions: [], gateway_requests: [], diagnostics: VoiceDiagnostics {}, bridge: .Some(bridge), recognized_users: [], pump_cursor: 0u64 }
+}
+
+pub fn VoiceManager.config(m: VoiceManager) -> VoiceConfig { m.config.clone() }
+
+priv fn find_session(m: VoiceManager, guild_id: str) -> Option<u64> {
+    for i in 0..m.sessions.len() {
+        if m.sessions[i].guild_id == guild_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn phase_name(p: ConnectionPhase) -> str {
+    match p {
+        .Idle => "idle",
+        .AwaitingGateway => "awaiting_gateway",
+        .Connecting => "connecting",
+        .AwaitingHello => "awaiting_hello",
+        .AwaitingReady => "awaiting_ready",
+        .AwaitingDiscovery => "awaiting_discovery",
+        .AwaitingSession => "awaiting_session",
+        .Ready => "ready",
+        .Resuming => "resuming",
+        .AwaitingResumed => "awaiting_resumed",
+        .Reconnecting => "reconnecting",
+        .Closing => "closing",
+        .Closed => "closed",
+        .Failed => "failed",
+    }
+}
+
+priv fn readiness_of(s: Session, config: VoiceConfig) -> MediaReadiness {
+    MediaReadiness.evaluate(MediaPrerequisites {
+        transport_ready: s.phase is .Ready, dave_required: s.dave_required, dave_ready: s.dave_ready,
+        audio_ready: s.audio_ready, playback_ready: s.playback_ready,
+        media_transport_enabled: config.media_transport_enabled,
+    })
+}
+
+priv fn dave_self_user_id(s: Session, config: VoiceConfig) -> str {
+    if s.gateway_user_id.len() > 0u64 { return s.gateway_user_id.clone() }
+    if s.self_user_id.len() > 0u64 { return s.self_user_id.clone() }
+    config.self_user_id.clone()
+}
+
+priv fn dave_fail(mut m: VoiceManager, idx: u64, code: str) {
+    m.diagnostics.dave_failures += 1u64
+    m.sessions[idx].dave_error = code.clone()
+    m.sessions[idx].dave_ready = false
+}
+
+priv fn dave_set_error(mut m: VoiceManager, idx: u64, err: DaveError) {
+    dave_fail(mut m, idx, DaveError.name(err))
+}
+
+priv fn cleanup_dave_session(mut m: VoiceManager, idx: u64) needs { DaveProvider } {
+    let token = std.mem.take(mut m.sessions[idx].dave_session)
+    match move token {
+        .Some(id) => {
+            match DaveProvider.destroy_session(id) {
+                .Ok(_) => { m.diagnostics.dave_sessions_destroyed += 1u64 },
+                .Err(e) => {
+                    if !(e is .ProviderUnavailable) { m.diagnostics.dave_failures += 1u64 }
+                },
+            }
+        },
+        .None => (),
+    }
+    m.sessions[idx].dave_external_sender_seen = false
+    m.sessions[idx].dave_external_sender_pending.clear()
+    m.sessions[idx].dave_users.clear()
+    m.sessions[idx].dave_transitions.clear()
+    m.sessions[idx].dave_epoch = 0u64
+    m.sessions[idx].dave_ready = false
+}
+
+priv fn dave_send_binary(mut m: VoiceManager, idx: u64, opcode: u8, payload: [u8]) -> bool {
+    let frame = dave_client_binary(opcode, payload) catch {
+        e => { let _ = e; dave_fail(mut m, idx, "dave_frame_error"); return false },
+    }
+    if !VoiceOutboundQueue.push_binary(mut m.sessions[idx].outbound, frame) {
+        m.diagnostics.backpressure_events += 1u64
+        dave_fail(mut m, idx, "queue_full")
+        return false
+    }
+    true
+}
+
+priv fn dave_send_key_package(mut m: VoiceManager, idx: u64) -> bool needs { DaveProvider } {
+    let .Some(id) = m.sessions[idx].dave_session else { return false }
+    match DaveProvider.key_package(id) {
+        .Ok(kp) => {
+            if kp.len() == 0u64 || kp.len() > MAX_KEY_PACKAGE_BYTES {
+                dave_set_error(mut m, idx, .KeyPackageFailed)
+                return false
+            }
+            if !dave_send_binary(mut m, idx, 26u8, kp.view_of()) { return false }
+            m.diagnostics.dave_key_packages_sent += 1u64
+            true
+        },
+        .Err(e) => { dave_set_error(mut m, idx, e); false },
+    }
+}
+
+priv fn dave_send_transition_ready(mut m: VoiceManager, idx: u64, transition_id: u16) -> bool {
+    let payload = "{\"op\":23,\"d\":{\"transition_id\":${transition_id}}}"
+    if !VoiceOutboundQueue.push_text(mut m.sessions[idx].outbound, payload) {
+        m.diagnostics.backpressure_events += 1u64
+        dave_fail(mut m, idx, "queue_full")
+        return false
+    }
+    m.diagnostics.dave_transition_ready_sent += 1u64
+    true
+}
+
+priv fn dave_send_invalid_commit_welcome(mut m: VoiceManager, idx: u64, transition_id: u16) -> bool {
+    let payload = "{\"op\":31,\"d\":{\"transition_id\":${transition_id}}}"
+    if !VoiceOutboundQueue.push_text(mut m.sessions[idx].outbound, payload) {
+        m.diagnostics.backpressure_events += 1u64
+        dave_fail(mut m, idx, "queue_full")
+        return false
+    }
+    m.diagnostics.dave_invalid_commit_welcome_sent += 1u64
+    true
+}
+
+priv fn dave_apply_external_sender(mut m: VoiceManager, idx: u64, bytes: [u8]) -> bool needs { DaveProvider } {
+    if bytes.len() == 0u64 || bytes.len() > MAX_DAVE_EXTERNAL_SENDER_BYTES {
+        dave_fail(mut m, idx, "invalid_external_sender")
+        return false
+    }
+    let .Some(id) = m.sessions[idx].dave_session else {
+        m.sessions[idx].dave_external_sender_pending.clear()
+        m.sessions[idx].dave_external_sender_pending.push_bytes(bytes)
+        return true
+    }
+    match DaveProvider.set_external_sender(id, bytes) {
+        .Ok(_) => {
+            m.sessions[idx].dave_external_sender_seen = true
+            // Retain the latest external sender so a group re-create/recovery can re-apply it.
+            m.sessions[idx].dave_external_sender_pending.clear()
+            m.sessions[idx].dave_external_sender_pending.push_bytes(bytes)
+            m.diagnostics.dave_external_senders += 1u64
+            true
+        },
+        .Err(e) => { dave_set_error(mut m, idx, e); false },
+    }
+}
+
+/// Re-apply the stored external sender and recognized-user set after creating or resetting a
+/// provider session; libdave session init/recreate clears both from the native session.
+priv fn dave_restore_session_context(mut m: VoiceManager, idx: u64) -> bool needs { DaveProvider } {
+    let .Some(id) = m.sessions[idx].dave_session else { return false }
+    if m.sessions[idx].dave_external_sender_pending.len() > 0u64 {
+        let sender = m.sessions[idx].dave_external_sender_pending.clone()
+        match DaveProvider.set_external_sender(id, sender.view_of()) {
+            .Ok(_) => {
+                m.sessions[idx].dave_external_sender_seen = true
+                m.diagnostics.dave_external_senders += 1u64
+            },
+            .Err(e) => { dave_set_error(mut m, idx, e); return false },
+        }
+    }
+    let users = m.sessions[idx].dave_users.clone()
+    for u in users {
+        match DaveProvider.add_recognized_user(id, u) {
+            .Ok(_) => (),
+            .Err(e) => { dave_set_error(mut m, idx, e); return false },
+        }
+    }
+    true
+}
+
+priv fn dave_track_user(mut m: VoiceManager, idx: u64, user_id: str) needs { DaveProvider } {
+    if !bdiscord.valid_id(user_id) { return }
+    for i in 0..m.sessions[idx].dave_users.len() {
+        if m.sessions[idx].dave_users[i] == user_id { return }
+    }
+    if m.sessions[idx].dave_users.len() >= MAX_DAVE_USERS { return }
+    m.sessions[idx].dave_users.push(user_id.clone())
+    if m.sessions[idx].dave_session is .Some(id) {
+        match DaveProvider.add_recognized_user(id, user_id) {
+            .Ok(_) => (),
+            .Err(e) => { dave_set_error(mut m, idx, e) },
+        }
+    }
+}
+
+priv fn dave_remove_user(mut m: VoiceManager, idx: u64, user_id: str) needs { DaveProvider } {
+    let found = for i in 0..m.sessions[idx].dave_users.len() {
+        if m.sessions[idx].dave_users[i] == user_id {
+            let _ = m.sessions[idx].dave_users.try_remove(i)
+            break true
+        }
+    } else { false }
+    if !found { return }
+    if m.sessions[idx].dave_session is .Some(id) {
+        match DaveProvider.remove_recognized_user(id, user_id) {
+            .Ok(_) => (),
+            .Err(e) => { if !(e is .ProviderUnavailable) { dave_set_error(mut m, idx, e) } },
+        }
+    }
+}
+
+priv fn recognized_add_pending(mut m: VoiceManager, guild_id: str, user_id: str) {
+    for i in 0..m.recognized_users.len() {
+        if m.recognized_users[i].0 == guild_id && m.recognized_users[i].1 == user_id { return }
+    }
+    if m.recognized_users.len() >= 4096u64 { m.recognized_users.drop_front(1u64) }
+    m.recognized_users.push((guild_id.clone(), user_id.clone()))
+}
+
+priv fn recognized_remove_pending(mut m: VoiceManager, guild_id: str, user_id: str) {
+    for i in 0..m.recognized_users.len() {
+        if m.recognized_users[i].0 == guild_id && m.recognized_users[i].1 == user_id {
+            let _ = m.recognized_users.try_remove(i)
+            return
+        }
+    }
+}
+
+priv fn recognized_clear_pending(mut m: VoiceManager, guild_id: str) {
+    let kept: Vec<(str, str)> = []
+    let old = m.recognized_users.clone()
+    for entry in move old { if entry.0 != guild_id { kept.push(entry) } }
+    m.recognized_users = kept
+}
+
+/// Track a protocol participant for the active session and remember it for the same guild
+/// session/reconnect/DAVE recreation. Self is kept session-local; application authorization is
+/// deliberately a separate concern.
+priv fn dave_remember_user(mut m: VoiceManager, idx: u64, user_id: str) needs { DaveProvider } {
+    if !bdiscord.valid_id(user_id) { return }
+    dave_track_user(mut m, idx, user_id)
+    let self_id = dave_self_user_id(m.sessions[idx], m.config)
+    if user_id != self_id {
+        let guild = m.sessions[idx].guild_id.clone()
+        recognized_add_pending(mut m, guild, user_id)
+    }
+}
+
+priv fn dave_forget_user(mut m: VoiceManager, idx: u64, user_id: str) needs { DaveProvider } {
+    if !bdiscord.valid_id(user_id) { return }
+    dave_remove_user(mut m, idx, user_id)
+    let guild = m.sessions[idx].guild_id.clone()
+    recognized_remove_pending(mut m, guild, user_id)
+}
+
+priv fn dave_seed_session_users(mut m: VoiceManager, idx: u64) needs { DaveProvider } {
+    let guild = m.sessions[idx].guild_id.clone()
+    let pending_users = m.recognized_users.clone()
+    for entry in pending_users {
+        if entry.0 == guild { dave_track_user(mut m, idx, entry.1) }
+    }
+}
+
+priv fn dave_ensure_session(mut m: VoiceManager, idx: u64, version: u16, recreate: bool) -> bool needs { DaveProvider } {
+    if version == 0u16 || version > m.config.max_dave_protocol_version {
+        dave_set_error(mut m, idx, .IncompatibleLibrary)
+        return false
+    }
+    let self_id = dave_self_user_id(m.sessions[idx], m.config)
+    // DAVE MLS group ID is the voice channel snowflake (not the guild snowflake).
+    let group_id = std.num.parse_u64(m.sessions[idx].channel_id) ?? 0u64
+    if group_id == 0u64 || !bdiscord.valid_id(self_id) {
+        dave_fail(mut m, idx, "missing_self_user")
+        return false
+    }
+    if !DaveProvider.available() {
+        dave_set_error(mut m, idx, .ProviderUnavailable)
+        return false
+    }
+    let info = DaveProvider.info()
+    if info.max_protocol_version < version {
+        dave_set_error(mut m, idx, .IncompatibleLibrary)
+        return false
+    }
+    // Every DAVE session/recreation path re-applies the guild's remembered protocol
+    // participants before the session is created or restored.
+    dave_seed_session_users(mut m, idx)
+    if m.sessions[idx].dave_session is .Some(id) {
+        if recreate {
+            match DaveProvider.init_session(id, group_id, version, self_id, .None) {
+                .Ok(_) => (),
+                .Err(e) => {
+                    cleanup_dave_session(mut m, idx)
+                    dave_set_error(mut m, idx, e)
+                    return false
+                },
+            }
+        }
+    } else {
+        match DaveProvider.create_session(group_id, version, self_id, .None) {
+            .Ok(id) => {
+                m.sessions[idx].dave_session = .Some(id)
+                m.diagnostics.dave_sessions_created += 1u64
+            },
+            .Err(e) => { dave_set_error(mut m, idx, e); return false },
+        }
+    }
+    if !dave_restore_session_context(mut m, idx) {
+        cleanup_dave_session(mut m, idx)
+        return false
+    }
+    if !dave_send_key_package(mut m, idx) {
+        cleanup_dave_session(mut m, idx)
+        return false
+    }
+    true
+}
+
+priv fn update_dave_ready(mut m: VoiceManager, idx: u64) needs { DaveProvider } {
+    let s = m.sessions[idx]
+    if !s.dave_required || s.dave_protocol_version == 0u16 || s.dave_session is .None {
+        m.sessions[idx].dave_ready = false
+        return
+    }
+    let .Some(id) = s.dave_session else { m.sessions[idx].dave_ready = false; return }
+    let self_id = dave_self_user_id(s, m.config)
+    if !bdiscord.valid_id(self_id) {
+        m.sessions[idx].dave_ready = false
+        return
+    }
+    let established = match DaveProvider.is_established(id) {
+        .Ok(v) => v,
+        .Err(e) => { dave_set_error(mut m, idx, e); false },
+    }
+    if !established {
+        m.sessions[idx].dave_ready = false
+        return
+    }
+    match DaveProvider.has_key_ratchet(id, self_id) {
+        .Ok(true) => {
+            let was = m.sessions[idx].dave_ready
+            if !was {
+                match DaveProvider.prepare_media(id, self_id) {
+                    .Ok(_) => (),
+                    .Err(e) => {
+                        m.sessions[idx].dave_ready = false
+                        dave_set_error(mut m, idx, e)
+                        return
+                    },
+                }
+            }
+            m.sessions[idx].dave_ready = true
+            m.sessions[idx].dave_error = ""
+            if !was { m.diagnostics.dave_ready_events += 1u64 }
+        },
+        .Ok(false) => { m.sessions[idx].dave_ready = false },
+        .Err(e) => { dave_set_error(mut m, idx, e) },
+    }
+}
+
+priv fn dave_prepare_transition(mut m: VoiceManager, idx: u64, transition_id: u16, version: u16) needs { DaveProvider } {
+    // transition_id 0 is the initialization/sole-member transition: execute immediately without
+    // opcode 23/22. Non-zero transitions are staged and acknowledged with opcode 23.
+    if transition_id == 0u16 {
+        m.sessions[idx].dave_ready = false
+        dave_execute_transition(mut m, idx, 0u16, version)
+        return
+    }
+    let kept: Vec<DavePendingTransition> = []
+    for i in 0..m.sessions[idx].dave_transitions.len() {
+        if m.sessions[idx].dave_transitions[i].id != transition_id {
+            kept.push(m.sessions[idx].dave_transitions[i])
+        }
+    }
+    if kept.len() >= MAX_DAVE_PENDING_TRANSITIONS { kept.drop_front(1u64) }
+    kept.push(DavePendingTransition { id: transition_id, protocol_version: version })
+    m.sessions[idx].dave_transitions = kept
+    m.sessions[idx].dave_ready = false
+    let _ = dave_send_transition_ready(mut m, idx, transition_id)
+}
+
+priv fn dave_take_transition(mut m: VoiceManager, idx: u64, transition_id: u16) -> Option<u16> {
+    for i in 0..m.sessions[idx].dave_transitions.len() {
+        if m.sessions[idx].dave_transitions[i].id == transition_id {
+            let found = m.sessions[idx].dave_transitions[i].protocol_version
+            let _ = m.sessions[idx].dave_transitions.try_remove(i)
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+priv fn dave_execute_transition(mut m: VoiceManager, idx: u64, transition_id: u16, version: u16) needs { DaveProvider } {
+    let _ = transition_id
+    m.diagnostics.dave_execute_transitions += 1u64
+    if version == 0u16 {
+        if m.sessions[idx].dave_session is .Some(id) {
+            match DaveProvider.reset_session(id) {
+                .Ok(_) => (),
+                .Err(e) => { dave_set_error(mut m, idx, e) },
+            }
+        }
+        m.sessions[idx].dave_required = false
+        m.sessions[idx].dave_ready = false
+        m.sessions[idx].dave_error = ""
+        m.sessions[idx].dave_transitions.clear()
+        m.diagnostics.dave_passthrough_downgrades += 1u64
+        return
+    }
+    m.sessions[idx].dave_protocol_version = version
+    m.sessions[idx].dave_required = true
+    if m.sessions[idx].dave_session is .Some(id) {
+        match DaveProvider.set_protocol_version(id, version) {
+            .Ok(_) => (),
+            .Err(e) => { dave_set_error(mut m, idx, e) },
+        }
+    }
+    update_dave_ready(mut m, idx)
+}
+
+priv fn dave_recover_invalid(mut m: VoiceManager, idx: u64, transition_id: u16) needs { DaveProvider } {
+    let _ = dave_send_invalid_commit_welcome(mut m, idx, transition_id)
+    m.sessions[idx].dave_transitions.clear()
+    m.sessions[idx].dave_ready = false
+    let .Some(id) = m.sessions[idx].dave_session else { return }
+    let version = m.sessions[idx].dave_protocol_version
+    let self_id = dave_self_user_id(m.sessions[idx], m.config)
+    // DAVE MLS group ID is the voice channel snowflake (not the guild snowflake).
+    let group_id = std.num.parse_u64(m.sessions[idx].channel_id) ?? 0u64
+    if version == 0u16 || group_id == 0u64 || !bdiscord.valid_id(self_id) { return }
+    match DaveProvider.reset_session(id) {
+        .Ok(_) => (),
+        .Err(e) => { dave_set_error(mut m, idx, e); return },
+    }
+    match DaveProvider.init_session(id, group_id, version, self_id, .None) {
+        .Ok(_) => (),
+        .Err(e) => {
+            cleanup_dave_session(mut m, idx)
+            dave_set_error(mut m, idx, e)
+            return
+        },
+    }
+    if !dave_restore_session_context(mut m, idx) { return }
+    let _ = dave_send_key_package(mut m, idx)
+}
+
+pub fn VoiceManager.status(m: VoiceManager, guild_id: str) -> Option<VoiceStatus> {
+    let .Some(idx) = find_session(m, guild_id) else { return .None }
+    let s = m.sessions[idx]
+    let last_error = match s.last_error {
+        .Some(e) => VoiceError.name(e),
+        .None => "",
+    }
+    .Some(VoiceStatus {
+        guild_id: s.guild_id.clone(),
+        channel_id: s.channel_id.clone(),
+        phase: s.phase,
+        readiness: readiness_of(s, m.config),
+        self_mute: s.self_mute,
+        self_deaf: s.self_deaf,
+        selected_mode: s.selected_mode.clone(),
+        dave_protocol_version: s.dave_protocol_version,
+        ssrc: s.ssrc,
+        generation: s.generation,
+        reconnect_attempts: s.reconnect_attempts,
+        last_close_code: s.last_close_code,
+        last_error,
+        queue_len: VoiceOutboundQueue.len(s.outbound),
+        dave_error: s.dave_error.clone(),
+        dave_external_sender_seen: s.dave_external_sender_seen,
+        dave_recognized_users: s.dave_users.len(),
+    })
+}
+
+pub fn VoiceManager.statuses(m: VoiceManager) -> Vec<VoiceStatus> {
+    let out: Vec<VoiceStatus> = []
+    for i in 0..m.sessions.len() {
+        let s = m.sessions[i]
+        let last_error = match s.last_error {
+            .Some(e) => VoiceError.name(e),
+            .None => "",
+        }
+        out.push(VoiceStatus {
+            guild_id: s.guild_id.clone(),
+            channel_id: s.channel_id.clone(),
+            phase: s.phase,
+            readiness: readiness_of(s, m.config),
+            self_mute: s.self_mute,
+            self_deaf: s.self_deaf,
+            selected_mode: s.selected_mode.clone(),
+            dave_protocol_version: s.dave_protocol_version,
+            ssrc: s.ssrc,
+            generation: s.generation,
+            reconnect_attempts: s.reconnect_attempts,
+            last_close_code: s.last_close_code,
+            last_error,
+            queue_len: VoiceOutboundQueue.len(s.outbound),
+            dave_error: s.dave_error.clone(),
+            dave_external_sender_seen: s.dave_external_sender_seen,
+            dave_recognized_users: s.dave_users.len(),
+        })
+    }
+    out
+}
+
+pub fn VoiceManager.media_readiness(m: VoiceManager, guild_id: str) -> Result<MediaReadiness, VoiceError> {
+    let .Some(idx) = find_session(m, guild_id) else { return .Err(.NotInVoice) }
+    .Ok(readiness_of(m.sessions[idx], m.config))
+}
+
+/// Mark the audio source (for example a prepared `AudioTrack`) ready for this guild.
+pub fn VoiceManager.set_audio_source_ready(mut m: VoiceManager, guild_id: str, ready: bool) -> Result<(), VoiceError> {
+    let .Some(idx) = find_session(m, guild_id) else { return .Err(.NotInVoice) }
+    m.sessions[idx].audio_ready = ready
+    .Ok(())
+}
+
+/// Mark the audio player/playback scheduler ready for this guild.
+pub fn VoiceManager.set_playback_ready(mut m: VoiceManager, guild_id: str, ready: bool) -> Result<(), VoiceError> {
+    let .Some(idx) = find_session(m, guild_id) else { return .Err(.NotInVoice) }
+    m.sessions[idx].playback_ready = ready
+    .Ok(())
+}
+
+/// Convenience for callers that treat source + player readiness as one audio readiness step.
+pub fn VoiceManager.set_audio_ready(mut m: VoiceManager, guild_id: str, ready: bool) -> Result<(), VoiceError> {
+    let .Some(idx) = find_session(m, guild_id) else { return .Err(.NotInVoice) }
+    m.sessions[idx].audio_ready = ready
+    m.sessions[idx].playback_ready = ready
+    .Ok(())
+}
+
+/// Legacy M2/M3 boundary: this method never sends plaintext or unverified media. Use the M4
+/// `send_audio_frame_at` / `AudioPlayer.pump_voice` path when all prerequisites are satisfied.
+pub fn VoiceManager.send_audio(mut m: VoiceManager, guild_id: str, frame: [u8]) -> Result<(), VoiceError> {
+    let _ = frame
+    let .Some(idx) = find_session(m, guild_id) else { return .Err(.NotInVoice) }
+    let ready = readiness_of(m.sessions[idx], m.config)
+    if !ready.media_ready {
+        m.diagnostics.media_sends_blocked += 1u64
+        if ready.transport_ready && ready.dave_required && !ready.dave_ready { return .Err(.DAVEUnavailable) }
+        return .Err(.MediaNotReady)
+    }
+    m.diagnostics.media_sends_blocked += 1u64
+    .Err(.MediaNotReady)
+}
+
+/// Send one Opus frame through the M4 media transport path. Requires transport readiness, audio
+/// source/playback readiness, `VoiceConfig.media_transport_enabled`, and (when negotiated) a ready
+/// official DAVE provider. Uses the fail-closed `DaveProvider.Unavailable` default.
+pub fn VoiceManager.send_audio_frame_at(mut m: VoiceManager, guild_id: str, frame: [u8], samples: u32, now_ms: u64) -> Result<(), VoiceError> needs { VoiceTransport, VoiceUdp } {
+    provide { DaveProvider.Unavailable } {
+        m.send_audio_frame_at_with_dave(guild_id, frame, samples, now_ms)
+    }
+}
+
+/// M4 media send with explicit DAVE provider. Order: Speaking opcode 5 flush (before first
+/// applicable UDP frame) -> DAVE frame encryption (if required) -> RTP/transport encryption ->
+/// bounded UDP send. No live Discord transmission is performed by offline tests; all errors fail
+/// closed and no unencrypted frame is sent.
+pub fn VoiceManager.send_audio_frame_at_with_dave(mut m: VoiceManager, guild_id: str, frame: [u8], samples: u32, now_ms: u64) -> Result<(), VoiceError> needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    let .Some(idx) = find_session(m, guild_id) else { return .Err(.NotInVoice) }
+    let ready = readiness_of(m.sessions[idx], m.config)
+    if !ready.media_ready {
+        m.diagnostics.media_sends_blocked += 1u64
+        if ready.transport_ready && ready.dave_required && !ready.dave_ready { return .Err(.DAVEUnavailable) }
+        if !ready.transport_ready { return .Err(.NotReady) }
+        return .Err(.MediaNotReady)
+    }
+    if frame.len() == 0u64 || frame.len() > 4096u64 || samples == 0u32 || samples > MAX_OPUS_FRAME_SAMPLES {
+        m.diagnostics.media_sends_blocked += 1u64
+        m.diagnostics.media_send_failures += 1u64
+        return .Err(.MediaNotReady)
+    }
+    // Speaking opcode 5 must be on the wire before the first applicable UDP audio frame.
+    match m.set_speaking_at(guild_id, true, now_ms) {
+        .Ok(_) => (),
+        .Err(e) => { m.diagnostics.media_sends_blocked += 1u64; return .Err(e) },
+    }
+    // Re-check readiness: flushing Speaking may have failed/reconnected or DAVE may have changed.
+    let ready_after = readiness_of(m.sessions[idx], m.config)
+    if !ready_after.media_ready {
+        m.diagnostics.media_sends_blocked += 1u64
+        if ready_after.transport_ready && ready_after.dave_required && !ready_after.dave_ready { return .Err(.DAVEUnavailable) }
+        if !ready_after.transport_ready { return .Err(.NotReady) }
+        return .Err(.MediaNotReady)
+    }
+    let encrypted: Vec<u8> = if m.sessions[idx].dave_required {
+        let .Some(dave_id) = m.sessions[idx].dave_session else {
+            m.diagnostics.media_sends_blocked += 1u64
+            m.diagnostics.media_send_failures += 1u64
+            return .Err(.DAVEUnavailable)
+        }
+        match DaveProvider.encrypt_media(dave_id, m.sessions[idx].ssrc, frame) {
+            .Ok(bytes) => bytes,
+            .Err(e) => {
+                m.diagnostics.media_sends_blocked += 1u64
+                m.diagnostics.media_send_failures += 1u64
+                m.diagnostics.dave_failures += 1u64
+                m.sessions[idx].dave_error = DaveError.name(e)
+                if e is .KeyRatchetFailed || e is .ProviderUnavailable || e is .NotInitialized {
+                    return .Err(.DAVEUnavailable)
+                }
+                return .Err(.MediaNotReady)
+            },
+        }
+    } else {
+        let copy: Vec<u8> = []
+        for b in frame { copy.push_byte(b) }
+        copy
+    }
+    let .Some(mt) = std.mem.take(mut m.sessions[idx].media) else {
+        m.diagnostics.media_sends_blocked += 1u64
+        m.diagnostics.media_send_failures += 1u64
+        return .Err(.MediaNotReady)
+    }
+    let sealed = mt.seal_opus(encrypted.view_of(), samples)
+    m.sessions[idx].media = .Some(mt)
+    let .Ok(packet) = sealed else {
+        m.diagnostics.media_sends_blocked += 1u64
+        m.diagnostics.media_send_failures += 1u64
+        return .Err(.MediaNotReady)
+    }
+    let .Some(udp_id) = m.sessions[idx].udp_id else {
+        m.diagnostics.media_sends_blocked += 1u64
+        m.diagnostics.media_send_failures += 1u64
+        return .Err(.NotReady)
+    }
+    let ip = m.sessions[idx].udp_ip.clone()
+    let port = m.sessions[idx].udp_port
+    match VoiceUdp.send_to(udp_id, ip, port, packet.view_of()) {
+        .Ok(_) => {
+            m.diagnostics.media_frames_sent += 1u64
+            m.diagnostics.media_bytes_sent += packet.len()
+            .Ok(())
+        },
+        .Err(_) => {
+            m.diagnostics.media_sends_blocked += 1u64
+            m.diagnostics.media_send_failures += 1u64
+            .Err(.TransportUnavailable)
+        },
+    }
+}
+
+pub fn VoiceManager.diagnostics(m: VoiceManager) -> VoiceDiagnostics {
+    let d = m.diagnostics.clone()
+    let active = 0u64
+    let open_ws = 0u64
+    let open_udp = 0u64
+    let queued = 0u64
+    for i in 0..m.sessions.len() {
+        if m.sessions[i].phase.is_active() { active += 1u64 }
+        if m.sessions[i].ws_id is .Some(_) { open_ws += 1u64 }
+        if m.sessions[i].udp_id is .Some(_) { open_udp += 1u64 }
+        queued += VoiceOutboundQueue.len(m.sessions[i].outbound)
+    }
+    d.active_sessions = active
+    d.open_ws = open_ws
+    d.open_udp = open_udp
+    d.queued_outbound = queued
+    d
+}
+
+pub fn VoiceManager.gateway_request_count(m: VoiceManager) -> u64 { m.gateway_requests.len() }
+
+/// Deterministic inspection for offline tests/adapters that do not attach a GatewayBridge.
+pub fn VoiceManager.take_gateway_requests(mut m: VoiceManager) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let old = std.mem.replace(mut m.gateway_requests, [])
+    for req in move old { out.push((req.guild_id.clone(), req.channel_id.clone())) }
+    out
+}
+
+priv fn queue_gateway_request(mut m: VoiceManager, guild_id: str, channel_id: str, self_mute: bool, self_deaf: bool) -> Result<(), VoiceError> {
+    if m.gateway_requests.len() >= MAX_GATEWAY_REQUESTS {
+        m.diagnostics.backpressure_events += 1u64
+        return .Err(.QueueFull)
+    }
+    m.gateway_requests.push(GatewayRequest { guild_id: guild_id.clone(), channel_id: channel_id.clone(), self_mute, self_deaf })
+    .Ok(())
+}
+
+priv fn flush_gateway_requests(mut m: VoiceManager) {
+    if m.bridge is .None { return }
+    let kept: Vec<GatewayRequest> = []
+    let old = std.mem.replace(mut m.gateway_requests, [])
+    let i = 0u64
+    let blocked = false
+    for req in move old {
+        if blocked { kept.push(req); continue }
+        if m.bridge is .Some(bridge) {
+            match bdiscord.GatewayBridge.enqueue_voice_state(bridge, req.guild_id, req.channel_id, bdiscord.GatewayVoiceFlags { self_mute: req.self_mute, self_deaf: req.self_deaf }) {
+                .Ok(_) => { m.diagnostics.gateway_requests += 1u64 },
+                .Err(_) => {
+                    m.diagnostics.backpressure_events += 1u64
+                    blocked = true
+                    kept.push(req)
+                },
+            }
+        }
+        i += 1u64
+    }
+    let _ = i
+    if kept.len() > 0u64 {
+        let existing = std.mem.replace(mut m.gateway_requests, [])
+        for req in move existing { kept.push(req) }
+        m.gateway_requests = kept
+    }
+}
+
+priv fn validate_join(m: VoiceManager, guild_id: str, channel_id: str, opts: JoinOptions) -> Result<(), VoiceError> {
+    if !bdiscord.valid_id(guild_id) { return .Err(.InvalidGuild) }
+    if !bdiscord.valid_id(channel_id) { return .Err(.InvalidChannel) }
+    let intents = match opts.intents { .Some(v) => v, .None => m.config.intents }
+    if m.config.require_voice_intent && (intents & INTENT_GUILD_VOICE_STATES) == 0u64 { return .Err(.MissingVoiceIntent) }
+    if opts.permissions is .Some(perms) {
+        if (perms & PERMISSION_CONNECT) == 0u64 { return .Err(.MissingPermission) }
+    }
+    if opts.self_user_id.len() > 0u64 && !bdiscord.valid_id(opts.self_user_id) { return .Err(.InvalidUserId) }
+    .Ok(())
+}
+
+pub fn VoiceManager.join(mut m: VoiceManager, guild_id: str, channel_id: str, opts: JoinOptions) -> Result<VoiceStatus, VoiceError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now() / 1_000_000u64
+    provide { DaveProvider.Unavailable } { m.join_at_with_dave(guild_id, channel_id, opts, now) }
+}
+
+pub fn VoiceManager.join_with_dave(mut m: VoiceManager, guild_id: str, channel_id: str, opts: JoinOptions) -> Result<VoiceStatus, VoiceError> needs { std.sys.Clock, DaveProvider } {
+    let now = std.sys.Clock.now() / 1_000_000u64
+    m.join_at_with_dave(guild_id, channel_id, opts, now)
+}
+
+pub fn VoiceManager.join_at(mut m: VoiceManager, guild_id: str, channel_id: str, opts: JoinOptions, now_ms: u64) -> Result<VoiceStatus, VoiceError> {
+    provide { DaveProvider.Unavailable } { m.join_at_with_dave(guild_id, channel_id, opts, now_ms) }
+}
+
+pub fn VoiceManager.join_at_with_dave(mut m: VoiceManager, guild_id: str, channel_id: str, opts: JoinOptions, now_ms: u64) -> Result<VoiceStatus, VoiceError> needs { DaveProvider } {
+    validate_join(m, guild_id, channel_id, opts)?
+    if find_session(m, guild_id) is .Some(idx) {
+        if m.sessions[idx].phase.is_active() { return .Err(.AlreadyInVoice) }
+        cleanup_dave_session(mut m, idx)
+        let _ = m.sessions.remove(idx) catch { std.NotFound { .. } => { return .Err(.Internal) } }
+    }
+    if m.sessions.len() >= m.config.max_sessions { return .Err(.SessionLimit) }
+    let self_id = if opts.self_user_id.len() > 0u64 { opts.self_user_id.clone() } else { m.config.self_user_id.clone() }
+    let generation = m.next_generation
+    m.next_generation += 1u64
+    let s = Session {
+        guild_id: guild_id.clone(),
+        channel_id: channel_id.clone(),
+        phase: .AwaitingGateway,
+        generation,
+        self_mute: opts.self_mute,
+        self_deaf: opts.self_deaf,
+        self_user_id: self_id,
+        outbound: VoiceOutboundQueue.new(m.config.outbound_queue_capacity),
+        connect_deadline_ms: now_ms + m.config.connect_timeout_ms,
+    }
+    m.sessions.push(s)
+    let new_idx = m.sessions.len() - 1u64
+    dave_seed_session_users(mut m, new_idx)
+    if queue_gateway_request(mut m, guild_id, channel_id, opts.self_mute, opts.self_deaf) is .Err(e) {
+        let _ = m.sessions.remove(m.sessions.len() - 1u64) catch { std.NotFound { .. } => { return .Err(.Internal) } }
+        return .Err(e)
+    }
+    flush_gateway_requests(mut m)
+    m.diagnostics.joins += 1u64
+    .Ok(m.status(guild_id) ?? VoiceStatus {})
+}
+
+pub fn VoiceManager.move_channel(mut m: VoiceManager, guild_id: str, channel_id: str, opts: JoinOptions) -> Result<VoiceStatus, VoiceError> needs { std.sys.Clock, VoiceTransport, VoiceUdp } {
+    let now = std.sys.Clock.now() / 1_000_000u64
+    provide { DaveProvider.Unavailable } { m.move_channel_at_with_dave(guild_id, channel_id, opts, now) }
+}
+
+pub fn VoiceManager.move_channel_with_dave(mut m: VoiceManager, guild_id: str, channel_id: str, opts: JoinOptions) -> Result<VoiceStatus, VoiceError> needs { std.sys.Clock, VoiceTransport, VoiceUdp, DaveProvider } {
+    let now = std.sys.Clock.now() / 1_000_000u64
+    m.move_channel_at_with_dave(guild_id, channel_id, opts, now)
+}
+
+pub fn VoiceManager.move_channel_at(mut m: VoiceManager, guild_id: str, channel_id: str, opts: JoinOptions, now_ms: u64) -> Result<VoiceStatus, VoiceError> needs { VoiceTransport, VoiceUdp } {
+    provide { DaveProvider.Unavailable } { m.move_channel_at_with_dave(guild_id, channel_id, opts, now_ms) }
+}
+
+pub fn VoiceManager.move_channel_at_with_dave(mut m: VoiceManager, guild_id: str, channel_id: str, opts: JoinOptions, now_ms: u64) -> Result<VoiceStatus, VoiceError> needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    if !bdiscord.valid_id(guild_id) { return .Err(.InvalidGuild) }
+    if !bdiscord.valid_id(channel_id) { return .Err(.InvalidChannel) }
+    validate_join(m, guild_id, channel_id, opts)?
+    let .Some(idx) = find_session(m, guild_id) else { return .Err(.NotInVoice) }
+    if !m.sessions[idx].phase.is_active() { return .Err(.NotInVoice) }
+    if m.sessions[idx].phase is .Ready && m.sessions[idx].speaking_sent && m.sessions[idx].speaking_flag == 1u8 {
+        let _ = m.set_speaking_at(guild_id, false, now_ms)
+    }
+    // A channel move starts an unrelated voice membership; do not carry old participants over.
+    m.clear_recognized_users(guild_id)
+    cleanup_resources(mut m, idx, true)
+    reset_session_for_channel(mut m.sessions[idx], channel_id, opts.self_mute, opts.self_deaf, now_ms, m.config.connect_timeout_ms)
+    if queue_gateway_request(mut m, guild_id, channel_id, opts.self_mute, opts.self_deaf) is .Err(e) { return .Err(e) }
+    flush_gateway_requests(mut m)
+    m.diagnostics.moves += 1u64
+    .Ok(m.status(guild_id) ?? VoiceStatus {})
+}
+
+pub fn VoiceManager.leave(mut m: VoiceManager, guild_id: str) -> Result<(), VoiceError> needs { std.sys.Clock, VoiceTransport, VoiceUdp } {
+    let now = std.sys.Clock.now() / 1_000_000u64
+    provide { DaveProvider.Unavailable } { m.leave_at_with_dave(guild_id, now) }
+}
+
+pub fn VoiceManager.leave_with_dave(mut m: VoiceManager, guild_id: str) -> Result<(), VoiceError> needs { std.sys.Clock, VoiceTransport, VoiceUdp, DaveProvider } {
+    let now = std.sys.Clock.now() / 1_000_000u64
+    m.leave_at_with_dave(guild_id, now)
+}
+
+pub fn VoiceManager.disconnect(mut m: VoiceManager, guild_id: str) -> Result<(), VoiceError> needs { std.sys.Clock, VoiceTransport, VoiceUdp } {
+    let now = std.sys.Clock.now() / 1_000_000u64
+    provide { DaveProvider.Unavailable } { m.leave_at_with_dave(guild_id, now) }
+}
+
+pub fn VoiceManager.disconnect_with_dave(mut m: VoiceManager, guild_id: str) -> Result<(), VoiceError> needs { std.sys.Clock, VoiceTransport, VoiceUdp, DaveProvider } {
+    let now = std.sys.Clock.now() / 1_000_000u64
+    m.leave_at_with_dave(guild_id, now)
+}
+
+pub fn VoiceManager.disconnect_at(mut m: VoiceManager, guild_id: str, now_ms: u64) -> Result<(), VoiceError> needs { VoiceTransport, VoiceUdp } {
+    provide { DaveProvider.Unavailable } { m.leave_at_with_dave(guild_id, now_ms) }
+}
+
+pub fn VoiceManager.disconnect_at_with_dave(mut m: VoiceManager, guild_id: str, now_ms: u64) -> Result<(), VoiceError> needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    m.leave_at_with_dave(guild_id, now_ms)
+}
+
+pub fn VoiceManager.leave_at(mut m: VoiceManager, guild_id: str, now_ms: u64) -> Result<(), VoiceError> needs { VoiceTransport, VoiceUdp } {
+    provide { DaveProvider.Unavailable } { m.leave_at_with_dave(guild_id, now_ms) }
+}
+
+pub fn VoiceManager.leave_at_with_dave(mut m: VoiceManager, guild_id: str, now_ms: u64) -> Result<(), VoiceError> needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    let _ = now_ms
+    // Leaving ends this voice membership; never carry recognized participants into a later
+    // unrelated session. A caller joining again supplies a fresh snapshot/participant set.
+    m.clear_recognized_users(guild_id)
+    let .Some(idx) = find_session(m, guild_id) else { return .Err(.NotInVoice) }
+    let phase = m.sessions[idx].phase
+    if !phase.is_active() {
+        cleanup_dave_session(mut m, idx)
+        let _ = m.sessions.remove(idx) catch { std.NotFound { .. } => { return .Err(.Internal) } }
+        return .Err(.NotInVoice)
+    }
+    if m.sessions[idx].phase is .Ready && m.sessions[idx].speaking_sent && m.sessions[idx].speaking_flag == 1u8 {
+        let _ = m.set_speaking_at(guild_id, false, now_ms)
+    }
+    cleanup_resources(mut m, idx, true)
+    m.sessions[idx].phase = .Closing
+    m.sessions[idx].last_error = .None
+    let queued = queue_gateway_request(mut m, guild_id, "", m.sessions[idx].self_mute, m.sessions[idx].self_deaf)
+    flush_gateway_requests(mut m)
+    let _ = m.sessions.remove(idx) catch { std.NotFound { .. } => { return .Err(.Internal) } }
+    m.diagnostics.leaves += 1u64
+    match queued { .Ok(_) => .Ok(()), .Err(e) => .Err(e) }
+}
+
+pub fn VoiceManager.cancel(mut m: VoiceManager, guild_id: str) -> Result<(), VoiceError> needs { std.sys.Clock, VoiceTransport, VoiceUdp } {
+    let now = std.sys.Clock.now() / 1_000_000u64
+    provide { DaveProvider.Unavailable } { m.leave_at_with_dave(guild_id, now) }
+}
+
+pub fn VoiceManager.cancel_with_dave(mut m: VoiceManager, guild_id: str) -> Result<(), VoiceError> needs { std.sys.Clock, VoiceTransport, VoiceUdp, DaveProvider } {
+    let now = std.sys.Clock.now() / 1_000_000u64
+    m.leave_at_with_dave(guild_id, now)
+}
+
+/// Cooperative shutdown helper shared by consuming and in-place shutdown.
+priv fn shutdown_resources_with_dave(mut m: VoiceManager, now_ms: u64) -> VoiceDiagnostics needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    let guilds: Vec<str> = []
+    for i in 0..m.sessions.len() {
+        if m.sessions[i].phase.is_active() { guilds.push(m.sessions[i].guild_id.clone()) }
+    }
+    for g in guilds {
+        let _ = m.leave_at_with_dave(g, now_ms)
+    }
+    // Close any failed/closed sessions that still hold resources.
+    for i in 0..m.sessions.len() {
+        cleanup_resources(mut m, i, false)
+        m.sessions[i].phase = .Closed
+    }
+    m.recognized_users.clear()
+    flush_gateway_requests(mut m)
+    let bridge = std.mem.take(mut m.bridge)
+    match move bridge {
+        .Some(b) => bdiscord.GatewayBridge.close(move b),
+        .None => (),
+    }
+    m.diagnostics.clone()
+}
+
+/// In-place shutdown used by runtime services that own the manager inside a mutex. Sends
+/// best-effort leave updates, closes all resources and releases the Gateway bridge handle.
+pub fn VoiceManager.shutdown_in_place(mut m: VoiceManager, now_ms: u64) -> VoiceDiagnostics needs { VoiceTransport, VoiceUdp } {
+    provide { DaveProvider.Unavailable } { m.shutdown_in_place_with_dave(now_ms) }
+}
+
+pub fn VoiceManager.shutdown_in_place_with_dave(mut m: VoiceManager, now_ms: u64) -> VoiceDiagnostics needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    shutdown_resources_with_dave(mut m, now_ms)
+}
+
+/// Cooperative shutdown: sends leave updates for active sessions (best effort), closes every
+/// WebSocket/UDP resource and releases the Gateway bridge handle.
+pub fn VoiceManager.shutdown(move m: VoiceManager, now_ms: u64) -> VoiceDiagnostics needs { VoiceTransport, VoiceUdp } {
+    provide { DaveProvider.Unavailable } { m.shutdown_with_dave(now_ms) }
+}
+
+pub fn VoiceManager.shutdown_with_dave(move m: VoiceManager, now_ms: u64) -> VoiceDiagnostics needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    let result = shutdown_resources_with_dave(mut m, now_ms)
+    let VoiceManager { config: _cfg, sessions: _sessions, gateway_requests: _requests, diagnostics: _diag, bridge: remaining_bridge, next_generation: _gen, recognized_users: _recognized, pump_cursor: _cursor } = move m
+    match move remaining_bridge {
+        .Some(b) => bdiscord.GatewayBridge.close(move b),
+        .None => (),
+    }
+    result
+}
+
+pub fn VoiceManager.close(move m: VoiceManager, now_ms: u64) -> VoiceDiagnostics needs { VoiceTransport, VoiceUdp } {
+    provide { DaveProvider.Unavailable } { m.shutdown_with_dave(now_ms) }
+}
+
+pub fn VoiceManager.close_with_dave(move m: VoiceManager, now_ms: u64) -> VoiceDiagnostics needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    m.shutdown_with_dave(now_ms)
+}
+
+/// Pump gateway bridge events, timers, outbound queue and inbound transport/UDP work.
+pub fn VoiceManager.pump(mut m: VoiceManager, now_ms: u64) needs { VoiceTransport, VoiceUdp } {
+    provide { DaveProvider.Unavailable } { m.pump_at_with_dave(now_ms) }
+}
+
+pub fn VoiceManager.pump_with_dave(mut m: VoiceManager, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    m.pump_at_with_dave(now_ms)
+}
+
+pub fn VoiceManager.pump_at(mut m: VoiceManager, now_ms: u64) needs { VoiceTransport, VoiceUdp } {
+    provide { DaveProvider.Unavailable } { m.pump_at_with_dave(now_ms) }
+}
+
+pub fn VoiceManager.pump_at_with_dave(mut m: VoiceManager, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    flush_gateway_requests(mut m)
+    // Drain raw voice signals from the attached Gateway bridge (if any).
+    if m.bridge is .Some(bridge) {
+        let events = bdiscord.GatewayBridge.take_voice_events(bridge)
+        for event in move events {
+            process_gateway_event(mut m, event, now_ms)
+        }
+    }
+    let count = m.sessions.len()
+    if count > 0u64 {
+        let start = m.pump_cursor % count
+        let polls = 0u64
+        let offset = 0u64
+        while offset < count {
+            let idx = (start + offset) % count
+            let can_poll = m.sessions[idx].ws_id is .Some(_) && polls < MAX_WS_POLL_SESSIONS_PER_PUMP
+            if can_poll { polls += 1u64 }
+            pump_session(mut m, idx, now_ms, can_poll)
+            offset += 1u64
+        }
+        let step = if polls > 0u64 { polls } else { 1u64 }
+        m.pump_cursor = (start + step) % count
+    }
+    flush_gateway_requests(mut m)
+}
+
+/// Direct gateway signal injection for deterministic offline tests and custom adapters.
+pub fn VoiceManager.on_gateway_event(mut m: VoiceManager, event: bdiscord.GatewayVoiceEvent, now_ms: u64) needs { VoiceTransport, VoiceUdp } {
+    provide { DaveProvider.Unavailable } { m.on_gateway_event_with_dave(event, now_ms) }
+}
+
+pub fn VoiceManager.on_gateway_event_with_dave(mut m: VoiceManager, event: bdiscord.GatewayVoiceEvent, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    process_gateway_event(mut m, event, now_ms)
+}
+
+/// Register a user expected in the guild's DAVE media session (for example from the initial
+/// GUILD_CREATE voice-state snapshot). Stored per guild and applied to existing/future sessions
+/// and across DAVE session re-create/recovery.
+pub fn VoiceManager.add_recognized_user(mut m: VoiceManager, guild_id: str, user_id: str) needs { DaveProvider } {
+    if !bdiscord.valid_id(guild_id) || !bdiscord.valid_id(user_id) { return }
+    recognized_add_pending(mut m, guild_id, user_id)
+    if find_session(m, guild_id) is .Some(idx) { dave_track_user(mut m, idx, user_id) }
+}
+
+pub fn VoiceManager.remove_recognized_user(mut m: VoiceManager, guild_id: str, user_id: str) needs { DaveProvider } {
+    if !bdiscord.valid_id(guild_id) || !bdiscord.valid_id(user_id) { return }
+    recognized_remove_pending(mut m, guild_id, user_id)
+    if find_session(m, guild_id) is .Some(idx) { dave_remove_user(mut m, idx, user_id) }
+}
+
+/// Replace the guild's current protocol-participant set (for example from an authoritative
+/// initial voice-state snapshot or a fresh join). Removes obsolete members from any active DAVE
+/// session and prevents stale membership from leaking into later sessions of the guild.
+pub fn VoiceManager.replace_recognized_users(mut m: VoiceManager, guild_id: str, users: Vec<str>) needs { DaveProvider } {
+    if !bdiscord.valid_id(guild_id) { return }
+    m.clear_recognized_users(guild_id)
+    for user in users { m.add_recognized_user(guild_id, user) }
+}
+
+/// Remove all remembered protocol participants for one guild. Does not affect other guilds.
+pub fn VoiceManager.clear_recognized_users(mut m: VoiceManager, guild_id: str) needs { DaveProvider } {
+    if !bdiscord.valid_id(guild_id) { return }
+    recognized_clear_pending(mut m, guild_id)
+    if find_session(m, guild_id) is .Some(idx) {
+        let users = m.sessions[idx].dave_users.clone()
+        for user in users { dave_remove_user(mut m, idx, user) }
+    }
+}
+
+/// Number of remembered protocol participants for a guild (primarily for diagnostics/tests).
+pub fn VoiceManager.recognized_user_count(m: VoiceManager, guild_id: str) -> u64 {
+    let count = 0u64
+    for entry in m.recognized_users.clone() { if entry.0 == guild_id { count += 1u64 } }
+    count
+}
+
+pub fn VoiceManager.request_speaking_at(mut m: VoiceManager, guild_id: str, speaking: bool, now_ms: u64) -> Result<(), VoiceError> {
+    let _ = now_ms
+    let .Some(idx) = find_session(m, guild_id) else { return .Err(.NotInVoice) }
+    if m.sessions[idx].phase != .Ready { return .Err(.NotReady) }
+    let flag = if speaking { 1u8 } else { 0u8 }
+    if m.sessions[idx].speaking_sent && m.sessions[idx].speaking_flag == flag { return .Ok(()) }
+    let payload = speaking_payload(m.sessions[idx].ssrc, flag)
+    if !VoiceOutboundQueue.push_text(mut m.sessions[idx].outbound, payload) {
+        m.diagnostics.backpressure_events += 1u64
+        return .Err(.QueueFull)
+    }
+    m.sessions[idx].speaking_sent = true
+    m.sessions[idx].speaking_flag = flag
+    .Ok(())
+}
+
+/// Set speaking state and flush the transport control frame immediately. Used before media send
+/// and for deterministic speaking-state cleanup on pause/stop/completion/failure/disconnect.
+pub fn VoiceManager.set_speaking_at(mut m: VoiceManager, guild_id: str, speaking: bool, now_ms: u64) -> Result<(), VoiceError> needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    let .Some(idx) = find_session(m, guild_id) else { return .Err(.NotInVoice) }
+    match m.request_speaking_at(guild_id, speaking, now_ms) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let flushed = flush_outbound(mut m, idx, now_ms)
+    if !flushed { return .Err(.TransportUnavailable) }
+    if m.sessions[idx].phase != .Ready { return .Err(.NotReady) }
+    .Ok(())
+}
+
+pub fn VoiceManager.request_speaking(mut m: VoiceManager, guild_id: str, speaking: bool) -> Result<(), VoiceError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now() / 1_000_000u64
+    m.request_speaking_at(guild_id, speaking, now)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Gateway event processing
+// ---------------------------------------------------------------------------------------------
+
+priv fn process_gateway_event(mut m: VoiceManager, event: bdiscord.GatewayVoiceEvent, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    match event {
+        .VoiceState { guild, channel, user_id, session_id, self_mute, self_deaf } => {
+            let .Some(idx) = find_session(m, guild) else { m.diagnostics.events_ignored += 1u64; return }
+            let phase = m.sessions[idx].phase
+            if !phase.is_active() { m.diagnostics.events_stale += 1u64; return }
+            // Identify self from the voice gateway's own user id first (learned from the self
+            // voice-state event), then explicit session/config self id. This lets a general
+            // VoiceManager consumer track other participants even when config.self_user_id is
+            // not supplied up front.
+            let expected = if m.sessions[idx].gateway_user_id.len() > 0u64 {
+                m.sessions[idx].gateway_user_id.clone()
+            } else if m.sessions[idx].self_user_id.len() > 0u64 {
+                m.sessions[idx].self_user_id.clone()
+            } else {
+                m.config.self_user_id.clone()
+            }
+            if expected.len() > 0u64 && user_id != expected {
+                // Track other participants in the same voice channel for DAVE recognized-user
+                // validation; libdave rejects welcomes/commits naming unrecognized users. This
+                // works for any VoiceManager consumer without a production wrapper.
+                if bdiscord.valid_id(user_id) {
+                    if channel.len() > 0u64 && channel == m.sessions[idx].channel_id {
+                        dave_remember_user(mut m, idx, user_id)
+                    } else {
+                        dave_forget_user(mut m, idx, user_id)
+                    }
+                }
+                m.diagnostics.events_ignored += 1u64
+                return
+            }
+            if channel != m.sessions[idx].channel_id || channel.len() == 0u64 || session_id.len() == 0u64 {
+                m.diagnostics.events_stale += 1u64
+                return
+            }
+            if m.sessions[idx].gateway_state_seen && m.sessions[idx].gateway_session_id == session_id && phase != .AwaitingGateway {
+                m.diagnostics.events_stale += 1u64
+                return
+            }
+            let first = !m.sessions[idx].gateway_state_seen
+            m.sessions[idx].gateway_state_seen = true
+            m.sessions[idx].gateway_session_id = session_id.clone()
+            m.sessions[idx].gateway_user_id = user_id.clone()
+            let _ = self_mute
+            let _ = self_deaf
+            if phase == .AwaitingGateway && m.sessions[idx].gateway_server_seen {
+                begin_connect(mut m, idx, now_ms, false)
+            } else if first && phase != .AwaitingGateway {
+                // A new session for an already connected guild invalidates the old transport.
+                m.diagnostics.events_stale += 1u64
+            }
+        },
+        .VoiceServer { guild, token, endpoint } => {
+            let .Some(idx) = find_session(m, guild) else { m.diagnostics.events_ignored += 1u64; return }
+            let phase = m.sessions[idx].phase
+            if !phase.is_active() { m.diagnostics.events_stale += 1u64; return }
+            if endpoint.len() == 0u64 {
+                // Allocated voice server went away: disconnect and wait for a new server update.
+                cleanup_resources(mut m, idx, true)
+                reset_transport_fields(mut m.sessions[idx])
+                m.sessions[idx].gateway_server_seen = false
+                m.sessions[idx].gateway_state_seen = false
+                m.sessions[idx].phase = .AwaitingGateway
+                m.sessions[idx].connect_deadline_ms = now_ms + m.config.connect_timeout_ms
+                return
+            }
+            if !is_valid_voice_endpoint(endpoint) {
+                fail_session(mut m, idx, .InvalidEndpoint, now_ms)
+                return
+            }
+            if m.sessions[idx].gateway_server_seen && m.sessions[idx].token == token && m.sessions[idx].endpoint == endpoint && phase != .AwaitingGateway {
+                m.diagnostics.events_stale += 1u64
+                return
+            }
+            let changed = m.sessions[idx].gateway_server_seen && (m.sessions[idx].token != token || m.sessions[idx].endpoint != endpoint)
+            if changed {
+                // Token/endpoint change invalidates the previous voice session; start fresh.
+                cleanup_resources(mut m, idx, true)
+                reset_transport_fields(mut m.sessions[idx])
+                m.sessions[idx].phase = .AwaitingGateway
+                m.sessions[idx].connect_deadline_ms = now_ms + m.config.connect_timeout_ms
+            }
+            m.sessions[idx].token = token.clone()
+            m.sessions[idx].endpoint = endpoint.clone()
+            m.sessions[idx].gateway_server_seen = true
+            if m.sessions[idx].gateway_state_seen {
+                begin_connect(mut m, idx, now_ms, false)
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Session lifecycle helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn wipe_session_media(mut s: Session) {
+    let old_media = std.mem.take(mut s.media)
+    match move old_media {
+        .Some(mt) => mt.wipe(),
+        .None => (),
+    }
+}
+
+priv fn reset_transport_fields(mut s: Session) {
+    let ws = std.mem.take(mut s.ws_id)
+    match move ws { .Some(_) => (), .None => () }
+    s.ws_url = ""
+    s.ssrc = 0u32
+    s.udp_ip = ""
+    s.udp_port = 0u16
+    s.discovered_ip = ""
+    s.discovered_port = 0u16
+    s.selected_mode = ""
+    s.select_protocol_sent = false
+    wipe_session_media(mut s)
+    s.dave_protocol_version = 0u16
+    s.dave_required = false
+    s.dave_ready = false
+    s.audio_ready = false
+    s.playback_ready = false
+    s.speaking_sent = false
+    s.speaking_flag = 0u8
+    s.seq_ack = -1i64
+    s.heartbeat_interval_ms = 0u64
+    s.next_heartbeat_ms = 0u64
+    s.heartbeat_nonce = 0u64
+    s.awaiting_ack = false
+    s.ack_deadline_ms = 0u64
+    s.discovery_deadline_ms = 0u64
+    s.reconnect_at_ms = 0u64
+    s.resume_on_hello = false
+    s.discovery_requested = false
+    s.dave_session = .None
+    s.dave_external_sender_seen = false
+    s.dave_external_sender_pending.clear()
+    s.dave_users.clear()
+    s.dave_transitions.clear()
+    s.dave_epoch = 0u64
+    s.dave_error = ""
+    VoiceOutboundQueue.clear(mut s.outbound)
+}
+
+priv fn reset_session_for_channel(mut s: Session, channel_id: str, self_mute: bool, self_deaf: bool, now_ms: u64, timeout_ms: u64) {
+    reset_transport_fields(mut s)
+    s.channel_id = channel_id.clone()
+    s.phase = .AwaitingGateway
+    s.generation += 1u64
+    s.self_mute = self_mute
+    s.self_deaf = self_deaf
+    s.gateway_state_seen = false
+    s.gateway_server_seen = false
+    s.gateway_session_id = ""
+    s.gateway_user_id = ""
+    s.token = ""
+    s.endpoint = ""
+    s.reconnect_attempts = 0u64
+    s.last_close_code = 0u16
+    s.last_error = .None
+    s.connect_deadline_ms = now_ms + timeout_ms
+}
+
+/// Close only the voice WebSocket for a session; UDP/Select Protocol state is preserved for resume.
+priv fn cleanup_ws(mut m: VoiceManager, idx: u64, graceful: bool) needs { VoiceTransport } {
+    let ws = std.mem.take(mut m.sessions[idx].ws_id)
+    match move ws {
+        .Some(id) => {
+            if graceful {
+                VoiceTransport.close(id, 1000u16, 1_000u64)
+                m.diagnostics.close_frames += 1u64
+            } else {
+                VoiceTransport.abort(id)
+                m.diagnostics.aborted_sockets += 1u64
+            }
+        },
+        .None => (),
+    }
+}
+
+/// Close the UDP socket for a session.
+priv fn cleanup_udp(mut m: VoiceManager, idx: u64) needs { VoiceUdp } {
+    let udp = std.mem.take(mut m.sessions[idx].udp_id)
+    match move udp {
+        .Some(id) => VoiceUdp.close(id),
+        .None => (),
+    }
+}
+
+/// Close all sockets/resources for a session. `graceful` requests a normal WebSocket close frame;
+/// otherwise sockets are aborted immediately.
+priv fn cleanup_resources(mut m: VoiceManager, idx: u64, graceful: bool) needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    cleanup_ws(mut m, idx, graceful)
+    cleanup_udp(mut m, idx)
+    cleanup_dave_session(mut m, idx)
+    wipe_session_media(mut m.sessions[idx])
+}
+
+priv fn fail_session(mut m: VoiceManager, idx: u64, err: VoiceError, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    let _ = now_ms
+    let failed_guild = m.sessions[idx].guild_id.clone()
+    m.clear_recognized_users(failed_guild)
+    cleanup_resources(mut m, idx, false)
+    reset_transport_fields(mut m.sessions[idx])
+    m.sessions[idx].phase = .Failed
+    m.sessions[idx].last_error = .Some(err)
+    m.diagnostics.failures += 1u64
+}
+
+priv fn compute_backoff(config: VoiceConfig, attempt: u64) -> u64 {
+    let shift = if attempt > 10u64 { 10u64 } else { attempt }
+    let mult = 1u64 << shift
+    let value = config.reconnect_base_ms * mult
+    if value > config.reconnect_max_ms || value < config.reconnect_base_ms { config.reconnect_max_ms } else { value }
+}
+
+/// Schedule a reconnect/resume with bounded attempts and exponential backoff.
+priv fn schedule_reconnect(mut m: VoiceManager, idx: u64, err: VoiceError, now_ms: u64, allow_resume: bool) needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    let phase = m.sessions[idx].phase
+    let can_resume = allow_resume && m.sessions[idx].select_protocol_sent && m.sessions[idx].gateway_session_id.len() > 0u64 && m.sessions[idx].token.len() > 0u64 && m.sessions[idx].endpoint.len() > 0u64 && phase != .AwaitingGateway && phase != .Connecting
+    if can_resume {
+        // Resume keeps the UDP socket and Select Protocol; only the WebSocket is replaced.
+        cleanup_ws(mut m, idx, false)
+    } else {
+        cleanup_resources(mut m, idx, false)
+        // Full reconnect needs fresh UDP and Select Protocol, but can reuse current gateway
+        // credentials if they are still present; otherwise wait for new gateway events.
+        m.sessions[idx].select_protocol_sent = false
+        m.sessions[idx].selected_mode = ""
+        m.sessions[idx].dave_required = false
+        m.sessions[idx].dave_ready = false
+        m.sessions[idx].dave_protocol_version = 0u16
+        m.sessions[idx].dave_external_sender_seen = false
+        m.sessions[idx].dave_external_sender_pending.clear()
+        m.sessions[idx].dave_users.clear()
+        m.sessions[idx].dave_transitions.clear()
+        m.sessions[idx].dave_epoch = 0u64
+        m.sessions[idx].dave_error = ""
+        m.sessions[idx].audio_ready = false
+        m.sessions[idx].speaking_sent = false
+        m.sessions[idx].heartbeat_interval_ms = 0u64
+        m.sessions[idx].awaiting_ack = false
+        m.sessions[idx].seq_ack = -1i64
+        VoiceOutboundQueue.clear(mut m.sessions[idx].outbound)
+        // Same-session full reconnect: re-seed current protocol participants for the recreated
+        // DAVE session from the guild set (not obsolete/other-guild members).
+        dave_seed_session_users(mut m, idx)
+    }
+    m.sessions[idx].resume_on_hello = can_resume
+    m.sessions[idx].last_error = .Some(err)
+    if m.sessions[idx].reconnect_attempts >= m.config.max_reconnect_attempts {
+        fail_session(mut m, idx, .ReconnectExhausted, now_ms)
+        return
+    }
+    let attempt = m.sessions[idx].reconnect_attempts
+    let delay = compute_backoff(m.config, attempt)
+    m.sessions[idx].reconnect_attempts += 1u64
+    m.sessions[idx].reconnect_at_ms = now_ms + delay
+    m.sessions[idx].phase = .Reconnecting
+    m.sessions[idx].connect_deadline_ms = 0u64
+    m.diagnostics.reconnects += 1u64
+}
+
+priv fn begin_connect(mut m: VoiceManager, idx: u64, now_ms: u64, resume: bool) needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    if m.sessions[idx].endpoint.len() == 0u64 || m.sessions[idx].gateway_session_id.len() == 0u64 || m.sessions[idx].token.len() == 0u64 {
+        fail_session(mut m, idx, .GatewayUnavailable, now_ms)
+        return
+    }
+    let url = match voice_ws_url(m.sessions[idx].endpoint) {
+        .Ok(u) => u,
+        .Err(e) => { fail_session(mut m, idx, e, now_ms); return },
+    }
+    m.sessions[idx].ws_url = url.clone()
+    m.sessions[idx].phase = .Connecting
+    m.sessions[idx].resume_on_hello = resume
+    match VoiceTransport.connect(url, now_ms) {
+        .Ok(id) => {
+            m.sessions[idx].ws_id = .Some(id)
+            m.sessions[idx].phase = .AwaitingHello
+            m.sessions[idx].connect_deadline_ms = now_ms + m.config.connect_timeout_ms
+            m.sessions[idx].reconnect_at_ms = 0u64
+            m.sessions[idx].last_error = .None
+        },
+        .Err(e) => {
+            let err = if e.kind is .Protocol { VoiceError.TransportProtocol } else { VoiceError.TransportUnavailable }
+            m.sessions[idx].ws_id = .None
+            if resume { schedule_reconnect(mut m, idx, err, now_ms, true) }
+            else { schedule_reconnect(mut m, idx, err, now_ms, false) }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pump: timers, outbound flush, transport events, UDP discovery
+// ---------------------------------------------------------------------------------------------
+
+priv fn flush_outbound(mut m: VoiceManager, idx: u64, now_ms: u64) -> bool needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    let ws = m.sessions[idx].ws_id
+    if ws is .None { return false }
+    let .Some(id) = ws else { return false }
+    let failed = false
+    let all_sent = true
+    let count = 0u64
+    while count < 128u64 {
+        let next = VoiceOutboundQueue.pop(mut m.sessions[idx].outbound)
+        let .Some(frame) = next else { break }
+        let stop = false
+        match move frame {
+            .Text { text } => {
+                match VoiceTransport.send_text(id, text, OUTBOUND_SEND_TIMEOUT_MS) {
+                    .Ok(_) => (),
+                    .Err(e) => {
+                        stop = true
+                        if e.kind is .Timeout {
+                            let _ = VoiceOutboundQueue.push_text(mut m.sessions[idx].outbound, text)
+                        } else {
+                            failed = true
+                        }
+                    },
+                }
+            },
+            .Binary { bytes } => {
+                match VoiceTransport.send_binary(id, bytes.view_of(), OUTBOUND_SEND_TIMEOUT_MS) {
+                    .Ok(_) => (),
+                    .Err(e) => {
+                        stop = true
+                        if e.kind is .Timeout {
+                            let _ = VoiceOutboundQueue.push_binary(mut m.sessions[idx].outbound, bytes)
+                        } else {
+                            failed = true
+                        }
+                    },
+                }
+            },
+        }
+        if stop { all_sent = false; break }
+        count += 1u64
+    }
+    let _ = now_ms
+    if failed {
+        schedule_reconnect(mut m, idx, .TransportUnavailable, now_ms, m.sessions[idx].select_protocol_sent)
+    }
+    !failed && all_sent
+}
+
+priv fn pump_session(mut m: VoiceManager, idx: u64, now_ms: u64, allow_ws_poll: bool) needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    let phase = m.sessions[idx].phase
+    if phase is .Closed || phase is .Failed || phase is .Idle { return }
+    if phase is .Closing { return }
+
+    // Reconnect/backoff timer.
+    if phase is .Reconnecting {
+        if now_ms < m.sessions[idx].reconnect_at_ms { return }
+        let resume = m.sessions[idx].resume_on_hello
+        begin_connect(mut m, idx, now_ms, resume)
+        return
+    }
+
+    // Handshake/connection deadlines.
+    if phase is .AwaitingGateway || phase is .AwaitingHello || phase is .AwaitingReady || phase is .AwaitingSession || phase is .Resuming || phase is .AwaitingResumed {
+        if m.sessions[idx].connect_deadline_ms > 0u64 && now_ms >= m.sessions[idx].connect_deadline_ms {
+            m.diagnostics.timeouts += 1u64
+            fail_session(mut m, idx, .ConnectionTimeout, now_ms)
+            return
+        }
+    }
+    if phase is .AwaitingDiscovery && m.sessions[idx].discovery_deadline_ms > 0u64 && now_ms >= m.sessions[idx].discovery_deadline_ms {
+        m.diagnostics.timeouts += 1u64
+        fail_session(mut m, idx, .DiscoveryTimeout, now_ms)
+        return
+    }
+
+    // Heartbeat timer / acknowledgement deadline.
+    if m.sessions[idx].phase is .Ready && m.sessions[idx].heartbeat_interval_ms > 0u64 {
+        if m.sessions[idx].awaiting_ack {
+            if now_ms >= m.sessions[idx].ack_deadline_ms {
+                m.diagnostics.timeouts += 1u64
+                schedule_reconnect(mut m, idx, .HeartbeatTimeout, now_ms, true)
+                return
+            }
+        } else if now_ms >= m.sessions[idx].next_heartbeat_ms {
+            let payload = heartbeat_payload(now_ms, m.sessions[idx].seq_ack)
+            if !VoiceOutboundQueue.push_text(mut m.sessions[idx].outbound, payload) {
+                m.diagnostics.backpressure_events += 1u64
+                fail_session(mut m, idx, .QueueFull, now_ms)
+                return
+            }
+            m.sessions[idx].heartbeat_nonce = now_ms
+            m.sessions[idx].awaiting_ack = true
+            m.sessions[idx].ack_deadline_ms = now_ms + m.sessions[idx].heartbeat_interval_ms * m.config.heartbeat_timeout_factor
+            m.sessions[idx].next_heartbeat_ms = now_ms + m.sessions[idx].heartbeat_interval_ms
+            m.diagnostics.heartbeats_sent += 1u64
+        }
+    }
+
+    let _ = flush_outbound(mut m, idx, now_ms)
+    if m.sessions[idx].phase is .Reconnecting || m.sessions[idx].phase is .Failed || m.sessions[idx].phase is .Closed { return }
+
+    // Drain inbound WebSocket events (bounded per pump and by the shared poll budget).
+    let ws = m.sessions[idx].ws_id
+    if allow_ws_poll && ws is .Some(ws_id) {
+        let processed = 0u64
+        while processed < MAX_EVENTS_PER_PUMP {
+            let next = VoiceTransport.next_event(ws_id, 0u64)
+            match next {
+                .Ok(.Some(VoiceEvent.Text { text })) => {
+                    processed += 1u64
+                    handle_text_frame(mut m, idx, text, now_ms)
+                    if m.sessions[idx].phase is .Reconnecting || m.sessions[idx].phase is .Failed || m.sessions[idx].phase is .Closed { return }
+                },
+                .Ok(.Some(VoiceEvent.Binary { bytes })) => {
+                    processed += 1u64
+                    handle_binary_frame(mut m, idx, bytes.view_of(), now_ms)
+                    if m.sessions[idx].phase is .Reconnecting || m.sessions[idx].phase is .Failed || m.sessions[idx].phase is .Closed { return }
+                },
+                .Ok(.Some(VoiceEvent.Closed { code })) => {
+                    processed += 1u64
+                    handle_transport_closed(mut m, idx, code, now_ms)
+                    return
+                },
+                .Ok(.Some(VoiceEvent.Other)) => {
+                    processed += 1u64
+                },
+                .Ok(.None) => {
+                    schedule_reconnect(mut m, idx, .TransportUnavailable, now_ms, m.sessions[idx].select_protocol_sent)
+                    return
+                },
+                .Err(e) => {
+                    if e.kind is .Timeout { break }
+                    if e.kind is .Protocol || e.kind is .Fatal {
+                        fail_session(mut m, idx, .TransportProtocol, now_ms)
+                        return
+                    }
+                    schedule_reconnect(mut m, idx, .TransportUnavailable, now_ms, m.sessions[idx].select_protocol_sent)
+                    return
+                },
+            }
+        }
+    }
+
+    // UDP IP discovery completion.
+    if m.sessions[idx].phase is .AwaitingDiscovery {
+        let udp = m.sessions[idx].udp_id
+        if udp is .Some(udp_id) {
+            match VoiceUdp.recv_from(udp_id, 256u64, 0u64) {
+                .Ok(.Some(bytes)) => {
+                    let parsed = parse_discovery_response(bytes.view_of()) catch {
+                        e => { let _ = e.kind; fail_session(mut m, idx, .ProtocolError, now_ms); return },
+                    }
+                    if parsed.ssrc != m.sessions[idx].ssrc {
+                        fail_session(mut m, idx, .ProtocolError, now_ms)
+                        return
+                    }
+                    m.sessions[idx].select_protocol_sent = true
+                    // IP discovery returns the client's external address/port for Select Protocol.
+                    // The UDP media destination remains the voice server address/port from Ready.
+                    m.sessions[idx].discovered_ip = parsed.address.clone()
+                    m.sessions[idx].discovered_port = parsed.port
+                    let payload = select_protocol_payload(parsed.address, parsed.port, m.sessions[idx].selected_mode)
+                    if !VoiceOutboundQueue.push_text(mut m.sessions[idx].outbound, payload) {
+                        m.diagnostics.backpressure_events += 1u64
+                        fail_session(mut m, idx, .QueueFull, now_ms)
+                        return
+                    }
+                    m.sessions[idx].phase = .AwaitingSession
+                    m.sessions[idx].connect_deadline_ms = now_ms + m.config.connect_timeout_ms
+                    m.sessions[idx].discovery_deadline_ms = 0u64
+                },
+                .Ok(.None) => {
+                    if m.sessions[idx].discovery_deadline_ms > 0u64 && now_ms >= m.sessions[idx].discovery_deadline_ms {
+                        m.diagnostics.timeouts += 1u64
+                        fail_session(mut m, idx, .DiscoveryTimeout, now_ms)
+                        return
+                    }
+                },
+                .Err(e) => {
+                    if e.kind is .Closed { fail_session(mut m, idx, .TransportUnavailable, now_ms) }
+                    else { fail_session(mut m, idx, .ProtocolError, now_ms) }
+                    return
+                },
+            }
+        }
+    }
+
+    let _ = flush_outbound(mut m, idx, now_ms)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Inbound voice protocol frames
+// ---------------------------------------------------------------------------------------------
+
+priv fn parse_object(text: str) -> std.json.Value fails { VoiceError } {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail .ProtocolError }
+    if !v.is_object() { fail .ProtocolError }
+    v
+}
+
+priv fn need_u64(v: std.json.Value, key: str) -> u64 fails { VoiceError } {
+    let .Some(n) = v.get_view(key) else { fail .ProtocolError }
+    let .Some(x) = n.as_u64() else { fail .ProtocolError }
+    x
+}
+
+priv fn need_i64(v: std.json.Value, key: str) -> i64 fails { VoiceError } {
+    let .Some(n) = v.get_view(key) else { fail .ProtocolError }
+    let .Some(x) = n.as_i64() else { fail .ProtocolError }
+    x
+}
+
+priv fn need_str(v: std.json.Value, key: str) -> str fails { VoiceError } {
+    let .Some(n) = v.get_view(key) else { fail .ProtocolError }
+    let .Some(x) = n.as_str() else { fail .ProtocolError }
+    x
+}
+
+priv fn need_obj(v: view std.json.Value, key: str) -> view std.json.Value fails { VoiceError } {
+    let .Some(n) = v.get_view(key) else { fail .ProtocolError }
+    if !n.is_object() { fail .ProtocolError }
+    n
+}
+
+/// Optional unsigned JSON field: absent or null returns `default`; a present non-integer fails
+/// closed as a protocol error. Used for `dave_protocol_version` when a voice server does not
+/// negotiate DAVE and omits/nullifies the field.
+priv fn optional_u64(v: view std.json.Value, key: str, default: u64) -> u64 fails { VoiceError } {
+    let .Some(n) = v.get_view(key) else { return default }
+    if n is .Null { return default }
+    let .Some(x) = n.as_u64() else { fail .ProtocolError }
+    x
+}
+
+priv fn handle_text_frame(mut m: VoiceManager, idx: u64, text: str, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    let v = parse_object(text) catch {
+        e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .ProtocolError, now_ms); return },
+    }
+    let op = need_u64(v, "op") catch {
+        e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .ProtocolError, now_ms); return },
+    }
+    if v.get_view("seq") is .Some(seq_v) {
+        if seq_v.as_i64() is .Some(seq) { m.sessions[idx].seq_ack = seq }
+    }
+    match op {
+        8u64 => on_hello(mut m, idx, v, now_ms),
+        2u64 => on_ready(mut m, idx, v, now_ms),
+        4u64 => on_session_description(mut m, idx, v, now_ms),
+        6u64 => on_heartbeat_ack(mut m, idx, v, now_ms),
+        9u64 => on_resumed(mut m, idx, now_ms),
+        5u64 => {
+            if v.get_view("d") is .None { fail_session(mut m, idx, .ProtocolError, now_ms) }
+        },
+        11u64 => on_clients_connect(mut m, idx, v, now_ms),
+        13u64 => on_client_disconnect(mut m, idx, v, now_ms),
+        // Informational/undocumented server voice opcodes (video/session/flags/platform/etc.)
+        // that Discord clients ignore; they are not part of the audio/DAVE handshake.
+        12u64 | 14u64 | 15u64 | 16u64 | 17u64 | 18u64 | 19u64 | 20u64 => (),
+        21u64 => on_dave_prepare_transition(mut m, idx, v, now_ms),
+        22u64 => on_dave_execute_transition(mut m, idx, v, now_ms),
+        24u64 => on_dave_prepare_epoch(mut m, idx, v, now_ms),
+        _ => fail_session(mut m, idx, .ProtocolError, now_ms),
+    }
+}
+
+priv fn on_clients_connect(mut m: VoiceManager, idx: u64, v: std.json.Value, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    let d = need_obj(v, "d") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .ProtocolError, now_ms); return } }
+    let .Some(ids) = d.get_view("user_ids") else { fail_session(mut m, idx, .ProtocolError, now_ms); return }
+    if !ids.is_array() { fail_session(mut m, idx, .ProtocolError, now_ms); return }
+    let i = 0u64
+    while i < ids.len() && i < MAX_DAVE_USERS {
+        if ids.at_view(i) is .Some(item) {
+            if item.as_str() is .Some(uid) { dave_remember_user(mut m, idx, uid) }
+        }
+        i += 1u64
+    }
+}
+
+priv fn on_client_disconnect(mut m: VoiceManager, idx: u64, v: std.json.Value, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    let d = need_obj(v, "d") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .ProtocolError, now_ms); return } }
+    let uid = need_str(d, "user_id") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .ProtocolError, now_ms); return } }
+    dave_forget_user(mut m, idx, uid)
+}
+
+priv fn on_dave_prepare_transition(mut m: VoiceManager, idx: u64, v: std.json.Value, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    let d = need_obj(v, "d") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .ProtocolError, now_ms); return } }
+    let version_raw = need_u64(d, "protocol_version") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .ProtocolError, now_ms); return } }
+    let tid_raw = need_u64(d, "transition_id") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .ProtocolError, now_ms); return } }
+    if version_raw > 65535u64 || tid_raw > 65535u64 { fail_session(mut m, idx, .ProtocolError, now_ms); return }
+    let version = version_raw.to_u16()
+    let tid = tid_raw.to_u16()
+    if version > m.config.max_dave_protocol_version { fail_session(mut m, idx, .DAVEUnavailable, now_ms); return }
+    m.sessions[idx].dave_required = true
+    if tid == 0u16 {
+        dave_execute_transition(mut m, idx, 0u16, version)
+    } else {
+        dave_prepare_transition(mut m, idx, tid, version)
+    }
+}
+
+priv fn on_dave_execute_transition(mut m: VoiceManager, idx: u64, v: std.json.Value, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    let d = need_obj(v, "d") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .ProtocolError, now_ms); return } }
+    let tid_raw = need_u64(d, "transition_id") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .ProtocolError, now_ms); return } }
+    if tid_raw > 65535u64 { fail_session(mut m, idx, .ProtocolError, now_ms); return }
+    let tid = tid_raw.to_u16()
+    match dave_take_transition(mut m, idx, tid) {
+        .Some(version) => dave_execute_transition(mut m, idx, tid, version),
+        .None => { m.diagnostics.events_stale += 1u64 },
+    }
+}
+
+priv fn on_dave_prepare_epoch(mut m: VoiceManager, idx: u64, v: std.json.Value, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    let d = need_obj(v, "d") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .ProtocolError, now_ms); return } }
+    let version_raw = need_u64(d, "protocol_version") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .ProtocolError, now_ms); return } }
+    let epoch = need_u64(d, "epoch") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .ProtocolError, now_ms); return } }
+    if version_raw > 65535u64 { fail_session(mut m, idx, .ProtocolError, now_ms); return }
+    let version = version_raw.to_u16()
+    if version > m.config.max_dave_protocol_version { fail_session(mut m, idx, .DAVEUnavailable, now_ms); return }
+    m.sessions[idx].dave_epoch = epoch
+    m.sessions[idx].dave_protocol_version = version
+    m.sessions[idx].dave_required = version > 0u16
+    m.sessions[idx].dave_transitions.clear()
+    if epoch == 1u64 {
+        m.sessions[idx].dave_ready = false
+        if version == 0u16 { return }
+        let _ = dave_ensure_session(mut m, idx, version, true)
+    } else if version == 0u16 {
+        m.sessions[idx].dave_ready = false
+        m.sessions[idx].dave_required = false
+    } else {
+        if m.sessions[idx].dave_session is .Some(id) {
+            match DaveProvider.set_protocol_version(id, version) {
+                .Ok(_) => (),
+                .Err(e) => { dave_set_error(mut m, idx, e) },
+            }
+        }
+        update_dave_ready(mut m, idx)
+    }
+}
+
+priv fn on_hello(mut m: VoiceManager, idx: u64, v: std.json.Value, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    if m.sessions[idx].phase != .AwaitingHello { fail_session(mut m, idx, .ProtocolError, now_ms); return }
+    let d = need_obj(v, "d") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .ProtocolError, now_ms); return } }
+    let interval = need_u64(d, "heartbeat_interval") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .ProtocolError, now_ms); return } }
+    if interval == 0u64 { fail_session(mut m, idx, .ProtocolError, now_ms); return }
+    m.sessions[idx].heartbeat_interval_ms = interval
+    m.sessions[idx].next_heartbeat_ms = now_ms + interval
+    m.sessions[idx].awaiting_ack = false
+    let resume = m.sessions[idx].resume_on_hello
+    let payload: str = if resume {
+        m.sessions[idx].phase = .AwaitingResumed
+        let p = resume_payload(m.sessions[idx].guild_id, m.sessions[idx].gateway_session_id, m.sessions[idx].token, m.sessions[idx].seq_ack)
+        m.diagnostics.resumes_sent += 1u64
+        p
+    } else {
+        m.sessions[idx].phase = .AwaitingReady
+        let user = if m.sessions[idx].gateway_user_id.len() > 0u64 { m.sessions[idx].gateway_user_id.clone() } else { m.sessions[idx].self_user_id.clone() }
+        identify_payload(IdentifyParams { server_id: m.sessions[idx].guild_id.clone(), user_id: user, session_id: m.sessions[idx].gateway_session_id.clone(), token: m.sessions[idx].token.clone(), max_dave_protocol_version: m.config.max_dave_protocol_version })
+    }
+    if !VoiceOutboundQueue.push_text(mut m.sessions[idx].outbound, payload) {
+        m.diagnostics.backpressure_events += 1u64
+        fail_session(mut m, idx, .QueueFull, now_ms)
+        return
+    }
+    m.sessions[idx].connect_deadline_ms = now_ms + m.config.connect_timeout_ms
+}
+
+priv fn on_ready(mut m: VoiceManager, idx: u64, v: std.json.Value, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    // Ready parse/shape failures are reported as transport_protocol (distinct from the
+    // session-description/discovery protocol_error category) for sanitized diagnosis.
+    if m.sessions[idx].phase != .AwaitingReady { fail_session(mut m, idx, .TransportProtocol, now_ms); return }
+    let d = need_obj(v, "d") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .TransportProtocol, now_ms); return } }
+    let ssrc_raw = need_u64(d, "ssrc") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .TransportProtocol, now_ms); return } }
+    let ssrc = ssrc_raw.to_u32()
+    let ip_raw = need_str(d, "ip") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .TransportProtocol, now_ms); return } }
+    let ip = if ip_raw.starts_with("[") && ip_raw.ends_with("]") && ip_raw.len() > 2u64 { ip_raw[1u64..ip_raw.len() - 1u64].clone() } else { ip_raw }
+    let port_raw = need_u64(d, "port") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .TransportProtocol, now_ms); return } }
+    let port = port_raw.to_u16()
+    if !is_valid_ip_literal(ip) || port == 0u16 { fail_session(mut m, idx, .TransportProtocol, now_ms); return }
+    let .Some(modes) = d.get_view("modes") else { fail_session(mut m, idx, .TransportProtocol, now_ms); return }
+    let mode = match choose_transport_mode(modes) {
+        .Ok(mode) => mode,
+        .Err(e) => { fail_session(mut m, idx, e, now_ms); return },
+    }
+    let request = build_discovery_request(ssrc)
+    // The destination family determines whether the UDP socket is bound IPv4 or IPv6.
+    let opened = VoiceUdp.open_for(ip)
+    let .Ok(udp_id) = opened else { fail_session(mut m, idx, .TransportUnavailable, now_ms); return }
+    match VoiceUdp.send_to(udp_id, ip, port, request.view_of()) {
+        .Ok(_) => (),
+        .Err(_) => { VoiceUdp.close(udp_id); fail_session(mut m, idx, .TransportUnavailable, now_ms); return },
+    }
+    m.sessions[idx].udp_id = .Some(udp_id)
+    m.sessions[idx].ssrc = ssrc
+    m.sessions[idx].udp_ip = ip.clone()
+    m.sessions[idx].udp_port = port
+    m.sessions[idx].selected_mode = mode
+    m.sessions[idx].discovery_requested = true
+    m.sessions[idx].phase = .AwaitingDiscovery
+    m.sessions[idx].discovery_deadline_ms = now_ms + m.config.discovery_timeout_ms
+    m.sessions[idx].connect_deadline_ms = 0u64
+}
+
+priv fn on_session_description(mut m: VoiceManager, idx: u64, v: std.json.Value, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    // Session-description shape/mismatch failures use transport_protocol; discovery and
+    // unknown-opcode failures remain protocol_error for sanitized stage diagnosis.
+    if m.sessions[idx].phase != .AwaitingSession { fail_session(mut m, idx, .TransportProtocol, now_ms); return }
+    let d = need_obj(v, "d") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .TransportProtocol, now_ms); return } }
+    let mode = need_str(d, "mode") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .TransportProtocol, now_ms); return } }
+    if mode_rank(mode) == 0u8 { fail_session(mut m, idx, .UnsupportedEncryptionMode, now_ms); return }
+    // Discord normally echoes Select Protocol's mode; adopt a supported mode if the server
+    // chooses the other supported AEAD variant so the media key is used with the returned mode.
+    if mode != m.sessions[idx].selected_mode { m.sessions[idx].selected_mode = mode.clone() }
+    let .Some(key) = d.get_view("secret_key") else { fail_session(mut m, idx, .TransportProtocol, now_ms); return }
+    if !key.is_array() || key.len() != 32u64 { fail_session(mut m, idx, .TransportProtocol, now_ms); return }
+    let key_bytes: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        let .Some(item) = key.at_view(i) else { fail_session(mut m, idx, .TransportProtocol, now_ms); return }
+        let .Some(value) = item.as_u64() else { fail_session(mut m, idx, .TransportProtocol, now_ms); return }
+        if value > 255u64 { fail_session(mut m, idx, .TransportProtocol, now_ms); return }
+        key_bytes[i] = value.to_u8()
+    }
+    // A voice server that does not negotiate DAVE may omit or null this optional field;
+    // treat that as version 0 (transport encryption only) while still failing closed on a
+    // present malformed value or an unsupported version.
+    let dave_raw = optional_u64(d, "dave_protocol_version", 0u64) catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .TransportProtocol, now_ms); return } }
+    // Validate the full unsigned value before narrowing to u16. An oversized value such as
+    // 65537 must fail closed instead of wrapping to a supported protocol version (1).
+    if dave_raw > 65535u64 { fail_session(mut m, idx, .TransportProtocol, now_ms); return }
+    if dave_raw > m.config.max_dave_protocol_version.to_u64() { fail_session(mut m, idx, .DAVEUnavailable, now_ms); return }
+    let dave_version = dave_raw.to_u16()
+    let media_result = MediaTransport.new(mode, key_bytes, m.sessions[idx].ssrc, 0u16, 0u32)
+    std.mem.volatile_zero(mut key_bytes)
+    let .Ok(media) = media_result else {
+        fail_session(mut m, idx, .UnsupportedEncryptionMode, now_ms)
+        return
+    }
+    wipe_session_media(mut m.sessions[idx])
+    m.sessions[idx].media = .Some(media)
+    m.sessions[idx].dave_protocol_version = dave_version
+    m.sessions[idx].dave_required = dave_version > 0u16
+    m.sessions[idx].dave_ready = false
+    m.sessions[idx].audio_ready = false
+    m.sessions[idx].playback_ready = false
+    m.sessions[idx].phase = .Ready
+    m.sessions[idx].connect_deadline_ms = 0u64
+    m.sessions[idx].discovery_deadline_ms = 0u64
+    m.sessions[idx].reconnect_attempts = 0u64
+    m.sessions[idx].last_error = .None
+    m.sessions[idx].resume_on_hello = false
+    if dave_version > 0u16 {
+        let _ = dave_ensure_session(mut m, idx, dave_version, false)
+    } else {
+        m.sessions[idx].dave_required = false
+        m.sessions[idx].dave_ready = false
+    }
+}
+
+priv fn on_heartbeat_ack(mut m: VoiceManager, idx: u64, v: std.json.Value, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    let d = need_obj(v, "d") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .ProtocolError, now_ms); return } }
+    let t = need_i64(d, "t") catch { e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .ProtocolError, now_ms); return } }
+    if !m.sessions[idx].awaiting_ack || t != m.sessions[idx].heartbeat_nonce.to_i64() {
+        m.diagnostics.timeouts += 1u64
+        schedule_reconnect(mut m, idx, .HeartbeatTimeout, now_ms, true)
+        return
+    }
+    m.sessions[idx].awaiting_ack = false
+    m.sessions[idx].ack_deadline_ms = 0u64
+    m.diagnostics.heartbeats_acked += 1u64
+}
+
+priv fn on_resumed(mut m: VoiceManager, idx: u64, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    if m.sessions[idx].phase != .AwaitingResumed { fail_session(mut m, idx, .ProtocolError, now_ms); return }
+    m.sessions[idx].phase = .Ready
+    m.sessions[idx].awaiting_ack = false
+    m.sessions[idx].ack_deadline_ms = 0u64
+    m.sessions[idx].connect_deadline_ms = 0u64
+    m.sessions[idx].reconnect_attempts = 0u64
+    m.sessions[idx].last_error = .None
+    m.sessions[idx].resume_on_hello = false
+    m.diagnostics.resumes_succeeded += 1u64
+    // Select Protocol is preserved across a successful resume; never send it again.
+}
+
+priv fn handle_binary_frame(mut m: VoiceManager, idx: u64, bytes: [u8], now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    let frame = parse_dave_server_binary(bytes) catch {
+        e => { let _ = VoiceError.name(e); fail_session(mut m, idx, .TransportProtocol, now_ms); return },
+    }
+    m.sessions[idx].seq_ack = frame.seq.to_i64()
+    m.sessions[idx].dave_required = true
+    let payload = frame.payload.view_of()
+    match frame.opcode {
+        25u8 => {
+            if !dave_apply_external_sender(mut m, idx, payload) { return }
+        },
+        27u8 => {
+            let .Some(id) = m.sessions[idx].dave_session else {
+                m.diagnostics.events_ignored += 1u64
+                m.sessions[idx].dave_ready = false
+                return
+            }
+            match DaveProvider.process_proposals(id, payload) {
+                .Ok(.None) => (),
+                .Ok(.Some(commit_welcome)) => {
+                    if commit_welcome.len() == 0u64 || commit_welcome.len() > MAX_PROPOSAL_OUTPUT_BYTES {
+                        dave_set_error(mut m, idx, .NativeFailure)
+                    } else if dave_send_binary(mut m, idx, 28u8, commit_welcome.view_of()) {
+                        m.diagnostics.dave_proposals_sent += 1u64
+                    }
+                },
+                .Err(e) => { dave_set_error(mut m, idx, e) },
+            }
+        },
+        29u8 => {
+            if payload.len() < 2u64 { fail_session(mut m, idx, .ProtocolError, now_ms); return }
+            let tid = ((payload[0].to_u16() << 8) | payload[1].to_u16())
+            let commit = payload[2u64..payload.len()]
+            let .Some(id) = m.sessions[idx].dave_session else {
+                dave_fail(mut m, idx, "not_initialized")
+                return
+            }
+            match DaveProvider.process_commit(id, commit) {
+                .Ok(.Applied) => {
+                    m.diagnostics.dave_commits_processed += 1u64
+                    dave_prepare_transition(mut m, idx, tid, m.sessions[idx].dave_protocol_version)
+                },
+                .Ok(.Ignored) => { m.diagnostics.dave_commits_processed += 1u64 },
+                .Ok(.Failed) => {
+                    m.diagnostics.dave_commits_processed += 1u64
+                    dave_fail(mut m, idx, "commit_failed")
+                    dave_recover_invalid(mut m, idx, tid)
+                },
+                .Err(e) => {
+                    dave_set_error(mut m, idx, e)
+                    dave_recover_invalid(mut m, idx, tid)
+                },
+            }
+        },
+        30u8 => {
+            if payload.len() < 2u64 { fail_session(mut m, idx, .ProtocolError, now_ms); return }
+            let tid = ((payload[0].to_u16() << 8) | payload[1].to_u16())
+            let welcome = payload[2u64..payload.len()]
+            let .Some(id) = m.sessions[idx].dave_session else {
+                dave_fail(mut m, idx, "not_initialized")
+                return
+            }
+            match DaveProvider.process_welcome(id, welcome) {
+                .Ok(.Joined) => {
+                    m.diagnostics.dave_welcomes_processed += 1u64
+                    dave_prepare_transition(mut m, idx, tid, m.sessions[idx].dave_protocol_version)
+                },
+                .Ok(.Failed) => {
+                    m.diagnostics.dave_welcomes_processed += 1u64
+                    dave_fail(mut m, idx, "welcome_failed")
+                    dave_recover_invalid(mut m, idx, tid)
+                },
+                .Err(e) => {
+                    dave_set_error(mut m, idx, e)
+                    dave_recover_invalid(mut m, idx, tid)
+                },
+            }
+        },
+        _ => fail_session(mut m, idx, .ProtocolError, now_ms),
+    }
+}
+
+priv fn handle_transport_closed(mut m: VoiceManager, idx: u64, code: u16, now_ms: u64) needs { VoiceTransport, VoiceUdp, DaveProvider } {
+    m.sessions[idx].last_close_code = code
+    let decision = classify_voice_close(code)
+    match decision.action {
+        .Fatal => {
+            let err = if code == 4017u16 { VoiceError.DAVEUnavailable } else if code == 4016u16 { VoiceError.UnsupportedEncryptionMode } else { VoiceError.TransportProtocol }
+            fail_session(mut m, idx, err, now_ms)
+        },
+        .Resume => {
+            if m.sessions[idx].select_protocol_sent && m.sessions[idx].gateway_session_id.len() > 0u64 {
+                schedule_reconnect(mut m, idx, .TransportUnavailable, now_ms, true)
+            } else {
+                schedule_reconnect(mut m, idx, .TransportUnavailable, now_ms, false)
+            }
+        },
+        .Reconnect => {
+            // Session no longer valid: restart from the Gateway connecting flow with fresh
+            // credentials. No Select Protocol is sent on the old session.
+            cleanup_resources(mut m, idx, false)
+            reset_transport_fields(mut m.sessions[idx])
+            m.sessions[idx].phase = .AwaitingGateway
+            m.sessions[idx].gateway_state_seen = false
+            m.sessions[idx].gateway_server_seen = false
+            m.sessions[idx].gateway_session_id = ""
+            m.sessions[idx].token = ""
+            m.sessions[idx].endpoint = ""
+            m.sessions[idx].reconnect_attempts = 0u64
+            m.sessions[idx].connect_deadline_ms = now_ms + m.config.connect_timeout_ms
+            let _ = queue_gateway_request(mut m, m.sessions[idx].guild_id, m.sessions[idx].channel_id, m.sessions[idx].self_mute, m.sessions[idx].self_deaf)
+            flush_gateway_requests(mut m)
+        },
+    }
+}
+
+

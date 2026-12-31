@@ -1,0 +1,585 @@
+/// Optional official libdave provider implementation (`bdiscord_voice_dave`).
+///
+/// FFI is isolated in `shim.c`; this module verifies the installed library, owns the Blood-side
+/// session tokens and metrics, propagates redacted errors, and keeps all native operations behind
+/// `bdiscord_voice.DaveProvider`. No cryptography is implemented here.
+namespace bdiscord_voice_dave;
+
+
+pub const LIBDAVE_VERSION: str = "1.3.0";
+pub const LIBDAVE_ORIGIN: str = "discord/libdave";
+pub const LIBDAVE_WINDOWS_X64_SHA256: str = "1764d01a717acc27e6f89d168b26674289999b36ff4690fd963e8c4acf84602e";
+pub const LIBDAVE_LINUX_X64_SHA256: str = "3e44c3e5126a667b3c16cd4ca382054ea277b30eff9e54cf1158dca9b7fc10e2";
+pub const LIBDAVE_LINUX_ARM64_SHA256: str = "9051370e90c0f6ba9cbdb4d55c43ff2a37fe7138e552043bebde0238490e48bc";
+pub const LIBDAVE_MACOS_ARM64_SHA256: str = "9e7f9e28462cc907d464a116e3bccae09d6847ba85bfd7647246a2ea78e31ac0";
+pub const LIBDAVE_MACOS_X64_SHA256: str = "9fb1e2936550def4992a8221835d98e41a4d3fa0bcb6b9e186726b7462ac403c";
+
+pub const MAX_KEY_PACKAGE_BYTES: u64 = 65536u64;
+pub const MAX_PROPOSAL_OUTPUT_BYTES: u64 = 262144u64;
+
+/// Public configuration for the optional native provider. `library_path` must point to the
+/// official shared library (`libdave.dll`, `libdave.so` or `libdave.dylib`). The expected SHA-256
+/// defaults to the pinned official v1.3.0 library hash for the current target.
+@derive(Eq, Show)
+pub struct LibDaveConfig {
+    pub library_path: str = "",
+    pub expected_sha256: str = "",
+    pub protocol_version: u16 = 1u16,
+    pub max_sessions: u64 = 64u64,
+}
+
+pub fn libdave_platform_filename() -> str {
+    match std.os.target() {
+        .Windows => "libdave.dll",
+        .Linux => "libdave.so",
+        .MacOs => "libdave.dylib",
+        _ => "",
+    }
+}
+
+pub fn libdave_official_sha256() -> str {
+    match std.os.target() {
+        .Windows => {
+            if std.os.host_cpu() is .X86_64 { LIBDAVE_WINDOWS_X64_SHA256 } else { "" }
+        },
+        .Linux => match std.os.host_cpu() {
+            .X86_64 => LIBDAVE_LINUX_X64_SHA256,
+            .Aarch64 => LIBDAVE_LINUX_ARM64_SHA256,
+        },
+        .MacOs => match std.os.host_cpu() {
+            .Aarch64 => LIBDAVE_MACOS_ARM64_SHA256,
+            .X86_64 => LIBDAVE_MACOS_X64_SHA256,
+        },
+        _ => "",
+    }
+}
+
+pub fn LibDaveConfig.default() -> LibDaveConfig {
+    LibDaveConfig { library_path: libdave_platform_filename(), expected_sha256: libdave_official_sha256() }
+}
+
+/// Configure the official library path; the expected hash is pinned for the current target.
+pub fn LibDaveConfig.official(path: str) -> LibDaveConfig {
+    LibDaveConfig { library_path: path.clone(), expected_sha256: libdave_official_sha256() }
+}
+
+// Provider layers serialize all native calls through their Shared mutex; sharing the extern
+// service binding lets the provider cross cooperative worker boundaries (for example a pump
+// task) while keeping native access serialized.
+shareable extern service LibDaveShim {
+    fn acquire(path: [u8]) -> i32 = "bdave_acquire";
+    fn release() -> i32 = "bdave_release";
+    fn is_loaded() -> i32 = "bdave_is_loaded";
+    fn active_sessions() -> i32 = "bdave_active_sessions";
+    fn max_protocol_version() -> i32 = "bdave_max_protocol_version";
+    fn log_count(severity: i32) -> i32 = "bdave_log_count";
+    fn reset_log_counts() = "bdave_reset_log_counts";
+    fn session_create(mut out_token: u64) -> i32 = "bdave_session_create";
+    fn session_destroy(token: u64) -> i32 = "bdave_session_destroy";
+    fn session_failure_count(token: u64) -> i32 = "bdave_session_failure_count";
+    fn session_init(token: u64, version: u16, group_id: u64, self_user_id: [u8]) -> i32 = "bdave_session_init";
+    fn session_reset(token: u64) -> i32 = "bdave_session_reset";
+    fn session_set_protocol_version(token: u64, version: u16) -> i32 = "bdave_session_set_protocol_version";
+    fn session_get_protocol_version(token: u64) -> i32 = "bdave_session_get_protocol_version";
+    fn session_set_external_sender(token: u64, bytes: [u8]) -> i32 = "bdave_session_set_external_sender";
+    fn session_add_recognized_user(token: u64, user_id: [u8]) -> i32 = "bdave_session_add_recognized_user";
+    fn session_remove_recognized_user(token: u64, user_id: [u8]) -> i32 = "bdave_session_remove_recognized_user";
+    fn session_get_key_package(token: u64, mut out: [u8], mut written: std.ffi.CSize) -> i32 = "bdave_session_get_key_package";
+    fn session_process_proposals(token: u64, bytes: [u8], mut out: [u8], mut written: std.ffi.CSize) -> i32 = "bdave_session_process_proposals";
+    fn session_process_commit(token: u64, bytes: [u8]) -> i32 = "bdave_session_process_commit";
+    fn session_process_welcome(token: u64, bytes: [u8]) -> i32 = "bdave_session_process_welcome";
+    fn session_has_key_ratchet(token: u64, user_id: [u8]) -> i32 = "bdave_session_has_key_ratchet";
+    fn session_is_established(token: u64) -> i32 = "bdave_session_is_established";
+    fn media_fail_closed_probe() -> i32 = "bdave_media_fail_closed_probe";
+    fn session_prepare_media(token: u64, self_user_id: [u8]) -> i32 = "bdave_session_prepare_media";
+    fn session_encrypt_media(token: u64, ssrc: u32, frame: [u8], mut out: [u8], mut written: std.ffi.CSize) -> i32 = "bdave_session_encrypt_media";
+    fn session_decrypt_media(token: u64, user_id: [u8], frame: [u8], mut out: [u8], mut written: std.ffi.CSize) -> i32 = "bdave_session_decrypt_media";
+}
+
+priv struct LibDaveState {
+    pub available: bool = false,
+    pub acquired: bool = false,
+    pub integrity_verified: bool = false,
+    pub library_loaded: bool = false,
+    pub max_protocol_version: u16 = 0u16,
+    pub error: str = "",
+    pub config: LibDaveConfig = LibDaveConfig {},
+    pub sessions: Vec<u64> = [],
+    pub metrics: bdiscord_voice.DaveDiagnostics = bdiscord_voice.DaveDiagnostics {},
+}
+
+priv fn libdave_logs_discarded() -> u64 needs { LibDaveShim } {
+    let total = 0u64
+    for severity in 0i32..5i32 {
+        let n = LibDaveShim.log_count(severity)
+        if n > 0i32 { total += n.to_u64() }
+    }
+    total
+}
+
+priv fn libdave_state_new(config: LibDaveConfig) -> LibDaveState needs { std.sys.Fs, LibDaveShim } {
+    let state = LibDaveState { config: config.clone(), metrics: bdiscord_voice.DaveDiagnostics {} }
+    if config.library_path.len() == 0u64 {
+        state.error = "library_path_missing"
+        return state
+    }
+    let expected = if config.expected_sha256.len() > 0u64 { config.expected_sha256.clone() } else { libdave_official_sha256() }
+    if expected.len() != 64u64 {
+        state.error = "unsupported_platform"
+        return state
+    }
+    let read_res: Result<Vec<u8>, str> = try {
+        .Ok(std.sys.Fs.read(config.library_path)?)
+    } catch {
+        e => { let _ = e; .Err("library_unreadable") },
+    }
+    let .Ok(bytes) = read_res else {
+        state.error = "library_unreadable"
+        return state
+    }
+    let digest = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    if digest != expected {
+        state.error = "integrity_failed"
+        return state
+    }
+    state.integrity_verified = true
+    let path_bytes: [u8] = config.library_path
+    let rc = LibDaveShim.acquire(path_bytes)
+    if rc != 0i32 {
+        state.error = match rc {
+            -1i32 => "library_load_failed",
+            -2i32 => "missing_symbols",
+            -3i32 => "invalid_path",
+            -4i32 => "library_path_mismatch",
+            _ => "library_load_failed",
+        }
+        return state
+    }
+    state.acquired = true
+    state.library_loaded = true
+    let max_v = LibDaveShim.max_protocol_version()
+    if max_v != bdiscord_voice.DAVE_SUPPORTED_PROTOCOL_VERSION.to_i32() {
+        let _ = LibDaveShim.release()
+        state.acquired = false
+        state.library_loaded = false
+        state.error = "incompatible_protocol"
+        return state
+    }
+    if config.protocol_version == 0u16 || config.protocol_version > max_v.to_u16() {
+        let _ = LibDaveShim.release()
+        state.acquired = false
+        state.library_loaded = false
+        state.error = "incompatible_protocol"
+        return state
+    }
+    state.max_protocol_version = max_v.to_u16()
+    state.available = true
+    state
+}
+
+priv fn libdave_state_drop(move s: LibDaveState) needs { LibDaveShim } {
+    for i in 0..s.sessions.len() {
+        let _ = LibDaveShim.session_destroy(s.sessions[i])
+    }
+    if s.acquired {
+        let _ = LibDaveShim.release()
+    }
+}
+
+priv fn libdave_layer_state(config: LibDaveConfig) -> std.sync.Shared<std.sync.Mutex<LibDaveState>> needs { std.sys.Fs, LibDaveShim } {
+    std.sync.Shared.new_mutex<LibDaveState>(libdave_state_new(config))
+}
+
+priv fn libdave_layer_shutdown(move state: std.sync.Shared<std.sync.Mutex<LibDaveState>>) needs { LibDaveShim } {
+    std.sync.Shared.release_mutex_with<LibDaveState>(move state, |move s: LibDaveState| {
+        libdave_state_drop(move s)
+    })
+}
+
+priv fn libdave_state_error(s: LibDaveState) -> bdiscord_voice.DaveError {
+    if s.error == "integrity_failed" { return .IntegrityFailed }
+    if s.error == "incompatible_protocol" || s.error == "unsupported_platform" { return .IncompatibleLibrary }
+    if s.error == "missing_symbols" || s.error == "library_path_mismatch" { return .IncompatibleLibrary }
+    .ProviderUnavailable
+}
+
+priv fn libdave_cancelled(cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    match cancel {
+        .Some(t) => t.is_cancelled(),
+        .None => false,
+    }
+}
+
+priv fn libdave_session_in_state(s: LibDaveState, token: u64) -> bool {
+    for i in 0..s.sessions.len() {
+        if s.sessions[i] == token { return true }
+    }
+    false
+}
+
+priv fn libdave_remove_session(mut s: LibDaveState, token: u64) -> bool {
+    for i in 0..s.sessions.len() {
+        if s.sessions[i] == token {
+            let _ = s.sessions.remove(i) catch { std.NotFound { .. } => { return false } }
+            return true
+        }
+    }
+    false
+}
+
+priv fn libdave_alloc_zero(cap: u64) -> Vec<u8> {
+    Vec.filled(cap, 0u8)
+}
+
+/// Optional official libdave provider layer. The layer acquires the verified library, installs
+/// the discard-only native log sink and destroys every remaining native session on scope exit.
+pub layer LibDave.Live(config: LibDaveConfig): bdiscord_voice.DaveProvider needs { std.sys.Fs, std.tasks.Tasks, LibDaveShim } {
+    let state: std.sync.Shared<std.sync.Mutex<LibDaveState>> = libdave_layer_state(config)
+    defer libdave_layer_shutdown(move state)
+
+    fn available() -> bool {
+        std.sync.Shared.with_mutex<LibDaveState, bool>(state, |mut s: LibDaveState| -> bool {
+            s.available && LibDaveShim.is_loaded() == 1i32
+        })
+    }
+
+    fn info() -> bdiscord_voice.DaveProviderInfo {
+        std.sync.Shared.with_mutex<LibDaveState, bdiscord_voice.DaveProviderInfo>(state, |mut s: LibDaveState| -> bdiscord_voice.DaveProviderInfo {
+            let active = LibDaveShim.active_sessions()
+            bdiscord_voice.DaveProviderInfo {
+                available: s.available && LibDaveShim.is_loaded() == 1i32,
+                integrity_verified: s.integrity_verified,
+                library_loaded: LibDaveShim.is_loaded() == 1i32,
+                max_protocol_version: s.max_protocol_version,
+                library: LIBDAVE_ORIGIN,
+                library_version: LIBDAVE_VERSION,
+                native_logs_discarded: libdave_logs_discarded(),
+                active_sessions: if active > 0i32 { active.to_u64() } else { 0u64 },
+                error: s.error.clone(),
+            }
+        })
+    }
+
+    fn diagnostics() -> bdiscord_voice.DaveDiagnostics {
+        std.sync.Shared.with_mutex<LibDaveState, bdiscord_voice.DaveDiagnostics>(state, |mut s: LibDaveState| -> bdiscord_voice.DaveDiagnostics {
+            let active = LibDaveShim.active_sessions()
+            s.metrics.active_sessions = if active > 0i32 { active.to_u64() } else { 0u64 }
+            s.metrics.native_logs_discarded = libdave_logs_discarded()
+            s.metrics.last_error = s.error.clone()
+            s.metrics.clone()
+        })
+    }
+
+    fn create_session(group_id: u64, protocol_version: u16, self_user_id: str, cancel: Option<std.tasks.CancelToken>) -> Result<u64, bdiscord_voice.DaveError> {
+        std.sync.Shared.with_mutex<LibDaveState, Result<u64, bdiscord_voice.DaveError>>(state, |mut s: LibDaveState| -> Result<u64, bdiscord_voice.DaveError> {
+            if !s.available || LibDaveShim.is_loaded() != 1i32 { return .Err(libdave_state_error(s)) }
+            if protocol_version == 0u16 || protocol_version > s.max_protocol_version { return .Err(.IncompatibleLibrary) }
+            if !bdiscord.valid_id(self_user_id) { return .Err(.InvalidArgument) }
+            if libdave_cancelled(cancel) {
+                s.metrics.cancellations += 1u64
+                return .Err(.Cancelled)
+            }
+            if s.sessions.len() >= s.config.max_sessions { return .Err(.SessionLimit) }
+            let token = 0u64
+            let rc = LibDaveShim.session_create(mut token)
+            if rc != 0i32 || token == 0u64 {
+                s.metrics.init_failures += 1u64
+                return .Err(.InitFailed)
+            }
+            if libdave_cancelled(cancel) {
+                let _ = LibDaveShim.session_destroy(token)
+                s.metrics.cancellations += 1u64
+                return .Err(.Cancelled)
+            }
+            let before = LibDaveShim.session_failure_count(token)
+            let user_bytes: [u8] = self_user_id
+            let init_rc = LibDaveShim.session_init(token, protocol_version, group_id, user_bytes)
+            let after = LibDaveShim.session_failure_count(token)
+            if init_rc != 0i32 || (after > before) {
+                let _ = LibDaveShim.session_destroy(token)
+                s.metrics.init_failures += 1u64
+                return .Err(.InitFailed)
+            }
+            if libdave_cancelled(cancel) {
+                let _ = LibDaveShim.session_destroy(token)
+                s.metrics.cancellations += 1u64
+                return .Err(.Cancelled)
+            }
+            s.sessions.push(token)
+            s.metrics.sessions_created += 1u64
+            .Ok(token)
+        })
+    }
+
+    fn init_session(session_id: u64, group_id: u64, protocol_version: u16, self_user_id: str, cancel: Option<std.tasks.CancelToken>) -> Result<(), bdiscord_voice.DaveError> {
+        std.sync.Shared.with_mutex<LibDaveState, Result<(), bdiscord_voice.DaveError>>(state, |mut s: LibDaveState| -> Result<(), bdiscord_voice.DaveError> {
+            if !s.available || LibDaveShim.is_loaded() != 1i32 { return .Err(libdave_state_error(s)) }
+            if !libdave_session_in_state(s, session_id) { return .Err(.NotInitialized) }
+            if protocol_version == 0u16 || protocol_version > s.max_protocol_version { return .Err(.IncompatibleLibrary) }
+            if !bdiscord.valid_id(self_user_id) { return .Err(.InvalidArgument) }
+            if libdave_cancelled(cancel) {
+                s.metrics.cancellations += 1u64
+                return .Err(.Cancelled)
+            }
+            let before = LibDaveShim.session_failure_count(session_id)
+            let user_bytes: [u8] = self_user_id
+            let rc = LibDaveShim.session_init(session_id, protocol_version, group_id, user_bytes)
+            let after = LibDaveShim.session_failure_count(session_id)
+            if rc != 0i32 || (after > before) {
+                s.metrics.init_failures += 1u64
+                return .Err(.InitFailed)
+            }
+            if libdave_cancelled(cancel) {
+                s.metrics.cancellations += 1u64
+                return .Err(.Cancelled)
+            }
+            .Ok(())
+        })
+    }
+
+    fn destroy_session(session_id: u64) -> Result<(), bdiscord_voice.DaveError> {
+        std.sync.Shared.with_mutex<LibDaveState, Result<(), bdiscord_voice.DaveError>>(state, |mut s: LibDaveState| -> Result<(), bdiscord_voice.DaveError> {
+            if !libdave_session_in_state(s, session_id) { return .Err(.NotInitialized) }
+            let rc = LibDaveShim.session_destroy(session_id)
+            let _ = libdave_remove_session(mut s, session_id)
+            if rc != 0i32 { return .Err(.NotInitialized) }
+            s.metrics.sessions_destroyed += 1u64
+            .Ok(())
+        })
+    }
+
+    fn reset_session(session_id: u64) -> Result<(), bdiscord_voice.DaveError> {
+        std.sync.Shared.with_mutex<LibDaveState, Result<(), bdiscord_voice.DaveError>>(state, |mut s: LibDaveState| -> Result<(), bdiscord_voice.DaveError> {
+            if !s.available { return .Err(libdave_state_error(s)) }
+            if LibDaveShim.session_reset(session_id) != 0i32 { return .Err(.NotInitialized) }
+            .Ok(())
+        })
+    }
+
+    fn set_protocol_version(session_id: u64, version: u16) -> Result<(), bdiscord_voice.DaveError> {
+        std.sync.Shared.with_mutex<LibDaveState, Result<(), bdiscord_voice.DaveError>>(state, |mut s: LibDaveState| -> Result<(), bdiscord_voice.DaveError> {
+            if !s.available { return .Err(libdave_state_error(s)) }
+            if version == 0u16 || version > s.max_protocol_version { return .Err(.IncompatibleLibrary) }
+            if LibDaveShim.session_set_protocol_version(session_id, version) != 0i32 { return .Err(.NotInitialized) }
+            .Ok(())
+        })
+    }
+
+    fn session_protocol_version(session_id: u64) -> Result<u16, bdiscord_voice.DaveError> {
+        std.sync.Shared.with_mutex<LibDaveState, Result<u16, bdiscord_voice.DaveError>>(state, |mut s: LibDaveState| -> Result<u16, bdiscord_voice.DaveError> {
+            if !s.available { return .Err(libdave_state_error(s)) }
+            let v = LibDaveShim.session_get_protocol_version(session_id)
+            if v < 0i32 { return .Err(.NotInitialized) }
+            .Ok(v.to_u16())
+        })
+    }
+
+    fn set_external_sender(session_id: u64, bytes: [u8]) -> Result<(), bdiscord_voice.DaveError> {
+        std.sync.Shared.with_mutex<LibDaveState, Result<(), bdiscord_voice.DaveError>>(state, |mut s: LibDaveState| -> Result<(), bdiscord_voice.DaveError> {
+            if !s.available { return .Err(libdave_state_error(s)) }
+            let rc = LibDaveShim.session_set_external_sender(session_id, bytes)
+            if rc == 2i32 { return .Err(.MlsFailure) }
+            if rc != 0i32 { return .Err(.NotInitialized) }
+            s.metrics.external_sender_applied += 1u64
+            .Ok(())
+        })
+    }
+
+    fn add_recognized_user(session_id: u64, user_id: str) -> Result<(), bdiscord_voice.DaveError> {
+        std.sync.Shared.with_mutex<LibDaveState, Result<(), bdiscord_voice.DaveError>>(state, |mut s: LibDaveState| -> Result<(), bdiscord_voice.DaveError> {
+            if !s.available { return .Err(libdave_state_error(s)) }
+            if !bdiscord.valid_id(user_id) { return .Err(.InvalidArgument) }
+            let user_bytes: [u8] = user_id
+            let rc = LibDaveShim.session_add_recognized_user(session_id, user_bytes)
+            if rc == -2i32 { return .Err(.InvalidArgument) }
+            if rc != 0i32 { return .Err(.NotInitialized) }
+            .Ok(())
+        })
+    }
+
+    fn remove_recognized_user(session_id: u64, user_id: str) -> Result<(), bdiscord_voice.DaveError> {
+        std.sync.Shared.with_mutex<LibDaveState, Result<(), bdiscord_voice.DaveError>>(state, |mut s: LibDaveState| -> Result<(), bdiscord_voice.DaveError> {
+            if !s.available { return .Err(libdave_state_error(s)) }
+            if !bdiscord.valid_id(user_id) { return .Err(.InvalidArgument) }
+            let user_bytes: [u8] = user_id
+            let rc = LibDaveShim.session_remove_recognized_user(session_id, user_bytes)
+            if rc == -2i32 { return .Err(.InvalidArgument) }
+            if rc != 0i32 { return .Err(.NotInitialized) }
+            .Ok(())
+        })
+    }
+
+    fn key_package(session_id: u64) -> Result<Vec<u8>, bdiscord_voice.DaveError> {
+        std.sync.Shared.with_mutex<LibDaveState, Result<Vec<u8>, bdiscord_voice.DaveError>>(state, |mut s: LibDaveState| -> Result<Vec<u8>, bdiscord_voice.DaveError> {
+            if !s.available { return .Err(libdave_state_error(s)) }
+            let cap = 16384u64
+            let buf = libdave_alloc_zero(cap)
+            let written = std.ffi.CSize.from_u64(0u64)
+            let rc = LibDaveShim.session_get_key_package(session_id, mut buf, mut written)
+            if rc == -2i32 {
+                let need = written.to_u64()
+                if need == 0u64 || need > MAX_KEY_PACKAGE_BYTES { return .Err(.KeyPackageFailed) }
+                let buf2 = libdave_alloc_zero(need)
+                let written2 = std.ffi.CSize.from_u64(0u64)
+                let rc2 = LibDaveShim.session_get_key_package(session_id, mut buf2, mut written2)
+                if rc2 != 0i32 { return .Err(.KeyPackageFailed) }
+                let n = written2.to_u64()
+                if n == 0u64 || n > need { return .Err(.KeyPackageFailed) }
+                s.metrics.key_packages_generated += 1u64
+                return .Ok(buf2.slice(0u64, n))
+            }
+            if rc != 0i32 { return .Err(.KeyPackageFailed) }
+            let n = written.to_u64()
+            if n == 0u64 || n > cap { return .Err(.KeyPackageFailed) }
+            s.metrics.key_packages_generated += 1u64
+            .Ok(buf.slice(0u64, n))
+        })
+    }
+
+    fn process_proposals(session_id: u64, bytes: [u8]) -> Result<Option<Vec<u8>>, bdiscord_voice.DaveError> {
+        std.sync.Shared.with_mutex<LibDaveState, Result<Option<Vec<u8>>, bdiscord_voice.DaveError>>(state, |mut s: LibDaveState| -> Result<Option<Vec<u8>>, bdiscord_voice.DaveError> {
+            if !s.available { return .Err(libdave_state_error(s)) }
+            let cap = 16384u64
+            let buf = libdave_alloc_zero(cap)
+            let written = std.ffi.CSize.from_u64(0u64)
+            let rc = LibDaveShim.session_process_proposals(session_id, bytes, mut buf, mut written)
+            if rc == 2i32 { return .Err(.MlsFailure) }
+            if rc == 0i32 { s.metrics.proposals_processed += 1u64; return .Ok(.None) }
+            if rc == -2i32 {
+                let need = written.to_u64()
+                if need == 0u64 || need > MAX_PROPOSAL_OUTPUT_BYTES { return .Err(.NativeFailure) }
+                let buf2 = libdave_alloc_zero(need)
+                let written2 = std.ffi.CSize.from_u64(0u64)
+                let rc2 = LibDaveShim.session_process_proposals(session_id, bytes, mut buf2, mut written2)
+                if rc2 != 1i32 { return .Err(if rc2 == 2i32 { .MlsFailure } else { .NativeFailure }) }
+                let n = written2.to_u64()
+                if n == 0u64 || n > need { return .Err(.NativeFailure) }
+                s.metrics.proposals_processed += 1u64
+                s.metrics.proposal_commits += 1u64
+                return .Ok(.Some(buf2.slice(0u64, n)))
+            }
+            if rc != 1i32 { return .Err(.NotInitialized) }
+            let n = written.to_u64()
+            if n == 0u64 || n > cap { return .Err(.NativeFailure) }
+            s.metrics.proposals_processed += 1u64
+            s.metrics.proposal_commits += 1u64
+            .Ok(.Some(buf.slice(0u64, n)))
+        })
+    }
+
+    fn process_commit(session_id: u64, bytes: [u8]) -> Result<bdiscord_voice.DaveCommitOutcome, bdiscord_voice.DaveError> {
+        std.sync.Shared.with_mutex<LibDaveState, Result<bdiscord_voice.DaveCommitOutcome, bdiscord_voice.DaveError>>(state, |mut s: LibDaveState| -> Result<bdiscord_voice.DaveCommitOutcome, bdiscord_voice.DaveError> {
+            if !s.available { return .Err(libdave_state_error(s)) }
+            let rc = LibDaveShim.session_process_commit(session_id, bytes)
+            if rc == 0i32 { s.metrics.commits_applied += 1u64; return .Ok(.Applied) }
+            if rc == 1i32 { s.metrics.commits_ignored += 1u64; return .Ok(.Ignored) }
+            if rc == 2i32 { s.metrics.commits_failed += 1u64; return .Ok(.Failed) }
+            .Err(.NotInitialized)
+        })
+    }
+
+    fn process_welcome(session_id: u64, bytes: [u8]) -> Result<bdiscord_voice.DaveWelcomeOutcome, bdiscord_voice.DaveError> {
+        std.sync.Shared.with_mutex<LibDaveState, Result<bdiscord_voice.DaveWelcomeOutcome, bdiscord_voice.DaveError>>(state, |mut s: LibDaveState| -> Result<bdiscord_voice.DaveWelcomeOutcome, bdiscord_voice.DaveError> {
+            if !s.available { return .Err(libdave_state_error(s)) }
+            let rc = LibDaveShim.session_process_welcome(session_id, bytes)
+            if rc == 0i32 { s.metrics.welcomes_joined += 1u64; return .Ok(.Joined) }
+            if rc == 1i32 { s.metrics.welcomes_failed += 1u64; return .Ok(.Failed) }
+            .Err(.NotInitialized)
+        })
+    }
+
+    fn has_key_ratchet(session_id: u64, user_id: str) -> Result<bool, bdiscord_voice.DaveError> {
+        std.sync.Shared.with_mutex<LibDaveState, Result<bool, bdiscord_voice.DaveError>>(state, |mut s: LibDaveState| -> Result<bool, bdiscord_voice.DaveError> {
+            if !s.available { return .Err(libdave_state_error(s)) }
+            if !bdiscord.valid_id(user_id) { return .Err(.InvalidArgument) }
+            let user_bytes: [u8] = user_id
+            let rc = LibDaveShim.session_has_key_ratchet(session_id, user_bytes)
+            s.metrics.key_ratchet_checks += 1u64
+            if rc == 1i32 { return .Ok(true) }
+            if rc == 0i32 { return .Ok(false) }
+            if rc == -2i32 { return .Err(.InvalidArgument) }
+            .Err(.NotInitialized)
+        })
+    }
+
+    fn is_established(session_id: u64) -> Result<bool, bdiscord_voice.DaveError> {
+        std.sync.Shared.with_mutex<LibDaveState, Result<bool, bdiscord_voice.DaveError>>(state, |mut s: LibDaveState| -> Result<bool, bdiscord_voice.DaveError> {
+            if !s.available { return .Err(libdave_state_error(s)) }
+            let rc = LibDaveShim.session_is_established(session_id)
+            if rc == 1i32 { return .Ok(true) }
+            if rc == 0i32 { return .Ok(false) }
+            .Err(.NotInitialized)
+        })
+    }
+
+    fn probe_media_fail_closed() -> Result<bool, bdiscord_voice.DaveError> {
+        std.sync.Shared.with_mutex<LibDaveState, Result<bool, bdiscord_voice.DaveError>>(state, |mut s: LibDaveState| -> Result<bool, bdiscord_voice.DaveError> {
+            if !s.available { return .Err(libdave_state_error(s)) }
+            let rc = LibDaveShim.media_fail_closed_probe()
+            s.metrics.media_fail_closed_probes += 1u64
+            if rc == 1i32 { return .Ok(true) }
+            if rc == 0i32 { return .Ok(false) }
+            .Err(.CryptoFailed)
+        })
+    }
+
+    fn prepare_media(session_id: u64, self_user_id: str) -> Result<(), bdiscord_voice.DaveError> {
+        std.sync.Shared.with_mutex<LibDaveState, Result<(), bdiscord_voice.DaveError>>(state, |mut s: LibDaveState| -> Result<(), bdiscord_voice.DaveError> {
+            if !s.available { return .Err(libdave_state_error(s)) }
+            if !bdiscord.valid_id(self_user_id) { return .Err(.InvalidArgument) }
+            let user_bytes: [u8] = self_user_id
+            let rc = LibDaveShim.session_prepare_media(session_id, user_bytes)
+            if rc == 0i32 { return .Ok(()) }
+            if rc == -1i32 { return .Err(.NotInitialized) }
+            if rc == -4i32 { return .Err(.KeyRatchetFailed) }
+            if rc == -3i32 { return .Err(.CryptoFailed) }
+            .Err(.InvalidArgument)
+        })
+    }
+
+    fn encrypt_media(session_id: u64, ssrc: u32, frame: [u8]) -> Result<Vec<u8>, bdiscord_voice.DaveError> {
+        std.sync.Shared.with_mutex<LibDaveState, Result<Vec<u8>, bdiscord_voice.DaveError>>(state, |mut s: LibDaveState| -> Result<Vec<u8>, bdiscord_voice.DaveError> {
+            if !s.available { return .Err(libdave_state_error(s)) }
+            if frame.len() == 0u64 || frame.len() > 4096u64 { return .Err(.InvalidArgument) }
+            let buf = libdave_alloc_zero(4096u64)
+            let written = std.ffi.CSize.from_u64(0u64)
+            let rc = LibDaveShim.session_encrypt_media(session_id, ssrc, frame, mut buf, mut written)
+            if rc == 0i32 {
+                let n = written.to_u64()
+                if n == 0u64 || n > 4096u64 { s.metrics.media_encrypt_failures += 1u64; return .Err(.CryptoFailed) }
+                s.metrics.media_frames_encrypted += 1u64
+                return .Ok(buf.slice(0u64, n))
+            }
+            s.metrics.media_encrypt_failures += 1u64
+            if rc == 2i32 { return .Err(.KeyRatchetFailed) }
+            if rc == 3i32 { return .Err(.NotInitialized) }
+            if rc == -1i32 { return .Err(.NotInitialized) }
+            if rc == -2i32 { return .Err(.InvalidArgument) }
+            .Err(.CryptoFailed)
+        })
+    }
+
+    fn decrypt_media(session_id: u64, user_id: str, frame: [u8]) -> Result<Vec<u8>, bdiscord_voice.DaveError> {
+        std.sync.Shared.with_mutex<LibDaveState, Result<Vec<u8>, bdiscord_voice.DaveError>>(state, |mut s: LibDaveState| -> Result<Vec<u8>, bdiscord_voice.DaveError> {
+            if !s.available { return .Err(libdave_state_error(s)) }
+            if !bdiscord.valid_id(user_id) { return .Err(.InvalidArgument) }
+            if frame.len() == 0u64 || frame.len() > 4096u64 { return .Err(.InvalidArgument) }
+            let user_bytes: [u8] = user_id
+            let buf = libdave_alloc_zero(4096u64)
+            let written = std.ffi.CSize.from_u64(0u64)
+            let rc = LibDaveShim.session_decrypt_media(session_id, user_bytes, frame, mut buf, mut written)
+            if rc == 0i32 {
+                let n = written.to_u64()
+                if n == 0u64 || n > 4096u64 { return .Err(.CryptoFailed) }
+                s.metrics.media_frames_decrypted += 1u64
+                return .Ok(buf.slice(0u64, n))
+            }
+            if rc == 2i32 || rc == -4i32 { return .Err(.KeyRatchetFailed) }
+            if rc == 3i32 { return .Err(.CryptoFailed) }
+            if rc == -1i32 { return .Err(.NotInitialized) }
+            if rc == -2i32 { return .Err(.InvalidArgument) }
+            .Err(.CryptoFailed)
+        })
+    }
+}
+

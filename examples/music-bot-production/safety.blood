@@ -1,0 +1,385 @@
+/// Production/test-specific live safety restrictions. These rules are deliberately kept in the
+/// optional production example and are not part of the general-purpose SDK or reusable music
+/// runtime. They enforce dedicated voice/interaction channels, an authorized tester allowlist,
+/// conservative initial volume, synthetic-only audio, bounded sessions and fail-closed participant
+/// handling. No user audio is received, recorded, stored or processed.
+namespace music_bot_production;
+
+/// Hard ceiling for the dedicated controlled live-testing bot. General SDK/music-bot volume
+/// controls remain 0-200%; only this production/test-specific wrapper enforces the 50% ceiling.
+pub const PRODUCTION_MAX_VOLUME_PERCENT: u64 = 50u64;
+
+@derive(Eq, Show)
+pub struct ProductionSafetyConfig {
+    pub voice_channel_id: str = "",
+    pub interaction_channel_id: str = "",
+    pub authorized_user_ids: Vec<str> = [],
+    pub initial_volume_percent: u64 = 30u64,
+    pub max_session_seconds: u64 = 1800u64,
+    pub synthetic_only: bool = true,
+}
+
+pub fn ProductionSafetyConfig.default() -> ProductionSafetyConfig {
+    ProductionSafetyConfig {}
+}
+
+/// Bounds check for optional configuration loading. Explicit channel/allowlist presence is
+/// checked separately by [[ProductionSafetyConfig.validate_configured]] for live runs.
+pub fn ProductionSafetyConfig.validate_bounds(c: ProductionSafetyConfig) -> Result<(), str> {
+    if c.voice_channel_id.len() > 0u64 && !bdiscord.valid_id(c.voice_channel_id) {
+        return .Err("MUSIC_BOT_VOICE_CHANNEL_ID must be a valid snowflake id")
+    }
+    if c.interaction_channel_id.len() > 0u64 && !bdiscord.valid_id(c.interaction_channel_id) {
+        return .Err("MUSIC_BOT_INTERACTION_CHANNEL_ID must be a valid snowflake id")
+    }
+    if c.initial_volume_percent == 0u64 || c.initial_volume_percent > PRODUCTION_MAX_VOLUME_PERCENT {
+        return .Err("initial volume must be between 1 and 50 percent")
+    }
+    if c.max_session_seconds == 0u64 || c.max_session_seconds > 3_600u64 {
+        return .Err("max session seconds must be between 1 and 3600")
+    }
+    if !c.synthetic_only {
+        return .Err("generated synthetic audio only is required for the live test")
+    }
+    if c.authorized_user_ids.len() > 32u64 {
+        return .Err("authorized tester allowlist must contain at most 32 ids")
+    }
+    for i in 0..c.authorized_user_ids.len() {
+        let id = c.authorized_user_ids[i]
+        if !bdiscord.valid_id(id) {
+            return .Err("authorized tester allowlist must contain valid snowflake ids")
+        }
+        for j in 0..i {
+            if c.authorized_user_ids[j] == id { return .Err("authorized tester allowlist contains duplicates") }
+        }
+    }
+    .Ok(())
+}
+
+/// Live configuration must explicitly name dedicated voice and interaction channels and at least
+/// one authorized tester id.
+pub fn ProductionSafetyConfig.validate_configured(c: ProductionSafetyConfig) -> Result<(), str> {
+    match ProductionSafetyConfig.validate_bounds(c) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    if !bdiscord.valid_id(c.voice_channel_id) {
+        return .Err("MUSIC_BOT_VOICE_CHANNEL_ID is required for live test safety")
+    }
+    if !bdiscord.valid_id(c.interaction_channel_id) {
+        return .Err("MUSIC_BOT_INTERACTION_CHANNEL_ID is required for live test safety")
+    }
+    if c.voice_channel_id == c.interaction_channel_id {
+        return .Err("voice and interaction channels must be distinct")
+    }
+    if c.authorized_user_ids.len() == 0u64 {
+        return .Err("MUSIC_BOT_AUTHORIZED_USER_IDS must contain at least one authorized tester id")
+    }
+    .Ok(())
+}
+
+pub fn ProductionSafetyConfig.volume_ratio(c: ProductionSafetyConfig) -> f32 {
+    c.initial_volume_percent.to_f32() / 100.0f32
+}
+
+/// Whether a requested percentage is inside the controlled live-testing 0-50% restriction.
+pub fn production_volume_percent_allowed(level: f64) -> bool {
+    level >= 0.0f64 && level <= PRODUCTION_MAX_VOLUME_PERCENT.to_f64()
+}
+
+pub fn production_is_authorized(c: ProductionSafetyConfig, user_id: str) -> bool {
+    for i in 0..c.authorized_user_ids.len() {
+        if c.authorized_user_ids[i] == user_id { return true }
+    }
+    false
+}
+
+pub fn production_parse_authorized_ids(raw: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    let trimmed = raw.trim()
+    if trimmed.len() == 0u64 { return .Err("MUSIC_BOT_AUTHORIZED_USER_IDS must not be empty") }
+    for part in trimmed.split(",") {
+        let id = part.trim()
+        if !bdiscord.valid_id(id) { return .Err("MUSIC_BOT_AUTHORIZED_USER_IDS must be comma-separated snowflake ids") }
+        for i in 0..out.len() {
+            if out[i] == id { return .Err("MUSIC_BOT_AUTHORIZED_USER_IDS contains duplicates") }
+        }
+        out.push(id.clone())
+    }
+    if out.len() == 0u64 || out.len() > 32u64 { return .Err("MUSIC_BOT_AUTHORIZED_USER_IDS must contain 1..32 ids") }
+    .Ok(out)
+}
+
+/// Verify every configured catalog entry uses generated synthetic audio only.
+pub fn production_catalog_is_synthetic(config: music_bot.MusicBotConfig) -> bool {
+    if config.catalog.len() == 0u64 { return false }
+    for i in 0..config.catalog.len() {
+        let entry = config.catalog[i]
+        match entry.source {
+            .Synthetic { frames, tone_hz, amplitude } => {
+                if frames == 0u64 || tone_hz == 0u32 || amplitude == 0i16 { return false }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+@derive(Eq, Show)
+pub struct ProductionSafetyStatus {
+    pub known: bool = false,
+    pub authorized_present: u64 = 0u64,
+    pub unauthorized_present: u64 = 0u64,
+    pub blocked_playback: u64 = 0u64,
+    pub denied_interactions: u64 = 0u64,
+    pub denied_joins: u64 = 0u64,
+    pub stop_reason: str = "none",
+}
+
+pub fn ProductionSafetyStatus.json(s: ProductionSafetyStatus) -> str {
+    "{\"known\":${if s.known { "true" } else { "false" }},\"authorized_present\":${s.authorized_present},\"unauthorized_present\":${s.unauthorized_present},\"blocked_playback\":${s.blocked_playback},\"denied_interactions\":${s.denied_interactions},\"denied_joins\":${s.denied_joins},\"stop_reason\":${bdiscord.json_string(s.stop_reason)}}"
+}
+
+priv struct ProductionSafetyState {
+    pub config: ProductionSafetyConfig = ProductionSafetyConfig {},
+    pub known: bool = false,
+    pub authorized_seen: bool = false,
+    pub self_user_id: str = "",
+    pub voice_channels: Vec<(str, str)> = [],
+    pub blocked_playback: u64 = 0u64,
+    pub denied_interactions: u64 = 0u64,
+    pub denied_joins: u64 = 0u64,
+    pub stop_reason: str = "none",
+}
+
+pub service ProductionSafety {
+    fn config() -> ProductionSafetyConfig;
+    fn initialize_guild(guild_id: str, states: Vec<bdiscord.VoiceState>, self_user_id: str);
+    fn record_voice_state(guild_id: str, channel_id: str, user_id: str, self_user_id: str);
+    fn interaction_allowed(channel_id: str, user_id: str, self_user_id: str) -> bool;
+    fn channel_participants(channel_id: str, self_user_id: str) -> Vec<str>;
+    fn join_target_allowed(guild_id: str, desired_channel_id: str, user_id: str, self_user_id: str) -> bool;
+    fn playback_allowed(guild_id: str, self_user_id: str, bot_channel_id: str) -> bool;
+    fn mark_participants_stale();
+    fn note_playback_blocked();
+    fn violation() -> str;
+    fn status() -> ProductionSafetyStatus;
+    fn reset();
+}
+
+priv fn safety_authorized(c: ProductionSafetyConfig, user_id: str) -> bool {
+    production_is_authorized(c, user_id)
+}
+
+priv fn safety_find_user(s: ProductionSafetyState, user_id: str) -> str {
+    for i in 0..s.voice_channels.len() {
+        if s.voice_channels[i].0 == user_id { return s.voice_channels[i].1.clone() }
+    }
+    ""
+}
+
+priv fn safety_set_user(mut s: ProductionSafetyState, user_id: str, channel_id: str) {
+    for i in 0..s.voice_channels.len() {
+        if s.voice_channels[i].0 == user_id {
+            if channel_id.len() == 0u64 {
+                let _ = s.voice_channels.try_remove(i)
+            } else {
+                s.voice_channels[i].1 = channel_id.clone()
+            }
+            return
+        }
+    }
+    if channel_id.len() == 0u64 { return }
+    if s.voice_channels.len() >= 4096u64 { s.voice_channels.drop_front(1u64) }
+    s.voice_channels.push((user_id.clone(), channel_id.clone()))
+}
+
+priv fn safety_counts(s: ProductionSafetyState, self_user_id: str) -> (u64, u64) {
+    let auth = 0u64
+    let unauth = 0u64
+    let target = s.config.voice_channel_id
+    for i in 0..s.voice_channels.len() {
+        let user = s.voice_channels[i].0
+        let channel = s.voice_channels[i].1
+        if channel != target { continue }
+        if user == self_user_id { continue }
+        if safety_authorized(s.config, user) { auth += 1u64 } else { unauth += 1u64 }
+    }
+    (auth, unauth)
+}
+
+priv fn safety_after_update(mut s: ProductionSafetyState, self_user_id: str) {
+    let (auth, unauth) = safety_counts(s, self_user_id)
+    if unauth > 0u64 {
+        s.stop_reason = "unauthorized_participant"
+        return
+    }
+    if s.authorized_seen && auth == 0u64 && s.stop_reason == "none" {
+        s.stop_reason = "no_authorized_participant"
+    }
+}
+
+priv fn safety_state_new(config: ProductionSafetyConfig) -> std.sync.Mutex<ProductionSafetyState> {
+    std.sync.Mutex.new(ProductionSafetyState { config: config.clone() })
+}
+
+priv fn safety_state_shutdown(move state: std.sync.Mutex<ProductionSafetyState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+pub layer ProductionSafety.Live(config: ProductionSafetyConfig): ProductionSafety {
+    let state: std.sync.Mutex<ProductionSafetyState> = safety_state_new(config)
+    defer safety_state_shutdown(move state)
+
+    fn config() -> ProductionSafetyConfig { config.clone() }
+
+    fn initialize_guild(guild_id: str, states: Vec<bdiscord.VoiceState>, self_user_id: str) {
+        let _ = guild_id
+        std.sync.Mutex.with<ProductionSafetyState, ()>(state, |mut s: ProductionSafetyState| {
+            s.voice_channels.clear()
+            s.known = true
+            s.authorized_seen = false
+            s.self_user_id = self_user_id.clone()
+            for i in 0..states.len() {
+                let vs = states[i]
+                if !bdiscord.valid_id(vs.user_id) || vs.channel.len() == 0u64 { continue }
+                safety_set_user(mut s, vs.user_id, vs.channel)
+                if vs.user_id == self_user_id {
+                    if vs.channel != s.config.voice_channel_id { s.stop_reason = "unexpected_voice_channel" }
+                } else if vs.channel == s.config.voice_channel_id {
+                    if safety_authorized(s.config, vs.user_id) { s.authorized_seen = true }
+                    else { s.stop_reason = "unauthorized_participant" }
+                }
+            }
+            safety_after_update(mut s, self_user_id)
+        })
+    }
+
+    fn record_voice_state(guild_id: str, channel_id: str, user_id: str, self_user_id: str) {
+        let _ = guild_id
+        if !bdiscord.valid_id(user_id) { return }
+        std.sync.Mutex.with<ProductionSafetyState, ()>(state, |mut s: ProductionSafetyState| {
+            // Ignore voice-state updates until an authoritative initial GUILD_CREATE snapshot has
+            // been observed; this avoids stale/pre-snapshot events creating partial state.
+            if !s.known { return }
+            s.self_user_id = self_user_id.clone()
+            let target = s.config.voice_channel_id
+            let valid_channel = bdiscord.valid_id(channel_id)
+            let stored_channel = if valid_channel { channel_id.clone() } else { "" }
+            safety_set_user(mut s, user_id, stored_channel)
+            if user_id == self_user_id {
+                if valid_channel && stored_channel != target {
+                    s.stop_reason = "unexpected_voice_channel"
+                }
+                return
+            }
+            if valid_channel && stored_channel == target {
+                if safety_authorized(s.config, user_id) {
+                    s.authorized_seen = true
+                } else {
+                    s.stop_reason = "unauthorized_participant"
+                }
+            }
+            safety_after_update(mut s, self_user_id)
+        })
+    }
+
+    fn interaction_allowed(channel_id: str, user_id: str, self_user_id: str) -> bool {
+        std.sync.Mutex.with<ProductionSafetyState, bool>(state, |mut s: ProductionSafetyState| -> bool {
+            let ok = bdiscord.valid_id(channel_id) && channel_id == s.config.interaction_channel_id
+                && bdiscord.valid_id(user_id) && user_id != self_user_id
+                && safety_authorized(s.config, user_id)
+            if !ok { s.denied_interactions += 1u64 }
+            ok
+        })
+    }
+
+    fn channel_participants(channel_id: str, self_user_id: str) -> Vec<str> {
+        std.sync.Mutex.with<ProductionSafetyState, Vec<str>>(state, |mut s: ProductionSafetyState| -> Vec<str> {
+            let out: Vec<str> = []
+            for i in 0..s.voice_channels.len() {
+                let user = s.voice_channels[i].0.clone()
+                let channel = s.voice_channels[i].1.clone()
+                if channel == channel_id && user != self_user_id && bdiscord.valid_id(user) {
+                    let dup = for j in 0..out.len() { if out[j] == user { break true } } else { false }
+                    if !dup && out.len() < 32u64 { out.push(user.clone()) }
+                }
+            }
+            out
+        })
+    }
+
+    fn join_target_allowed(guild_id: str, desired_channel_id: str, user_id: str, self_user_id: str) -> bool {
+        let _ = guild_id
+        std.sync.Mutex.with<ProductionSafetyState, bool>(state, |mut s: ProductionSafetyState| -> bool {
+            let (auth, unauth) = safety_counts(s, self_user_id)
+            let user_channel = safety_find_user(s, user_id)
+            let ok = s.known && s.stop_reason == "none"
+                && desired_channel_id == s.config.voice_channel_id
+                && bdiscord.valid_id(user_id) && user_id != self_user_id
+                && safety_authorized(s.config, user_id)
+                && user_channel == s.config.voice_channel_id
+                && auth >= 1u64 && unauth == 0u64
+            if !ok { s.denied_joins += 1u64 }
+            ok
+        })
+    }
+
+    fn playback_allowed(guild_id: str, self_user_id: str, bot_channel_id: str) -> bool {
+        let _ = guild_id
+        std.sync.Mutex.with<ProductionSafetyState, bool>(state, |mut s: ProductionSafetyState| -> bool {
+            let (auth, unauth) = safety_counts(s, self_user_id)
+            let ok = s.known && s.stop_reason == "none"
+                && bdiscord.valid_id(bot_channel_id) && bot_channel_id == s.config.voice_channel_id
+                && auth >= 1u64 && unauth == 0u64
+            if !ok { s.blocked_playback += 1u64 }
+            ok
+        })
+    }
+
+    fn mark_participants_stale() {
+        std.sync.Mutex.with<ProductionSafetyState, ()>(state, |mut s: ProductionSafetyState| {
+            if s.stop_reason == "none" {
+                s.known = false
+                s.voice_channels.clear()
+                s.stop_reason = "participant_state_stale"
+            }
+        })
+    }
+
+    fn note_playback_blocked() {
+        std.sync.Mutex.with<ProductionSafetyState, ()>(state, |mut s: ProductionSafetyState| { s.blocked_playback += 1u64 })
+    }
+
+    fn violation() -> str {
+        std.sync.Mutex.with<ProductionSafetyState, str>(state, |mut s: ProductionSafetyState| -> str { s.stop_reason.clone() })
+    }
+
+    fn status() -> ProductionSafetyStatus {
+        std.sync.Mutex.with<ProductionSafetyState, ProductionSafetyStatus>(state, |mut s: ProductionSafetyState| -> ProductionSafetyStatus {
+            let self_id = s.self_user_id.clone()
+            let (auth, unauth) = safety_counts(s, self_id)
+            ProductionSafetyStatus {
+                known: s.known,
+                authorized_present: auth,
+                unauthorized_present: unauth,
+                blocked_playback: s.blocked_playback,
+                denied_interactions: s.denied_interactions,
+                denied_joins: s.denied_joins,
+                stop_reason: s.stop_reason.clone(),
+            }
+        })
+    }
+
+    fn reset() {
+        std.sync.Mutex.with<ProductionSafetyState, ()>(state, |mut s: ProductionSafetyState| {
+            s.known = false
+            s.authorized_seen = false
+            s.voice_channels.clear()
+            s.blocked_playback = 0u64
+            s.denied_interactions = 0u64
+            s.denied_joins = 0u64
+            s.stop_reason = "none"
+        })
+    }
+}

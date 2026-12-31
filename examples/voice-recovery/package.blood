@@ -1,0 +1,17 @@
+Package {
+    name: "voice_recovery"
+    version: "0.17.0"
+    entry: "voice_recovery.main"
+    deps: [
+        Dep {
+            name: "bdiscord"
+            source: .Path { path: "../../apps/bdiscord" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep {
+            name: "bdiscord_voice"
+            source: .Path { path: "../../apps/bdiscord-voice" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+    ]
+}

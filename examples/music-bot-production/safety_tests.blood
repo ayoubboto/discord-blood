@@ -1,0 +1,216 @@
+/// Deterministic offline tests for production live-test safety configuration and participant
+/// policy. No Discord connection, credentials or user audio are involved.
+namespace music_bot_production;
+
+priv fn safety_test_config() -> ProductionSafetyConfig {
+    ProductionSafetyConfig {
+        voice_channel_id: "20",
+        interaction_channel_id: "30",
+        authorized_user_ids: ["2000"],
+        initial_volume_percent: 30u64,
+        max_session_seconds: 600u64,
+        synthetic_only: true,
+    }
+}
+
+priv fn safety_test_live_config() -> ProductionConfig {
+    let config = ProductionConfig.default()
+    config.bot.handler.application_id = "9"
+    config.bot.handler.guild_id = "10"
+    config.safety = safety_test_config()
+    config.max_runtime_seconds = 120u64
+    config
+}
+
+priv fn safety_voice_state(user_id: str, channel_id: str) -> bdiscord.VoiceState {
+    bdiscord.VoiceState { guild: "10", channel: channel_id.clone(), user_id: user_id.clone(), session_id: "vs-${user_id}" }
+}
+
+test "M7-A production live validation requires explicit dedicated resources allowlist synthetic audio bounded session and least-privilege intents" {
+    let base = ProductionConfig.default()
+    assert ProductionConfig.validate(base) is .Ok(_)
+    assert ProductionConfig.validate_live(base) is .Err(_)
+    assert ProductionSafetyConfig.default().initial_volume_percent == 30u64
+    assert PRODUCTION_MAX_VOLUME_PERCENT == 50u64
+    assert production_volume_percent_allowed(0.0f64)
+    assert production_volume_percent_allowed(30.0f64)
+    assert production_volume_percent_allowed(50.0f64)
+    assert !production_volume_percent_allowed(50.1f64)
+    assert !production_volume_percent_allowed(200.0f64)
+    assert !production_volume_percent_allowed(-1.0f64)
+    assert ProductionSafetyConfig.validate_configured(ProductionSafetyConfig.default()) is .Err(_)
+
+    let good = safety_test_live_config()
+    assert ProductionConfig.validate_live(good) is .Ok(_)
+    assert good.safety.volume_ratio() == 0.30f32
+    assert production_catalog_is_synthetic(good.bot)
+
+    let missing_voice = safety_test_live_config()
+    missing_voice.safety.voice_channel_id = ""
+    assert ProductionConfig.validate_live(missing_voice) is .Err(_)
+    let missing_interaction = safety_test_live_config()
+    missing_interaction.safety.interaction_channel_id = ""
+    assert ProductionConfig.validate_live(missing_interaction) is .Err(_)
+    let same_channels = safety_test_live_config()
+    same_channels.safety.interaction_channel_id = "20"
+    assert ProductionConfig.validate_live(same_channels) is .Err(_)
+    let invalid_channel = safety_test_live_config()
+    invalid_channel.safety.voice_channel_id = "bad"
+    assert ProductionConfig.validate_live(invalid_channel) is .Err(_)
+    let empty_allowlist = safety_test_live_config()
+    empty_allowlist.safety.authorized_user_ids = []
+    assert ProductionConfig.validate_live(empty_allowlist) is .Err(_)
+    let invalid_tester = safety_test_live_config()
+    invalid_tester.safety.authorized_user_ids = ["not-an-id"]
+    assert ProductionConfig.validate_live(invalid_tester) is .Err(_)
+    let duplicate_tester = safety_test_live_config()
+    duplicate_tester.safety.authorized_user_ids = ["2000", "2000"]
+    assert ProductionConfig.validate_live(duplicate_tester) is .Err(_)
+    let too_loud = safety_test_live_config()
+    too_loud.safety.initial_volume_percent = 51u64
+    assert ProductionConfig.validate_live(too_loud) is .Err(_)
+    let zero_volume = safety_test_live_config()
+    zero_volume.safety.initial_volume_percent = 0u64
+    assert ProductionConfig.validate_live(zero_volume) is .Err(_)
+    let long_session = safety_test_live_config()
+    long_session.safety.max_session_seconds = 3_601u64
+    assert ProductionConfig.validate_live(long_session) is .Err(_)
+    let unbounded_run = safety_test_live_config()
+    unbounded_run.max_runtime_seconds = 601u64
+    assert ProductionConfig.validate_live(unbounded_run) is .Err(_)
+    let no_synthetic_only = safety_test_live_config()
+    no_synthetic_only.safety.synthetic_only = false
+    assert ProductionConfig.validate_live(no_synthetic_only) is .Err(_)
+    let privileged = safety_test_live_config()
+    privileged.bot.handler.intents = bdiscord.INTENT_GUILDS | bdiscord.INTENT_GUILD_VOICE_STATES | bdiscord.INTENT_GUILD_MEMBERS
+    assert ProductionConfig.validate_live(privileged) is .Err(_)
+    let non_synthetic = safety_test_live_config()
+    non_synthetic.bot.catalog.push(music_bot.MusicCatalogEntry {
+        key: "local",
+        title: "Local File",
+        source: bdiscord_voice.AudioSourceSpec.wav_file("local-test.wav"),
+        duration_ms: 1000u64,
+    })
+    assert ProductionConfig.validate_live(non_synthetic) is .Err(_)
+
+    assert production_parse_authorized_ids("2000,3000") is .Ok(ids) && ids.len() == 2u64
+    assert production_parse_authorized_ids("2000,2000") is .Err(_)
+    assert production_parse_authorized_ids("bad") is .Err(_)
+    assert production_parse_authorized_ids("") is .Err(_)
+}
+
+test "M7-A production safety configuration loads dedicated channels allowlist volume and bounded session from environment" {
+    let env = std.sys.EnvMap.from_in(.Exact, [
+        ("DISCORD_BOT_TOKEN", "fixture-token-secret"),
+        ("DISCORD_APPLICATION_ID", "100000000000000001"),
+        ("DISCORD_GUILD_ID", "100000000000000002"),
+        ("MUSIC_BOT_VOICE_CHANNEL_ID", "100000000000000003"),
+        ("MUSIC_BOT_INTERACTION_CHANNEL_ID", "100000000000000004"),
+        ("MUSIC_BOT_AUTHORIZED_USER_IDS", "100000000000000005,100000000000000006"),
+        ("MUSIC_BOT_INITIAL_VOLUME_PERCENT", "20"),
+        ("MUSIC_BOT_MAX_SESSION_SECONDS", "900"),
+        ("MUSIC_BOT_RUN_SECONDS", "600"),
+    ])? 
+    provide { std.sys.Env.Fixed(move env), std.sys.Stdio.Capture } {
+        let .Some((_, config)) = production_config_from_env() else { assert false; return }
+        assert config.safety.voice_channel_id == "100000000000000003"
+        assert config.safety.interaction_channel_id == "100000000000000004"
+        assert config.safety.authorized_user_ids.len() == 2u64
+        assert config.safety.initial_volume_percent == 20u64
+        assert config.safety.max_session_seconds == 900u64
+        assert config.max_runtime_seconds == 600u64
+        assert ProductionConfig.validate_live(config) is .Ok(_)
+    }
+    let bad_allowlist = std.sys.EnvMap.from_in(.Exact, [
+        ("DISCORD_BOT_TOKEN", "fixture"),
+        ("DISCORD_APPLICATION_ID", "9"),
+        ("DISCORD_GUILD_ID", "10"),
+        ("MUSIC_BOT_AUTHORIZED_USER_IDS", "2000,bad"),
+    ])? 
+    provide { std.sys.Env.Fixed(move bad_allowlist), std.sys.Stdio.Capture } {
+        assert production_config_from_env() is .None
+    }
+    let bad_volume = std.sys.EnvMap.from_in(.Exact, [
+        ("DISCORD_BOT_TOKEN", "fixture"),
+        ("DISCORD_APPLICATION_ID", "9"),
+        ("DISCORD_GUILD_ID", "10"),
+        ("MUSIC_BOT_INITIAL_VOLUME_PERCENT", "0"),
+    ])? 
+    provide { std.sys.Env.Fixed(move bad_volume), std.sys.Stdio.Capture } {
+        assert production_config_from_env() is .None
+    }
+}
+
+test "M7-A production safety service blocks unknown and unauthorized participants and flags violations" {
+    provide { ProductionSafety.Live(safety_test_config()) } {
+        assert ProductionSafety.status().stop_reason == "none"
+        assert ProductionSafety.interaction_allowed("30", "2000", "1000")
+        assert !ProductionSafety.interaction_allowed("31", "2000", "1000")
+        assert !ProductionSafety.interaction_allowed("30", "3000", "1000")
+        assert !ProductionSafety.interaction_allowed("30", "1000", "1000")
+        assert ProductionSafety.status().denied_interactions == 3u64
+
+        // Unknown initial participant state blocks join and playback. Pre-snapshot/stale
+        // voice-state events are ignored rather than creating partial participant state.
+        ProductionSafety.record_voice_state("10", "20", "3000", "1000")
+        assert ProductionSafety.violation() == "none"
+        assert !ProductionSafety.status().known && ProductionSafety.status().unauthorized_present == 0u64
+        assert !ProductionSafety.join_target_allowed("10", "20", "2000", "1000")
+        assert !ProductionSafety.playback_allowed("10", "1000", "20")
+        assert ProductionSafety.status().blocked_playback == 1u64
+        assert ProductionSafety.status().denied_joins == 1u64
+
+        ProductionSafety.initialize_guild("10", [
+            safety_voice_state("2000", "20"),
+            safety_voice_state("1000", ""),
+        ], "1000")
+        let known = ProductionSafety.status()
+        assert known.known && known.authorized_present == 1u64 && known.unauthorized_present == 0u64
+        assert ProductionSafety.join_target_allowed("10", "20", "2000", "1000")
+        assert !ProductionSafety.join_target_allowed("10", "21", "2000", "1000")
+        assert !ProductionSafety.playback_allowed("10", "1000", "21")
+        assert ProductionSafety.playback_allowed("10", "1000", "20")
+
+        // An unauthorized participant entering the configured test voice channel trips a sticky
+        // stop/leave violation and blocks playback.
+        ProductionSafety.record_voice_state("10", "20", "3000", "1000")
+        let blocked = ProductionSafety.status()
+        assert blocked.unauthorized_present == 1u64
+        assert blocked.stop_reason == "unauthorized_participant"
+        assert ProductionSafety.violation() == "unauthorized_participant"
+        assert !ProductionSafety.playback_allowed("10", "1000", "20")
+        assert !ProductionSafety.join_target_allowed("10", "20", "2000", "1000")
+
+        // Initial snapshot with an unauthorized participant fails closed immediately.
+        ProductionSafety.reset()
+        ProductionSafety.initialize_guild("10", [safety_voice_state("3000", "20")], "1000")
+        assert ProductionSafety.status().known
+        assert ProductionSafety.status().unauthorized_present == 1u64
+        assert ProductionSafety.violation() == "unauthorized_participant"
+        assert !ProductionSafety.playback_allowed("10", "1000", "20")
+
+        // Authorized tester leaving leaves no authorized participant; runtime must not continue.
+        ProductionSafety.reset()
+        ProductionSafety.initialize_guild("10", [safety_voice_state("2000", "20")], "1000")
+        ProductionSafety.record_voice_state("10", "", "2000", "1000")
+        assert ProductionSafety.violation() == "no_authorized_participant"
+        assert !ProductionSafety.playback_allowed("10", "1000", "20")
+
+        // Bot moving to a non-configured voice channel trips a stop/leave violation.
+        ProductionSafety.reset()
+        ProductionSafety.initialize_guild("10", [safety_voice_state("2000", "20")], "1000")
+        ProductionSafety.record_voice_state("10", "21", "1000", "1000")
+        assert ProductionSafety.violation() == "unexpected_voice_channel"
+
+        // Reconnect/stale handling fails closed: participant state becomes unknown and playback
+        // is blocked with a sanitized sticky stop reason.
+        ProductionSafety.reset()
+        ProductionSafety.initialize_guild("10", [safety_voice_state("2000", "20")], "1000")
+        assert ProductionSafety.playback_allowed("10", "1000", "20")
+        ProductionSafety.mark_participants_stale()
+        assert ProductionSafety.violation() == "participant_state_stale"
+        assert !ProductionSafety.status().known && ProductionSafety.status().authorized_present == 0u64
+        assert !ProductionSafety.playback_allowed("10", "1000", "20")
+        assert ProductionSafety.status().stop_reason == "participant_state_stale"
+    }
+}
