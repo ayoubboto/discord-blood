@@ -16,7 +16,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         out.push("  cleanup-apply --apply --manifest <path> --confirm-deletions <n> [--json]  guarded cleanup apply\n")
         out.push("  preflight  non-authenticated offline checks (no credentials read, no Discord connection)\n")
         out.push("Live environment: DISCORD_BOT_TOKEN, DISCORD_APPLICATION_ID, DISCORD_GUILD_ID, MUSIC_BOT_VOICE_CHANNEL_ID, MUSIC_BOT_INTERACTION_CHANNEL_ID, MUSIC_BOT_AUTHORIZED_USER_IDS\n")
-        out.push("Optional: MUSIC_BOT_INITIAL_VOLUME_PERCENT (1-50, default 25), MUSIC_BOT_MAX_SESSION_SECONDS (1-3600, default 1800), MUSIC_BOT_RUN_SECONDS, MUSIC_BOT_PUMP_MS\n")
+        out.push("Optional: MUSIC_BOT_INITIAL_VOLUME_PERCENT (1-50, default 30; controlled test ceiling 50), MUSIC_BOT_MAX_SESSION_SECONDS (1-3600, default 1800), MUSIC_BOT_RUN_SECONDS, MUSIC_BOT_PUMP_MS\n")
         out.push("Optional native/test: BDISCORD_LIBOPUS_PATH/SHA256, BDISCORD_LIBDAVE_PATH/SHA256, MUSIC_BOT_DIAGNOSTICS, MUSIC_BOT_DIAGNOSTICS_INTERVAL_MS, M7_BLOOD_EXE, M7_EXPECTED_SDK_COMMIT\n")
         std.sys.Stdio.write_out(out) ?? return 1u8
         if words.len() == 0u64 { return 2u8 }

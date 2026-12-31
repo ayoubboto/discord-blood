@@ -578,8 +578,7 @@ test "production composition offline: effectful dispatch, official libopus+libda
         assert ProductionConfig.validate_live(config) is .Ok(_)
         let handler_cfg = config.bot.handler.clone()
         let app_cfg = config.bot.clone()
-        let runtime_cfg = config.bot.runtime.clone()
-        runtime_cfg.player.volume = config.safety.volume_ratio()
+        let runtime_cfg = production_runtime_config(config)
         let safety_cfg = config.safety.clone()
         let bridge = bdiscord.GatewayBridge.new()
         let shared = bdiscord.GatewayBridge.share(bridge)
@@ -732,15 +731,17 @@ test "M7-A production composition blocks playback when participant state is unkn
         voice_channel_id: "20",
         interaction_channel_id: "30",
         authorized_user_ids: ["2000"],
-        initial_volume_percent: 25u64,
+        initial_volume_percent: 30u64,
         max_session_seconds: 600u64,
         synthetic_only: true,
     }
     let app_cfg = music_bot.MusicBotConfig.default()
     app_cfg.handler.application_id = "9"
     app_cfg.handler.guild_id = "10"
-    let runtime_cfg = app_cfg.runtime.clone()
-    runtime_cfg.player.volume = safety_cfg.volume_ratio()
+    let production_cfg = ProductionConfig.default()
+    production_cfg.bot = app_cfg.clone()
+    production_cfg.safety = safety_cfg.clone()
+    let runtime_cfg = production_runtime_config(production_cfg)
     let bridge = bdiscord.GatewayBridge.new()
     let shared = bdiscord.GatewayBridge.share(bridge)
     let manager = bdiscord_voice.VoiceManager.with_bridge(
@@ -793,6 +794,50 @@ test "M7-A production composition blocks playback when participant state is unkn
         assert bdiscord_voice.MusicRuntime.join("10", "20", bdiscord_voice.JoinOptions {}, 20u64, .None) is .Ok(_)
         let joined = bdiscord_voice.MusicRuntime.voice_status("10")
         assert joined is .Some(st) && st.channel_id == "20"
+
+        // Controlled live-testing volume restriction applies to slash commands and panel controls
+        // without changing the general SDK 0-200% volume API.
+        let loud_event = bdiscord.Event {
+            kind: "slash", name: "volume", guild: "10", channel: "30", user_id: "2000",
+            keys: ["level"], values: ["75"],
+        }
+        let loud_ctx = bdiscord.CommandContext {
+            event: loud_event.clone(), command: "volume",
+            options: bdiscord.CommandOptions { event: loud_event.clone() }, now_ms: 21u64,
+        }
+        let loud_reply = bdiscord.AppHandlers.slash(loud_ctx)
+        assert loud_reply is .Err(e) && e.kind is bdiscord.CommandErrorKind.User && e.message.contains("0-50%")
+        let safe_event = bdiscord.Event {
+            kind: "slash", name: "volume", guild: "10", channel: "30", user_id: "2000",
+            keys: ["level"], values: ["40"],
+        }
+        let safe_ctx = bdiscord.CommandContext {
+            event: safe_event.clone(), command: "volume",
+            options: bdiscord.CommandOptions { event: safe_event.clone() }, now_ms: 22u64,
+        }
+        let safe_reply = bdiscord.AppHandlers.slash(safe_ctx)
+        match safe_reply {
+            .Ok(r) => assert r.data.contains("Volume set to 40%"),
+            .Err(e) => assert !e.message.contains("0-50%"),
+        }
+        match bdiscord_voice.MusicRuntime.snapshot("10") {
+            .Some(s) => assert s.volume <= 0.5f32,
+            .None => (),
+        }
+        let volume_component_event = bdiscord.Event {
+            kind: "button", name: "music:10:0:volume", guild: "10", channel: "30", user_id: "2000",
+            source_message: "55", id: "44",
+        }
+        let volume_component_ctx = bdiscord.ComponentContext {
+            event: volume_component_event,
+            kind: "button",
+            pattern: "music:{guild}:{generation}:{action}",
+            params: [("guild", "10"), ("generation", "0"), ("action", "volume")],
+            now_ms: 23u64,
+        }
+        let component_reply = bdiscord.AppHandlers.component(volume_component_ctx)
+        assert component_reply is .Err(e) && e.kind is bdiscord.CommandErrorKind.User && e.message.contains("0-50%")
+        assert bdiscord_voice.MusicRuntime.snapshot("10") is .Some(s) && s.volume <= 0.5f32
 
         // Unauthorized participant enters the configured test voice channel: event handler must
         // stop playback and leave the voice channel immediately.

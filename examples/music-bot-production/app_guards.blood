@@ -54,6 +54,12 @@ pub layer ProductionAppHandlers(config: music_bot.MusicBotConfig, self_user_id: 
             return .Err(bdiscord.CommandError.guard("Only authorized testers may use this test bot."))
         }
         let name = ctx.command.clone()
+        if name == "volume" {
+            let args = music_bot.Volume.from_context(prod_clone_command_context(ctx))?
+            if !production_volume_percent_allowed(args.level) {
+                return .Err(bdiscord.CommandError.user("Volume is limited to 0-50% in this controlled test bot."))
+            }
+        }
         if name == "join" {
             let args = music_bot.Join.from_context(prod_clone_command_context(ctx))?
             let desired = match args.channel.clone() {
@@ -94,6 +100,9 @@ pub layer ProductionAppHandlers(config: music_bot.MusicBotConfig, self_user_id: 
         let action = match ctx.param("action") {
             .Some(a) => a,
             .None => "",
+        }
+        if action == "volume" {
+            return .Err(bdiscord.CommandError.user("Volume is limited to 0-50% in this controlled test bot."))
         }
         if action == "resume" || action == "skip" || action == "previous" {
             let bot_channel = prod_bot_voice_channel(guild)

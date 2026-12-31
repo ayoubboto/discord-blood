@@ -5,12 +5,16 @@
 /// handling. No user audio is received, recorded, stored or processed.
 namespace music_bot_production;
 
+/// Hard ceiling for the dedicated controlled live-testing bot. General SDK/music-bot volume
+/// controls remain 0-200%; only this production/test-specific wrapper enforces the 50% ceiling.
+pub const PRODUCTION_MAX_VOLUME_PERCENT: u64 = 50u64;
+
 @derive(Eq, Show)
 pub struct ProductionSafetyConfig {
     pub voice_channel_id: str = "",
     pub interaction_channel_id: str = "",
     pub authorized_user_ids: Vec<str> = [],
-    pub initial_volume_percent: u64 = 25u64,
+    pub initial_volume_percent: u64 = 30u64,
     pub max_session_seconds: u64 = 1800u64,
     pub synthetic_only: bool = true,
 }
@@ -28,7 +32,7 @@ pub fn ProductionSafetyConfig.validate_bounds(c: ProductionSafetyConfig) -> Resu
     if c.interaction_channel_id.len() > 0u64 && !bdiscord.valid_id(c.interaction_channel_id) {
         return .Err("MUSIC_BOT_INTERACTION_CHANNEL_ID must be a valid snowflake id")
     }
-    if c.initial_volume_percent == 0u64 || c.initial_volume_percent > 50u64 {
+    if c.initial_volume_percent == 0u64 || c.initial_volume_percent > PRODUCTION_MAX_VOLUME_PERCENT {
         return .Err("initial volume must be between 1 and 50 percent")
     }
     if c.max_session_seconds == 0u64 || c.max_session_seconds > 3_600u64 {
@@ -76,6 +80,11 @@ pub fn ProductionSafetyConfig.validate_configured(c: ProductionSafetyConfig) -> 
 
 pub fn ProductionSafetyConfig.volume_ratio(c: ProductionSafetyConfig) -> f32 {
     c.initial_volume_percent.to_f32() / 100.0f32
+}
+
+/// Whether a requested percentage is inside the controlled live-testing 0-50% restriction.
+pub fn production_volume_percent_allowed(level: f64) -> bool {
+    level >= 0.0f64 && level <= PRODUCTION_MAX_VOLUME_PERCENT.to_f64()
 }
 
 pub fn production_is_authorized(c: ProductionSafetyConfig, user_id: str) -> bool {

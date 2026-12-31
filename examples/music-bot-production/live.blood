@@ -22,8 +22,7 @@ pub fn run_production_live_until(token: str, config: ProductionConfig, self_user
 } {
     let handler_config = config.bot.handler.clone()
     let app_config = config.bot.clone()
-    let runtime_config = config.bot.runtime.clone()
-    runtime_config.player.volume = config.safety.volume_ratio()
+    let runtime_config = production_runtime_config(config)
     let safety_config = config.safety.clone()
     let bridge = bdiscord.GatewayBridge.new()
     let shared = bdiscord.GatewayBridge.share(bridge)

@@ -68,7 +68,7 @@ pub fn production_preflight_config_schema_ok() -> bool {
             ("MUSIC_BOT_VOICE_CHANNEL_ID", "100000000000000003"),
             ("MUSIC_BOT_INTERACTION_CHANNEL_ID", "100000000000000004"),
             ("MUSIC_BOT_AUTHORIZED_USER_IDS", "100000000000000005"),
-            ("MUSIC_BOT_INITIAL_VOLUME_PERCENT", "25"),
+            ("MUSIC_BOT_INITIAL_VOLUME_PERCENT", "30"),
             ("MUSIC_BOT_MAX_SESSION_SECONDS", "600"),
             ("MUSIC_BOT_RUN_SECONDS", "120"),
             ("MUSIC_BOT_DIAGNOSTICS", "json"),
@@ -84,7 +84,7 @@ pub fn production_preflight_config_schema_ok() -> bool {
         if config.safety.voice_channel_id != "100000000000000003" { return false }
         if config.safety.interaction_channel_id != "100000000000000004" { return false }
         if config.safety.authorized_user_ids.len() != 1u64 { return false }
-        if config.safety.initial_volume_percent != 25u64 || config.safety.max_session_seconds != 600u64 { return false }
+        if config.safety.initial_volume_percent != 30u64 || config.safety.max_session_seconds != 600u64 { return false }
         if config.max_runtime_seconds != 120u64 { return false }
         // Negative schema cases fail closed without reading any real environment.
         let bad_env = try {

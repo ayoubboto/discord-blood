@@ -38,6 +38,56 @@ test "production config validates native provider paths hashes protocol runtime 
     assert ProductionConfig.validate(bad_bot) is .Err(_)
 }
 
+test "production runtime configuration propagates validated player settings and controlled initial volume" {
+    let defaults = ProductionConfig.default()
+    assert defaults.bot.player.audio.max_frames_per_pump == 4u64
+    assert defaults.bot.player.audio.max_catchup_ms == 200u64
+    assert defaults.safety.initial_volume_percent == 30u64
+    let runtime_defaults = production_runtime_config(defaults)
+    assert runtime_defaults.player.audio.max_frames_per_pump == 4u64
+    assert runtime_defaults.player.audio.max_catchup_ms == 200u64
+    assert runtime_defaults.player.volume == 0.30f32
+
+    let custom = ProductionConfig.default()
+    custom.bot.player.audio.max_frames_per_pump = 3u64
+    custom.bot.player.audio.max_catchup_ms = 75u64
+    custom.bot.player.audio.buffer_capacity_frames = 12u64
+    custom.bot.player.audio.initial_buffer_frames = 3u64
+    custom.bot.player.audio.recovery_timeout_ms = 500u64
+    custom.bot.player.queue_limit = 9u64
+    custom.bot.player.history_limit = 17u64
+    custom.bot.player.max_queue_source_bytes = 4096u64
+    custom.bot.player.event_history_limit = 11u64
+    custom.bot.player.idle_timeout_ms = 1_234u64
+    custom.bot.player.auto_disconnect_idle = false
+    custom.bot.player.max_consecutive_failures = 5u64
+    custom.bot.runtime.max_players = 4u64
+    custom.safety.initial_volume_percent = 42u64
+    assert ProductionConfig.validate(custom) is .Ok(_)
+    let effective = production_runtime_config(custom)
+    assert effective.max_players == 4u64
+    assert effective.player.audio.max_frames_per_pump == 3u64
+    assert effective.player.audio.max_catchup_ms == 75u64
+    assert effective.player.audio.buffer_capacity_frames == 12u64
+    assert effective.player.audio.initial_buffer_frames == 3u64
+    assert effective.player.audio.recovery_timeout_ms == 500u64
+    assert effective.player.queue_limit == 9u64
+    assert effective.player.history_limit == 17u64
+    assert effective.player.max_queue_source_bytes == 4096u64
+    assert effective.player.event_history_limit == 11u64
+    assert effective.player.idle_timeout_ms == 1_234u64
+    assert !effective.player.auto_disconnect_idle
+    assert effective.player.max_consecutive_failures == 5u64
+    assert effective.player.volume == 0.42f32
+
+    let invalid_player = ProductionConfig.default()
+    invalid_player.bot.player.audio.max_frames_per_pump = 0u64
+    assert ProductionConfig.validate(invalid_player) is .Err(_)
+    let too_loud = ProductionConfig.default()
+    too_loud.safety.initial_volume_percent = 51u64
+    assert ProductionConfig.validate(too_loud) is .Err(_)
+}
+
 test "production environment loading validates required ids optional overrides and bounds" {
     let env = std.sys.EnvMap.from_in(.Exact, [
         ("DISCORD_BOT_TOKEN", "fixture-token-secret"),

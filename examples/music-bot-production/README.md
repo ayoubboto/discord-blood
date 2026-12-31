@@ -27,7 +27,7 @@ unverified/separate.
 Ambient Pad 330 Hz **40 s**, `pulse` Pulse Loop 550 Hz **25 s** — quiet, audibly distinct, long
 enough to exercise pause/resume/seek/volume/queue controls in one bounded session. Production
 pump cadence is anchored to `MUSIC_BOT_PUMP_MS` (default 20 ms) and playback allows a bounded
-`max_frames_per_pump=4` catch-up burst so scheduler jitter does not stretch cadence. Recognized
+`max_frames_per_pump=4` catch-up burst so scheduler jitter does not stretch cadence; the validated `MusicBotConfig.player` settings are propagated to the production runtime and only the initial volume is overridden by the controlled 30% safety ratio. Recognized
 protocol participants are remembered and re-seeded across DAVE recreation/reconnect; production
 authorization policy remains fail-closed and separate, with `GUILD_CREATE` and safety state
 refreshing recognized users before `/join`.
@@ -170,7 +170,7 @@ Environment variables:
 | `MUSIC_BOT_VOICE_CHANNEL_ID` | Explicit dedicated test voice channel id (must differ from interaction channel) |
 | `MUSIC_BOT_INTERACTION_CHANNEL_ID` | Explicit dedicated interaction channel id |
 | `MUSIC_BOT_AUTHORIZED_USER_IDS` | Comma-separated authorized human tester ids (never the bot id) |
-| `MUSIC_BOT_INITIAL_VOLUME_PERCENT` | Conservative initial volume 1..50 (default `25`) |
+| `MUSIC_BOT_INITIAL_VOLUME_PERCENT` | Conservative initial volume 1..50 (default `30`); dedicated testing `/volume` and panel controls enforce a **50% maximum** |
 | `MUSIC_BOT_MAX_SESSION_SECONDS` | Bounded session limit 1..3600 (default `1800`) |
 | `MUSIC_BOT_RUN_SECONDS` | Bounded live run duration in seconds (default `1800`, must not exceed max session) |
 | `MUSIC_BOT_PUMP_MS` | Periodic runtime pump interval in milliseconds (default `20`) |

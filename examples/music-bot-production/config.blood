@@ -31,6 +31,18 @@ pub fn ProductionConfig.default() -> ProductionConfig {
     }
 }
 
+/// Effective runtime player configuration for the production example. The validated
+/// `MusicBotConfig.player` settings (including `audio.max_frames_per_pump = 4`, catch-up bound,
+/// queue/history limits and recovery timeouts) must be propagated into `MusicRuntimeConfig`
+/// rather than silently falling back to the runtime defaults; only the initial volume is
+/// overridden by the controlled live-testing safety ceiling/initial ratio.
+pub fn production_runtime_config(config: ProductionConfig) -> bdiscord_voice.MusicRuntimeConfig {
+    let runtime = config.bot.runtime.clone()
+    runtime.player = config.bot.player.clone()
+    runtime.player.volume = config.safety.volume_ratio()
+    runtime
+}
+
 priv fn prod_hex_digit(b: u8) -> bool {
     (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
 }

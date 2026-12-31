@@ -7,7 +7,7 @@ priv fn safety_test_config() -> ProductionSafetyConfig {
         voice_channel_id: "20",
         interaction_channel_id: "30",
         authorized_user_ids: ["2000"],
-        initial_volume_percent: 25u64,
+        initial_volume_percent: 30u64,
         max_session_seconds: 600u64,
         synthetic_only: true,
     }
@@ -30,11 +30,19 @@ test "M7-A production live validation requires explicit dedicated resources allo
     let base = ProductionConfig.default()
     assert ProductionConfig.validate(base) is .Ok(_)
     assert ProductionConfig.validate_live(base) is .Err(_)
+    assert ProductionSafetyConfig.default().initial_volume_percent == 30u64
+    assert PRODUCTION_MAX_VOLUME_PERCENT == 50u64
+    assert production_volume_percent_allowed(0.0f64)
+    assert production_volume_percent_allowed(30.0f64)
+    assert production_volume_percent_allowed(50.0f64)
+    assert !production_volume_percent_allowed(50.1f64)
+    assert !production_volume_percent_allowed(200.0f64)
+    assert !production_volume_percent_allowed(-1.0f64)
     assert ProductionSafetyConfig.validate_configured(ProductionSafetyConfig.default()) is .Err(_)
 
     let good = safety_test_live_config()
     assert ProductionConfig.validate_live(good) is .Ok(_)
-    assert good.safety.volume_ratio() == 0.25f32
+    assert good.safety.volume_ratio() == 0.30f32
     assert production_catalog_is_synthetic(good.bot)
 
     let missing_voice = safety_test_live_config()
