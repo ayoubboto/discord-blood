@@ -10,7 +10,7 @@
 > 14 pre-existing commands). The guide remains the reference for dedicated resource setup,
 > least-privilege permissions, preflight, guardrails and cleanup.
 >
-> **M7-C broader single-owner control testing is prepared but NOT executed or authorized.**
+> **M7-C Phase C short encrypted playback smoke test passed under Blood 0.0.28 at `3709e5f`; broader single-owner control testing is prepared but NOT executed or authorized.**
 > Use [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md) for the next authorized
 > session; it covers all 17 implemented slash commands and 7 panel buttons with the three longer
 > quiet generated fixtures and explicitly separates missing functionality and second-participant

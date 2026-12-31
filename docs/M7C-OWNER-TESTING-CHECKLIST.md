@@ -1,28 +1,32 @@
-# M7-C Owner Testing Checklist (single-owner live control session - prepared, not executed)
+# M7-C Owner Testing Checklist (single-owner live control session - broader controls prepared)
 
-> **Status:** M7-C is **prepared but NOT executed or authorized**. M7-B minimal live
-> verification is complete and passed at commit `ac2734b` on Blood 0.0.26: on an existing
-> dedicated private server the owner confirmed a generated synthetic tone was audible after the
-> official libdave DAVE handshake (`dave_required=true`, `dave_ready=true`, protocol 1) and
-> encrypted media transmission (`frames_encrypted=250`, `frames_sent=250`); shutdown/cleanup were
-> clean and two CreateOnly manifests were cleaned with guarded cleanup, restoring all 14
-> pre-existing commands. Nothing broader was verified live.
+> **Status:** the short encrypted playback **Phase C smoke test passed under Blood 0.0.28** at
+> candidate commit `3709e5fb2370eef178eced3b9cfcbdee32aaef7c`: Gateway/voice readiness, official
+> libdave integrity/readiness with negotiated protocol 1, transport encryption
+> `aead_aes256_gcm_rtpsize`, owner-confirmed audible synthetic Demo Tone, equal 938
+> frames played/encrypted/sent, manual `/stop` + `/nowplaying`, clean bounded shutdown/cleanup
+> and preserved 17-command deployment manifest. Broader M7-C functional controls remain
+> **prepared but NOT executed or authorized** pending explicit owner authorization on the
+> updated candidate.
 >
-> **The M7-B live record was executed with Blood 0.0.26. The integrated 0.17.0 candidate now
-> targets Blood 0.0.28 and has only offline verification so far. No live operation has been
-> performed under Blood 0.0.28.**
+> The M7-B minimal live record was executed at `ac2734b` under Blood 0.0.26 and remains
+> historical Blood 0.0.26 evidence (official libdave DAVE ready/protocol 1, encrypted outbound
+> generated-tone media owner-confirmed audible, clean shutdown/cleanup). The 14 pre-existing
+> commands were restored after M7-B; the M7-C Phase B deployment created 17 temporary guild
+> commands while preserving those 14 pre-existing commands. Do not delete or redeploy them
+> without separate explicit authorization.
 >
-> M7-C is the **first broader control session** under the integrated Blood 0.0.28 candidate. It
-> is single-owner (one human tester), uses only the existing dedicated test
-> application/server/voice channel/interaction channel, and requires separate explicit owner
-> authorization plus separate authorization for any command apply or deletion. Keep this
-> checklist's filled copy, IDs, credentials and raw logs outside the public repository. Never
-> paste the bot token into chat, source, logs, screenshots or commits.
+> M7-C broader controls use the integrated Blood 0.0.28 candidate. It is single-owner (one
+> human tester), uses only the existing dedicated test application/server/voice
+> channel/interaction channel, and requires separate explicit owner authorization plus separate
+> authorization for any command apply or deletion. Keep this checklist's filled copy, IDs,
+> credentials and raw logs outside the public repository. Never paste the bot token into chat,
+> source, logs, screenshots or commits.
 
 ## What this session covers
 
-- A **short encrypted playback smoke test first** (because Blood 0.0.28 has not been verified
-  live yet), before broader controls.
+- The short encrypted playback smoke test **S** passed under Blood 0.0.28 before these broader
+  controls; use it as the readiness/audio baseline.
 - All 17 implemented slash commands: `/join`, `/leave`, `/play`, `/pause`, `/resume`, `/skip`,
   `/stop`, `/queue`, `/nowplaying`, `/volume`, `/shuffle`, `/repeat`, `/remove`, `/move`,
   `/clear`, `/seek`, `/panel`.
@@ -42,19 +46,36 @@
 - **Join/leave expectations:** `/join` succeeds only in the configured interaction channel by an
   authorized tester (not the bot ID) when the authorized tester is already present in the
   configured dedicated voice channel and initial participant state is known; the bot joins that
-  configured channel and enters `AwaitingGateway`/handshake/`Ready`. `/leave` stops playback,
-  clears the player and leaves the voice channel, but the bot process stays online and does not
-  clear the known safety snapshot; the owner remains responsible for being in the configured
-  voice channel before any later `/join`. If the owner is not in that voice channel, `/join`
-  fails closed without joining.
-- **Deferred component / Refresh behavior:** panel button interactions use a deferred component
-  update acknowledgement. A normal panel action updates the panel message in place. A throttled
-  **Refresh** click receives the deferred acknowledgement and an **ephemeral private follow-up**
-  (`Panel refresh is throttled; try again shortly.`); the original music panel message must
-  remain intact and must not be replaced or destroyed by the throttled response. A stale-panel
-  click is rejected with private failure feedback while preserving the message. Duplicate
-  interaction delivery is ignored and must not produce duplicate acknowledgements or duplicate
-  panel updates.
+  configured channel and enters `AwaitingGateway`/handshake/`Ready`. If the bot already has an
+  active voice session for the guild, `/join` is rejected fail-closed (`AlreadyInVoice` mapped
+  to the music validation error) and does not create a second session, reset state or create a
+  panel; use `/leave` before testing a fresh join. `/leave` stops playback, clears the player
+  and leaves the voice channel, but the bot process stays online and does not clear the known
+  safety snapshot; the owner remains responsible for being in the configured voice channel
+  before any later `/join`.
+- **Owner leaving during an active session:** if the authorized tester leaves the configured
+  dedicated voice channel while the bot has an active session (playing or idle), the
+  `VOICE_STATE_UPDATE` safety guard sets the sticky `stop_reason=no_authorized_participant`,
+  stops playback, leaves the voice channel and ends the live run. Do not try to continue or
+  `/join` again in that same run; a later attempt requires fresh explicit authorization, a fresh
+  process/run, fresh owner-only presence in the configured channel and fresh private manifest/
+  log/identity paths. In a fresh known snapshot where the owner is not in the configured voice
+  channel, `/join` fails closed with `denied_joins` incremented, no voice join, no playback and
+  no new panel.
+- **Slash `/panel` vs deferred component/Refresh behavior:** slash `/panel` is a normal slash
+  response. If `/panel` is invoked within the 2-second guild panel refresh throttle, it returns
+  an **immediate private ephemeral slash response** (`Panel refresh is throttled; try again
+  shortly.`) — not a deferred component acknowledgement and not a follow-up/edit/replacement of
+  an existing panel; after >2 seconds `/panel` works again and returns a fresh panel response.
+  The slash `/panel` throttle and panel **Refresh** button share the same per-guild refresh
+  timer. By contrast, panel button interactions use a deferred component update
+  acknowledgement; a normal panel action updates the panel message in place. A throttled panel
+  **Refresh** click receives the deferred acknowledgement plus one **ephemeral private
+  follow-up** (`Panel refresh is throttled; try again shortly.`); the original music panel
+  message must remain intact and must not be replaced or destroyed by the throttled response. A
+  stale-panel click is rejected with private failure feedback after its deferred acknowledgement
+  while preserving the message. Duplicate interaction delivery is ignored and must not produce
+  duplicate acknowledgements or duplicate panel updates.
 - **Controlled test volume:** default initial volume is **30%**; valid configured initial
   percentages are **1-50%**. This dedicated controlled live-testing wrapper enforces a hard
   **50% maximum** for `/volume` and panel controls: any `/volume` request above 50% (for example
@@ -225,10 +246,12 @@ until the issue is investigated (separate authorization needed for a new run).
 
 | # | Action | Expected visible/audible result | Result |
 | --- | --- | --- | --- |
-| A1 | Owner remains in the configured dedicated voice channel; invoke `/join` with no option or `channel` pointing to the same configured channel | Reply `Joined voice channel ... Voice handshake is in progress.`; bot joins configured channel; diagnostics readiness/DAVE as in S1 | PASS / FAIL / UNVERIFIED |
-| A2 | Have owner leave the configured voice channel (or provide a different channel to `/join`) and invoke `/join` | Fail-closed rejection; bot does not join and no playback starts; no new panel is created | PASS / FAIL / UNVERIFIED |
+| A1 | With the bot already connected in the configured channel (for example immediately after S), invoke `/join` with no option or `channel` pointing to the same configured channel | Fail-closed rejection (record the actual sanitized already-in-voice/validation reply); no duplicate voice session, state reset or new panel; existing session/panel remains unchanged | PASS / FAIL / UNVERIFIED |
+| A1b | With no active voice session (fresh run or after `/leave`), owner present in the configured dedicated voice channel; invoke `/join` | Reply `Joined voice channel ... Voice handshake is in progress.`; bot joins configured channel; diagnostics readiness/DAVE as in S1 | PASS / FAIL / UNVERIFIED |
+| A2 | While the bot has an active session (playing or idle), have the owner leave the configured dedicated voice channel | Sticky safety `stop_reason=no_authorized_participant`; playback stops, bot leaves voice, live run ends; no continuation or rejoin in the same run; final diagnostics report the stop reason and cleanup; retry requires fresh explicit authorization/process/run | PASS / FAIL / UNVERIFIED |
+| A2b | In a fresh run with known participant state where owner is not in the configured voice channel (or invoke `/join` for a different channel), attempt `/join` | Fail-closed guard rejection; `denied_joins` increments; bot does not join; no playback starts and no new panel is created | PASS / FAIL / UNVERIFIED |
 | A3 | `/nowplaying` before any track (or after `/stop`/`/leave`) | Reply `Nothing is playing.` | PASS / FAIL / UNVERIFIED |
-| A4 | Rejoin the configured voice channel as owner after A2, then `/join` again | Bot can join again; no stale participant authorization; diagnostics ready/DAVE as in S1 | PASS / FAIL / UNVERIFIED |
+| A4 | After a normal `/leave` (with owner still/again present in the configured channel) invoke `/join` again; do not use this after an A2 sticky safety stop | Bot joins cleanly; no stale participant authorization; diagnostics ready/DAVE as in S1; after an A2 safety stop a fresh authorized process/run is required instead | PASS / FAIL / UNVERIFIED |
 
 ### B. Playback, fixtures and controlled volume/seek/pause/resume
 
@@ -270,12 +293,12 @@ until the issue is investigated (separate authorization needed for a new run).
 | # | Action | Expected visible/audible result | Result |
 | --- | --- | --- | --- |
 | E1 | `/join`, `/play query=demo`, `/play query=ambient`, `/play query=pulse`, then `/panel` | Panel shows `Music Player`, voice state/channel/generation, playback state/volume/repeat/queue/history/upcoming, now playing with position/duration, upcoming list, and buttons Pause (or Resume when paused), Skip, Stop, Shuffle, Repeat, Previous, Refresh | PASS / FAIL / UNVERIFIED |
-| E2 | Immediately invoke `/panel` again within 2000 ms | Private ephemeral `Panel refresh is throttled; try again shortly.` (slash response, not a panel replacement); after waiting >2 s `/panel` works again | PASS / FAIL / UNVERIFIED |
+| E2 | Immediately invoke slash `/panel` again within 2000 ms after a successful `/panel` or panel Refresh | Immediate private ephemeral slash reply `Panel refresh is throttled; try again shortly.` (normal slash response; no deferred component acknowledgement/follow-up and no edit or replacement of the existing panel); after waiting >2 s `/panel` works again and returns a fresh panel response | PASS / FAIL / UNVERIFIED |
 | E3 | Click panel **Pause**, then **Resume** | Deferred update acknowledged, panel message updates in place to paused state and shows Resume; audio stops/resumes from same position; exactly one panel update per click | PASS / FAIL / UNVERIFIED |
 | E4 | Confirm panel has **no Volume button**; use `/volume` for volume (B3/B3a). Confirm panel **Shuffle** and **Repeat** buttons update upcoming order and cycle repeat mode, with the panel refreshed in place | Panel updates with changed order/repeat mode; audio continues; no volume bypass from panel | PASS / FAIL / UNVERIFIED |
 | E5 | With history present after `/skip`, click panel **Previous** | Playback returns to previous track in history; panel updates in place; no `/previous` slash command exists | PASS / FAIL / UNVERIFIED |
 | E6 | Click panel **Skip**; click panel **Stop** | Skip advances to next queued track; Stop stops playback/clears queue and updates panel in place | PASS / FAIL / UNVERIFIED |
-| E7 | Wait >2 s, click panel **Refresh** (first updates panel in place); quickly click **Refresh** again within 2 s | First refresh updates the panel in place. Second refresh is acknowledged once (deferred component update) and receives a private ephemeral follow-up `Panel refresh is throttled; try again shortly.`; the original music panel message remains intact and is not replaced/destroyed; no duplicate acknowledgement or duplicate panel update | PASS / FAIL / UNVERIFIED |
+| E7 | Wait >2 s, click panel **Refresh** (first updates panel in place); quickly click **Refresh** again within 2 s | First refresh updates the panel in place. Second refresh is a deferred component interaction acknowledged once, then receives one private ephemeral follow-up `Panel refresh is throttled; try again shortly.`; the original music panel message remains intact and is not replaced/destroyed; no duplicate acknowledgement or duplicate panel update | PASS / FAIL / UNVERIFIED |
 | E8 | Keep an old panel message/control visible, then `/leave`, `/join`, `/play query=demo`, `/panel` for a new generation; click an old panel button (for example old Pause or Refresh) | Old-generation control is rejected with private stale/guard feedback after its deferred acknowledgement; the current music panel message remains intact and unchanged; fresh panel control works | PASS / FAIL / UNVERIFIED |
 | E9 | Rapidly click a normal panel button (for example **Pause**) twice within the same moment and/or let a duplicate interaction delivery occur | Only valid state transition is applied; no duplicate acknowledgement or duplicate panel update; panel remains intact and reflects actual state | PASS / FAIL / UNVERIFIED |
 
@@ -283,7 +306,7 @@ until the issue is investigated (separate authorization needed for a new run).
 
 | # | Action | Expected visible/audible result | Result |
 | --- | --- | --- | --- |
-| F1 | Stop live run gracefully with Ctrl+C after all checks (or let bounded run end); use recorded process identity only if emergency stop is truly needed | Console summary shows completion, `shutdown_ms` bounded; final diagnostics `event=final`, `cleanup_complete=true`, `shutdown_bounded=true`, zero active sessions/WebSockets/UDP sockets/players/contexts/DAVE sessions, `stop_reason=none`, safety counters authorized present/0 unauthorized/0 blocked/0 denied; process exits and recorded PID is gone | PASS / FAIL / UNVERIFIED |
+| F1 | Let the bounded live run end gracefully after all checks (preferred with the hidden private launcher; it writes final diagnostics automatically). If launched in an interactive foreground window, one Ctrl+C may be used; if Ctrl+C does not reach the hidden child, do not repeat it or kill by PID alone—wait for bounded end or use the verified recorded process identity fallback only if hung | Console summary shows completion, `shutdown_ms` bounded; final diagnostics `event=final`, `cleanup_complete=true`, `shutdown_bounded=true`, zero active sessions/WebSockets/UDP sockets/players/contexts/DAVE sessions, `stop_reason=none`, safety counters authorized present/0 unauthorized/0 blocked/0 denied; process exits and recorded PID is gone | PASS / FAIL / UNVERIFIED |
 | F2 | Confirm private diagnostics log was captured outside the repo and process identity record exists; inspect without printing secrets | Fresh private diagnostics log contains JSON lines/final summary with no token or private identifiers/paths to share; process identity (name/path/PID/start time) recorded; sanitized summary prepared | PASS / FAIL / UNVERIFIED |
 | F3 | Run read-only `cleanup-plan` on the fresh manifest | Shows the run-created commands as planned deletions and all pre-existing commands preserved; baseline comparison before/after reported; no mutation | PASS / FAIL / UNVERIFIED |
 | F4 | After separate explicit approval, run guarded `cleanup-apply --apply --confirm-deletions <count>` | `ok=true`, confirmed count matches preview, failed=0, ambiguous=0, baseline matches after; manifest `cleanup_status=completed`; no pre-existing command deleted | PASS / FAIL / UNVERIFIED |
@@ -297,9 +320,12 @@ in another voice channel, authorized tester leaves, voice state becomes stale du
 reconnect/resume, playback is blocked unexpectedly, DAVE/transport readiness is false while media
 is attempted, a token/private identifier leaks, or any destructive/unsafe operation is proposed):
 
-1. Prefer Ctrl+C / graceful shutdown; verify final diagnostics and zero active resources. Only if
-   the process is hung, terminate only the recorded process identity (process name + executable
-   path + start time + PID); never kill by PID alone or terminate unrelated processes.
+1. Prefer graceful bounded-run shutdown / one cooperative Ctrl+C; verify final diagnostics and
+   zero active resources. If a hidden launcher child does not receive Ctrl+C, wait for its
+   bounded run end rather than sending repeated interrupts; only if the process is genuinely
+   hung, terminate only the verified recorded process identity (process name + executable path
+   + start time + PID; verify its exact compiled live child if present); never kill by PID alone
+   or terminate unrelated processes.
 2. Record the failing checklist item and sanitized failure category/time; do not publish raw logs.
    Keep the private diagnostics log and process identity record outside the repository.
 3. Do not attempt to continue or "reset" a sticky safety violation in the same process/run.
@@ -314,10 +340,13 @@ is attempted, a token/private identifier leaks, or any destructive/unsafe operat
 
 ## M7-C exit criteria
 
-- The short smoke test **S** runs first; all A-F items are `PASS`, or any `FAIL`/`UNVERIFIED` is
-  recorded honestly with evidence and impact.
+- The short smoke test **S** passed under Blood 0.0.28 at `3709e5f`; all A-F items are `PASS`, or
+  any `FAIL`/`UNVERIFIED` is recorded honestly with evidence and impact for the broader session.
 - The minimal M7-B live result remains a separate historical Blood 0.0.26 record; M7-C does not
   retroactively claim M7-B items as controls verified under Blood 0.0.28.
+- Current candidate offline verification counts are documented in [TESTING.md](TESTING.md),
+  [PERFORMANCE.md](PERFORMANCE.md), README and the private M7-C-0028 correction report; historical
+  test counts remain tied to their original checkpoints.
 - Cleanup restored the pre-existing baseline and no owned resources/processes remain.
 - Verify sanitized diagnostics and record verified process identity privately; keep only a
   sanitized report outside the public repository and add any public summary only after review.

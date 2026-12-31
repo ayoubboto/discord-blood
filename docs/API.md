@@ -13,17 +13,23 @@ Blood 0.0.28 (with 0.0.27) requires explicit `tls.Tls` capabilities/providers an
 - Callers must provide a `tls.Tls` layer at root (`tls.Unaudited` pure-Blood for development/tests, or optional official `tls.awslc` with `tls.awslc.Sys`; `tls.Disabled` fails closed) in the same `provide { ... }` as `http.ClientFetch`/`http.Client.Reactor`/`http.Client.Live` or live Gateway/Voice transports. Consumer packages that name a `tls` layer need a direct `tls` dependency and must remove the old transitive `Grant { via: ["bdiscord", "http", "tls"], ... }`.
 - Root `Grant` entries in `package.blood`/`workspace.blood` require `source:` (`.Blood` or matching `.Git { url, path? }`).
 - `package.lock` moves official `.Blood` packages (`http`, `html`, `schedule`, `tls`, `tls.io`, `verify`) from `v0.0.26` (`5e39bf1d`) to `v0.0.28` (`c3b7430d145e`).
-- Existing REST, Gateway, voice, DAVE, audio and music public APIs are otherwise preserved. `examples/music-bot-production/preflight` now requires Blood 0.0.28; historical M7-B/M7-C live evidence was recorded on Blood 0.0.26.
-- **Verification (final integrated offline checkpoint):** main pure/offline lane **905/905**, explicit music-bot-core pure **10/10** (**915** pure/offline), strict native **22/22** (**937** distinct executions), **87** benchmarks preserved, production **26 pure + 1 native**, voice **113/113**, music-bot **7/7**, workload/poll-budget `ok=true`, fresh consumers and 76-test bot pass, 0 lint findings, corrected 1800 s production-config offline soak recorded (`ok=true`, 0 underruns; synthetic in-process, see [TESTING.md](TESTING.md)). Migration corrections include standalone example/CI/doc fixes, five TLS-provider/HTTPS regressions, M7-C production player config propagation, 30% default/50% test volume ceiling, deferred component panel preservation, corrected soak timing metrics and M7-D polling plan. See [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md) and [TESTING.md](TESTING.md). No live operation was performed under Blood 0.0.28.
+- Existing REST, Gateway, voice, DAVE, audio and music public APIs are otherwise preserved. `examples/music-bot-production/preflight` now requires Blood 0.0.28; historical M7-B live evidence and earlier M7-C offline records were produced under Blood 0.0.26. The accepted M7-C Phase C short encrypted playback smoke test passed under Blood 0.0.28 at `3709e5f`; broader M7-C controls remain not executed/authorized.
+- **Verification (final integrated offline checkpoint after Phase C corrections):** main pure/offline lane **908/908**, explicit music-bot-core pure **10/10** (**918** pure/offline), strict native **22/22** (**940** distinct executions), **87** benchmarks preserved, production **27 pure + 1 native**, voice **115/115**, music-bot **7/7**, workload/poll-budget `ok=true`, fresh consumers and 76-test bot pass, 0 lint findings, corrected 1800 s production-config offline soak recorded (`ok=true`, 0 underruns; synthetic in-process, see [TESTING.md](TESTING.md)). Migration/Phase C corrections include standalone example/CI/doc fixes, five TLS-provider/HTTPS regressions, M7-C production player config propagation, 30% default/50% test ceiling, deferred component panel preservation, corrected soak timing metrics, M7-D polling plan, strict full-record JSON diagnostics (fixed `timing` closing brace), current-track `timing` vs persistent `lifetime` counters with `MusicRuntime.lifetime_metrics`, and updated checklist. See [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md) and [TESTING.md](TESTING.md). Broader live controls were not performed under Blood 0.0.28; the accepted short smoke test is the only live record.
 
 ## 0.17.0 M7-B minimal live verification and M7-C offline preparation (unreleased)
 
-M7-B minimal live verification passed at `ac2734b` on existing dedicated test resources: official
-libdave reached `dave_required=true`/`dave_ready=true`/protocol 1, encrypted outbound
-generated-tone media was transmitted (`frames_played=250`, `frames_encrypted=250`,
-`frames_sent=250`, `bytes_sent=71613`), the owner confirmed the tone was audible, shutdown was
-bounded/clean with zero active resources, and two CreateOnly manifests were cleaned with guarded
-cleanup restoring the 14 pre-existing commands. Broader live controls remain unverified.
+M7-B minimal live verification passed at `ac2734b` on existing dedicated test resources under
+Blood 0.0.26: official libdave reached `dave_required=true`/`dave_ready=true`/protocol 1,
+encrypted outbound generated-tone media was transmitted (`frames_played=250`,
+`frames_encrypted=250`, `frames_sent=250`, `bytes_sent=71613`), the owner confirmed the tone was
+audible, shutdown was bounded/clean with zero active resources, and two CreateOnly manifests
+were cleaned with guarded cleanup restoring the 14 pre-existing commands.
+
+The accepted M7-C Phase C short encrypted playback smoke test passed under Blood 0.0.28 at
+`3709e5f`: DAVE protocol 1, transport mode `aead_aes256_gcm_rtpsize`, owner-confirmed audible
+synthetic Demo Tone, equal 938 frames played/encrypted/sent, `/stop`, `/nowplaying`, bounded clean
+shutdown with zero active resources. The 17 temporary guild commands remain deployed with the
+private manifest and 14 pre-existing commands preserved. Broader live controls remain unverified.
 
 M7-C offline preparation adds/fixes without unrelated rewrites:
 
@@ -52,10 +58,11 @@ M7-C offline preparation adds/fixes without unrelated rewrites:
   benchmarks preserved (57 core + 30 voice/DAVE/audio/music), production **26/26**, voice
   **113/113**, music-bot **7/7**, workload/poll-budget `ok=true` (1/3/5/10/16/31 guilds: 0 missed
   deadlines, 0 ms fairness spread, 21 ms max delivery gap, 1 ms max drift), 0 lint findings.
-  M7-C broader single-owner live controls are prepared in
-  [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md) but **not executed or
-  authorized**; no live operation occurred in this pass. Published `v0.16.0-preview` remains the
-  current release; 0.17.0 is unpublished development.
+  Historical Blood 0.0.26 offline-preparation counts are preserved above. The accepted Phase C
+  short smoke test under Blood 0.0.28 passed at `3709e5f`; M7-C broader single-owner live controls
+  remain prepared in [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md) and are
+  **not executed or authorized**. Published `v0.16.0-preview` remains the current release;
+  0.17.0 is unpublished development.
 
 ## 0.17.0 M7-A offline live-verification preparation (historical checkpoint, unreleased)
 
@@ -69,11 +76,14 @@ audio occurred; M7-B later passed minimally as recorded above.
   is parsed from `GUILD_CREATE` `voice_states` payloads so production safety can know the initial
   participant state from the initial guild snapshot.
 - **Lifetime playback metrics (additive):** `bdiscord_voice.PlaybackLifetimeMetrics` plus
-  `PlaybackLifetimeMetrics.from_metrics`/`.merge`/`.json`, `StreamingAudioPlayer.lifetime_metrics`
-  and `PlaybackSnapshot.lifetime` (default empty). Lifetime delivery counters accumulate at the
-  exact per-track metric reset point; per-track `PlaybackMetrics` reset semantics are unchanged.
-  Soak `frames_played` now uses lifetime counters and asserts guild lifetime frames + cancellation
-  probe pushes equal total sink pushes.
+  `PlaybackLifetimeMetrics.from_metrics`/`.merge`/`.json`, `StreamingAudioPlayer.lifetime_metrics`,
+  `PlaybackSnapshot.lifetime`, `PlayerManager.lifetime_metrics`, and
+  `MusicRuntime.lifetime_metrics(guild_id)` (default empty). Lifetime delivery/timing counters
+  accumulate across track resets and are retained when players are destroyed/leave/shutdown for
+  final session diagnostics; per-track `PlaybackMetrics` reset semantics are unchanged. Soak
+  `frames_played` uses lifetime counters and asserts guild lifetime frames + cancellation probe
+  pushes equal total sink pushes. Production diagnostics expose current-track `timing` separately
+  from persistent session `lifetime` counters.
 - **Reusable music-bot composition (additive):** `music_bot.MusicBotState`,
   `music_bot_state_new`/`music_bot_state_shutdown`, `music_bot_dispatch_slash`/
   `music_bot_dispatch_component`/`music_bot_dispatch_event` allow production-specific wrappers to
@@ -182,6 +192,10 @@ M6.1 is additive and preserves all M6 public APIs and literals. Changes:
   `production_safe_label`. Environment: `MUSIC_BOT_DIAGNOSTICS=off|0|false|on|1|true|json`
   (default off), `MUSIC_BOT_DIAGNOSTICS_INTERVAL_MS` 1000..600000 (default 10000). JSON lines are
   prefixed `MUSIC_BOT_DIAGNOSTICS `. Only fixed status labels and numeric counters are emitted.
+  Every emitted record is strict JSON (current-track timing under `timing`, persistent session
+  counters under `lifetime`; `ProductionSafetyStatus.json` uses JSON string encoding). The
+  `production_diagnostics` tests parse complete records with `bdiscord.decode_json` across
+  periodic/final/startup-failure/shutdown-timeout and redaction paths.
 - **Production cooperative shutdown:** `production_signal_watch` watches SIGINT/SIGTERM and
   requests cooperative `RunControl.stop()`; final diagnostics include `shutdown_duration_ms` and
   `shutdown_bounded`. Emergency fallback requires verifying PID + executable path + recorded

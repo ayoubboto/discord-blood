@@ -40,7 +40,13 @@ Representative in-repo microbenchmarks (3-run medians): `json_decode` 157.0 -> 1
 The 5 measured allocation reductions under 0.0.28 were in `bench_log_async_emit_append`,
 `bench_log_file_append`, `bench_state_file_put`, `bench_state_journal_put` and
 `bench_state_journal_put_durable`; allocator counters in the other 82 benchmarks were unchanged.
-No live Discord operation was performed under Blood 0.0.28.
+The accepted M7-C Phase C short encrypted playback smoke test was performed under Blood 0.0.28
+at `3709e5f` (audible synthetic Demo Tone, equal 938 frames played/encrypted/sent, peer
+submission) and demonstrated the live media path; it is smoke evidence, not a performance
+measurement. The subsequent focused offline correction pass changed production diagnostics JSON
+serialization and lifetime counter retention only—not playback scheduling—so the **87**
+benchmarks remain preserved and no new long soak was required. Broader live controls were not
+performed under Blood 0.0.28.
 
 ## 0.17.0 M7-C corrected production-config soak and final offline measurements (Blood 0.0.28, locally integrated)
 

@@ -1,6 +1,6 @@
 # Threat model (v0.16.0-preview published; unreleased 0.17.0 M7-C / Blood 0.0.28 migration)
 
-This is a concise engineering threat model for the `v0.16.0-preview` release (Blood 0.0.26) and the unreleased 0.17.0 M7-C / Blood 0.0.28 integrated candidate (offline only under 0.0.28). It is not an independent security audit. Blood's `pkg/tls` and crypto packages remain unaudited.
+This is a concise engineering threat model for the `v0.16.0-preview` release (Blood 0.0.26) and the unreleased 0.17.0 M7-C / Blood 0.0.28 integrated candidate. Offline verification is complete and the accepted M7-C Phase C short encrypted playback smoke test passed under Blood 0.0.28 at `3709e5f`; broader M7-C controls remain unexecuted/unauthorized. It is not an independent security audit. Blood's `pkg/tls` and crypto packages remain unaudited.
 
 ## Assets and trust boundaries
 
@@ -89,13 +89,17 @@ This is a concise engineering threat model for the `v0.16.0-preview` release (Bl
   generated-only synthetic audio, explicit stop conditions and guarded cleanup restoring 14
   pre-existing commands: official libdave DAVE was ready (protocol 1), encrypted outbound
   generated-tone media was transmitted and owner-confirmed audible, and shutdown/cleanup were
-  clean with zero active resources. **M7-C** broader single-owner controls are prepared in
+  clean with zero active resources. Under Blood 0.0.28 the accepted **M7-C Phase C short
+  encrypted playback smoke test** passed at `3709e5f` with owner-confirmed audible synthetic
+  Demo Tone, DAVE protocol 1, `aead_aes256_gcm_rtpsize`, equal 938 frames played/encrypted/sent,
+  and bounded clean shutdown; 17 temporary commands remain deployed and 14 pre-existing commands
+  preserved. **M7-C broader single-owner controls** are prepared in
   [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md) but **not executed or
   authorized**; reconnect/RESUME, second-participant/authorization transitions, moderator/DJ
   roles, multi-guild live operation, audio receive/recording and Linux/macOS execution remain
-  unverified. No credentials were read by the agent, no live operation occurred in the M7-C
-  offline-preparation pass, and protocol participant recognition is separate from fail-closed
-  production authorization.
+  unverified. No Discord credentials were read by the agent; only the owner-operated smoke test
+  ran live, and protocol participant recognition remains separate from fail-closed production
+  authorization.
 
 ## M6.1 review reconciliation (unreleased 0.17.0)
 
@@ -116,6 +120,7 @@ This is a concise engineering threat model for the `v0.16.0-preview` release (Bl
   evidence as explicit acceptance gates for DAVE-required live scenarios; transport readiness
   alone is not proof. Unavailable live evidence is classified `UNVERIFIED`; no custom
   cryptography, plaintext fallback or encryption bypass is permitted. No live Discord connection
+outside the accepted owner-operated Phase C smoke test
   was made during M6.1.
 
 ## Out of scope and known limitations

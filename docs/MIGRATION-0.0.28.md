@@ -4,9 +4,13 @@
 > `migration/blood-0.0.28` from `f0b8d80` and locally fast-forward integrated into
 > `develop/0.17.0`; local rollback branch `rollback/develop-0.17.0-blood-0.0.26` preserves
 > `f0b8d80`. The published `v0.16.0-preview` release remains on Blood 0.0.26 and is unchanged.
-> No push, tag, publication, Discord credentials access, Discord connection, deployment/cleanup
-> apply or live operation occurred. Blood 0.0.26 toolchain and all existing private M7-B/M7-C
-> verification artifacts are preserved independently.
+> No push, tag, publication or Discord credentials access occurred during the migration. The
+> migration itself performed no live operation; a later separately authorized M7-C Phase C short
+> encrypted playback smoke test passed under Blood 0.0.28 at `3709e5f` (audible confirmed, DAVE
+> protocol 1, 938 equal frames, bounded clean shutdown; 17 temporary commands remain deployed and
+> 14 pre-existing commands preserved), followed by focused offline diagnostics corrections. Blood
+> 0.0.26 toolchain and all existing private M7-B/M7-C verification artifacts are preserved
+> independently.
 ## 1. Official release change summary
 
 - **Blood 0.0.27** (official notes and `UPGRADE.md` reviewed completely) introduces explicit
@@ -102,8 +106,9 @@ Blood 0.0.26 remains executable independently.
   TLS/HTTPS-provider tests, two deferred-component regressions, one production player-config
   regression, and newly included CI coverage for pure `examples/m52-help`,
   `apps/bdiscord-voice-interop` rollover and the explicit `examples/music-bot-core` step: final
-  integrated verification main pure/offline lane **905/905**, explicit music-bot-core pure
-  **10/10** (**915** pure/offline), strict native **22/22** (**937** distinct executions).
+  integrated verification main pure/offline lane **908/908**, explicit music-bot-core pure
+  **10/10** (**918** pure/offline), strict native **22/22** (**940** distinct executions; includes
+  the post-smoke strict JSON diagnostics and lifetime counter regressions).
 - **Examples/docs/CI:** added the four standalone non-workspace examples (`examples/dx-tour`,
   `feature-tour`, `management-tour`, `minimal-bot`) as Blood 0.0.28 workspace members with local
   `.Path` dependencies and removed stale pre-0.0.28 manifest grants/published-tag claims;
@@ -177,9 +182,9 @@ All measurements are Windows x86-64, same host, offline/no Discord network; host
 
 | Metric | Blood 0.0.26 baseline | Blood 0.0.28 migration |
 | --- | --- | --- |
-| Full suite | **918** (896 pure + 22 strict native) | main pure lane **905** + explicit music-bot-core pure **10** (**915** pure/offline) + strict native **22** = **937** distinct executions (preserves 918 prior tests; adds TLS/HTTPS, deferred-component and production-config regressions plus newly included interop pure/m52-help/core coverage) |
-| Core / voice tests | core pure 723; total 918 | core pure **730** (incl. five TLS/HTTPS tests and two deferred-component tests); full suite **937** distinct incl. explicit core/m52-help/interop pure coverage |
-| Production / voice / music-bot | 26 / 113 / 7 | 26 / 113 / 7 |
+| Full suite | **918** (896 pure + 22 strict native) | main pure lane **908** + explicit music-bot-core pure **10** (**918** pure/offline) + strict native **22** = **940** distinct executions (preserves prior tests; adds TLS/HTTPS, deferred-component, production-config, strict-JSON-diagnostics and lifetime-counter regressions plus newly included interop pure/m52-help/core coverage) |
+| Core / voice tests | core pure 723; total 918 | core pure **730** (incl. five TLS/HTTPS tests and two deferred-component tests); full suite **940** distinct incl. explicit core/m52-help/interop pure coverage; production **27 pure + 1 native**; voice **115/115** |
+| Production / voice / music-bot | 26 / 113 / 7 | 27 / 115 / 7 |
 | Benchmarks preserved | 57 core + 30 voice = 87 | 57 core + 30 voice = 87 |
 | Clean CLI build (fresh compiler DB, PollTasks) | **7,212 ms**, peak WS **1,088.5 MB** | **5,410 ms**, peak WS **1,106.5 MB** |
 | Incremental CLI build (touch edit) | **2,000 ms**, peak WS **139.1 MB** | **1,767 ms**, peak WS **133.5 MB** |
@@ -218,6 +223,20 @@ failed tracks, 2,160 bounded contexts closed/0 active, clean final cleanup, CPU 
 The soak is synthetic in-process codec/sink + synthetic stream provider, not live
 Discord/native-provider audio; observed outliers are reported without asserting a
 host-scheduling cause or claiming improvement over the earlier 600-second migration run.
+
+Post-smoke focused diagnostics corrections (accepted Phase C, Blood 0.0.28): fixed the missing
+`timing` object closing brace in `ProductionDiagnosticsSnapshot.json` and added strict
+full-record JSON parser regressions across lifecycle/failure/redaction/emitted records (also
+JSON-encoding `ProductionSafetyStatus.stop_reason`); added persistent per-guild lifetime counters
+across stop/destroy/leave/shutdown (`PlayerManager`/`MusicRuntime.lifetime_metrics`) and exposed
+current-track `timing` vs session `lifetime` separately in production diagnostics with
+deterministic overrun tests; reconciled the smoke test's 938 equal frames played/encrypted/sent
+(18.76 s at 20 ms/frame) to manual command timing/sampling rather than counter discrepancy; and
+updated the M7-C checklist A1/A2/E2/slash-vs-deferred/panel Refresh/test-count documentation.
+Final offline counts after these corrections: main pure lane **908/908** + explicit
+music-bot-core pure **10/10** (**918** pure/offline) + strict native **22/22** (**940** distinct),
+production **27 pure + 1 native**, voice **115/115**, **87** benchmarks preserved. No playback
+scheduling change or new long soak was required.
 
 ## 8. Documentation/CI and rollback
 

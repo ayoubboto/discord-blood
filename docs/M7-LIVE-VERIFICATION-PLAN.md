@@ -1,4 +1,4 @@
-# M7 live Discord verification plan (M7-A prepared; M7-B minimal live PASSED; M7-C prepared, not executed)
+# M7 live Discord verification plan (M7-A prepared; M7-B minimal live PASSED; M7-C Phase C smoke PASSED, broader controls prepared)
 
 > **Status:** M7-A offline preparation and M7-B **minimal live verification are complete and
 > passed** at commit `ac2734b`: on the owner's existing dedicated test resources, official
@@ -8,17 +8,21 @@
 > were cleaned with guarded cleanup restoring the 14 pre-existing commands. Details are recorded
 > in [TESTING.md](TESTING.md) and [M7B-OWNER-SETUP-GUIDE.md](M7B-OWNER-SETUP-GUIDE.md).
 >
-> **Blood 0.0.28 migration note:** the M7-B live record above was produced under Blood 0.0.26.
-> The Blood 0.0.28 candidate is locally integrated into `develop/0.17.0` and has only offline verification so far; preflight now
-> requires Blood 0.0.28 and root providers include explicit `tls.Unaudited` (or optional
-> `tls.awslc`). No live operation has been performed under Blood 0.0.28 and M7-C remains
+> **Blood 0.0.28 note:** the M7-B live record above was produced under Blood 0.0.26. The Blood
+> 0.0.28 candidate is locally integrated into `develop/0.17.0`; preflight requires Blood 0.0.28
+> and root providers include explicit `tls.Unaudited` (or optional `tls.awslc`). The Phase C
+> short encrypted playback **smoke test passed under Blood 0.0.28** at `3709e5f` (audible
+> confirmed, DAVE protocol 1, equal 938 frames played/encrypted/sent, bounded clean shutdown;
+> 17 temporary commands deployed, 14 pre-existing preserved). Broader M7-C controls remain
 > unauthorized.
 >
-> **M7-C is prepared but NOT executed or authorized.** M7-C is the broader **single-owner**
-> live control session using the three longer quiet generated fixtures (30 s/40 s/25 s) and
-> covering all 17 implemented slash commands and 7 panel buttons listed in
+> **M7-C broader controls are prepared but NOT executed or authorized.** M7-C is the broader
+> **single-owner** live control session using the three longer quiet generated fixtures
+> (30 s/40 s/25 s) and covering all 17 implemented slash commands and 7 panel buttons listed in
 > [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md). It requires separate explicit
 > owner authorization; deployment/cleanup apply requires separate approval of the exact preview.
+> The Phase C smoke test and its focused diagnostics/checklist corrections are complete locally;
+> no cleanup of the 17 deployed commands has been performed.
 > Second-participant, moderator/DJ role, reconnect/RESUME, multi-guild live and audio receive
 > remain separate/unverified and are not part of the first M7-C session. No account/billing/
 > security-setting change, push, merge, tag or publication is part of this work.
@@ -407,23 +411,25 @@ diagnostics for review.
   (**896** pure + **22** strict native), **87** benchmarks preserved, production **26/26**, voice
   **113/113**, music-bot example **7/7**, workload/poll-budget `ok=true` (fairness spread 0 ms,
   max delivery gap 21 ms, max drift 1 ms across 1/3/5/10/16/31 guilds), 0 lint findings.
-  Final integrated Blood 0.0.28 offline verification: main pure/offline lane **905/905** +
-  explicit `examples/music-bot-core` pure **10/10** (**915** pure/offline), strict native
-  **22/22** (**937** distinct executions), 87 benchmarks preserved, production **26 pure + 1
-  native**, voice 113/113, music-bot 7/7, workload `ok=true`, corrected 1800 s production-config
-  soak recorded (`ok=true`, 0 underruns; synthetic in-process), fresh
+  Final integrated Blood 0.0.28 offline verification after accepted Phase C smoke-test corrections:
+  main pure/offline lane **908/908** + explicit `examples/music-bot-core` pure **10/10** (**918**
+  pure/offline), strict native **22/22** (**940** distinct executions), 87 benchmarks preserved,
+  production **27 pure + 1 native**, voice 115/115, music-bot 7/7, workload `ok=true`, corrected
+  1800 s production-config soak recorded (`ok=true`, 0 underruns; synthetic in-process), fresh
   consumers and 76-test bot pass, 0 lint findings (see [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md)
-  and [TESTING.md](TESTING.md)).
+  and [TESTING.md](TESTING.md)). Phase C live smoke test passed under Blood 0.0.28 at `3709e5f`;
+  broader M7-C controls remain unauthorized.
 - **Blood 0.0.28 compiler migration (locally integrated fast-forward into `develop/0.17.0`;
   unpublished; rollback branch `rollback/develop-0.17.0-blood-0.0.26` preserves `f0b8d80`):**
-  offline verification only under verified Blood 0.0.28: main pure lane **905/905** + explicit
-  music-bot-core pure **10/10** (**915** pure/offline), strict native **22/22** (**937** distinct),
-  87 benchmarks preserved, production **26 pure + 1 native**, voice 113/113, music-bot 7/7,
-  workload `ok=true`, fresh consumers and 76-test bot pass, 0 lint findings, corrected 1800 s
-  production-config soak recorded (`ok=true`, 0 underruns; synthetic in-process); preflight now
-  requires Blood 0.0.28. Root providers use pure-Blood `tls.Unaudited`
-  (optional official `tls.awslc` opt-in); no live operation was performed under Blood 0.0.28.
-  See [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md).
+  offline verification under verified Blood 0.0.28 after accepted Phase C corrections: main pure
+  lane **908/908** + explicit music-bot-core pure **10/10** (**918** pure/offline), strict native
+  **22/22** (**940** distinct), 87 benchmarks preserved, production **27 pure + 1 native**, voice
+  115/115, music-bot 7/7, workload `ok=true`, fresh consumers and 76-test bot pass, 0 lint
+  findings, corrected 1800 s production-config soak recorded (`ok=true`, 0 underruns; synthetic
+  in-process); preflight requires Blood 0.0.28. Root providers use pure-Blood `tls.Unaudited`
+  (optional official `tls.awslc` opt-in). Phase C short encrypted playback smoke test passed live
+  under Blood 0.0.28 at `3709e5f`; broader controls remain unauthorized. See
+  [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md).
 - **M7-C (broader single-owner controls):** prepared in
   [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md) and **not executed or
   authorized**. It covers all 17 implemented slash commands and 7 panel buttons, with separate

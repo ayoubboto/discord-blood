@@ -100,10 +100,10 @@ Complete migration record: [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md).
 | Check | Result |
 | --- | --- |
 | Workspace check / lint | `ok: check` / `ok: 0 lint findings` across full CI package list (core, voice/providers including interop, workload, CLI/hello/benches, all 20 examples including standalone tours/minimal-bot/m52-*) |
-| Main pure/offline lane (`--skip-tag native`) | `picked=905 executed=905 passed=905 failed=0 skipped=0 refused=0` (includes SDK 730, voice 113, hello 17, interop pure rollover 1, m52-help 1, voice/music examples and production 26) |
+| Main pure/offline lane (`--skip-tag native`) | `picked=908 executed=908 passed=908 failed=0 skipped=0 refused=0` (includes SDK 730, voice 115, hello 17, interop pure rollover 1, m52-help 1, voice/music examples and production 27) |
 | Explicit `examples/music-bot-core` pure step | `picked=10 executed=10 passed=10 failed=0 skipped=0 refused=0` (explicit separate CI step because the combined target selector omits dependency package tests) |
 | Strict native lane (`--tag native`) | `picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0` (voice-dave 6, voice-opus 8, voice-ffmpeg 1, voice-interop 1, voice-workload 5, production 1) |
-| Package counts | `apps/bdiscord` pure **730/730**; `apps/hello` **17/17**; `apps/bdiscord-voice` **113/113**; `examples/music-bot-production` **26 pure + 1 native**; `examples/music-bot` **7/7**; `examples/music-bot-core` **10/10**; `apps/bdiscord-voice-workload` **5 native**; music-bot simulator all scenarios `true`; offline tours/commands-tour pass |
+| Package counts | `apps/bdiscord` pure **730/730**; `apps/hello` **17/17**; `apps/bdiscord-voice` **115/115**; `examples/music-bot-production` **27 pure + 1 native**; `examples/music-bot` **7/7**; `examples/music-bot-core` **10/10**; `apps/bdiscord-voice-workload` **5 native**; music-bot simulator all scenarios `true`; offline tours/commands-tour pass |
 | CLI / showcase | `blood build --dev apps/bdiscord-cli` and `apps/hello` pass; `bdiscord --version` prints `bdiscord 0.16.0`; `showcase --demo` prints Components V2 panel output |
 | Missing-provider / negative checks | Missing libopus/libdave paths fail closed with diagnostics; production `help` exit 0; missing-env `plan` exit 2; `deploy` without preview/apply exit 2; `cleanup-apply` without apply exit 2; demo `music-bot -- live` fail-closed exit 2; preflight positive **11/11** (`blood_compiler` = 0.0.28), negative wrong-commit/missing-libopus exit 1 with actionable failures |
 | Workload / native providers | Final `scripts/run-workload.ps1` overall `ok=true` (raw [workload-0.17.0-m7c-0.0.28.json](workload-0.17.0-m7c-0.0.28.json)): native 3-guild **121** frames verified through official libopus+libdave, 14 contexts/6 DAVE sessions closed, final 0; scale 1/3/5/10/16, capacity 31, stress 32x2, concurrency all pass; process CPU avg **21.271%** over **6.758 s**. Earlier migration run: 21.414% over 6.786 s (0.0.26 same run: 22.685% / 6.819 s) |
@@ -113,7 +113,7 @@ Complete migration record: [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md).
 | Earlier 600-second migration soak (historical) | `scripts/run-soak.ps1 -Seconds 600` under Blood 0.0.28 (raw [soak-0.17.0-migration-0.0.28.json](soak-0.17.0-migration-0.0.28.json)): `ok=true`, elapsed **600,005 ms**, 3 guilds, **90,138** frames played = **90,258** sink pushes - **120** cancel ops (exact lifetime match), **0** underruns, **0** overruns, drift median/p95/p99/max **5/9/10/22 ms**, post-recovery max drift **22 ms**, late frames **81,333**, missed deadlines **3** (0.0033%), max consecutive late **39**, cadence avg/max gap **19/36 ms**, catch-up bursts **3** / max catch-up frames **2**, max delivery gap **36 ms**, dropped/skipped/delayed **0/0/0**, buffer high-water **25**, track-queue high-water **9**, **183** tracks started/180 ended/0 failed; 120 cancel probes avg **3,380 ns**/max **6,800 ns**; 120 provider cycles/0 errors; **726** contexts opened/closed/reset max active **6** final **0**; RSS start/peak/end **4,063,232/5,521,408/5,521,408** bytes; process CPU **6.578 s** over 600.881 s (**1.095%** avg); working set **5,386,240/5,521,408/5,500,928** bytes; private **3,018,752/3,022,848/2,928,640** bytes; handles **59/59/59**, threads **4/4/1** over **593** samples; cumulative heap **4,569,781,992** bytes / **3,931,398** allocations (not live memory). Clean final cleanup; 0.0.26 M7-C 600 s soak ([soak-0.17.0-migration-0.0.26.json](soak-0.17.0-migration-0.0.26.json)) had 3 overruns/max drift 359 ms/840 missed deadlines over 90,078 frames (observed outlier; historical cause not established and no host-scheduling attribution or improvement claim) |
 | Fresh isolated consumers | Against local snapshot of final integrated code: core 6 deps 1/1 run exit 2 without token; voice 7 deps 1/1 `voice-consumer-ok=true`; Opus 8 deps/FFI 1/1 version 1.6.1 active=0; DAVE 8 deps/FFI 1/1 protocol=1 active=0 logs=7; FFmpeg 8 deps/FFI (8 deps) 1/1 available=true missing_fail_closed=true; all lock/check/lint/test/build/run pass |
 | Standalone private bot (isolated temp copy) | 6 deps, check ok, lint 0, **76/76** tests, build ok against final integrated snapshot after applying Blood 0.0.28 manifest/provider migration in the temporary copy (add direct `tls` dep, remove transitive tls grant, provide `tls.Unaudited` in live/root/test scopes); original private bot and launchers untouched |
-| Live Discord / M7-C | **Not performed/authorized.** M7-B minimal live result remains historical Blood 0.0.26 evidence; no live operation under Blood 0.0.28 |
+| Live Discord / M7-C | Accepted Phase C **short encrypted playback smoke test passed under Blood 0.0.28** at `3709e5f` (DAVE protocol 1, `aead_aes256_gcm_rtpsize`, owner-confirmed audible Demo Tone, equal **938** frames played/encrypted/sent, `/stop` + `/nowplaying`, bounded clean shutdown including zero active resources; 17 temporary commands remain deployed, 14 pre-existing preserved). **Broader M7-C controls not executed/authorized**; M7-B remains historical Blood 0.0.26 evidence |
 
 **Migration limitations:** AWS-LC/Argon2 opt-in provider (`tls.awslc`/`crypto.awslc`) was
 assessed from the official 0.0.28 package source/manifests and not required or built locally for
@@ -161,6 +161,49 @@ Actions remain unverified; historical Blood 0.0.26 verification/live records rem
   closed/0 active, and clean final resource cleanup. This is synthetic in-process offline
   evidence, not live Discord/native-provider audio; observed outliers are reported without
   asserting a host-scheduling cause.
+
+### Accepted Phase C live smoke test and focused diagnostics corrections (Blood 0.0.28)
+
+- **Accepted live smoke test:** Phase B CreateOnly deployed 17 temporary guild commands with 0
+  collisions while preserving 14 pre-existing commands and the private manifest. The Phase C
+  owner-operated short encrypted playback smoke test passed at candidate `3709e5f`: Gateway/voice
+  ready, official libdave integrity/loaded/protocol 1, transport `aead_aes256_gcm_rtpsize`,
+  owner-confirmed audible synthetic Demo Tone, equal **938 frames played/encrypted/sent**, `/stop`
+  and `/nowplaying` matched expected replies, bounded clean shutdown **50 ms** with zero active
+  sessions/WebSockets/UDP/players/contexts/DAVE sessions, `cleanup_complete=true`, safety
+  `authorized=1`/`unauthorized=0`/`stop_reason=none`. Manifest preserved; no cleanup/redeploy.
+- **Invalid diagnostics JSON root cause/fix:** `ProductionDiagnosticsSnapshot.json` opened the
+  nested `timing` object but omitted its closing `}` before `reconnects`, making every periodic/
+  final/failure record invalid strict JSON. Fixed the closing brace, added JSON-string encoding
+  for `ProductionSafetyStatus.stop_reason`, and added deterministic tests that parse complete
+  records with `bdiscord.decode_json` across `periodic`, `final`, `startup_failure` and
+  `shutdown_timeout`, nested timing/lifetime/media/safety objects, redacted unknown values, and
+  the emitted `MUSIC_BOT_DIAGNOSTICS ` record after prefix removal. Existing redaction protections
+  remain; no credentials/identifiers are serialized.
+- **Audio overrun accounting root cause/fix:** the live peak overrun existed in the current
+  playback player metrics during playback, but the final snapshot was built after
+  `MusicRuntime.shutdown` destroyed/cleared players, so it fell back to zero metrics. `PlayerManager`
+  now retains a bounded per-guild retired `PlaybackLifetimeMetrics` across player destroy/shutdown;
+  `PlayerManager.lifetime_metrics`/`MusicRuntime.lifetime_metrics(guild_id)` expose cumulative
+  session counters; production diagnostics now emit current-track `timing` and persistent
+  `lifetime` separately, so final diagnostics retain the session's overruns/frames while showing
+  current-track timing as zero after teardown. Deterministic voice/player/runtime regressions
+  generate an overrun (tick gap > `max_catchup_ms`) and verify retention across stop,
+  `destroy_player` and shutdown; production diagnostics tests verify lifetime serialization.
+- **Playback duration reconciliation:** equal 938 played/encrypted/sent frames at 20 ms/frame =
+  **18.76 s**. A sampled playing snapshot already showed 747 frames (14.94 s), and no
+  encrypt/send/drop mismatch was observed. The owner's ~5 s is an approximate intentional-listen
+  estimate; manual `/stop` timing, Discord command delivery/processing, and 5-second diagnostic
+  sampling explain the difference. No counter discrepancy or scheduling defect is established;
+  no playback timing change or long soak was made.
+- **Checklist corrections:** updated public/private M7-C checklist A1 (joining while already
+  connected fails closed; no duplicate session/reset), A1b/A2/A2b/A4 (owner leaving during active
+  session triggers sticky `no_authorized_participant` stop/leave/end-run; fresh run required;
+  fresh-run absent-owner `/join` denied), E2 (slash `/panel` throttle is an immediate private
+  ephemeral slash response sharing the 2s guild refresh timer, distinct from deferred component
+  interactions), E7 (deferred ack + private follow-up preserving the original panel Refresh
+  message), F1 shutdown guidance for hidden launcher bounded end/verified identity fallback, and
+  current test-count documentation. Panel Refresh preservation tests remain intact.
 
 ## 0.17.0 M7-B minimal live verification and M7-C offline preparation (historical Blood 0.0.26 checkpoint)
 

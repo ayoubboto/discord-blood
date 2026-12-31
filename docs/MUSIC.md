@@ -18,13 +18,17 @@ resources: DAVE handshake/ready (`dave_required=true`, `dave_ready=true`, protoc
 encrypted outbound generated-tone playback (`frames_played=250`, `frames_encrypted=250`,
 `frames_sent=250`, `bytes_sent=71613`), owner confirmed the tone was **audible**, bounded clean
 shutdown (`cleanup_complete=true`, `shutdown_bounded=true`, zero active resources) and guarded
-cleanup restoring 14 pre-existing commands after both CreateOnly cycles. **M7-C broader
-single-owner control testing is prepared but NOT executed or authorized**; see
-[M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md). Broader slash/panel control
-live behavior, reconnect/RESUME, second-participant/authorization cases, moderator/DJ roles,
-multi-guild live operation, audio receive/recording, Linux/macOS and GitHub Actions remain
-unverified. No live operation or publication is part of the M7-C offline-preparation pass;
-published `v0.16.0-preview` remains the current release and 0.17.0 is unpublished development.
+cleanup restoring 14 pre-existing commands after both CreateOnly cycles. **M7-C Phase C short
+encrypted playback smoke test passed under Blood 0.0.28 at `3709e5f`** (DAVE protocol 1,
+`aead_aes256_gcm_rtpsize`, owner-confirmed audible Demo Tone, equal 938 frames
+played/encrypted/sent, `/stop` + `/nowplaying`, bounded clean shutdown; 17 temporary guild
+commands remain deployed with the private manifest and 14 pre-existing commands preserved).
+**M7-C broader single-owner functional control testing is prepared but NOT executed or
+authorized**; see [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md). Broader
+slash/panel control live behavior, reconnect/RESUME, second-participant/authorization cases,
+moderator/DJ roles, multi-guild live operation, audio receive/recording, Linux/macOS and GitHub
+Actions remain unverified; no cleanup/deletion occurred after the smoke test. Published
+`v0.16.0-preview` remains the current release and 0.17.0 is unpublished development.
 
 **Default synthetic catalog (M7-C preparation):** three quiet deterministic generated-tone
 fixtures, long enough to exercise controls in one bounded session: `demo`/Demo Tone 440 Hz
@@ -37,15 +41,19 @@ the controlled safety ratio: default **30%**, configured initial range **1-50%**
 (above-ceiling requests are rejected privately without changing volume). The general SDK volume
 range remains 0-200%. Production pump cadence is anchored to `MUSIC_BOT_PUMP_MS` (default 20 ms).
 
-**Blood 0.0.28 migration (locally integrated into `develop/0.17.0`, offline only under 0.0.28):** production live/CLI entry points
+**Blood 0.0.28 migration (locally integrated into `develop/0.17.0`, unpublished):** production live/CLI entry points
 provide pure-Blood `tls.Unaudited` in the root provider block (explicit `tls.Tls` capability);
 `examples/music-bot` offline `plan` and production live/plan/deploy/preflight paths retain their
 behavior, and preflight now requires Blood 0.0.28. Music example verification under 0.0.28:
-music-bot **7/7**, music-bot-core **10/10**, production **26 pure + 1 native**, main pure lane **905** + explicit core **10** + strict native **22** (**937** distinct),
+music-bot **7/7**, music-bot-core **10/10**, production **27 pure + 1 native**, main pure lane **908** + explicit core **10** + strict native **22** (**940** distinct),
 workload/poll-budget `ok=true`, corrected 1800 s production-config soak recorded (`ok=true`, 0
 underruns; synthetic in-process, see [TESTING.md](TESTING.md)), 0 lint findings. M7-B live verification at
-`ac2734b` was recorded under Blood 0.0.26; no live operation has been performed under Blood
-0.0.28. See [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md).
+`ac2734b` was recorded under Blood 0.0.26; the accepted M7-C Phase C short encrypted playback smoke
+test passed under Blood 0.0.28 at `3709e5f` (audible confirmed, clean bounded shutdown); broader
+live controls were not performed. Focused diagnostics corrections after the smoke test fixed strict
+JSON serialization and added persistent lifetime vs current-track counters. See
+[MIGRATION-0.0.28.md](MIGRATION-0.0.28.md), [TESTING.md](TESTING.md) and the updated
+[M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md).
 
 ## M6.1 review reconciliation and timing/fairness corrections (0.17.0)
 
@@ -54,6 +62,12 @@ underruns; synthetic in-process, see [TESTING.md](TESTING.md)), 0 lint findings.
   `PlaybackMetrics` adds separate original-lateness, missed-deadline, consecutive-late,
   catch-up-burst, max-delivery-gap and delayed-frame counters while existing drift fields remain
   post-recovery scheduling drift. `AudioSink.push` receives the original deadline.
+- **Production diagnostics timing lifetime:** `ProductionDiagnosticsSnapshot.json()` now emits
+  strict JSON with current-track counters under `timing` and persistent session counters under
+  `lifetime`; `MusicRuntime.lifetime_metrics(guild_id)` and `PlayerManager.lifetime_metrics`
+  retain cumulative metrics across stop/destroy/leave/shutdown so final diagnostics preserve
+  session overruns and frames even after player teardown. Regression tests generate a
+  deterministic overrun and verify retention through destruction/shutdown.
 - **Soak instrumentation:** corrected soak output separates original-deadline lateness
   (`original_deadline_lateness_*` from the sink, which receives the original pre-reanchor due
   time) from post-recovery drift (`post_recovery_max_drift_ms`, against the effective scheduled
@@ -434,9 +448,10 @@ lock; all playback state lives in `MusicRuntime`.
 ## Platform limits and status
 
 - Windows x86-64 offline verification is complete for this checkpoint; Linux/macOS and GitHub
-  Actions remain unverified/billing-blocked. Live Discord coverage is limited to the recorded
-  M7-B minimal DAVE/encrypted audible media/shutdown/cleanup pass at `ac2734b`; M7-C controls are
-  prepared but not executed/authorized. libdave pins platform hashes; libopus pins only the source
+  Actions remain unverified/billing-blocked. Live Discord coverage includes the historical M7-B
+  minimal pass at `ac2734b` (Blood 0.0.26) and the accepted M7-C Phase C short encrypted playback
+  smoke test under Blood 0.0.28 at `3709e5f`; broader M7-C controls are prepared but not
+  executed/authorized. libdave pins platform hashes; libopus pins only the source
   archive and Windows x64 DLL, requiring explicit verified hashes on other platforms. Native
   provider tests are tagged `native` and run in a strict lane that fails when providers are
   missing. CI installs/runs native providers only on trusted push/workflow_dispatch runs, never

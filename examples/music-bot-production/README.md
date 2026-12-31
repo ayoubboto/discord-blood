@@ -230,7 +230,9 @@ or authorized.
 
 Diagnostics are disabled by default. Enable with `MUSIC_BOT_DIAGNOSTICS=json` (or `on`/`1`) and
 optionally set `MUSIC_BOT_DIAGNOSTICS_INTERVAL_MS` (1000..600000, default 10000). Each line is
-machine-readable JSON prefixed with `MUSIC_BOT_DIAGNOSTICS `. Periodic snapshots report connection
+strict machine-readable JSON prefixed with `MUSIC_BOT_DIAGNOSTICS ` (current-track timing under
+`timing`, persistent session counters under `lifetime`; records are parsed as complete JSON in
+the production tests). Periodic snapshots report connection
 phase, transport/DAVE/audio/playback/media readiness, `transport_encryption_ready`, negotiated
 DAVE protocol version, DAVE provider metadata (`dave_provider_available`,
 `dave_provider_integrity_verified`, `dave_provider_library_loaded`,

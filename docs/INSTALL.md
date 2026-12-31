@@ -325,7 +325,8 @@ FFI entry. For real audio playback, add the optional official providers below.
   before Gateway connection. M7-B minimal live verification passed at `ac2734b`
   (DAVE-encrypted audible generated tone, clean shutdown, guarded cleanup restored 14
   pre-existing commands). Dedicated resource setup/guardrails are in
-  [M7B-OWNER-SETUP-GUIDE.md](M7B-OWNER-SETUP-GUIDE.md); the prepared broader single-owner M7-C
+  [M7B-OWNER-SETUP-GUIDE.md](M7B-OWNER-SETUP-GUIDE.md); the M7-C Phase C short encrypted playback
+  smoke test passed under Blood 0.0.28 at `3709e5f`, and the updated broader single-owner M7-C
   control checklist is in [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md) and is
   not executed/authorized. Live operations require separate explicit authorization.
 - **Local source catalog:** add `MusicCatalogEntry` values to `MusicBotConfig.catalog` using
