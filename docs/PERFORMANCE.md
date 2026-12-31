@@ -2,7 +2,25 @@
 
 This document records reproducible native Blood measurements for the SDK hot paths. It is a baseline, not a cross-machine comparison. Re-run on the same machine and compiler before comparing changes.
 
-## 0.17.0 Blood 0.0.28 compiler migration comparison (locally integrated, unpublished)
+## 0.17.0 Blood 0.0.29 migration verification (unreleased `feat/voice-audio-0.17.0`)
+
+Windows x86-64, Blood 0.0.29, offline. All **87** benchmarks remain present and pass (`ok=true`;
+**57** core + **30** voice/DAVE/audio/music) with raw files
+[`performance-baseline-0.17.0-0.0.29-core.json`](performance-baseline-0.17.0-0.0.29-core.json)
+and [`performance-baseline-0.17.0-0.0.29-voice.json`](performance-baseline-0.17.0-0.0.29-voice.json)
+(`--samples 5 --min-ms 50 --json`). This was a single host run with wide dispersion: compared
+with the 0.0.28 raw runs, median per-benchmark delta was **+1.52%** on core (24 faster/33 slower)
+and **+9.31%** on voice/DAVE/audio/music (9 faster/21 slower); allocation counters were
+unchanged on 81/87 (six core counters differed). Variance is consistent with host/compiler
+conditions, no benchmark path changed except internal stream FD ownership in pure voice, and
+**no performance improvement is claimed**. The workload/poll-budget runner passed
+(`ok=true`, [workload-0.17.0-0.0.29.json](workload-0.17.0-0.0.29.json), process CPU avg
+**22.754%** over **6.661 s**, native 3-guild 121 frames through official libopus+libdave,
+14 contexts/6 DAVE sessions closed). No new soak was run because no playback scheduling or
+pump-cadence path changed; the corrected 1800 s production-config soak remains historical
+Blood 0.0.28 evidence (see below). No live Discord operation occurred under Blood 0.0.29.
+
+## 0.17.0 Blood 0.0.28 compiler migration comparison (historical checkpoint, locally integrated, unpublished)
 
 Measured Windows x86-64, same host, offline/no Discord network, with official Blood 0.0.26 vs
 verified official Blood 0.0.28; host-load variance applies and no broad speedup claim is made.
