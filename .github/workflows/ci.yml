@@ -37,7 +37,9 @@ jobs:
         shell: bash
         run: sh scripts/install-libdave.sh
       - name: Test (native engine, pure/offline lane)
-        run: blood test --engine native --skip-tag native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg apps/bdiscord-voice-workload examples/m52-help examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot-core examples/music-bot examples/music-bot-production
+        run: blood test --engine native --skip-tag native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg apps/bdiscord-voice-interop apps/bdiscord-voice-workload examples/m52-help examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot-core examples/music-bot examples/music-bot-production
+      - name: Test (music-bot-core pure example, explicit coverage)
+        run: blood test --engine native --skip-tag native examples/music-bot-core
       - name: Native libdave measurement smoke test (trusted runs only)
         if: github.event_name != 'pull_request'
         shell: bash
@@ -162,7 +164,9 @@ jobs:
         shell: pwsh
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-libdave.ps1
       - name: Test (native engine, pure/offline lane)
-        run: blood test --engine native --skip-tag native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg apps/bdiscord-voice-workload examples/m52-help examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot-core examples/music-bot examples/music-bot-production
+        run: blood test --engine native --skip-tag native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg apps/bdiscord-voice-interop apps/bdiscord-voice-workload examples/m52-help examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot-core examples/music-bot examples/music-bot-production
+      - name: Test (music-bot-core pure example, explicit coverage)
+        run: blood test --engine native --skip-tag native examples/music-bot-core
       - name: Native libdave measurement smoke test (trusted runs only)
         if: github.event_name != 'pull_request'
         shell: pwsh

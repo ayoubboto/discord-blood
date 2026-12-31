@@ -4,7 +4,7 @@
 
 ### Offline verification (no credentials)
 
-Run from the workspace root with Blood 0.0.28 (unreleased `migration/blood-0.0.28` branch; published `v0.16.0-preview` remains on Blood 0.0.26) and a native linker toolchain:
+Run from the workspace root with Blood 0.0.28 (unreleased locally integrated `develop/0.17.0` candidate; published `v0.16.0-preview` remains on Blood 0.0.26) and a native linker toolchain:
 
 ```sh
 blood check apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-bench
@@ -33,13 +33,14 @@ Live checks are optional and must use a dedicated test application, a dedicated 
 
 Internal live tooling and runbooks are kept outside the public repository; public source and platform archives contain only the public tree (`.releaseignore` is enforced by `tools/package-public.ps1`, and `.gitattributes export-ignore` omits non-distribution metadata from `git archive` packages).
 
-## Blood 0.0.28 compiler compatibility and isolated migration (Windows x86-64, Blood 0.0.28, `migration/blood-0.0.28`)
+## Blood 0.0.28 compiler compatibility, local integration and M7-C corrections (Windows x86-64, Blood 0.0.28, `develop/0.17.0`)
 
-This is the **current unreleased checkpoint** on isolated local branch
-`migration/blood-0.0.28` (created from `f0b8d80` on `develop/0.17.0`; not merged, pushed,
-tagged or published). Published `v0.16.0-preview` remains the current release on Blood 0.0.26.
-No live Discord operation, credential access, deployment/cleanup apply or GPU/network service was
-performed in this migration pass. Official Blood 0.0.28 Windows x86-64 release archive
+This is the **current unreleased locally integrated checkpoint** on
+`develop/0.17.0` (locally fast-forwarded from `migration/blood-0.0.28`; `f0b8d80` is preserved on
+local rollback branch `rollback/develop-0.17.0-blood-0.0.26`; nothing was pushed, tagged or
+published). Published `v0.16.0-preview` remains the current release on Blood 0.0.26. No live
+Discord operation, credential access, deployment/cleanup apply or GPU/network service was
+performed under Blood 0.0.28. Official Blood 0.0.28 Windows x86-64 release archive
 (SHA-256 `096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b`) was hash-verified before
 execution and extracted into a versioned local toolchain directory; Blood 0.0.26 remains intact.
 Complete migration record: [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md).
@@ -74,9 +75,22 @@ Complete migration record: [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md).
 - Explicit `tls.Tls` capability wiring added to live Gateway/Voice transport layers/functions and
   live Client entry points; root CLI/tests/examples provide pure-Blood `tls.Unaudited` (no extra
   native dependency). Official `tls.awslc`/`crypto.awslc` remain optional opt-in alternatives.
-- New regression `apps/bdiscord/tls_provider_tests.blood`: (1) `tls.Disabled` over a reachable
-  local TCP peer fails closed with `http.TlsErrorKind.Disabled`; (2) `tls.Unaudited` wires the
-  standard `http.ClientFetch` layer for a local loopback request (200 `ok`).
+- TLS provider regressions `apps/bdiscord/tls_provider_tests.blood` (five tests): (1) `tls.Disabled`
+  over a reachable local TCP peer fails closed with `http.TlsErrorKind.Disabled`; (2) `tls.Unaudited`
+  wires the standard `http.ClientFetch` layer for a local loopback request (200 `ok`); (3)
+  controlled localhost HTTPS with synthetic in-test P-256 certificates and an isolated `TlsRoots`
+  test layer succeeds (200 `hello-https`); (4) a wrong hostname is rejected as
+  `http.TlsErrorKind.HostnameMismatch`; (5) an untrusted root is rejected as
+  `http.TlsErrorKind.UnknownCa`, and repeated fresh-scope success/failure cycles leave
+  `ClientFetchCtrl.open_body_count() == 0` with the provider reusable. No system trust store
+  change, validation disabling or external service is involved; `tls.Unaudited` remains unaudited
+  and no audited TLS or production security is claimed.
+- M7-C corrections: production player config propagation and 30% default / controlled 50% volume
+  ceiling regressions in `examples/music-bot-production`; deferred-component and throttled music
+  panel Refresh private-follow-up/panel-preservation regressions in
+  `apps/bdiscord/deferred_component_tests.blood` and `examples/music-bot-core`; corrected soak
+  metric names/lifetime max drift and effective production soak config in
+  `apps/bdiscord-voice-soak`. See the final M7-C section below.
 - `examples/music-bot-production/preflight` now expects `blood 0.0.28` (negative tests updated
   to reject 0.0.26/0.0.25). CI compiler pins/checksums and current-facing docs updated to
   0.0.28; historical 0.0.26 M7-B/M7-C/live records preserved and labeled.
@@ -85,19 +99,20 @@ Complete migration record: [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md).
 
 | Check | Result |
 | --- | --- |
-| Workspace check / lint | `ok: check` / `ok: 0 lint findings` across CI package list (core, voice/providers, workload, CLI/hello/benches, voice/music examples) |
-| Full native suite | `picked=919 executed=919 passed=919 failed=0 skipped=0 refused=0` (**897** pure/offline + **22** strict native) |
-| Pure/offline lane (`--skip-tag native`) | `picked=897 executed=897 passed=897 failed=0 skipped=0 refused=0` |
-| Strict native lane (`--tag native`) | `picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0` |
-| Package counts | `apps/bdiscord-voice` **113/113**, `examples/music-bot-production` **26/26**, `examples/music-bot` **7/7**, `examples/music-bot-core` **11/11**, `apps/bdiscord-voice-workload` **5/5**; music-bot simulator all scenarios `true`; commands-tour pass |
+| Workspace check / lint | `ok: check` / `ok: 0 lint findings` across full CI package list (core, voice/providers including interop, workload, CLI/hello/benches, all 20 examples including standalone tours/minimal-bot/m52-*) |
+| Main pure/offline lane (`--skip-tag native`) | `picked=905 executed=905 passed=905 failed=0 skipped=0 refused=0` (includes SDK 730, voice 113, hello 17, interop pure rollover 1, m52-help 1, voice/music examples and production 26) |
+| Explicit `examples/music-bot-core` pure step | `picked=10 executed=10 passed=10 failed=0 skipped=0 refused=0` (explicit separate CI step because the combined target selector omits dependency package tests) |
+| Strict native lane (`--tag native`) | `picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0` (voice-dave 6, voice-opus 8, voice-ffmpeg 1, voice-interop 1, voice-workload 5, production 1) |
+| Package counts | `apps/bdiscord` pure **730/730**; `apps/hello` **17/17**; `apps/bdiscord-voice` **113/113**; `examples/music-bot-production` **26 pure + 1 native**; `examples/music-bot` **7/7**; `examples/music-bot-core` **10/10**; `apps/bdiscord-voice-workload` **5 native**; music-bot simulator all scenarios `true`; offline tours/commands-tour pass |
 | CLI / showcase | `blood build --dev apps/bdiscord-cli` and `apps/hello` pass; `bdiscord --version` prints `bdiscord 0.16.0`; `showcase --demo` prints Components V2 panel output |
 | Missing-provider / negative checks | Missing libopus/libdave paths fail closed with diagnostics; production `help` exit 0; missing-env `plan` exit 2; `deploy` without preview/apply exit 2; `cleanup-apply` without apply exit 2; demo `music-bot -- live` fail-closed exit 2; preflight positive **11/11** (`blood_compiler` = 0.0.28), negative wrong-commit/missing-libopus exit 1 with actionable failures |
-| Workload / native providers | `scripts/run-workload.ps1` overall `ok=true`; native 3-guild **121** frames verified through official libopus+libdave, 14 contexts/6 DAVE sessions closed, final 0; scale 1/3/5/10/16, capacity 31, stress 32x2, concurrency all pass; process CPU avg **21.414%** over **6.786 s** (0.0.26 same run: 22.685% / 6.819 s) |
-| Poll-budget (1/3/5/10/16/31) | 0.0.28 tick median **1814/5146/6719/7598/8941/12715 us**, tick max **2319/5746/9260/9500/11165/15877 us**, idle polls **40/120/160/160/160/160**, 0 missed deadlines, fairness spread 0 ms, max delivery gap 21 ms, max drift 1 ms, `ready_guilds=guild_count`, `play_failures=0` (0.0.26 same run: tick median 1754/5022/6904/8214/9605/13531 us, same fairness/deadline/cleanup results) |
-| Benchmarks | **57/57** core and **30/30** voice/DAVE/audio/music preserved (`ok=true`; 3 runs each compiler, `--samples 5 --min-ms 50 --json`). Median per-benchmark delta across 3-run medians: core **-2.97%** (42 faster/15 slower), voice **-2.89%** (23 faster/7 slower); 5 core file/journal/log benchmarks measured lower allocation counts/bytes under 0.0.28, all remaining 82 benchmarks unchanged in allocation counters; host variance applies and no broad performance improvement is claimed |
-| 600-second wall-clock offline soak | `scripts/run-soak.ps1 -Seconds 600` under Blood 0.0.28 (raw [soak-0.17.0-migration-0.0.28.json](soak-0.17.0-migration-0.0.28.json)): `ok=true`, elapsed **600,005 ms**, 3 guilds, **90,138** frames played = **90,258** sink pushes - **120** cancel ops (exact lifetime match), **0** underruns, **0** overruns, drift median/p95/p99/max **5/9/10/22 ms**, post-recovery max drift **22 ms**, late frames **81,333**, missed deadlines **3** (0.0033%), max consecutive late **39**, cadence avg/max gap **19/36 ms**, catch-up bursts **3** / max catch-up frames **2**, max delivery gap **36 ms**, dropped/skipped/delayed **0/0/0**, buffer high-water **25**, track-queue high-water **9**, **183** tracks started/180 ended/0 failed; 120 cancel probes avg **3,380 ns**/max **6,800 ns**; 120 provider cycles/0 errors; **726** contexts opened/closed/reset max active **6** final **0**; RSS start/peak/end **4,063,232/5,521,408/5,521,408** bytes; process CPU **6.578 s** over 600.881 s (**1.095%** avg); working set **5,386,240/5,521,408/5,500,928** bytes; private **3,018,752/3,022,848/2,928,640** bytes; handles **59/59/59**, threads **4/4/1** over **593** samples; cumulative heap **4,569,781,992** bytes / **3,931,398** allocations (not live memory). Clean final cleanup; 0.0.26 M7-C 600 s soak ([soak-0.17.0-migration-0.0.26.json](soak-0.17.0-migration-0.0.26.json)) had 3 overruns/max drift 359 ms/840 missed deadlines over 90,078 frames (host-variance outlier; no improvement claim) |
-| Fresh isolated consumers | Against local snapshot commit `7b0d22d`: core 6 deps 1/1 run exit 2 without token; voice 7 deps 1/1 `voice-consumer-ok=true`; Opus 8 deps/FFI 1/1 version 1.6.1 active=0; DAVE 8 deps/FFI 1/1 protocol=1 active=0 logs=7; FFmpeg 8 deps 1/1 available=true missing_fail_closed=true; all lock/check/lint/test/build pass |
-| Standalone private bot (isolated temp copy) | 6 deps, check ok, lint 0, **76/76** tests, build ok after applying Blood 0.0.28 manifest/provider migration in the temporary copy (add direct `tls` dep, remove transitive tls grant, provide `tls.Unaudited` in live/root/test scopes); original private bot and launchers untouched |
+| Workload / native providers | Final `scripts/run-workload.ps1` overall `ok=true` (raw [workload-0.17.0-m7c-0.0.28.json](workload-0.17.0-m7c-0.0.28.json)): native 3-guild **121** frames verified through official libopus+libdave, 14 contexts/6 DAVE sessions closed, final 0; scale 1/3/5/10/16, capacity 31, stress 32x2, concurrency all pass; process CPU avg **21.271%** over **6.758 s**. Earlier migration run: 21.414% over 6.786 s (0.0.26 same run: 22.685% / 6.819 s) |
+| Poll-budget (1/3/5/10/16/31) | 0.0.28 synthetic fake-transport model tick median **1814/5146/6719/7598/8941/12715 us**, tick max **2319/5746/9260/9500/11165/15877 us**, idle polls **40/120/160/160/160/160**, 0 missed deadlines, fairness spread 0 ms, max delivery gap 21 ms, max drift 1 ms, `ready_guilds=guild_count`, `play_failures=0` (0.0.26 same run: tick median 1754/5022/6904/8214/9605/13531 us, same fairness/deadline/cleanup results). This is not a live multi-guild network measurement; see [VOICE.md](VOICE.md) and [M7-D-INVESTIGATION-PLAN.md](M7-D-INVESTIGATION-PLAN.md) for the shared 4-session/pump poll budget and latency implications |
+| Benchmarks | Final M7-C runs preserve **57/57** core and **30/30** voice/DAVE/audio/music benchmarks (`ok=true`, 87 total; raw [performance-baseline-0.17.0-m7c-0.0.28-core.json](performance-baseline-0.17.0-m7c-0.0.28-core.json) and [performance-baseline-0.17.0-m7c-0.0.28-voice.json](performance-baseline-0.17.0-m7c-0.0.28-voice.json), `--samples 5 --min-ms 50 --json`). Migration comparison (3 runs each compiler): median per-benchmark delta core **-2.97%** (42 faster/15 slower), voice **-2.89%** (23 faster/7 slower); 5 core file/journal/log benchmarks measured lower allocation counts/bytes under 0.0.28 and the remaining 82 were unchanged in allocation counters; host variance applies and no broad performance improvement is claimed |
+| Final 1800-second corrected M7-C soak | `scripts/run-soak.ps1 -Seconds 1800 -OutFile docs/soak-0.17.0-m7c-0.0.28.json` under Blood 0.0.28 with effective production player config (`volume=0.30`, `max_frames_per_pump=4`, `max_catchup_ms=200`, buffer 25/2, recorded in output; raw [soak-0.17.0-m7c-0.0.28.json](soak-0.17.0-m7c-0.0.28.json)): `ok=true`, elapsed **1,800,007 ms**, 3 guilds, **269,721** frames played = **270,081** sink pushes - **360** cancel ops (exact lifetime match), **0** underruns, **51** overruns, original-deadline lateness median/p95/p99/max **5/9/21/503 ms**, post-recovery max drift **196 ms**, late frames **244,029**, missed deadlines **2,835** (1.05%), max consecutive late **98**, cadence avg/max gap **20/479 ms**, catch-up bursts **1,596** / max catch-up frames **4**, max delivery gap **479 ms**, dropped/skipped/delayed **0/0/0**, buffer high-water **25**, track-queue high-water **9**, **540** tracks started/537 ended/0 failed; 360 cancel probes avg **3,556 ns**/max **89,600 ns**; 360 provider cycles/0 errors; **2,160** contexts opened/closed/reset max active **6** final **0**; RSS start/peak/end **4,059,136/5,554,176/5,537,792** bytes; process CPU **19.844 s** over 1,800.658 s (**1.102%** avg); working set **5,423,104/5,554,176/5,533,696** bytes; private **3,039,232/3,043,328/2,953,216** bytes; handles **62/62/62**, threads **4/4/1** over **1,772** samples; cumulative heap **13,670,534,960** bytes / **11,758,669** allocations (not live memory). Clean final cleanup; **synthetic deterministic in-process codec/sink + synthetic stream provider, not live Discord/native-provider audio**; observed overrun/lateness outliers recorded, cause not asserted as host scheduling; earlier runs below remain historical |
+| Earlier 600-second migration soak (historical) | `scripts/run-soak.ps1 -Seconds 600` under Blood 0.0.28 (raw [soak-0.17.0-migration-0.0.28.json](soak-0.17.0-migration-0.0.28.json)): `ok=true`, elapsed **600,005 ms**, 3 guilds, **90,138** frames played = **90,258** sink pushes - **120** cancel ops (exact lifetime match), **0** underruns, **0** overruns, drift median/p95/p99/max **5/9/10/22 ms**, post-recovery max drift **22 ms**, late frames **81,333**, missed deadlines **3** (0.0033%), max consecutive late **39**, cadence avg/max gap **19/36 ms**, catch-up bursts **3** / max catch-up frames **2**, max delivery gap **36 ms**, dropped/skipped/delayed **0/0/0**, buffer high-water **25**, track-queue high-water **9**, **183** tracks started/180 ended/0 failed; 120 cancel probes avg **3,380 ns**/max **6,800 ns**; 120 provider cycles/0 errors; **726** contexts opened/closed/reset max active **6** final **0**; RSS start/peak/end **4,063,232/5,521,408/5,521,408** bytes; process CPU **6.578 s** over 600.881 s (**1.095%** avg); working set **5,386,240/5,521,408/5,500,928** bytes; private **3,018,752/3,022,848/2,928,640** bytes; handles **59/59/59**, threads **4/4/1** over **593** samples; cumulative heap **4,569,781,992** bytes / **3,931,398** allocations (not live memory). Clean final cleanup; 0.0.26 M7-C 600 s soak ([soak-0.17.0-migration-0.0.26.json](soak-0.17.0-migration-0.0.26.json)) had 3 overruns/max drift 359 ms/840 missed deadlines over 90,078 frames (observed outlier; historical cause not established and no host-scheduling attribution or improvement claim) |
+| Fresh isolated consumers | Against local snapshot of final integrated code: core 6 deps 1/1 run exit 2 without token; voice 7 deps 1/1 `voice-consumer-ok=true`; Opus 8 deps/FFI 1/1 version 1.6.1 active=0; DAVE 8 deps/FFI 1/1 protocol=1 active=0 logs=7; FFmpeg 8 deps/FFI (8 deps) 1/1 available=true missing_fail_closed=true; all lock/check/lint/test/build/run pass |
+| Standalone private bot (isolated temp copy) | 6 deps, check ok, lint 0, **76/76** tests, build ok against final integrated snapshot after applying Blood 0.0.28 manifest/provider migration in the temporary copy (add direct `tls` dep, remove transitive tls grant, provide `tls.Unaudited` in live/root/test scopes); original private bot and launchers untouched |
 | Live Discord / M7-C | **Not performed/authorized.** M7-B minimal live result remains historical Blood 0.0.26 evidence; no live operation under Blood 0.0.28 |
 
 **Migration limitations:** AWS-LC/Argon2 opt-in provider (`tls.awslc`/`crypto.awslc`) was
@@ -106,6 +121,46 @@ the minimal migration; its native archive download/offline cache behavior is doc
 [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md). Performance numbers are single-host repeated offline
 measurements with host-load variance; no cross-machine or live claim. Linux/macOS and GitHub
 Actions remain unverified; historical Blood 0.0.26 verification/live records remain preserved.
+
+### Final M7-C finding reconciliation and corrected soak (Blood 0.0.28)
+
+- **Production player configuration propagation:** `production_runtime_config(config)` copies the
+  validated `MusicBotConfig.player` settings into `MusicRuntimeConfig.player` (including
+  `max_frames_per_pump=4`, `max_catchup_ms=200`, buffer/queue/history/recovery settings) and
+  overrides only initial volume with the safety ratio; live/composition paths and tests use it,
+  so production no longer falls back to `max_frames_per_pump=8`. Deterministic regressions cover
+  default/custom propagation and invalid player/volume rejection.
+- **Music panel Refresh and deferred components:** throttled Refresh acknowledges the deferred
+  component once and sends one ephemeral private follow-up (`Panel refresh is throttled; try
+  again shortly.`) without editing/replacing the original panel; deferred component failures
+  deliver private ephemeral follow-ups without editing the source message; normal actions still
+  update the panel in place. Regressions cover rapid/duplicate clicks, stale components, message
+  preservation and absence of duplicate acknowledgements/updates. General SDK behavior remains
+  unchanged.
+- **Controlled test volume:** production default initial volume is **30%** (configured initial
+  range 1..50%); `/volume` and component controls enforce a hard **50%** ceiling for this
+  controlled test bot, rejecting above-ceiling requests privately without changing volume; the
+  panel has no volume control. General SDK `MusicRuntime`/`MusicPlayer` 0-200% remains unchanged
+  and tested.
+- **Corrected timing measurements:** soak output separates original-deadline lateness
+  (`original_deadline_lateness_samples/median/p95/p99/max`, histogram capped at 1000 ms with true
+  max tracked) from post-recovery drift (`post_recovery_max_drift_ms`, accumulated lifetime max
+  across track resets); per-guild keys use the same explicit names. The soak runner exercises and
+  reports the effective production config above. Historical soak JSON files remain preserved
+  with their original field names; no unsupported cause is attributed to earlier outliers.
+- **M7-D scalability plan:** [M7-D-INVESTIGATION-PLAN.md](M7-D-INVESTIGATION-PLAN.md) and
+  [VOICE.md](VOICE.md) document the shared 4-session/pump WebSocket poll budget, round-robin
+  cadence, `ceil(N/4) * 20 ms` poll opportunity bound, 64-event per-poll drain, bounded idle wait
+  and incoming-event latency implications, explicitly separating the synthetic fake-transport
+  model from live network behavior. No broad scheduling redesign is proposed without a
+  demonstrated correctness/safety failure.
+- **Corrected 1800-second soak:** `docs/soak-0.17.0-m7c-0.0.28.json` (`ok=true`, effective
+  production config recorded) completed with 269,721 frames, 0 underruns, 51 overruns,
+  original-deadline lateness median/p95/p99/max 5/9/21/503 ms, post-recovery max drift 196 ms,
+  2,835 missed deadlines (1.05%), 0 dropped/skipped/delayed/failed, 2,160 bounded contexts
+  closed/0 active, and clean final resource cleanup. This is synthetic in-process offline
+  evidence, not live Discord/native-provider audio; observed outliers are reported without
+  asserting a host-scheduling cause.
 
 ## 0.17.0 M7-B minimal live verification and M7-C offline preparation (historical Blood 0.0.26 checkpoint)
 
@@ -168,12 +223,12 @@ execution, GitHub/billing/security-setting change or Orca automation/connector c
 | Workspace check / lint | `ok: check` / `ok: 0 lint findings` across CI package list (including optional voice/music packages and `examples/music-bot-production`) |
 | Full native suite | `picked=918 executed=918 passed=918 failed=0 skipped=0 refused=0` (**896** pure/offline + **22** strict native) |
 | Pure/offline lane (`--skip-tag native`) | `picked=896 executed=896 passed=896 failed=0 skipped=0 refused=0` |
-| Strict native lane (`--tag native`) | `picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0` |
+| Strict native lane (`--tag native`) | `picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0` (voice-dave 6, voice-opus 8, voice-ffmpeg 1, voice-interop 1, voice-workload 5, production 1) |
 | Package counts | `apps/bdiscord-voice` **113/113**, `examples/music-bot-production` **26/26**, `examples/music-bot` **7/7**; simulator prints all scenarios `true` including cleanup `active_udp=0 active_voice=0` |
 | Benchmark preservation | **87** pure benchmarks preserved (57 core + 30 voice/DAVE/audio/music); M7-C changed no benchmark path; M7-A raw baselines remain the benchmark record |
 | Workload / poll-budget measurement | `scripts/run-workload.ps1` overall `ok=true`; all existing workload/scale/stress/concurrency/native cases pass; poll cases 1/3/5/10/16/31 guilds all pass with `ready_guilds=guild_count`, `play_failures=0`, 0 missed deadlines, fairness spread 0 ms, max delivery gap 21 ms, max drift 1 ms; process CPU avg **22.973%** over **6.869 s** |
 | Poll measurements (1/3/5/10/16/31 guilds) | Idle poll calls **40/120/160/160/160/160**; polls per session min..max **40/40, 40/40, 32/32, 16/16, 10/10, 5..6**; pump busy **72/208/283/334/404/539 ms (8/25/32/34/38/41%)**; tick median **1840/5207/7010/8367/10114/13862 us**; tick max **2193/5710/7841/10460/12332/17429 us** |
-| Soak after scheduling/playback change | `scripts/run-soak.ps1 -Seconds 600` (raw kept outside repo): `ok=true`, elapsed **600,005 ms**, 3 guilds, **90,078** frames played = **90,198** sink pushes - **120** cancel ops (exact lifetime match), **0** underruns, **3** overruns, drift median/p95/p99/max **5/9/19/359 ms**, post-recovery max drift **151 ms**, late frames **81,606**, missed deadlines **840** (0.93% of 90,078 samples), max consecutive late **107**, cadence avg/max gap **19/359 ms**, catch-up bursts **603** / max catch-up frames **4**, max delivery gap **170 ms**, dropped/skipped/delayed **0/0/0**, frame-buffer high-water **25**, track-queue high-water **9**, **183** tracks started/180 ended/0 failed; 120 cancel probes avg **3,747 ns**/max **25,900 ns**; 120 provider cycles/0 errors; **726** contexts opened/closed/reset, max active **6**, final **0**; RSS start/peak/end **4,063,232/5,488,640/5,472,256** bytes; process CPU **7.672 s** over 600.384 s (**1.278%** avg); working set **5,378,048/5,488,640/5,472,256** bytes; private **3,022,848/3,026,944/2,928,640** bytes; handles **59/59/59**, threads **4/4/1** over **592** monitor samples; cumulative heap **4,566,700,056** bytes / **3,928,117** allocations (cumulative allocation, not live memory). The 359 ms original lateness/151 ms post-recovery drift outlier and 3 overruns are recorded host scheduling variance (0.93% missed deadlines, zero underruns/dropped/failed tracks, clean final cleanup); M6.1 30-minute soak remains preserved as historical evidence |
+| Soak after scheduling/playback change | `scripts/run-soak.ps1 -Seconds 600` (raw kept outside repo): `ok=true`, elapsed **600,005 ms**, 3 guilds, **90,078** frames played = **90,198** sink pushes - **120** cancel ops (exact lifetime match), **0** underruns, **3** overruns, drift median/p95/p99/max **5/9/19/359 ms**, post-recovery max drift **151 ms**, late frames **81,606**, missed deadlines **840** (0.93% of 90,078 samples), max consecutive late **107**, cadence avg/max gap **19/359 ms**, catch-up bursts **603** / max catch-up frames **4**, max delivery gap **170 ms**, dropped/skipped/delayed **0/0/0**, frame-buffer high-water **25**, track-queue high-water **9**, **183** tracks started/180 ended/0 failed; 120 cancel probes avg **3,747 ns**/max **25,900 ns**; 120 provider cycles/0 errors; **726** contexts opened/closed/reset, max active **6**, final **0**; RSS start/peak/end **4,063,232/5,488,640/5,472,256** bytes; process CPU **7.672 s** over 600.384 s (**1.278%** avg); working set **5,378,048/5,488,640/5,472,256** bytes; private **3,022,848/3,026,944/2,928,640** bytes; handles **59/59/59**, threads **4/4/1** over **592** monitor samples; cumulative heap **4,566,700,056** bytes / **3,928,117** allocations (cumulative allocation, not live memory). The 359 ms original lateness/151 ms post-recovery drift outlier and 3 overruns are recorded as observed outliers (0.93% missed deadlines, zero underruns/dropped/failed tracks, clean final cleanup; historical cause not established and no host-scheduling attribution); M6.1 30-minute soak remains preserved as historical evidence |
 | M7-C live Discord | **Not performed/authorized.** Checklist and private guidance prepared; live run requires explicit owner authorization and separate deployment/cleanup approval |
 
 **M7-C limitations/open items:** the workload poll model is synthetic controlled fake transport, not
@@ -234,7 +289,7 @@ execution, GitHub Actions execution, publication, push, merge or tag occurred. M
 | Finding | Classification | Reconciliation / implementation evidence |
 | --- | --- | --- |
 | HIGH-1 | Confirmed; fixed | `AudioPlayer.pump`/`pump_voice` and `StreamingAudioPlayer.pump`/`pump_voice` reset `next_due_ms = now_ms` on overrun before computing drift and before calling `AudioSink.push`, discarding original deadline lateness. Corrected to capture original expected deadline first, pass it to the sink, and record both original-deadline lateness and post-recovery scheduling drift. Added additive `PlaybackMetrics` fields and deterministic tests `M6.1 AudioPlayer timing preserves original deadline lateness catch-up bursts and overrun re-anchor` and `M6.1 StreamingAudioPlayer timing preserves original deadline lateness and overrun re-anchor` |
-| MEDIUM-1 | Confirmed; fixed (historical outlier root cause remains UNVERIFIED) | Soak instrumentation lacked separate original vs post-recovery drift, per-guild timing, catch-up bursts, max delivery gap, dropped/skipped/delayed frame counts, bounded outlier diagnostics and controlled delay injection; previous attribution to Windows scheduling was unsupported. Corrected instrumentation, documented every metric, added bounded 16-entry sanitized outliers (relative timestamp, expected deadline, actual execution, tick duration ms/us, sleep overshoot, recovery action, queue depths), preserved original `soak-0.17.0-m6.json`, added controlled 250 ms delay-injection artifact, and ran a corrected 30-minute soak (`soak-0.17.0-m6.1.json`, details below). Controlled injection reproduces the overrun/missed-deadline signature; the exact historical 521 ms/42 overrun/197 ms/1815 missed-deadline event is not proven beyond its recorded evidence |
+| MEDIUM-1 | Confirmed; fixed (historical outlier root cause remains UNVERIFIED) | Soak instrumentation lacked separate original vs post-recovery drift, per-guild timing, catch-up bursts, max delivery gap, dropped/skipped/delayed frame counts, bounded outlier diagnostics and controlled delay injection; previous attribution to Windows scheduling was unsupported. Corrected instrumentation, documented every metric, added bounded 16-entry sanitized outliers (relative timestamp, expected deadline, actual execution, tick duration ms/us, sleep overshoot, recovery action, queue depths), preserved original `soak-0.17.0-m6.json`, added controlled 250 ms delay-injection artifact, and ran a corrected 30-minute soak (`soak-0.17.0-m6.1.json`, details below). Controlled injection reproduces the overrun/missed-deadline signature; the exact historical 521 ms/42 overrun/197 ms/1815 missed-deadline event is not proven beyond its recorded evidence; no host-scheduling cause is asserted |
 | HIGH-2 | Confirmed; fixed | Production example had only a minimal summary line and no opt-in sanitized diagnostics. Added `examples/music-bot-production/diagnostics.blood` with disabled-by-default bounded JSON snapshots (phase/readiness/DAVE protocol/mode/playback/queue/timing/reconnect/failure categories/resources/cleanup), allowlisted labels, structural exclusion of tokens/credentials/keys/raw payloads/private ids/paths/user audio, and deterministic config/redaction/output tests |
 | MEDIUM-2 | Partially confirmed; fixed | `RunControl` cooperative stop and shutdown ordering already existed, but production live lacked signal handling, bounded shutdown reporting, emergency fallback documentation and explicit shutdown tests. Added `production_signal_watch` for SIGINT/SIGTERM, final diagnostics with `shutdown_duration_ms`/`shutdown_bounded`, README emergency ownership-verification fallback, signal-watcher and cleanup-predicate tests, and preserved active-playback/cleanup composition coverage |
 | MEDIUM-3 | Confirmed; fixed | M7 plan did not make DAVE negotiation/encrypted media an explicit acceptance gate. Updated plan: transport readiness alone is not proof; DAVE-required scenarios require `dave_required=true`, `dave_ready=true`, negotiated protocol version, selected mode, official libdave media counters and authorized audible confirmation; unavailable live evidence is classified `UNVERIFIED`; no custom crypto/plaintext fallback |

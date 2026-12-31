@@ -29,15 +29,21 @@ published `v0.16.0-preview` remains the current release and 0.17.0 is unpublishe
 **Default synthetic catalog (M7-C preparation):** three quiet deterministic generated-tone
 fixtures, long enough to exercise controls in one bounded session: `demo`/Demo Tone 440 Hz
 **30 s**, `ambient`/Ambient Pad 330 Hz **40 s**, `pulse`/Pulse Loop 550 Hz **25 s** (amplitudes
-2500/1800/3500). No bundled audio files are used. Production playback uses
-`max_frames_per_pump=4` with anchored pump cadence (`MUSIC_BOT_PUMP_MS`, default 20 ms).
+2500/1800/3500). No bundled audio files are used. Production playback propagates the validated
+`MusicBotConfig.player` settings into `MusicRuntimeConfig` (including `max_frames_per_pump=4`,
+`max_catchup_ms=200`, queue/history/recovery settings) and overrides only the initial volume with
+the controlled safety ratio: default **30%**, configured initial range **1-50%**, with a hard
+**50%** runtime ceiling enforced by `ProductionAppHandlers` for `/volume` and panel controls
+(above-ceiling requests are rejected privately without changing volume). The general SDK volume
+range remains 0-200%. Production pump cadence is anchored to `MUSIC_BOT_PUMP_MS` (default 20 ms).
 
-**Blood 0.0.28 migration (isolated branch, offline only):** production live/CLI entry points
+**Blood 0.0.28 migration (locally integrated into `develop/0.17.0`, offline only under 0.0.28):** production live/CLI entry points
 provide pure-Blood `tls.Unaudited` in the root provider block (explicit `tls.Tls` capability);
 `examples/music-bot` offline `plan` and production live/plan/deploy/preflight paths retain their
 behavior, and preflight now requires Blood 0.0.28. Music example verification under 0.0.28:
-music-bot **7/7**, music-bot-core **11/11**, production **26/26**, full suite **919** tests,
-workload/poll-budget `ok=true`, 600 s soak recorded, 0 lint findings. M7-B live verification at
+music-bot **7/7**, music-bot-core **10/10**, production **26 pure + 1 native**, main pure lane **905** + explicit core **10** + strict native **22** (**937** distinct),
+workload/poll-budget `ok=true`, corrected 1800 s production-config soak recorded (`ok=true`, 0
+underruns; synthetic in-process, see [TESTING.md](TESTING.md)), 0 lint findings. M7-B live verification at
 `ac2734b` was recorded under Blood 0.0.26; no live operation has been performed under Blood
 0.0.28. See [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md).
 
@@ -48,12 +54,16 @@ workload/poll-budget `ok=true`, 600 s soak recorded, 0 lint findings. M7-B live 
   `PlaybackMetrics` adds separate original-lateness, missed-deadline, consecutive-late,
   catch-up-burst, max-delivery-gap and delayed-frame counters while existing drift fields remain
   post-recovery scheduling drift. `AudioSink.push` receives the original deadline.
-- **Soak instrumentation:** corrected soak output separates original-deadline lateness from
-  post-recovery drift, records per-guild timing, catch-up bursts, max delivery gap, actual
+- **Soak instrumentation:** corrected soak output separates original-deadline lateness
+  (`original_deadline_lateness_*` from the sink, which receives the original pre-reanchor due
+  time) from post-recovery drift (`post_recovery_max_drift_ms`, against the effective scheduled
+  deadline), records per-guild timing, catch-up bursts, max delivery gap, actual
   delivered/dropped/skipped/delayed frames and bounded sanitized outlier diagnostics (relative
   timestamp, expected deadline, actual execution, tick duration, sleep overshoot, recovery
-  action, queue depths). Optional controlled delay injection uses
-  `BDISCORD_SOAK_INJECT_DELAY_MS`/`BDISCORD_SOAK_INJECT_EVERY_MS`.
+  action, queue depths). Historical soak JSON files keep their original field names where
+  preserved; new soak output uses the explicit metric names. Optional controlled delay injection
+  uses `BDISCORD_SOAK_INJECT_DELAY_MS`/`BDISCORD_SOAK_INJECT_EVERY_MS`; overrun causes are not
+  attributed to host scheduling without supporting evidence.
 - **Fairness measurement:** multi-guild `fairness_spread_ms` now compares position deltas over a
   comparable active 200 ms interval (`fairness_window_ms`) after a pause/resume, so intentionally
   paused guilds no longer distort the result. M6.1 measured spread is 0 ms at 3/5/10/16 guilds

@@ -9,7 +9,7 @@
 > in [TESTING.md](TESTING.md) and [M7B-OWNER-SETUP-GUIDE.md](M7B-OWNER-SETUP-GUIDE.md).
 >
 > **Blood 0.0.28 migration note:** the M7-B live record above was produced under Blood 0.0.26.
-> The isolated `migration/blood-0.0.28` branch has only offline verification so far; preflight now
+> The Blood 0.0.28 candidate is locally integrated into `develop/0.17.0` and has only offline verification so far; preflight now
 > requires Blood 0.0.28 and root providers include explicit `tls.Unaudited` (or optional
 > `tls.awslc`). No live operation has been performed under Blood 0.0.28 and M7-C remains
 > unauthorized.
@@ -407,17 +407,23 @@ diagnostics for review.
   (**896** pure + **22** strict native), **87** benchmarks preserved, production **26/26**, voice
   **113/113**, music-bot example **7/7**, workload/poll-budget `ok=true` (fairness spread 0 ms,
   max delivery gap 21 ms, max drift 1 ms across 1/3/5/10/16/31 guilds), 0 lint findings.
-  Current Blood 0.0.28 migration-branch offline verification is **919** tests (897 pure + 22
-  strict native; all 918 prior preserved + 1 TLS-provider regression) with the same package,
-  benchmark, workload/deadline/cleanup and lint results (see bullet above and
-  [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md)).
-- **Blood 0.0.28 compiler migration (isolated `migration/blood-0.0.28`, not merged):** offline
-  verification only under verified Blood 0.0.28: **919** tests (897 pure + 22 strict native; all
-  918 prior tests preserved + 1 TLS provider regression), 87 benchmarks preserved, production
-  26/26, voice 113/113, music-bot 7/7, workload `ok=true`, fresh consumers and 76-test bot pass,
-  0 lint findings; preflight now requires Blood 0.0.28. Root providers use pure-Blood
-  `tls.Unaudited` (optional official `tls.awslc` opt-in); no live operation was performed under
-  Blood 0.0.28. See [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md).
+  Final integrated Blood 0.0.28 offline verification: main pure/offline lane **905/905** +
+  explicit `examples/music-bot-core` pure **10/10** (**915** pure/offline), strict native
+  **22/22** (**937** distinct executions), 87 benchmarks preserved, production **26 pure + 1
+  native**, voice 113/113, music-bot 7/7, workload `ok=true`, corrected 1800 s production-config
+  soak recorded (`ok=true`, 0 underruns; synthetic in-process), fresh
+  consumers and 76-test bot pass, 0 lint findings (see [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md)
+  and [TESTING.md](TESTING.md)).
+- **Blood 0.0.28 compiler migration (locally integrated fast-forward into `develop/0.17.0`;
+  unpublished; rollback branch `rollback/develop-0.17.0-blood-0.0.26` preserves `f0b8d80`):**
+  offline verification only under verified Blood 0.0.28: main pure lane **905/905** + explicit
+  music-bot-core pure **10/10** (**915** pure/offline), strict native **22/22** (**937** distinct),
+  87 benchmarks preserved, production **26 pure + 1 native**, voice 113/113, music-bot 7/7,
+  workload `ok=true`, fresh consumers and 76-test bot pass, 0 lint findings, corrected 1800 s
+  production-config soak recorded (`ok=true`, 0 underruns; synthetic in-process); preflight now
+  requires Blood 0.0.28. Root providers use pure-Blood `tls.Unaudited`
+  (optional official `tls.awslc` opt-in); no live operation was performed under Blood 0.0.28.
+  See [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md).
 - **M7-C (broader single-owner controls):** prepared in
   [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md) and **not executed or
   authorized**. It covers all 17 implemented slash commands and 7 panel buttons, with separate

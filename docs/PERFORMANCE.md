@@ -2,7 +2,7 @@
 
 This document records reproducible native Blood measurements for the SDK hot paths. It is a baseline, not a cross-machine comparison. Re-run on the same machine and compiler before comparing changes.
 
-## 0.17.0 Blood 0.0.28 compiler migration comparison (unreleased isolated branch)
+## 0.17.0 Blood 0.0.28 compiler migration comparison (locally integrated, unpublished)
 
 Measured Windows x86-64, same host, offline/no Discord network, with official Blood 0.0.26 vs
 verified official Blood 0.0.28; host-load variance applies and no broad speedup claim is made.
@@ -42,7 +42,45 @@ The 5 measured allocation reductions under 0.0.28 were in `bench_log_async_emit_
 `bench_state_journal_put_durable`; allocator counters in the other 82 benchmarks were unchanged.
 No live Discord operation was performed under Blood 0.0.28.
 
-## 0.17.0 M7-B/M7-C offline verification and 600-second soak
+## 0.17.0 M7-C corrected production-config soak and final offline measurements (Blood 0.0.28, locally integrated)
+
+Final M7-C runs on the integrated `develop/0.17.0` tree under verified Blood 0.0.28 (Windows
+x86-64, offline) preserve all **87** benchmarks (`ok=true`; 57 core + 30 voice/DAVE/audio/music)
+with raw files
+[`performance-baseline-0.17.0-m7c-0.0.28-core.json`](performance-baseline-0.17.0-m7c-0.0.28-core.json)
+and [`...-voice.json`](performance-baseline-0.17.0-m7c-0.0.28-voice.json); no benchmark path
+changed and no performance improvement claim is made. The final workload run
+(`scripts/run-workload.ps1`, raw [`workload-0.17.0-m7c-0.0.28.json`](workload-0.17.0-m7c-0.0.28.json))
+is `ok=true`, process CPU avg **21.271%** over **6.758 s**, with all native
+workload/scale/capacity/stress/concurrency and synthetic poll-budget cases passing; the 1 ms
+idle poll-budget figures are controlled fake-transport measurements, not live network latency
+(see [M7-D-INVESTIGATION-PLAN.md](M7-D-INVESTIGATION-PLAN.md)).
+
+The corrected 30-minute wall-clock offline soak
+(`scripts/run-soak.ps1 -Seconds 1800 -OutFile docs/soak-0.17.0-m7c-0.0.28.json`) exercises the
+effective production player configuration recorded in the JSON (`volume=0.30`,
+`audio.max_frames_per_pump=4`, `audio.max_catchup_ms=200`, frame buffer capacity/initial 25/2):
+`ok=true`, elapsed **1,800,007 ms**, 3 guilds, **269,721** frames played = **270,081** sink
+pushes - **360** cancel ops (exact lifetime match), **0** underruns, **51** overruns,
+original-deadline lateness median/p95/p99/max **5/9/21/503 ms**, post-recovery max drift
+**196 ms**, late frames **244,029**, missed deadlines **2,835** (1.05%), max consecutive late
+**98**, cadence avg/max gap **20/479 ms**, catch-up bursts **1,596** / max catch-up frames **4**,
+max delivery gap **479 ms**, dropped/skipped/delayed **0/0/0**, buffer high-water **25**,
+track-queue high-water **9**, **540** tracks started/537 ended/0 failed; 360 cancel probes avg
+**3,556 ns**/max **89,600 ns**; 360 provider cycles/0 errors; **2,160** contexts
+opened/closed/reset max active **6** final **0**; RSS start/peak/end
+**4,059,136/5,554,176/5,537,792** bytes; process CPU **19.844 s** over 1,800.658 s (**1.102%**
+avg); working set **5,423,104/5,554,176/5,533,696** bytes; private
+**3,039,232/3,043,328/2,953,216** bytes; handles **62/62/62**, threads **4/4/1** over **1,772**
+samples; cumulative heap **13,670,534,960** bytes / **11,758,669** allocations (not live
+memory). Clean final cleanup; the workload is **synthetic deterministic in-process codec/sink +
+synthetic stream provider**, not live Discord/native-provider audio. Observed overruns and
+lateness outliers are reported as measured; no host-scheduling cause is asserted, and no
+improvement over earlier runs is claimed (effective production config and run conditions differ;
+historical artifacts are preserved separately). Earlier Blood 0.0.26/M7-B/M7-C runs below remain
+preserved as historical evidence.
+
+## 0.17.0 M7-B/M7-C offline verification and 600-second soak (historical Blood 0.0.26)
 
 M7-B minimal live verification passed at `ac2734b` (see [TESTING.md](TESTING.md)); M7-C offline
 preparation changed the multi-guild poll scheduling path, production music-bot pump cadence and
@@ -76,9 +114,11 @@ opened/closed/reset, max active **6**, final **0**; RSS start/peak/end
 working set **5,378,048/5,488,640/5,472,256** bytes; private
 **3,022,848/3,026,944/2,928,640** bytes; handles **59/59/59**, threads **4/4/1** over **592**
 samples; cumulative heap **4,566,700,056** bytes / **3,928,117** allocations (not live memory).
-The 359 ms original-deadline lateness/151 ms post-recovery drift outlier and 3 overruns are
-recorded host scheduling variance (0.93% missed deadlines, zero underruns/dropped/failed tracks,
-clean final cleanup). The M6.1 30-minute soak remains preserved as historical evidence; no live
+The 359 ms original-deadline lateness (legacy `drift_max_ms` field name) / 151 ms post-recovery
+drift outlier and 3 overruns are recorded as observed outliers (0.93% missed deadlines, zero
+underruns/dropped/failed tracks, clean final cleanup); the historical run does not establish a
+host-scheduling cause (controlled delay injection reproduces a similar signature but does not
+prove the cause of this event). The M6.1 30-minute soak remains preserved as historical evidence; no live
 Discord playback, production CPU/RSS or cross-machine claim is made.
 
 ## 0.17.0 M7-A benchmark preservation and targeted lifetime-counter soak
@@ -146,11 +186,11 @@ M6 preserved all **83** existing pure benchmarks and added **4** additive reliab
 | `bench_voice_music_runtime_diagnostics_json` | 1,070.68 | 36 |
 | `bench_music_checked_move_stale_reject` | 0.44 | 0 |
 
-**M6.1 drift investigation:** alternating 30-second M5.6/M5.7 runs (3 pairs each, same host) using the enhanced soak instrumentation measured both median **5 ms**, p95 **9 ms**, p99 **10 ms**, max **11–12 ms**, missed deadlines **0**, underruns/overruns **0**, cadence average **19 ms** / max gap **22 ms**. The earlier M5.7 long-soak maximum of 43 ms was not reproduced; evidence points to host scheduling variance, so no scheduling code was changed and no variance improvement is claimed. Raw: [`drift-0.17.0-m6.json`](drift-0.17.0-m6.json).
+**M6.1 drift investigation:** alternating 30-second M5.6/M5.7 runs (3 pairs each, same host) using the enhanced soak instrumentation measured both median **5 ms**, p95 **9 ms**, p99 **10 ms**, max **11–12 ms**, missed deadlines **0**, underruns/overruns **0**, cadence average **19 ms** / max gap **22 ms**. The earlier M5.7 long-soak maximum of 43 ms was not reproduced; the cause was not established, so no scheduling code was changed and no variance improvement is claimed. Raw: [`drift-0.17.0-m6.json`](drift-0.17.0-m6.json).
 
 **M6.2/M6.3/M6.5 real-provider workload, scaling and stress** (`scripts/run-workload.ps1`, raw [`workload-0.17.0-m6.json`](workload-0.17.0-m6.json), official libopus 1.6.1 + libdave 1.3.0, synthetic audio, controlled fake transports): native workload 3 guilds, 6 tracks started/ended/0 failed, 121 verified frames, 14 contexts opened/closed/0 active, 6 libdave sessions created/destroyed/0 active, pause isolated/queue progressed/cancel clean. Scale cases 1/3/5/10/16 guilds: frames sent 40/120/200/400/640, tracks ended 2/6/10/20/32, tick median 116/356/653/1313/1869 µs, p95 145/593/1472/2976/3339 µs, p99 328/2214/3771/4478/4834 µs, max 1.9/4.4/10.0/19.9/29.8 ms, fairness spread 0/60/60/60/60 ms, pause isolated true, contexts opened==closed 18/30/50/90/154, final sessions/transport/UDP 0. Provider-aware capacity: 31 effective players with libopus (63 contexts / worst-case 2 per player), 32nd join rejected `Capacity`, leave recovers without restart. Bounded stress (32 cycles × 2 guilds): 64 joins/leaves/player destroys, 192 tracks started/160 ended/0 failed/32 skipped, 64 stream opens/closes, 64 source failures, 11 cancellations, 64 context cycles; max active contexts 4, contexts 634/634/0 final; sessions/players/transport/UDP final 0; queued tracks high-water 3, buffer frames high-water 4; RSS start/after-warmup/peak/end 8.61/8.60/8.88/8.60 MB (flat after warm-up); cumulative heap delta 24.78 MB / 28,183 allocations (cumulative allocation, not live memory); process working set 7.09/11.0/8.81 MB, private memory 4.12/6.69/4.44 MB, handles 85/85/80, threads 4/4/4 over 13 samples.
 
-**M6.8 real 30-minute wall-clock soak:** `scripts/run-soak.ps1 -Seconds 1800 -OutFile docs/soak-0.17.0-m6.json` (Windows x86-64, Blood 0.0.26, synthetic deterministic in-process codec/sink + synthetic stream provider; no Discord connection; independent real official libopus+libdave workload/stress and audio/dave measurement runners cover the native providers): `ok=true`, elapsed **1,800,002 ms**, 3 guilds, **270,099** sink pushes (**269,739** drift samples), **268,761** frames played, **0** underruns, **42** overruns, drift median/p95/p99/max **5/9/11/197 ms**, late frames **244,149**, missed deadlines **1,815** (0.67% of samples), max consecutive late **57**, cadence avg **20 ms**/max gap **521 ms**, frame-buffer high-water **25**, track-queue high-water **9**, **540** tracks started/537 ended/0 failed; **360** cancellation probes avg **3,272 ns**/max **5,900 ns**; **360** provider cycles/0 errors; **2,160** contexts opened/closed/reset, max active **6**, final **0**; RSS start/peak/end **4,059,136/5,439,488/5,398,528** bytes; process CPU **20.125 s** over 1,800.786 s (**1.118%** average), working set start/peak/end **5,152,768/5,439,488/5,394,432** bytes, private memory **2,867,200/3,006,464/2,887,680** bytes, handles **58/59/59**, threads **4/4/1** over **1,775** monitor samples; cumulative heap **13,671,490,056** bytes / **11,760,288** allocations (cumulative allocation, not live memory). The 197 ms drift outlier and 42 overruns are recorded as host scheduling variance (0.67% missed deadlines, zero underruns, zero failed tracks, clean final cleanup); no recovery events were injected in the soak (deterministic M6.4 recovery tests and workload pause/resume/cancel cover recovery). Raw: [`docs/soak-0.17.0-m6.json`](soak-0.17.0-m6.json). These are bounded offline measurements, not live Discord playback or production CPU/RSS claims.
+**M6.8 real 30-minute wall-clock soak:** `scripts/run-soak.ps1 -Seconds 1800 -OutFile docs/soak-0.17.0-m6.json` (Windows x86-64, Blood 0.0.26, synthetic deterministic in-process codec/sink + synthetic stream provider; no Discord connection; independent real official libopus+libdave workload/stress and audio/dave measurement runners cover the native providers): `ok=true`, elapsed **1,800,002 ms**, 3 guilds, **270,099** sink pushes (**269,739** drift samples), **268,761** frames played, **0** underruns, **42** overruns, drift median/p95/p99/max **5/9/11/197 ms**, late frames **244,149**, missed deadlines **1,815** (0.67% of samples), max consecutive late **57**, cadence avg **20 ms**/max gap **521 ms**, frame-buffer high-water **25**, track-queue high-water **9**, **540** tracks started/537 ended/0 failed; **360** cancellation probes avg **3,272 ns**/max **5,900 ns**; **360** provider cycles/0 errors; **2,160** contexts opened/closed/reset, max active **6**, final **0**; RSS start/peak/end **4,059,136/5,439,488/5,398,528** bytes; process CPU **20.125 s** over 1,800.786 s (**1.118%** average), working set start/peak/end **5,152,768/5,439,488/5,394,432** bytes, private memory **2,867,200/3,006,464/2,887,680** bytes, handles **58/59/59**, threads **4/4/1** over **1,775** monitor samples; cumulative heap **13,671,490,056** bytes / **11,760,288** allocations (cumulative allocation, not live memory). The 197 ms drift outlier and 42 overruns are recorded as observed outliers (0.67% missed deadlines, zero underruns, zero failed tracks, clean final cleanup); the cause is not established by this run and no host-scheduling attribution is made (deterministic M6.4 recovery tests and workload pause/resume/cancel cover recovery). Raw: [`docs/soak-0.17.0-m6.json`](soak-0.17.0-m6.json). These are bounded offline measurements, not live Discord playback or production CPU/RSS claims.
 
 ## 0.17.0 M5.7 final correctness/production-provider checkpoint (57 core + 26 voice pure benchmarks preserved; real wall-clock soak)
 

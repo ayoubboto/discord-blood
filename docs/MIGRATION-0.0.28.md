@@ -1,12 +1,12 @@
-# Blood 0.0.28 compiler migration (isolated local assessment)
+# Blood 0.0.28 compiler migration and local integration
 
-> **Status:** **unpublished, unmerged isolated local migration** on branch
-> `migration/blood-0.0.28` created from `f0b8d80` (`develop/0.17.0`). The published
-> `v0.16.0-preview` release remains on Blood 0.0.26 and is unchanged. No merge, push, tag,
-> publication, Discord credentials access, Discord connection, deployment/cleanup apply or live
-> operation occurred in this migration pass. Blood 0.0.26 toolchain and all existing private
-> M7-B/M7-C verification artifacts are preserved independently.
-
+> **Status:** **unpublished local development integration.** Blood 0.0.28 was migrated on branch
+> `migration/blood-0.0.28` from `f0b8d80` and locally fast-forward integrated into
+> `develop/0.17.0`; local rollback branch `rollback/develop-0.17.0-blood-0.0.26` preserves
+> `f0b8d80`. The published `v0.16.0-preview` release remains on Blood 0.0.26 and is unchanged.
+> No push, tag, publication, Discord credentials access, Discord connection, deployment/cleanup
+> apply or live operation occurred. Blood 0.0.26 toolchain and all existing private M7-B/M7-C
+> verification artifacts are preserved independently.
 ## 1. Official release change summary
 
 - **Blood 0.0.27** (official notes and `UPGRADE.md` reviewed completely) introduces explicit
@@ -89,35 +89,41 @@ Blood 0.0.26 remains executable independently.
 - **Preflight:** `examples/music-bot-production/preflight.blood` now accepts `blood 0.0.28` and
   rejects 0.0.26/0.0.25; `preflight_tests.blood` updated. Historical M7-B/M7-C live evidence was
   produced under Blood 0.0.26 and is not reclassified.
-- **Regression tests:** `apps/bdiscord/tls_provider_tests.blood` preserves the `tls.Disabled`
-  fail-closed regression (`http.TlsErrorKind.Disabled` on a reachable local TCP peer) and the
-  `tls.Unaudited` `http.ClientFetch` loopback request, and adds controlled localhost HTTPS
+- **Regression tests:** `apps/bdiscord/tls_provider_tests.blood` (five tests) covers the
+  `tls.Disabled` fail-closed regression (`http.TlsErrorKind.Disabled` on a reachable local TCP
+  peer), the `tls.Unaudited` `http.ClientFetch` loopback request, and controlled localhost HTTPS
   integration coverage using synthetic in-test P-256 certificates and an isolated in-process
   `std.sys.TlsRoots` test layer (no system trust-store changes, no validation disabling): a
   successful HTTPS exchange with correct hostname SAN, wrong-hostname rejection mapped to
   `TlsErrorKind.HostnameMismatch`, untrusted-root rejection mapped to `TlsErrorKind.UnknownCa`,
   and repeated fresh-scope success/failure cycles asserting `ClientFetchCtrl.open_body_count()`
   returns to 0 and the provider remains reusable. `tls.Unaudited` remains unaudited; no audited
-  TLS or production security is claimed. All 918 prior tests preserved, plus 4 new TLS tests
-  and the previously omitted pure `examples/m52-help` test in the CI lane: total **924**
-  (**902** pure/offline + **22** strict native).
-- **Examples/docs/CI:** added the four standalone non-workspace examples
-  (`examples/dx-tour`, `feature-tour`, `management-tour`, `minimal-bot`) as Blood 0.0.28
-  workspace members with local `.Path` dependencies and removed stale pre-0.0.28 manifest
-  grants/published-tag claims; verified each as an independent consumer against a fresh local
+  TLS or production security is claimed. All 918 prior tests preserved, plus five
+  TLS/HTTPS-provider tests, two deferred-component regressions, one production player-config
+  regression, and newly included CI coverage for pure `examples/m52-help`,
+  `apps/bdiscord-voice-interop` rollover and the explicit `examples/music-bot-core` step: final
+  integrated verification main pure/offline lane **905/905**, explicit music-bot-core pure
+  **10/10** (**915** pure/offline), strict native **22/22** (**937** distinct executions).
+- **Examples/docs/CI:** added the four standalone non-workspace examples (`examples/dx-tour`,
+  `feature-tour`, `management-tour`, `minimal-bot`) as Blood 0.0.28 workspace members with local
+  `.Path` dependencies and removed stale pre-0.0.28 manifest grants/published-tag claims;
+  verified each as an independent consumer against a fresh local
   0.17.0 snapshot (lock 6 deps, check/lint/build pass; offline tours run; minimal-bot exits 2
   without token). Corrected `docs/WORKSHOP.md` compiler version and rewrote INSTALL/README/
   minimal-bot/example instructions to separate the unreleased Blood 0.0.28 local-snapshot flow
   from the published Blood 0.0.26 `v0.16.0-preview` flow; no tag/dependency was published.
   `.github/workflows/ci.yml` pins Blood 0.0.28 Linux/Windows downloads/checksums
   (`6722f48e...` Linux, `096ab950...` Windows), reconciles check/lint over every workspace and
-  standalone example, adds `examples/m52-help` to the pure test lane, and documents
-  `apps/bdiscord-voice-interop` as native-only/trusted-job coverage. Consumer smoke manifests
-  use `source:` grants, direct `tls` dependency and `tls.Unaudited`. Updated README badge/
+  standalone example, adds `examples/m52-help` and `apps/bdiscord-voice-interop`'s pure rollover
+  test to the pure test lane, adds an explicit `examples/music-bot-core` pure step so its 10
+  tests are not omitted by multi-target selection, and keeps interop's real-provider native test
+  and all native-provider jobs in trusted push/dispatch runs. Consumer smoke manifests use
+  `source:` grants, direct `tls` dependency and `tls.Unaudited`. Updated README badge/
   requirements, INSTALL/QUICKSTART/CONTRIBUTING/SECURITY/PLATFORM-SUPPORT/API/COMPATIBILITY/
   TESTING/PERFORMANCE/VOICE/MUSIC/THREAT-MODEL/ARCHITECTURE/ROADMAP/INDEX/MIGRATION/CHANGELOG,
-  M7B/M7C/M7-live-plan, production/music/minimal-bot READMEs. Historical `v0.16.0-preview`
-  release notes/live record and 0.0.26 migration record remain accurate and unchanged.
+  M7B/M7C/M7-live-plan, production/music/minimal-bot READMEs, plus the new M7-D plan. Historical
+  `v0.16.0-preview` release notes/live record and 0.0.26 migration record remain accurate and
+  unchanged.
 
 ## 4. Public API / consumer compatibility
 
@@ -171,8 +177,8 @@ All measurements are Windows x86-64, same host, offline/no Discord network; host
 
 | Metric | Blood 0.0.26 baseline | Blood 0.0.28 migration |
 | --- | --- | --- |
-| Full suite | **918** (896 pure + 22 strict native) | **924** (902 pure + 22 strict native; +4 TLS-provider/HTTPS regressions and newly included pure `examples/m52-help` test while preserving all 918 prior tests) |
-| Core / voice tests | core pure 723; total 918 | core pure 728 (incl. new TLS/HTTPS tests); full suite 924 incl. `examples/m52-help` pure lane |
+| Full suite | **918** (896 pure + 22 strict native) | main pure lane **905** + explicit music-bot-core pure **10** (**915** pure/offline) + strict native **22** = **937** distinct executions (preserves 918 prior tests; adds TLS/HTTPS, deferred-component and production-config regressions plus newly included interop pure/m52-help/core coverage) |
+| Core / voice tests | core pure 723; total 918 | core pure **730** (incl. five TLS/HTTPS tests and two deferred-component tests); full suite **937** distinct incl. explicit core/m52-help/interop pure coverage |
 | Production / voice / music-bot | 26 / 113 / 7 | 26 / 113 / 7 |
 | Benchmarks preserved | 57 core + 30 voice = 87 | 57 core + 30 voice = 87 |
 | Clean CLI build (fresh compiler DB, PollTasks) | **7,212 ms**, peak WS **1,088.5 MB** | **5,410 ms**, peak WS **1,106.5 MB** |
@@ -198,21 +204,36 @@ files for both toolchains are kept as migration evidence; the 5 allocation chang
 `bench_state_journal_put` and `bench_state_journal_put_durable` (lower counts/bytes under
 0.0.28).
 
+Final integrated M7-C reruns after the production-config, deferred-component and soak-metric
+corrections preserve **87/87** benchmarks (`ok=true`; raw
+[`performance-baseline-0.17.0-m7c-0.0.28-core.json`](performance-baseline-0.17.0-m7c-0.0.28-core.json)
+and [`...-voice.json`](performance-baseline-0.17.0-m7c-0.0.28-voice.json)), report workload
+`ok=true` with CPU avg **21.271%** over **6.758 s** (raw
+[`workload-0.17.0-m7c-0.0.28.json`](workload-0.17.0-m7c-0.0.28.json)), and record a corrected
+1800-second wall-clock offline soak with the effective production player config (`ok=true`, raw
+[`soak-0.17.0-m7c-0.0.28.json`](soak-0.17.0-m7c-0.0.28.json)): 3 guilds, **269,721** frames, 0
+underruns, 51 overruns, original-deadline lateness median/p95/p99/max **5/9/21/503 ms**,
+post-recovery max drift **196 ms**, 2,835 missed deadlines (1.05%), 0 dropped/skipped/delayed/
+failed tracks, 2,160 bounded contexts closed/0 active, clean final cleanup, CPU avg 1.102%.
+The soak is synthetic in-process codec/sink + synthetic stream provider, not live
+Discord/native-provider audio; observed outliers are reported without asserting a
+host-scheduling cause or claiming improvement over the earlier 600-second migration run.
+
 ## 8. Documentation/CI and rollback
 
 - CI workflow compiler pins/checksums now target Blood 0.0.28 (`v0.0.28` Linux/Windows URLs and
   official SHA-256; consumer smoke manifests updated). The check/lint inventory now includes all
-  workspace and standalone examples; the pure test lane includes `examples/m52-help`; the
-  native-provider-only `apps/bdiscord-voice-interop` test stays in trusted push/dispatch jobs
-  (not in the untrusted pure lane). Workflow was not executed on GitHub (billing restriction; no
-  settings changed).
-- Rollback: no changes were made to `develop/0.17.0` (`f0b8d80`), Blood 0.0.26 toolchain or
-  private artifacts. To abandon/rollback, do not merge `migration/blood-0.0.28`; remove/ignore
-  the isolated worktree (`git worktree remove <migration-worktree>`) and continue on the
-  preserved Blood 0.0.26 toolchain/commit `f0b8d80`. If already checked out, `git checkout
-  f0b8d80` restores `workspace.blood`, `package.lock`, manifests, source, CI and docs; re-run
-  Blood 0.0.26 `blood pkg lock`/`check` as needed. The official 0.0.28 toolchain directory can
-  remain isolated or be deleted; Blood 0.0.26 is independent.
+  workspace and standalone examples; the main pure test lane includes `examples/m52-help` and
+  `apps/bdiscord-voice-interop`'s pure rollover test, with an explicit `examples/music-bot-core`
+  pure step so its tests are not omitted by multi-target selection; native-provider tests remain
+  in trusted push/dispatch jobs (not in the untrusted pure lane). Workflow was not executed on
+  GitHub (billing restriction; no settings changed).
+- Rollback: `f0b8d80` is preserved unchanged on local branch
+  `rollback/develop-0.17.0-blood-0.0.26` and in the preserved Blood 0.0.26 toolchain. To roll
+  back locally, reset/checkout the integrated branch to that rollback branch/commit (without
+  touching user changes or pushing), then re-run Blood 0.0.26 `blood pkg lock`/`check` as needed.
+  Blood 0.0.26 and all private M7-B/M7-C artifacts are independent of the migration worktree and
+  0.0.28 toolchain; the migration worktree may be removed if no longer needed.
 - Optional future improvements (not performed; unrelated refactors deferred): use `tls.awslc`/
   `crypto.awslc` selectively behind a documented consumer opt-in if native TLS/crypto performance
   or non-pure-Blood backend is required after its own audit/benchmark/license review; evaluate
