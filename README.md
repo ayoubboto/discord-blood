@@ -71,39 +71,57 @@ All SDK, example and test source is Blood. Windows builds import `VCRUNTIME140.d
 
 ## Installation
 
-### Use the SDK in an independent project
+### Unreleased 0.17.0 development tree (Blood 0.0.28)
 
-Create a Blood project and add the `bdiscord` library from the published `v0.16.0-preview` tag:
+No 0.17.0 release tag or Blood 0.0.28-compatible published SDK package exists yet. Do not use the published `v0.16.0-preview` tag with Blood 0.0.28. Create a local snapshot tag from a local 0.17.0 checkout, create a project, and use the local snapshot source:
+
+```sh
+git clone <path-to-local-0.17.0-checkout> discord-blood-snapshot
+cd discord-blood-snapshot
+git tag local-0.17.0-snapshot   # local only; do not push or publish
+cd ..
+blood new mybot
+cd mybot
+```
+
+Write `package.blood` with `source:` grants, direct `http`/`tls` dependencies and the local snapshot Git source (replace the URL with the forward-slash absolute path to your snapshot; full details and the minimal `main.blood` are in [INSTALL.md](docs/INSTALL.md)):
+
+```blood
+Package {
+    name: "mybot"
+    version: "0.1.0"
+    entry: "mybot.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep {
+            name: "bdiscord"
+            source: .Git { url: "file:///<absolute-path-to-discord-blood-snapshot>", tag: "local-0.17.0-snapshot", path: "apps/bdiscord" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+    ]
+    grants: [
+        Grant { source: .Blood, via: ["bdiscord", "http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["bdiscord", "http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
+
+Then run `blood pkg lock`, copy the minimal bot source from [INSTALL.md](docs/INSTALL.md) / [`examples/minimal-bot/main.blood`](examples/minimal-bot/main.blood), and run `blood check`. The root `provide` block must include `tls.Unaudited` (or another `tls.Tls` backend; optional `tls.awslc` is not mandatory). See [docs/INSTALL.md](docs/INSTALL.md) for voice/music provider manifests and [docs/MIGRATION-0.0.28.md](docs/MIGRATION-0.0.28.md) for the compiler/provider assessment.
+
+### Published `v0.16.0-preview` release (Blood 0.0.26, historical/current public release)
+
+The current published pre-release remains on Blood 0.0.26 and is installed with the published tag:
 
 ```sh
 blood new mybot
 cd mybot
 blood pkg add github:ayoubboto/discord-blood@v0.16.0-preview --path apps/bdiscord --dry-run
-```
-
-Paste the printed `Grant` lines into `package.blood`, then install and lock:
-
-```sh
 blood pkg add github:ayoubboto/discord-blood@v0.16.0-preview --path apps/bdiscord
 blood pkg lock
 ```
 
-The resulting dependency entries look like this for the published `v0.16.0-preview` tag (Blood 0.0.26). For the unreleased Blood 0.0.28 migration branch, root `Grant` entries require `source:` and a consumer that names `tls.Unaudited` (or another `tls.Tls` backend) needs a direct `tls` dependency; see [docs/INSTALL.md](docs/INSTALL.md) and [docs/MIGRATION-0.0.28.md](docs/MIGRATION-0.0.28.md):
-
-```blood
-Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-Dep {
-    name: "bdiscord"
-    source: .Git {
-        url: "https://github.com/ayoubboto/discord-blood.git"
-        tag: "v0.16.0-preview"
-        path: "apps/bdiscord"
-    }
-    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
-}
-```
-
-> `v0.16.0-preview` is the current published pre-release; `v0.15.0-preview` is the previous published pre-release and `v0.14.0-preview` the earlier one. See [docs/INSTALL.md](docs/INSTALL.md) for the full manifest, grants and troubleshooting, [docs/MIGRATION.md](docs/MIGRATION.md) for migration notes, and [docs/PLATFORM-SUPPORT.md](docs/PLATFORM-SUPPORT.md) for the supported-platform matrix. Release archives and checksums are attached to the `v0.16.0-preview` GitHub pre-release.
+Its `package.blood` (Blood 0.0.26) has a direct `http` dependency and no direct `tls` dependency/provider; the exact historical manifest and 0.0.26 minimal bot are preserved in [docs/INSTALL.md](docs/INSTALL.md#published-v0160-preview-release-install-blood-0026-historicalcurrent-public-release). See [docs/MIGRATION.md](docs/MIGRATION.md) for migration notes and [docs/PLATFORM-SUPPORT.md](docs/PLATFORM-SUPPORT.md) for the supported-platform matrix. Release archives and checksums are attached to the `v0.16.0-preview` GitHub pre-release; `v0.15.0-preview` is the previous published pre-release and `v0.14.0-preview` the earlier one.
 
 ### Build the workspace and CLI
 
@@ -211,13 +229,14 @@ blood run examples/m52-ping -- doctor --json
 
 | Example | What it shows | Run offline |
 | --- | --- | --- |
-| [Minimal bot](examples/minimal-bot/) | Smallest independent-project bot with `/ping` | Copy template |
+| [Minimal bot](examples/minimal-bot/) | Smallest independent-project bot with `/ping` (Blood 0.0.28 local snapshot template) | Copy template |
 | [Derive ping](examples/m52-ping/) | `@derive(bdiscord.Command)` declaration and simulator | `blood run examples/m52-ping -- try ping --json` |
 | [Showcase](apps/hello/) | Panels, embeds, buttons, selects, modals, Studio and workshop demos | `./showcase --demo` |
 | [Studio](docs/STUDIO.md) | Paged session guide with owner checks and a feedback form | `./showcase --studio-demo` |
 | [Workshop](docs/WORKSHOP.md) | Community notice board with a slash command and button flow | `./showcase --workshop-demo` |
-| [Developer-experience tour](examples/dx-tour/) | Config validation, typed commands, middleware, state, tasks and logging | Copy template |
-| [Management tour](examples/management-tour/) | Permissions, management, moderation, audit logs, events, collectors and attachments | Copy template |
+| [Developer-experience tour](examples/dx-tour/) | Config validation, typed commands, middleware, state, tasks and logging | `blood run examples/dx-tour` |
+| [Feature tour](examples/feature-tour/) | Context menus, modals, selects/buttons, Components V2, polls, webhooks, threads and slash metadata | `blood run examples/feature-tour` |
+| [Management tour](examples/management-tour/) | Permissions, management, moderation, audit logs, events, collectors and attachments | `blood run examples/management-tour` |
 | [Voice audio](examples/voice-audio/) | Offline local WAV/Opus source, start/stop, volume, cancellation, missing dependency, invalid audio and fake transport playback | `blood run examples/voice-audio` |
 
 The eight `examples/m52-*` examples cover struct commands, options, moderation, panels, workflows, groups and automatic help. See [docs/M5.2-COMMAND-DECLARATIONS.md](docs/M5.2-COMMAND-DECLARATIONS.md).

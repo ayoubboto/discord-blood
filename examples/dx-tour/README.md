@@ -2,17 +2,16 @@
 
 Offline tour of the SDK additions: config validation, typed commands, middleware, bounded state, component routing with owner/permission checks, declarative scheduled tasks, structured logging redaction (including the 0.15 credential keys), application-permission checks and diagnostics.
 
-This is a small SDK example, not a functional bot. It uses no token, network request or Discord connection.
+This is a small SDK example, not a functional bot. It uses no token, network request or Discord connection. It is a workspace member on the unreleased 0.17.0 / **Blood 0.0.28** development tree and uses a local workspace `.Path` dependency with workspace root grants. It does not target the published `v0.16.0-preview` tag (Blood 0.0.26).
 
-This folder is a template for an independent Blood project (not a workspace member). Follow [docs/INSTALL.md](../../docs/INSTALL.md), then copy `package.blood` and `main.blood` into the project and run:
+Run or build it from the workspace root with Blood 0.0.28:
 
 ```sh
-blood pkg lock
-blood check
-blood build --dev dx_tour.main -o dx-tour
+blood run examples/dx-tour
+blood build --dev examples/dx-tour -o dx-tour
 ./dx-tour
 ```
 
 The program prints the dispatched command reply, application-permission check, component reply, redacted log JSON, client description and diagnostics JSON, then exits 0.
 
-The manifest targets the published `v0.16.0-preview` tag. See [docs/INSTALL.md](../../docs/INSTALL.md) for the full installation steps.
+To use it as an independent-project template, copy `package.blood` and `main.blood` into the project, replace the `.Path` dependency with a local snapshot `.Git` source containing the same unreleased 0.17.0 tree and add the root `Grant` entries (`source:`) shown in [docs/INSTALL.md](../../docs/INSTALL.md). Do not point an independent Blood 0.0.28 project at `v0.16.0-preview`.

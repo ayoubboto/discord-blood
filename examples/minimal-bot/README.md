@@ -1,27 +1,68 @@
 # Minimal Discord Blood bot
 
-This folder is a template for an independent Blood project. It is not a workspace member. It is
-updated for **Blood 0.0.28** on the isolated `migration/blood-0.0.28` branch; the published
-`v0.16.0-preview` tag remains on Blood 0.0.26 and direct tag installation from it is unchanged.
+This folder is a **Blood 0.0.28** development template for an independent Blood project. It is a
+workspace member on the unreleased 0.17.0 tree, so its `package.blood` uses a local `.Path`
+dependency and relies on `workspace.blood` grants; that workspace shape is why it can be checked
+in this repository. It is not compatible with the published `v0.16.0-preview` tag, which remains
+on Blood 0.0.26 and is documented separately in [docs/INSTALL.md](../../docs/INSTALL.md).
 
-Follow [docs/INSTALL.md](../../docs/INSTALL.md) and
-[docs/MIGRATION-0.0.28.md](../../docs/MIGRATION-0.0.28.md) for the exact commands. In short for
-the unreleased Blood 0.0.28 branch/snapshot:
+## Independent project (Blood 0.0.28)
+
+No 0.17.0 tag or Blood 0.0.28-compatible published SDK package exists yet. Create a local
+snapshot tag from a local 0.17.0 checkout (local only; do not push or publish it):
 
 ```sh
+git clone <path-to-local-0.17.0-checkout> discord-blood-snapshot
+cd discord-blood-snapshot
+git tag local-0.17.0-snapshot
+cd ..
 blood new mybot
 cd mybot
-# add bdiscord from the unreleased 0.0.28 branch/snapshot, then add the manifest dependency/
-# grant entries shown in package.blood here (source: on Grants, direct http + tls deps, and
-# no old bdiscord -> http -> tls transitive grant)
+```
+
+Replace `<absolute-path-to-discord-blood-snapshot>` below with the forward-slash absolute path of
+your local snapshot, write this `package.blood`, copy `main.blood` from this folder, then lock,
+check, build and run:
+
+```blood
+Package {
+    name: "mybot"
+    version: "0.1.0"
+    entry: "mybot.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep {
+            name: "bdiscord"
+            source: .Git { url: "file:///<absolute-path-to-discord-blood-snapshot>", tag: "local-0.17.0-snapshot", path: "apps/bdiscord" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+    ]
+    grants: [
+        Grant { source: .Blood, via: ["bdiscord", "http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["bdiscord", "http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
+
+```sh
 blood pkg lock
-# copy main.blood from this folder (includes tls.Unaudited in the root provide)
 blood check
 blood build --dev mybot.main -o mybot
 DISCORD_BOT_TOKEN=... ./mybot
 ```
 
-The `package.blood` in this folder shows the final Blood 0.0.28 manifest shape (direct `http` and
-`tls` dependencies, `source:` grants). `main.blood` is the minimal `/ping` bot with explicit
-`tls.Unaudited` provider wiring required by Blood 0.0.28. Without `DISCORD_BOT_TOKEN`, the built
-program prints `Set DISCORD_BOT_TOKEN` and exits with code 2.
+`main.blood` is the minimal `/ping` bot with explicit `tls.Unaudited` provider wiring required by
+Blood 0.0.28. Without `DISCORD_BOT_TOKEN`, the built program prints `Set DISCORD_BOT_TOKEN` and
+exits with code 2. Full manifest/provider details are in [docs/INSTALL.md](../../docs/INSTALL.md)
+and [docs/MIGRATION-0.0.28.md](../../docs/MIGRATION-0.0.28.md).
+
+## Inside the repository workspace
+
+From the repository root with Blood 0.0.28:
+
+```sh
+blood check examples/minimal-bot
+blood lint examples/minimal-bot
+blood build --dev examples/minimal-bot -o minimal-bot
+```
