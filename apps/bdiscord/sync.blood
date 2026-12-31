@@ -111,6 +111,38 @@ priv fn schema_choices_text(v: std.json.Value, key: str) -> str {
     }
 }
 
+priv struct SchemaNumber {
+    kind: u64 = 0u64,
+    value: f64 = 0.0f64,
+}
+
+priv fn schema_number(v: std.json.Value, key: str) -> SchemaNumber {
+    match json_field(v, key) {
+        Option.None => SchemaNumber {},
+        Option.Some(x) => {
+            if x is .Null { return SchemaNumber {} }
+            let .Number { value } = x else { return SchemaNumber { kind: 1u64 } }
+            let parsed: Result<f64, str> = try {
+                .Ok(std.num.parse_f64(value.text)?)
+            } catch {
+                std.Malformed { .. } => .Err("bad"),
+            }
+            match parsed {
+                .Ok(n) => SchemaNumber { kind: 2u64, value: n },
+                .Err(_) => SchemaNumber { kind: 1u64 },
+            }
+        },
+    }
+}
+
+priv fn same_schema_number(a: std.json.Value, b: std.json.Value, key: str) -> bool {
+    let left = schema_number(a, key)
+    let right = schema_number(b, key)
+    if left.kind != right.kind { return false }
+    if left.kind == 2u64 && left.value != right.value { return false }
+    true
+}
+
 /// Compare only schema fields owned by the command builders. Ignore Discord-generated metadata.
 /// Absent/empty contexts and integration_types normalize to Discord's documented defaults
 /// (`[0,1,2]` and `[0]`), and nested choices/localizations compare canonically so repeated
@@ -132,7 +164,11 @@ priv fn field_text(v: std.json.Value,k: str) -> str {
 priv fn same_schema(a: std.json.Value,b: std.json.Value,depth: u64) -> bool {
     if depth > 3 || !(a is .Object) || !(b is .Object) { return false }
     for k in ["type","name","description","default_member_permissions","nsfw","required","autocomplete","choices","channel_types","min_length","max_length","min_value","max_value","contexts","integration_types","name_localizations","description_localizations","file_types","handler","dm_permission","default_permission"] {
-        if field_text(a,k) != field_text(b,k) { return false }
+        if k == "min_value" || k == "max_value" || k == "min_length" || k == "max_length" {
+            if !same_schema_number(a, b, k) { return false }
+        } else if field_text(a,k) != field_text(b,k) {
+            return false
+        }
     }
     let left = json_field(a,"options")
     let right = json_field(b,"options")
