@@ -57,14 +57,14 @@ No Discord connection or real network traffic is made.
 ## Non-authenticated offline preflight
 
 `preflight` never reads `DISCORD_BOT_TOKEN` or other credentials and makes no Discord network
-request. It checks Blood 0.0.26 compatibility, SDK package versions (`bdiscord` 0.16.0,
+request. It checks Blood 0.0.28 compatibility, SDK package versions (`bdiscord` 0.16.0,
 voice/production 0.17.0), an explicitly supplied expected commit (`M7_EXPECTED_SDK_COMMIT`),
 `blood check examples/music-bot-production`, required config schema using synthetic fixtures,
 generated synthetic audio, diagnostic redaction, emergency shutdown support, manifest format, and
 official libopus 1.6.1/libdave 1.3.0 availability and integrity:
 
 ```sh
-M7_BLOOD_EXE=<path-to-blood-0.0.26> M7_EXPECTED_SDK_COMMIT=<candidate-commit> \
+M7_BLOOD_EXE=<path-to-blood-0.0.28> M7_EXPECTED_SDK_COMMIT=<candidate-commit> \
   blood run examples/music-bot-production -- preflight
 ```
 
@@ -293,8 +293,12 @@ first, and terminate only that verified process if it remains stuck. Never termi
 - The production example requires Node only for the offline native test fixture; live execution
   does not use Node.
 
-Verified offline on Windows x86-64 with Blood 0.0.26. Live coverage is the recorded M7-B minimal
-verification at `ac2734b` only; M7-C controls are prepared but not executed/authorized, and
-Linux/macOS execution and GitHub Actions execution are not claimed. See
+Verified offline on Windows x86-64 with Blood 0.0.28 (isolated migration branch; see
+[`docs/MIGRATION-0.0.28.md`](../../docs/MIGRATION-0.0.28.md)). Live coverage is the recorded M7-B
+minimal verification at `ac2734b` under **Blood 0.0.26** only; no live operation has been
+performed under Blood 0.0.28, M7-C controls are prepared but not executed/authorized, and
+Linux/macOS execution and GitHub Actions execution are not claimed. Production live/CLI use the
+explicit pure-Blood `tls.Unaudited` provider at root (optional official `tls.awslc` remains
+opt-in); preflight now requires Blood 0.0.28. See
 [`docs/MUSIC.md`](../../docs/MUSIC.md), [`docs/VOICE.md`](../../docs/VOICE.md) and
 [`docs/TESTING.md`](../../docs/TESTING.md).

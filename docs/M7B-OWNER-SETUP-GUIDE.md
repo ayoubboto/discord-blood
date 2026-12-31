@@ -14,6 +14,13 @@
 > quiet generated fixtures and explicitly separates missing functionality and second-participant
 > tests. No live operation in M7-C is authorized by this guide.
 >
+> **Blood 0.0.28 migration note:** M7-B/M7-C live evidence was recorded with Blood 0.0.26. The
+> isolated `migration/blood-0.0.28` branch requires Blood 0.0.28 and an explicit `tls.Tls`
+> provider (`tls.Unaudited` in CLI/tests/examples); no live operation has been performed under
+> Blood 0.0.28. For a future authorized migration-branch live session, point `M7_BLOOD_EXE` and
+> the launcher at the verified Blood 0.0.28 binary and update the private expected commit after
+> the migration branch is approved for live work.
+>
 > This guide does **not** authorize live Discord operations. Do not paste your Discord bot token
 > into any AI conversation, issue, pull request, screenshot, log, fixture or repository file.
 > Keep all private operational notes and IDs outside the public repository.
@@ -213,12 +220,12 @@ Then run the non-authenticated offline preflight from the repository root (it ne
 `DISCORD_BOT_TOKEN` or other credentials and makes no Discord network request):
 
 ```powershell
-$env:M7_BLOOD_EXE = "<path-to-blood-0.0.26-executable>"
+$env:M7_BLOOD_EXE = "<path-to-blood-0.0.28-executable>"
 $env:M7_EXPECTED_SDK_COMMIT = "<candidate-commit-hash>"
-& "<path-to-blood-0.0.26-executable>" run examples/music-bot-production -- preflight
+& "<path-to-blood-0.0.28-executable>" run examples/music-bot-production -- preflight
 ```
 
-The preflight checks Blood 0.0.26 compatibility, SDK versions/commit, production example check,
+The preflight checks Blood 0.0.28 compatibility, SDK versions/commit, production example check,
 synthetic configuration schema, generated synthetic audio, diagnostic redaction, emergency
 shutdown support, manifest format, and official libopus/libdave availability + integrity. If any
 line says `FAILED`, fix the actionable message before M7-B.
@@ -230,13 +237,13 @@ commands/channels/roles/members/voice states). The deployment mechanism is guild
 never exposes global/replace/prune:
 
 ```powershell
-& "<path-to-blood-0.0.26-executable>" run examples/music-bot-production -- plan --mode create-only
+& "<path-to-blood-0.0.28-executable>" run examples/music-bot-production -- plan --mode create-only
 # Equivalent explicit preview:
-& "<path-to-blood-0.0.26-executable>" run examples/music-bot-production -- deploy --preview --mode create-only
+& "<path-to-blood-0.0.28-executable>" run examples/music-bot-production -- deploy --preview --mode create-only
 # Optional preview for an explicitly authorized update:
-& "<path-to-blood-0.0.26-executable>" run examples/music-bot-production -- deploy --preview --mode update-only
+& "<path-to-blood-0.0.28-executable>" run examples/music-bot-production -- deploy --preview --mode update-only
 # Add --json for structured private operational output (contains resource IDs):
-& "<path-to-blood-0.0.26-executable>" run examples/music-bot-production -- plan --mode create-only --json
+& "<path-to-blood-0.0.28-executable>" run examples/music-bot-production -- plan --mode create-only --json
 ```
 
 Read the table columns `NAME`, `TYPE`, `ACTION`, `EXISTING_ID`, `COLLISION`, `PRESERVATION`,
@@ -252,9 +259,9 @@ write the untracked local manifest:
 
 ```powershell
 # CreateOnly (preferred initial deployment):
-& "<path-to-blood-0.0.26-executable>" run examples/music-bot-production -- deploy --apply --mode create-only --manifest "C:\Users\<you>\private-m7\command-manifest.json"
+& "<path-to-blood-0.0.28-executable>" run examples/music-bot-production -- deploy --apply --mode create-only --manifest "C:\Users\<you>\private-m7\command-manifest.json"
 # UpdateOnly only when explicitly authorized:
-& "<path-to-blood-0.0.26-executable>" run examples/music-bot-production -- deploy --apply --mode update-only --manifest "C:\Users\<you>\private-m7\command-manifest.json"
+& "<path-to-blood-0.0.28-executable>" run examples/music-bot-production -- deploy --apply --mode update-only --manifest "C:\Users\<you>\private-m7\command-manifest.json"
 ```
 
 `deploy --apply` refuses to run without explicit `--mode create-only|update-only` and a manifest
@@ -279,11 +286,11 @@ you supply the real environment privately):
 ```powershell
 # Preflight first (no credentials read):
 $env:M7_EXPECTED_SDK_COMMIT = "<candidate-commit-hash>"
-& "<path-to-blood-0.0.26-executable>" run examples/music-bot-production -- preflight
+& "<path-to-blood-0.0.28-executable>" run examples/music-bot-production -- preflight
 
 # Bounded live run (only after explicit authorization and approved deployment):
 $env:MUSIC_BOT_RUN_SECONDS = "600"
-& "<path-to-blood-0.0.26-executable>" run examples/music-bot-production -- live
+& "<path-to-blood-0.0.28-executable>" run examples/music-bot-production -- live
 ```
 
 **Minimal first authorized live test:** use one dedicated application, one private server, one
@@ -329,9 +336,9 @@ owner confirms and a fresh run starts with known authorized participants only.
 2. Run the read-only manifest cleanup preview (guild GET only; never deletes):
 
    ```powershell
-   & "<path-to-blood-0.0.26-executable>" run examples/music-bot-production -- cleanup-plan --manifest "C:\Users\<you>\private-m7\command-manifest.json"
+   & "<path-to-blood-0.0.28-executable>" run examples/music-bot-production -- cleanup-plan --manifest "C:\Users\<you>\private-m7\command-manifest.json"
    # Add --json for structured private operational output (contains resource IDs):
-   & "<path-to-blood-0.0.26-executable>" run examples/music-bot-production -- cleanup-plan --manifest "C:\Users\<you>\private-m7\command-manifest.json" --json
+   & "<path-to-blood-0.0.28-executable>" run examples/music-bot-production -- cleanup-plan --manifest "C:\Users\<you>\private-m7\command-manifest.json" --json
    ```
 
    Confirm the table/JSON shows only run-created command IDs absent from the baseline whose
@@ -342,7 +349,7 @@ owner confirms and a fresh run starts with known authorized participants only.
    guarded cleanup apply:
 
    ```powershell
-   & "<path-to-blood-0.0.26-executable>" run examples/music-bot-production -- cleanup-apply --apply --manifest "C:\Users\<you>\private-m7\command-manifest.json" --confirm-deletions <preview-count> [--json]
+   & "<path-to-blood-0.0.28-executable>" run examples/music-bot-production -- cleanup-apply --apply --manifest "C:\Users\<you>\private-m7\command-manifest.json" --confirm-deletions <preview-count> [--json]
    ```
 
    It requires `--apply`, `--confirm-deletions` matching a fresh preview count, a valid manifest

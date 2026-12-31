@@ -2,6 +2,20 @@
 
 > **Packaging note:** the SDK is the `bdiscord` library package in `apps/bdiscord`; the `bdiscord` executable is built from the separate `apps/bdiscord-cli` package. Independent projects install the published library with `blood pkg add github:ayoubboto/discord-blood@v0.16.0-preview --path apps/bdiscord`; see [Installation](INSTALL.md). The public `bdiscord` namespace and API are additive from 0.12.1. Blood 0.0.26 is required for the current `v0.16.0-preview` release; the previous `v0.15.0-preview` release used Blood 0.0.25. See [QUICKSTART.md](QUICKSTART.md) for runnable examples. **Status:** `v0.16.0-preview` is the current published pre-release, integrated on Blood 0.0.26. Windows x86-64 offline verification completed with Blood 0.0.26 (**736** tests, **57** benchmarks); M7-B focused live verification executed on 2026-12-29 with live defects fixed and re-verified offline, followed by a focused guided retest against corrected implementation `e5cabf5` (supervised counters/latency captured for runtime-status, public/private echo and cooldown; remaining interactive steps confirmed in the earlier guided attempt), while focused live verification for v0.15.0-preview remains recorded on Blood 0.0.25. Linux and macOS remain unverified and GitHub Actions remains blocked by the existing billing restriction.
 
+## Blood 0.0.28 compiler migration (unreleased isolated `migration/blood-0.0.28` branch)
+
+Blood 0.0.28 (with 0.0.27) requires explicit `tls.Tls` capabilities/providers and removes `http.ClientTls`, `tls.UnauditedStore`/`tls.UnauditedFromStore`, `http.ClientTls.Native`, and `http.Client.ReactorWithTls`. The SDK has no direct references to the removed services; the required source changes are capability/provider wiring and manifest updates:
+
+- `apps/bdiscord` and `apps/bdiscord-voice` now directly depend on `tls` (`Dep { name: "tls", source: .Blood, caps: [.Fs] }`) and their live layers/entry points add `needs { tls.Tls }`:
+  - `GatewayTransport.Live`, `VoiceTransport.Live`, `VoiceTransport.LiveLoopback` layers;
+  - `bdiscord.Client.start`, `Client.start_controlled`, `exec_words`, live `Client.run*`/`run_controlled*`/`run_report*`/`run_effectful*`/`gateway_run` entry points, and `run_production_live_until`/`run_production_live_main`;
+  - existing fake-transport/stub entry points continue without requiring TLS.
+- Callers must provide a `tls.Tls` layer at root (`tls.Unaudited` pure-Blood for development/tests, or optional official `tls.awslc` with `tls.awslc.Sys`; `tls.Disabled` fails closed) in the same `provide { ... }` as `http.ClientFetch`/`http.Client.Reactor`/`http.Client.Live` or live Gateway/Voice transports. Consumer packages that name a `tls` layer need a direct `tls` dependency and must remove the old transitive `Grant { via: ["bdiscord", "http", "tls"], ... }`.
+- Root `Grant` entries in `package.blood`/`workspace.blood` require `source:` (`.Blood` or matching `.Git { url, path? }`).
+- `package.lock` moves official `.Blood` packages (`http`, `html`, `schedule`, `tls`, `tls.io`, `verify`) from `v0.0.26` (`5e39bf1d`) to `v0.0.28` (`c3b7430d145e`).
+- Existing REST, Gateway, voice, DAVE, audio and music public APIs are otherwise preserved. `examples/music-bot-production/preflight` now requires Blood 0.0.28; historical M7-B/M7-C live evidence was recorded on Blood 0.0.26.
+- **Verification:** 919 tests (897 pure/offline + 22 strict native; all 918 prior tests preserved + 1 new explicit TLS-provider regression), 87 benchmarks preserved, production 26/26, voice 113/113, music-bot 7/7, workload/poll-budget `ok=true`, fresh consumers and 76-test bot pass, 0 lint findings. See [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md) and [TESTING.md](TESTING.md). No live operation was performed under Blood 0.0.28.
+
 ## 0.17.0 M7-B minimal live verification and M7-C offline preparation (unreleased)
 
 M7-B minimal live verification passed at `ac2734b` on existing dedicated test resources: official
@@ -114,7 +128,7 @@ audio occurred; M7-B later passed minimally as recorded above.
   `AwaitingResumed`, clearing known presence and setting sticky
   `stop_reason=participant_state_stale` so the run fails closed (stop/leave/end).
 - **Production preflight (`music_bot_production`):** `preflight` CLI and additive
-  `ProductionPreflightCheck`/`Report`, `production_preflight_*` checks for Blood 0.0.26,
+  `ProductionPreflightCheck`/`Report`, `production_preflight_*` checks (historical M7-A checked Blood 0.0.26; the Blood 0.0.28 migration branch requires `blood 0.0.28`),
   SDK package versions/expected commit (`M7_EXPECTED_SDK_COMMIT`), production check, synthetic
   config schema, generated audio, diagnostic redaction, emergency shutdown support, manifest
   format, and official libopus/libdave availability + integrity. Never reads Discord credentials
@@ -1132,7 +1146,7 @@ The public API is the set of Blood functions and types another app imports from 
 
 ## First run
 
-Open the directory containing workspace.blood. Install Blood 0.0.26 and a compatible native linker. Start with apps/hello/package.blood for the dependency declaration and apps/hello/main.blood for the providers required by Client.start. Build the example using the README commands. Run the offline demo before using credentials.
+Open the directory containing workspace.blood. Install Blood 0.0.28 for the unreleased `migration/blood-0.0.28` tree (published `v0.16.0-preview` remains on Blood 0.0.26) and a compatible native linker. Start with apps/hello/package.blood for the dependency declaration (including direct `tls` and `source:` grants) and apps/hello/main.blood for the providers required by Client.start (including `tls.Unaudited`). Build the example using the README commands. Run the offline demo before using credentials.
 
 ## Add a typed command
 
@@ -1170,7 +1184,7 @@ This preview has no hosted API, full object model, or guarantee of feature parit
 
 ## Preview features and live modes
 
-All SDK, application and test sources are Blood. Run from the workspace root with Blood 0.0.26 and a native linker. No external service is required for offline checks. See TESTING.md.
+All SDK, application and test sources are Blood. Run from the workspace root with Blood 0.0.28 (unreleased migration branch; published v0.16.0-preview remains on Blood 0.0.26) and a native linker. No external service is required for offline checks. See TESTING.md.
 
 ## Run the example
 

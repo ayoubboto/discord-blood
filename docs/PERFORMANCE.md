@@ -2,6 +2,46 @@
 
 This document records reproducible native Blood measurements for the SDK hot paths. It is a baseline, not a cross-machine comparison. Re-run on the same machine and compiler before comparing changes.
 
+## 0.17.0 Blood 0.0.28 compiler migration comparison (unreleased isolated branch)
+
+Measured Windows x86-64, same host, offline/no Discord network, with official Blood 0.0.26 vs
+verified official Blood 0.0.28; host-load variance applies and no broad speedup claim is made.
+3-run benchmark medians (`--samples 5 --min-ms 50 --json`) from alternating runs are summarized
+here; representative raw runs are in
+[`performance-baseline-0.17.0-migration-0.0.26-core.json`](performance-baseline-0.17.0-migration-0.0.26-core.json),
+[`...-voice.json`](performance-baseline-0.17.0-migration-0.0.26-voice.json),
+[`...0.0.28-core.json`](performance-baseline-0.17.0-migration-0.0.28-core.json) and
+[`...0.0.28-voice.json`](performance-baseline-0.17.0-migration-0.0.28-voice.json). Raw migration
+soak/workload artifacts: [`soak-0.17.0-migration-0.0.26.json`](soak-0.17.0-migration-0.0.26.json),
+[`soak-0.17.0-migration-0.0.28.json`](soak-0.17.0-migration-0.0.28.json),
+[`workload-0.17.0-migration-0.0.26.json`](workload-0.17.0-migration-0.0.26.json) and
+[`workload-0.17.0-migration-0.0.28.json`](workload-0.17.0-migration-0.0.28.json).
+
+| Metric | Blood 0.0.26 | Blood 0.0.28 |
+| --- | --- | --- |
+| Clean CLI build (fresh compiler DB) | 7,212 ms, peak WS 1,088.5 MB | 5,410 ms, peak WS 1,106.5 MB |
+| Incremental CLI build (touch edit) | 2,000 ms, peak WS 139.1 MB | 1,767 ms, peak WS 133.5 MB |
+| CLI `--dev` binary size | 5,752,320 bytes | 5,830,656 bytes (+78,336 / +1.36%) |
+| Showcase `--dev` binary size | 4,743,680 bytes | 4,826,624 bytes (+82,944 / +1.75%) |
+| Warm full pure-test wall time (3 runs) | 14.57 / 16.16 / 14.63 s | 18.47 / 16.88 / 18.31 s |
+| 57 core benchmark medians | baseline | median per-benchmark delta **-2.97%** (42 faster / 15 slower); allocations unchanged 52/57, lower on 5 file/journal/log benchmarks |
+| 30 voice benchmark medians | baseline | median per-benchmark delta **-2.89%** (23 faster / 7 slower); allocations unchanged 30/30 |
+| Workload runner overall | ok, CPU 22.685% / 6.819 s | ok, CPU 21.414% / 6.786 s |
+| Native workload (3 guilds, 121 frames) | ok, 337 ms, 14 contexts / 6 DAVE sessions closed | ok, 338 ms, 14 contexts / 6 DAVE sessions closed |
+| Poll-budget tick median us (1/3/5/10/16/31) | 1754/5022/6904/8214/9605/13531 | 1814/5146/6719/7598/8941/12715 |
+| Poll fairness/deadlines | 0 ms spread, 0 missed, gap 21 ms, drift 1 ms | 0 ms spread, 0 missed, gap 21 ms, drift 1 ms |
+| 600 s soak | `ok=true`, 90,078 frames, 0 underruns, 3 overruns, max drift 359 ms, 840 missed deadlines | `ok=true`, 90,138 frames, **0 underruns/0 overruns**, drift median/p95/p99/max **5/9/10/22 ms**, 3 missed deadlines (0.0033%), 0 dropped/skipped/failed tracks, 726 contexts closed/0 active, CPU 1.095% avg |
+
+Representative in-repo microbenchmarks (3-run medians): `json_decode` 157.0 -> 155.2 ns,
+`json_string` 11.6 -> 10.9 ns, `multipart_build` 338.2 -> 321.7 ns, Gateway
+`event_parse_chunk` 1,892.9 -> 1,943.9 ns, `ingest_message` 1,958.0 -> 1,841.6 ns, voice
+`media_seal_aes` 448.6 -> 438.0 ns, `media_open_aes` 471.6 -> 420.7 ns, `media_seal_xchacha`
+219.3 -> 216.8 ns, `endpoint_validate` 32.1 -> 17.1 ns (host variance; no improvement claim).
+The 5 measured allocation reductions under 0.0.28 were in `bench_log_async_emit_append`,
+`bench_log_file_append`, `bench_state_file_put`, `bench_state_journal_put` and
+`bench_state_journal_put_durable`; allocator counters in the other 82 benchmarks were unchanged.
+No live Discord operation was performed under Blood 0.0.28.
+
 ## 0.17.0 M7-B/M7-C offline verification and 600-second soak
 
 M7-B minimal live verification passed at `ac2734b` (see [TESTING.md](TESTING.md)); M7-C offline

@@ -8,6 +8,12 @@
 > were cleaned with guarded cleanup restoring the 14 pre-existing commands. Details are recorded
 > in [TESTING.md](TESTING.md) and [M7B-OWNER-SETUP-GUIDE.md](M7B-OWNER-SETUP-GUIDE.md).
 >
+> **Blood 0.0.28 migration note:** the M7-B live record above was produced under Blood 0.0.26.
+> The isolated `migration/blood-0.0.28` branch has only offline verification so far; preflight now
+> requires Blood 0.0.28 and root providers include explicit `tls.Unaudited` (or optional
+> `tls.awslc`). No live operation has been performed under Blood 0.0.28 and M7-C remains
+> unauthorized.
+>
 > **M7-C is prepared but NOT executed or authorized.** M7-C is the broader **single-owner**
 > live control session using the three longer quiet generated fixtures (30 s/40 s/25 s) and
 > covering all 17 implemented slash commands and 7 panel buttons listed in
@@ -95,12 +101,12 @@ Out of scope:
 - Run the non-authenticated offline preflight:
 
   ```sh
-  M7_BLOOD_EXE=<path-to-blood-0.0.26> \
+  M7_BLOOD_EXE=<path-to-blood-0.0.28> \
   M7_EXPECTED_SDK_COMMIT=<candidate-commit> \
   blood run examples/music-bot-production -- preflight
   ```
 
-  It verifies Blood 0.0.26 compatibility, SDK package versions (`bdiscord` 0.16.0,
+  It verifies Blood 0.0.28 compatibility, SDK package versions (`bdiscord` 0.16.0,
   voice/production 0.17.0), the expected commit, `blood check examples/music-bot-production`,
   required configuration schema using synthetic fixtures only, generated synthetic audio,
   diagnostic redaction, emergency shutdown support, manifest format, and official libopus 1.6.1 /
@@ -397,10 +403,21 @@ diagnostics for review.
   `max_frames_per_pump=4`, remembered protocol participants seeded across DAVE
   recreation/reconnect with authorization kept separate/fail-closed, portable manifest path test
   with Windows-only backslash coverage, and three longer quiet distinct catalog fixtures plus the
-  single-owner M7-C checklist). Current offline verification: **918** tests (**896** pure + **22**
-  strict native), **87** benchmarks preserved, production **26/26**, voice **113/113**, music-bot
-  example **7/7**, workload/poll-budget `ok=true` (fairness spread 0 ms, max delivery gap 21 ms,
-  max drift 1 ms across 1/3/5/10/16/31 guilds), 0 lint findings.
+  single-owner M7-C checklist). Historical Blood 0.0.26 M7-C offline verification: **918** tests
+  (**896** pure + **22** strict native), **87** benchmarks preserved, production **26/26**, voice
+  **113/113**, music-bot example **7/7**, workload/poll-budget `ok=true` (fairness spread 0 ms,
+  max delivery gap 21 ms, max drift 1 ms across 1/3/5/10/16/31 guilds), 0 lint findings.
+  Current Blood 0.0.28 migration-branch offline verification is **919** tests (897 pure + 22
+  strict native; all 918 prior preserved + 1 TLS-provider regression) with the same package,
+  benchmark, workload/deadline/cleanup and lint results (see bullet above and
+  [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md)).
+- **Blood 0.0.28 compiler migration (isolated `migration/blood-0.0.28`, not merged):** offline
+  verification only under verified Blood 0.0.28: **919** tests (897 pure + 22 strict native; all
+  918 prior tests preserved + 1 TLS provider regression), 87 benchmarks preserved, production
+  26/26, voice 113/113, music-bot 7/7, workload `ok=true`, fresh consumers and 76-test bot pass,
+  0 lint findings; preflight now requires Blood 0.0.28. Root providers use pure-Blood
+  `tls.Unaudited` (optional official `tls.awslc` opt-in); no live operation was performed under
+  Blood 0.0.28. See [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md).
 - **M7-C (broader single-owner controls):** prepared in
   [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md) and **not executed or
   authorized**. It covers all 17 implemented slash commands and 7 panel buttons, with separate

@@ -103,12 +103,15 @@ working encoder.
 
 ## Platform limits
 
-Verified offline on Windows x86-64 with Blood 0.0.26 (music-bot example **7/7** tests; full
-suite **918** tests: 896 pure + 22 strict native). M7-B minimal live verification passed at
-`ac2734b` (DAVE ready/encrypted audible generated tone/shutdown/cleanup); broader M7-C controls
-are prepared but not executed/authorized ([M7C checklist](../../docs/M7C-OWNER-TESTING-CHECKLIST.md)).
-Linux/macOS execution, GitHub Actions, audio receive/recording and broad live controls remain
-unverified. There is no `/previous` or `/next` slash command (`Previous` is panel-only; `/skip`
-is next); queue order changes via `/move`/`/remove`; default cooldown is 0 with no production
-environment override. See [`docs/MUSIC.md`](../../docs/MUSIC.md) for the full API and semantics
-guide and [`docs/VOICE.md`](../../docs/VOICE.md) for the voice/DAVE/audio pipeline.
+Verified offline on Windows x86-64 with Blood 0.0.28 on the isolated migration branch
+(music-bot example **7/7** tests; full suite **919** tests: 897 pure + 22 strict native; 87
+benchmarks preserved). M7-B minimal live verification passed at `ac2734b` under **Blood 0.0.26**
+(DAVE ready/encrypted audible generated tone/shutdown/cleanup); no live operation has been
+performed under Blood 0.0.28. Broader M7-C controls are prepared but not executed/authorized
+([M7C checklist](../../docs/M7C-OWNER-TESTING-CHECKLIST.md)). Linux/macOS execution, GitHub
+Actions, audio receive/recording and broad live controls remain unverified. There is no
+`/previous` or `/next` slash command (`Previous` is panel-only; `/skip` is next); queue order
+changes via `/move`/`/remove`; default cooldown is 0 with no production environment override. The
+offline demo's `plan` path provides `tls.Unaudited` (Blood 0.0.28 explicit `tls.Tls` capability).
+See [`docs/MUSIC.md`](../../docs/MUSIC.md) for the full API and semantics guide, [`docs/VOICE.md`](../../docs/VOICE.md)
+for the voice/DAVE/audio pipeline and [`docs/MIGRATION-0.0.28.md`](../../docs/MIGRATION-0.0.28.md).

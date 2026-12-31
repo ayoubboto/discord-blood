@@ -4,7 +4,7 @@
 
 ### Offline verification (no credentials)
 
-Run from the workspace root with Blood 0.0.26 and a native linker toolchain:
+Run from the workspace root with Blood 0.0.28 (unreleased `migration/blood-0.0.28` branch; published `v0.16.0-preview` remains on Blood 0.0.26) and a native linker toolchain:
 
 ```sh
 blood check apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-bench
@@ -33,7 +33,81 @@ Live checks are optional and must use a dedicated test application, a dedicated 
 
 Internal live tooling and runbooks are kept outside the public repository; public source and platform archives contain only the public tree (`.releaseignore` is enforced by `tools/package-public.ps1`, and `.gitattributes export-ignore` omits non-distribution metadata from `git archive` packages).
 
-## 0.17.0 M7-B minimal live verification and M7-C offline preparation (Windows x86-64, Blood 0.0.26)
+## Blood 0.0.28 compiler compatibility and isolated migration (Windows x86-64, Blood 0.0.28, `migration/blood-0.0.28`)
+
+This is the **current unreleased checkpoint** on isolated local branch
+`migration/blood-0.0.28` (created from `f0b8d80` on `develop/0.17.0`; not merged, pushed,
+tagged or published). Published `v0.16.0-preview` remains the current release on Blood 0.0.26.
+No live Discord operation, credential access, deployment/cleanup apply or GPU/network service was
+performed in this migration pass. Official Blood 0.0.28 Windows x86-64 release archive
+(SHA-256 `096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b`) was hash-verified before
+execution and extracted into a versioned local toolchain directory; Blood 0.0.26 remains intact.
+Complete migration record: [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md).
+
+### Initial compatibility assessment before source edits
+
+- Unmodified 0.0.28 `blood check .` rejected `workspace.blood`: root `Grant` entries lacked
+  required `source:` fields (`Grant needs a field 'source'`). `package.lock` also pinned `http`
+  and `verify` to `refs/tags/v0.0.26` (`exceeds its package.blood edge ... expected
+  refs/tags/v0.0.28 for toolchain 0.0.28`).
+- After adding `source:` and running 0.0.28 `blood pkg update`/`pkg lock`, the first source
+  diagnostics were capability/provider wiring, not broad API breakage:
+  `http.Client.Reactor` and `http.ClientFetch` needed `tls.Tls` providers in tests/CLI/examples;
+  `GatewayTransport.Live` and `VoiceTransport.Live`/`LiveLoopback` live helpers and layers
+  needed `needs { tls.Tls }`; `Client.start*`, `exec_words` and live `Client.run*` entry points
+  propagated that need; two `http.Client.Reactor` test blocks needed `tls.Unaudited`; one
+  `m2_v014_tests` stub-run call needed `tls.Unaudited`; `VoiceTransport.LiveLoopback` local
+  server needed `needs { tls.Tls }`.
+- No references existed to removed `http.ClientTls`, `tls.UnauditedStore`/
+  `tls.UnauditedFromStore`, `http.ClientTls.Native` or `http.Client.ReactorWithTls`; no OpenSSL
+  provider references existed. No ownership/linear-value errors, type errors, DAVE or native
+  provider incompatibilities, or `Ffi.archives` incompatibilities were encountered. No lint
+  findings remained after migration.
+
+### Migration changes and regression coverage
+
+- `workspace.blood` and example root `Grant` entries add `source:`; `tls` becomes a direct
+  Blood dependency for `apps/bdiscord`, `apps/bdiscord-voice`, CLI/hello/music examples and
+  minimal-bot; transitive `bdiscord -> http -> tls` grants are removed where `tls` is direct.
+- `package.lock` updates official `.Blood` packages (`html`, `http`, `schedule`, `tls`,
+  `tls.io`, `verify`) to `c3b7430d145e` (`v0.0.28`).
+- Explicit `tls.Tls` capability wiring added to live Gateway/Voice transport layers/functions and
+  live Client entry points; root CLI/tests/examples provide pure-Blood `tls.Unaudited` (no extra
+  native dependency). Official `tls.awslc`/`crypto.awslc` remain optional opt-in alternatives.
+- New regression `apps/bdiscord/tls_provider_tests.blood`: (1) `tls.Disabled` over a reachable
+  local TCP peer fails closed with `http.TlsErrorKind.Disabled`; (2) `tls.Unaudited` wires the
+  standard `http.ClientFetch` layer for a local loopback request (200 `ok`).
+- `examples/music-bot-production/preflight` now expects `blood 0.0.28` (negative tests updated
+  to reject 0.0.26/0.0.25). CI compiler pins/checksums and current-facing docs updated to
+  0.0.28; historical 0.0.26 M7-B/M7-C/live records preserved and labeled.
+
+### Verification (Windows x86-64, Blood 0.0.28)
+
+| Check | Result |
+| --- | --- |
+| Workspace check / lint | `ok: check` / `ok: 0 lint findings` across CI package list (core, voice/providers, workload, CLI/hello/benches, voice/music examples) |
+| Full native suite | `picked=919 executed=919 passed=919 failed=0 skipped=0 refused=0` (**897** pure/offline + **22** strict native) |
+| Pure/offline lane (`--skip-tag native`) | `picked=897 executed=897 passed=897 failed=0 skipped=0 refused=0` |
+| Strict native lane (`--tag native`) | `picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0` |
+| Package counts | `apps/bdiscord-voice` **113/113**, `examples/music-bot-production` **26/26**, `examples/music-bot` **7/7**, `examples/music-bot-core` **11/11**, `apps/bdiscord-voice-workload` **5/5**; music-bot simulator all scenarios `true`; commands-tour pass |
+| CLI / showcase | `blood build --dev apps/bdiscord-cli` and `apps/hello` pass; `bdiscord --version` prints `bdiscord 0.16.0`; `showcase --demo` prints Components V2 panel output |
+| Missing-provider / negative checks | Missing libopus/libdave paths fail closed with diagnostics; production `help` exit 0; missing-env `plan` exit 2; `deploy` without preview/apply exit 2; `cleanup-apply` without apply exit 2; demo `music-bot -- live` fail-closed exit 2; preflight positive **11/11** (`blood_compiler` = 0.0.28), negative wrong-commit/missing-libopus exit 1 with actionable failures |
+| Workload / native providers | `scripts/run-workload.ps1` overall `ok=true`; native 3-guild **121** frames verified through official libopus+libdave, 14 contexts/6 DAVE sessions closed, final 0; scale 1/3/5/10/16, capacity 31, stress 32x2, concurrency all pass; process CPU avg **21.414%** over **6.786 s** (0.0.26 same run: 22.685% / 6.819 s) |
+| Poll-budget (1/3/5/10/16/31) | 0.0.28 tick median **1814/5146/6719/7598/8941/12715 us**, tick max **2319/5746/9260/9500/11165/15877 us**, idle polls **40/120/160/160/160/160**, 0 missed deadlines, fairness spread 0 ms, max delivery gap 21 ms, max drift 1 ms, `ready_guilds=guild_count`, `play_failures=0` (0.0.26 same run: tick median 1754/5022/6904/8214/9605/13531 us, same fairness/deadline/cleanup results) |
+| Benchmarks | **57/57** core and **30/30** voice/DAVE/audio/music preserved (`ok=true`; 3 runs each compiler, `--samples 5 --min-ms 50 --json`). Median per-benchmark delta across 3-run medians: core **-2.97%** (42 faster/15 slower), voice **-2.89%** (23 faster/7 slower); 5 core file/journal/log benchmarks measured lower allocation counts/bytes under 0.0.28, all remaining 82 benchmarks unchanged in allocation counters; host variance applies and no broad performance improvement is claimed |
+| 600-second wall-clock offline soak | `scripts/run-soak.ps1 -Seconds 600` under Blood 0.0.28 (raw [soak-0.17.0-migration-0.0.28.json](soak-0.17.0-migration-0.0.28.json)): `ok=true`, elapsed **600,005 ms**, 3 guilds, **90,138** frames played = **90,258** sink pushes - **120** cancel ops (exact lifetime match), **0** underruns, **0** overruns, drift median/p95/p99/max **5/9/10/22 ms**, post-recovery max drift **22 ms**, late frames **81,333**, missed deadlines **3** (0.0033%), max consecutive late **39**, cadence avg/max gap **19/36 ms**, catch-up bursts **3** / max catch-up frames **2**, max delivery gap **36 ms**, dropped/skipped/delayed **0/0/0**, buffer high-water **25**, track-queue high-water **9**, **183** tracks started/180 ended/0 failed; 120 cancel probes avg **3,380 ns**/max **6,800 ns**; 120 provider cycles/0 errors; **726** contexts opened/closed/reset max active **6** final **0**; RSS start/peak/end **4,063,232/5,521,408/5,521,408** bytes; process CPU **6.578 s** over 600.881 s (**1.095%** avg); working set **5,386,240/5,521,408/5,500,928** bytes; private **3,018,752/3,022,848/2,928,640** bytes; handles **59/59/59**, threads **4/4/1** over **593** samples; cumulative heap **4,569,781,992** bytes / **3,931,398** allocations (not live memory). Clean final cleanup; 0.0.26 M7-C 600 s soak ([soak-0.17.0-migration-0.0.26.json](soak-0.17.0-migration-0.0.26.json)) had 3 overruns/max drift 359 ms/840 missed deadlines over 90,078 frames (host-variance outlier; no improvement claim) |
+| Fresh isolated consumers | Against local snapshot commit `7b0d22d`: core 6 deps 1/1 run exit 2 without token; voice 7 deps 1/1 `voice-consumer-ok=true`; Opus 8 deps/FFI 1/1 version 1.6.1 active=0; DAVE 8 deps/FFI 1/1 protocol=1 active=0 logs=7; FFmpeg 8 deps 1/1 available=true missing_fail_closed=true; all lock/check/lint/test/build pass |
+| Standalone private bot (isolated temp copy) | 6 deps, check ok, lint 0, **76/76** tests, build ok after applying Blood 0.0.28 manifest/provider migration in the temporary copy (add direct `tls` dep, remove transitive tls grant, provide `tls.Unaudited` in live/root/test scopes); original private bot and launchers untouched |
+| Live Discord / M7-C | **Not performed/authorized.** M7-B minimal live result remains historical Blood 0.0.26 evidence; no live operation under Blood 0.0.28 |
+
+**Migration limitations:** AWS-LC/Argon2 opt-in provider (`tls.awslc`/`crypto.awslc`) was
+assessed from the official 0.0.28 package source/manifests and not required or built locally for
+the minimal migration; its native archive download/offline cache behavior is documented in
+[MIGRATION-0.0.28.md](MIGRATION-0.0.28.md). Performance numbers are single-host repeated offline
+measurements with host-load variance; no cross-machine or live claim. Linux/macOS and GitHub
+Actions remain unverified; historical Blood 0.0.26 verification/live records remain preserved.
+
+## 0.17.0 M7-B minimal live verification and M7-C offline preparation (historical Blood 0.0.26 checkpoint)
 
 This is the **current unreleased checkpoint** on `develop/0.17.0`. It builds on the completed
 M7-A offline preparation (`b46b3b1`) and its M7-B minimal live verification (local commits through

@@ -21,8 +21,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install the Blood toolchain
         run: |
-          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz -o "$RUNNER_TEMP/blood.tgz"
-          echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  $RUNNER_TEMP/blood.tgz" | sha256sum -c -
+          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz -o "$RUNNER_TEMP/blood.tgz"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $RUNNER_TEMP/blood.tgz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/blood-sdk"
           tar -xzf "$RUNNER_TEMP/blood.tgz" -C "$RUNNER_TEMP/blood-sdk"
           echo "$RUNNER_TEMP/blood-sdk" >> "$GITHUB_PATH"
@@ -81,10 +81,9 @@ jobs:
               version: "0.1.0"
               entry: "mybot.main"
               grants: [
-                  Grant { via: ["bdiscord", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-                  Grant { via: ["bdiscord", "http", "schedule"], caps: [.Clock] }
-                  Grant { via: ["bdiscord", "http", "tls"], caps: [.Fs] }
-                  Grant { via: ["bdiscord", "http", "tls.io"], caps: [.Fs, .Net] }
+                  Grant { source: .Blood, via: ["bdiscord", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+                  Grant { source: .Blood, via: ["bdiscord", "http", "schedule"], caps: [.Clock] }
+                  Grant { source: .Blood, via: ["bdiscord", "http", "tls.io"], caps: [.Fs, .Net] }
               ]
           }
           EOF
@@ -96,12 +95,12 @@ jobs:
               entry: "mybot.main"
               deps: [
                   Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+                  Dep { name: "tls", source: .Blood, caps: [.Fs] }
                   Dep { name: "bdiscord", source: .Git { url: "file://$RUNNER_TEMP/pkg-src", tag: "v0.16.0-preview-ci", path: "apps/bdiscord" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
               ]
               grants: [
-                  Grant { via: ["bdiscord", "http", "schedule"], caps: [.Clock] }
-                  Grant { via: ["bdiscord", "http", "tls"], caps: [.Fs] }
-                  Grant { via: ["bdiscord", "http", "tls.io"], caps: [.Fs, .Net] }
+                  Grant { source: .Blood, via: ["bdiscord", "http", "schedule"], caps: [.Clock] }
+                  Grant { source: .Blood, via: ["bdiscord", "http", "tls.io"], caps: [.Fs, .Net] }
               ]
           }
           EOF
@@ -118,7 +117,7 @@ jobs:
                   std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.SystemStdio,
                   std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live,
                   std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, http.DnsLookup,
-                  http.ClientFetch(http.ClientFetchConfig.default()), std.tasks.Tasks = std.tasks.PoolTasks,
+                  tls.Unaudited, http.ClientFetch(http.ClientFetchConfig.default()), std.tasks.Tasks = std.tasks.PoolTasks,
               } {
                   let client = bdiscord.Client.new(bdiscord.ClientConfig.default())
                   client.command("ping", "Reply with Pong", ping)
@@ -144,9 +143,9 @@ jobs:
         shell: pwsh
         run: |
           $zip = Join-Path $env:RUNNER_TEMP "blood.zip"
-          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-windows-x86_64.zip" -OutFile $zip
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-windows-x86_64.zip" -OutFile $zip
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($hash -ne "99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb") {
+          if ($hash -ne "096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b") {
             throw "Blood toolchain hash mismatch: $hash"
           }
           Expand-Archive -Path $zip -DestinationPath (Join-Path $env:RUNNER_TEMP "blood-sdk") -Force
@@ -207,10 +206,9 @@ jobs:
               version: "0.1.0"
               entry: "mybot.main"
               grants: [
-                  Grant { via: ["bdiscord", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-                  Grant { via: ["bdiscord", "http", "schedule"], caps: [.Clock] }
-                  Grant { via: ["bdiscord", "http", "tls"], caps: [.Fs] }
-                  Grant { via: ["bdiscord", "http", "tls.io"], caps: [.Fs, .Net] }
+                  Grant { source: .Blood, via: ["bdiscord", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+                  Grant { source: .Blood, via: ["bdiscord", "http", "schedule"], caps: [.Clock] }
+                  Grant { source: .Blood, via: ["bdiscord", "http", "tls.io"], caps: [.Fs, .Net] }
               ]
           }
           '@ | Set-Content package.blood -Encoding utf8
@@ -223,12 +221,12 @@ jobs:
               entry: "mybot.main"
               deps: [
                   Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+                  Dep { name: "tls", source: .Blood, caps: [.Fs] }
                   Dep { name: "bdiscord", source: .Git { url: "$url", tag: "v0.16.0-preview-ci", path: "apps/bdiscord" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
               ]
               grants: [
-                  Grant { via: ["bdiscord", "http", "schedule"], caps: [.Clock] }
-                  Grant { via: ["bdiscord", "http", "tls"], caps: [.Fs] }
-                  Grant { via: ["bdiscord", "http", "tls.io"], caps: [.Fs, .Net] }
+                  Grant { source: .Blood, via: ["bdiscord", "http", "schedule"], caps: [.Clock] }
+                  Grant { source: .Blood, via: ["bdiscord", "http", "tls.io"], caps: [.Fs, .Net] }
               ]
           }
           "@ | Set-Content package.blood -Encoding utf8
@@ -245,7 +243,7 @@ jobs:
                   std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.SystemStdio,
                   std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live,
                   std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, http.DnsLookup,
-                  http.ClientFetch(http.ClientFetchConfig.default()), std.tasks.Tasks = std.tasks.PoolTasks,
+                  tls.Unaudited, http.ClientFetch(http.ClientFetchConfig.default()), std.tasks.Tasks = std.tasks.PoolTasks,
               } {
                   let client = bdiscord.Client.new(bdiscord.ClientConfig.default())
                   client.command("ping", "Reply with Pong", ping)
@@ -272,8 +270,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install the Blood toolchain
         run: |
-          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz -o "$RUNNER_TEMP/blood.tgz"
-          echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  $RUNNER_TEMP/blood.tgz" | sha256sum -c -
+          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz -o "$RUNNER_TEMP/blood.tgz"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $RUNNER_TEMP/blood.tgz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/blood-sdk"
           tar -xzf "$RUNNER_TEMP/blood.tgz" -C "$RUNNER_TEMP/blood-sdk"
           echo "$RUNNER_TEMP/blood-sdk" >> "$GITHUB_PATH"
@@ -298,8 +296,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install the Blood toolchain
         run: |
-          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz -o "$RUNNER_TEMP/blood.tgz"
-          echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  $RUNNER_TEMP/blood.tgz" | sha256sum -c -
+          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz -o "$RUNNER_TEMP/blood.tgz"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $RUNNER_TEMP/blood.tgz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/blood-sdk"
           tar -xzf "$RUNNER_TEMP/blood.tgz" -C "$RUNNER_TEMP/blood-sdk"
           echo "$RUNNER_TEMP/blood-sdk" >> "$GITHUB_PATH"

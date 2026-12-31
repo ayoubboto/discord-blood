@@ -1,14 +1,42 @@
 # Install Discord Blood in an independent project
 
-This guide installs the `bdiscord` library from the repository tag into a new Blood project. It does not clone the development workspace and does not use workspace or local-path dependencies.
+This guide installs the `bdiscord` library into a new Blood project. The published `v0.16.0-preview` release uses Blood 0.0.26; the unreleased `migration/blood-0.0.28` development tree targets **Blood 0.0.28** and requires explicit `tls.Tls` provider wiring. See [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md) for the complete migration and provider assessment.
 
-> **Release tag:** `v0.16.0-preview` is the current published pre-release (annotated tag on the final merged tree). `v0.15.0-preview` is the previous published pre-release; `v0.14.0-preview` is the earlier one. See [QUICKSTART.md](QUICKSTART.md) for the feature tour, [CHANGELOG.md](../CHANGELOG.md) for changes, [0.16.0 release notes](release-notes-0.16.0-preview.md), [0.15.0 release notes](release-notes-0.15.0-preview.md), [0.16.0 live verification](LIVE-VERIFICATION-0.16.0.md), [live verification record](LIVE-VERIFICATION-0.15.0.md) and [platform support](PLATFORM-SUPPORT.md) for verification results and known limitations.
+> **Release tag:** `v0.16.0-preview` is the current published pre-release (annotated tag on the final merged tree) and remains on Blood 0.0.26. `v0.15.0-preview` is the previous published pre-release; `v0.14.0-preview` is the earlier one. See [QUICKSTART.md](QUICKSTART.md) for the feature tour, [CHANGELOG.md](../CHANGELOG.md) for changes, [0.16.0 release notes](release-notes-0.16.0-preview.md), [0.15.0 release notes](release-notes-0.15.0-preview.md), [0.16.0 live verification](LIVE-VERIFICATION-0.16.0.md), [live verification record](LIVE-VERIFICATION-0.15.0.md) and [platform support](PLATFORM-SUPPORT.md) for verification results and known limitations.
 
 ## Requirements
 
-- [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) for the current `v0.16.0-preview` release (the previous `v0.15.0-preview` release used Blood 0.0.25)
+- [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) for the unreleased `migration/blood-0.0.28` tree (and future 0.17.0 builds from it).
+- [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) for the published `v0.16.0-preview` tag (the previous `v0.15.0-preview` release used Blood 0.0.25)
 - A native linker toolchain (Clang/lld on Linux, MSVC on Windows)
 - Git (used by `blood pkg add` to fetch the tagged package)
+
+### Blood 0.0.28 migration manifest (unreleased 0.17.0 tree/snapshot)
+
+Blood 0.0.28 requires `source:` on every root `Grant`, explicit `tls.Tls` provider wiring (`tls.Unaudited` is the pure-Blood default; optional `tls.awslc` is available), and a direct `tls` dependency in any consumer whose source names `tls.Unaudited`. A minimal independent 0.0.28 consumer manifest is:
+
+```blood
+Package {
+    name: "mybot"
+    version: "0.1.0"
+    entry: "mybot.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep {
+            name: "bdiscord"
+            source: .Git { url: "https://github.com/ayoubboto/discord-blood.git", tag: "<authorized-unreleased-tag>", path: "apps/bdiscord" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+    ]
+    grants: [
+        Grant { source: .Blood, via: ["bdiscord", "http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["bdiscord", "http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
+
+Add `tls.Unaudited,` to the root `provide { ... }` block alongside `http.ClientFetch(...)` (or `http.Client.Reactor`/`Live`), as shown below. `Client.start`/`Client.run*`, `GatewayTransport.Live` and `VoiceTransport.Live` now require `tls.Tls`. The public `v0.16.0-preview` install steps below remain accurate for Blood 0.0.26 and are preserved as historical/current-release guidance.
 
 ## 1. Create a project
 
@@ -59,7 +87,7 @@ Notes:
 - No `ffi: Ffi {}` and no `allow_ffi` are needed in the consumer. The library package has no `entry` and no `ffi`; the CLI entry point lives in the separate `apps/bdiscord-cli` package.
 - The `caps` on the `bdiscord` dependency cover the services the SDK uses. The direct `http` dependency and the remaining `grants` cover the official `http` package and its transitive `schedule`, `tls` and `tls.io` packages when the consumer references `http` directly. If your bot code never references `http` directly, omit the direct `http` dependency and restore the `bdiscord -> http` grant printed by `--dry-run`.
 - The exact `Grant` lines are always the ones printed by `blood pkg add --dry-run` for the selected tag.
-- `http.ClientFetch` remains supported and is used by the minimal example. For lower interaction latency, provide `http.Client.Live` or `http.Client.Reactor` instead; `HttpPoolMetrics.Reactor` can record connection dials/reuses when paired with `http.Client.Reactor`. The 500 ms p95 target is a measurement objective, not a guarantee.
+- `http.ClientFetch` remains supported and is used by the minimal example. On Blood 0.0.28, provide an explicit `tls.Tls` layer (`tls.Unaudited` pure-Blood for development/tests, or optional official `tls.awslc` with `tls.awslc.Sys` and its pinned native archives) in the same root `provide` block; direct `tls` dependency plus `source:` grants are required as shown above. For lower interaction latency, provide `http.Client.Live` or `http.Client.Reactor` instead; `HttpPoolMetrics.Reactor` can record connection dials/reuses when paired with `http.Client.Reactor`. The 500 ms p95 target is a measurement objective, not a guarantee.
 - On POSIX, private state/journal/log files are tightened to owner-only permissions (`0600`); Windows has no POSIX mode bits and the helpers are no-ops there. See [SECURITY.md](../SECURITY.md) and [API.md](API.md) for application permissions, credential redaction and storage file permissions.
 - The `v0.16.0-preview` tag is published on GitHub; `v0.15.0-preview` remains available as the previous published pre-release.
 
@@ -85,7 +113,7 @@ pub fn main() -> u8 {
         std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.SystemStdio,
         std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live,
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, http.DnsLookup,
-        http.ClientFetch(http.ClientFetchConfig.default()), std.tasks.Tasks = std.tasks.PoolTasks,
+        tls.Unaudited, http.ClientFetch(http.ClientFetchConfig.default()), std.tasks.Tasks = std.tasks.PoolTasks,
     } {
         let client = bdiscord.Client.new(bdiscord.ClientConfig.default())
         client.command("ping", "Reply with Pong", ping)

@@ -32,6 +32,15 @@ fixtures, long enough to exercise controls in one bounded session: `demo`/Demo T
 2500/1800/3500). No bundled audio files are used. Production playback uses
 `max_frames_per_pump=4` with anchored pump cadence (`MUSIC_BOT_PUMP_MS`, default 20 ms).
 
+**Blood 0.0.28 migration (isolated branch, offline only):** production live/CLI entry points
+provide pure-Blood `tls.Unaudited` in the root provider block (explicit `tls.Tls` capability);
+`examples/music-bot` offline `plan` and production live/plan/deploy/preflight paths retain their
+behavior, and preflight now requires Blood 0.0.28. Music example verification under 0.0.28:
+music-bot **7/7**, music-bot-core **11/11**, production **26/26**, full suite **919** tests,
+workload/poll-budget `ok=true`, 600 s soak recorded, 0 lint findings. M7-B live verification at
+`ac2734b` was recorded under Blood 0.0.26; no live operation has been performed under Blood
+0.0.28. See [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md).
+
 ## M6.1 review reconciliation and timing/fairness corrections (0.17.0)
 
 - **Audio timing correction:** `AudioPlayer` and `StreamingAudioPlayer` now capture original
@@ -99,7 +108,7 @@ fixtures, long enough to exercise controls in one bounded session: `demo`/Demo T
 
 ### 1. Requirements
 
-- [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
+- [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) for the unreleased 0.17.0 migration tree (published `v0.16.0-preview` remains on Blood 0.0.26; see [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md))
 - A native linker toolchain (MSVC on Windows, Clang/lld on Linux)
 - For the bundled offline example: **no native codec library is required**. The example uses a
   small deterministic PCM demo encoder and synthetic/pre-encoded sources so it runs anywhere the

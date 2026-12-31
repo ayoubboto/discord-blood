@@ -12,8 +12,7 @@ Package {
         }
     ]
     grants: [
-        Grant { source: .Git { url: "https://github.com/ayoubboto/discord-blood.git", path: "apps/bdiscord" }, via: ["bdiscord", "http", "schedule"], caps: [.Clock] }
-        Grant { source: .Git { url: "https://github.com/ayoubboto/discord-blood.git", path: "apps/bdiscord" }, via: ["bdiscord", "http", "tls"], caps: [.Fs] }
-        Grant { source: .Git { url: "https://github.com/ayoubboto/discord-blood.git", path: "apps/bdiscord" }, via: ["bdiscord", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["bdiscord", "http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["bdiscord", "http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

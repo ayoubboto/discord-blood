@@ -1,5 +1,17 @@
 # Migration guide
 
+## Migrating to Blood 0.0.28 (unreleased isolated `migration/blood-0.0.28` branch)
+
+Blood 0.0.28 is required on the isolated migration branch from `f0b8d80`; published `v0.16.0-preview` remains on Blood 0.0.26. Full compatibility and provider assessment: [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md).
+
+- **Toolchain:** use the verified official Blood 0.0.28 release for Windows x86-64 (`blood-0.0.28-windows-x86_64.zip`, SHA-256 `096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b`); keep Blood 0.0.26 available for rollback to `f0b8d80`.
+- **Dependencies/lockfile:** run `blood pkg update` / `blood pkg lock` with 0.0.28. Official `.Blood` packages (`html`, `http`, `schedule`, `tls`, `tls.io`, `verify`) move to commit `c3b7430d145e` (`v0.0.28`); `tls` becomes a direct dependency of `apps/bdiscord` and `apps/bdiscord-voice`, and CLI/examples that name `tls.Unaudited` directly.
+- **Root grants:** every `Grant` in `package.blood`/`workspace.blood` requires `source:` (`.Blood` for first-party packages such as `http`/`tls`/`tls.io`/`schedule` or matching `.Git { url, path? }`). When a consumer adds a direct `tls` dependency, remove its old transitive `Grant { via: ["bdiscord", "http", "tls"], ... }`.
+- **Explicit `tls.Tls` provider:** Blood 0.0.27/0.0.28 removed implicit TLS provider wiring, `http.ClientTls`, `tls.UnauditedStore`/`UnauditedFromStore`, `http.ClientTls.Native` and `http.Client.ReactorWithTls`. Provide `tls.Unaudited` (pure-Blood, unaudited, no extra native dependency) in the root `provide { ... }` for CLI/tests/examples, or opt into official `tls.awslc`/`crypto.awslc` with pinned static archives and `tls.awslc.Sys`/`crypto.awslc.Sys`. Do not introduce custom cryptography or disable certificate/hostname checks; `tls.Disabled` fails closed for plaintext-only use/tests.
+- **Public entry points/layers gaining `needs { tls.Tls }`:** `bdiscord.Client.start`, `Client.start_controlled`, `exec_words`, live `Client.run*`/`run_controlled*`/`run_report*`/`run_effectful*`/`gateway_run` methods, `GatewayTransport.Live`, `VoiceTransport.Live`/`LiveLoopback`, and production `run_production_live_until`/`run_production_live_main`. Stub/fake-transport entry points remain unchanged. Consumer packages must thread `needs { tls.Tls }` through helpers that call these APIs and provide a `tls.Tls` layer at main/test root.
+- **Preflight/launcher:** `examples/music-bot-production -- preflight` now requires Blood 0.0.28. The private M7-C owner launcher/config must point `M7_BLOOD_EXE` at the verified 0.0.28 binary for the migration branch; existing private M7-B/M7-C evidence and configs remain untouched outside the repository.
+- **Verification:** 919 tests (897 pure + 22 strict native), 87 benchmarks preserved, production 26/26, voice 113/113, music-bot 7/7, workload/poll-budget `ok=true`, 600 s soak, fresh consumers and 76-test bot pass; 0 lint findings. No live Discord operation was performed under Blood 0.0.28 and no merge/push/tag/publication occurred.
+
 ## Migrating to v0.16.0-preview (published pre-release)
 
 M7-A/M7-B is additive and source-compatible for 0.16.0 M6 and `v0.15.0-preview` applications. M7-B adds `CommandPolicy.defer_ephemeral` and `ComponentRoute.defer_ephemeral` with default `false`; `AckStrategy` keeps its original four variants. Blood 0.0.26 is required; `v0.16.0-preview` is published as a GitHub pre-release with annotated tag `v0.16.0-preview`.

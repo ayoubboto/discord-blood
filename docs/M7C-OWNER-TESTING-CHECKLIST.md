@@ -6,7 +6,9 @@
 > DAVE handshake (`dave_required=true`, `dave_ready=true`, protocol 1) and encrypted media
 > transmission (`frames_encrypted=250`, `frames_sent=250`); shutdown/cleanup were clean and two
 > CreateOnly manifests were cleaned with guarded cleanup, restoring all 14 pre-existing commands.
-> Nothing broader was verified live.
+> Nothing broader was verified live. **The M7-B live record was executed with Blood 0.0.26; the
+> Blood 0.0.28 migration branch has only offline verification and its preflight now requires
+> Blood 0.0.28. No live operation has been performed under Blood 0.0.28.**
 >
 > M7-C is the **first broader control session**. It is single-owner (one human tester), uses
 > only the existing dedicated test application/server/voice channel/interaction channel, and
@@ -78,7 +80,7 @@ and setup; do not attempt them in the first single-owner M7-C session:
    repository before deployment; keep a **new** private manifest path for this session (do not
    overwrite the M7-B manifests).
 6. Candidate checkout is clean at the authorized commit; offline check/lint/tests pass. Run
-   non-authenticated preflight with the candidate commit and required Blood 0.0.26 path.
+   non-authenticated preflight with the candidate commit and required Blood 0.0.28 path.
 7. Settings for this session are conservative and bounded, for example:
    `MUSIC_BOT_INITIAL_VOLUME_PERCENT=25` (1..50 allowed), `MUSIC_BOT_RUN_SECONDS=600` or less,
    `MUSIC_BOT_MAX_SESSION_SECONDS=600` (or larger only if authorized; 1..3600),
@@ -95,7 +97,7 @@ is private operational output.
 
 ```sh
 # Non-authenticated preflight (no credentials read):
-M7_BLOOD_EXE=<path-to-blood-0.0.26> \
+M7_BLOOD_EXE=<path-to-blood-0.0.28> \
 M7_EXPECTED_SDK_COMMIT=<authorized-commit> \
   blood run examples/music-bot-production -- preflight
 
