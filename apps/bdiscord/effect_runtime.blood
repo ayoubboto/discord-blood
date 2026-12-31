@@ -380,18 +380,9 @@ priv fn effect_delivery_for_reply(e: Event, r: Reply, app: str, secret: str, now
     .Some(task)
 }
 
-/// True when a handler reply is an immediate private (ephemeral, flag 64) message payload.
-priv fn effect_reply_is_private(r: Reply) -> bool {
-    if r.kind != 4u64 || r.data.len() == 0u64 { return false }
-    let .Ok(v) = decode_json(r.data) else { return false }
-    let n = strict_decimal(json_number(v, "flags"))
-    (n & 64u64) != 0u64
-}
-
-/// Delivery plan for a non-immediate handler result. A deferred component update normally edits
-/// the original message with a callback kind 7 update. A private ephemeral reply (for example a
-/// throttled Refresh acknowledgement) must instead be sent as an ephemeral follow-up so it cannot
-/// replace or destroy the original panel; failure handling below follows the same rule.
+/// Delivery plan for a non-immediate handler result. A reply with only follow-ups (no message
+/// data / edit / delete) leaves the source message untouched and posts private feedback; failure
+/// handling below uses the same preservation rule for deferred component updates.
 priv fn effect_result_delivery(job: EffectJob, r: Reply) -> Option<Delivery> {
     if job.delivery.edit.len() == 0u64 { return .None }
     let task = Delivery {
@@ -403,24 +394,20 @@ priv fn effect_result_delivery(job: EffectJob, r: Reply) -> Option<Delivery> {
         deferred: true,
         post_expires: job.delivery.post_expires,
     }
-    let private_component_feedback = job.ack is .DeferUpdate && effect_reply_is_private(r) && r.edit_original is .None && !r.delete_original
-    if private_component_feedback {
-        task.edit = ""
-        task.edit_original = .None
-    } else if r.edit_original is .Some(data) {
+    if r.edit_original is .Some(data) {
         task.edit_original = .Some(data.clone())
     } else if r.delete_original {
         task.delete_original = true
     } else if r.data.len() > 0u64 {
         task.edit_original = .Some(r.data.clone())
     }
-    if private_component_feedback {
-        task.followups.push(Followup { data: r.data.clone(), ephemeral: true })
-    }
-    if r.followups.len() > 0u64 {
-        for f in r.followups.view_of() { task.followups.push(f.clone()) }
-    }
+    if r.followups.len() > 0u64 { task.followups = r.followups.clone() }
     task.actions = r.actions.clone()
+    if task.edit_original is .None && !task.delete_original {
+        // Preserve the source message; a follow-up/action-only result must never fall back to an
+        // original-response edit (including queue-saturation fallbacks).
+        task.edit = ""
+    }
     if task.edit_original is .None && !task.delete_original && task.followups.len() == 0u64 && task.actions.len() == 0u64 {
         return .None
     }

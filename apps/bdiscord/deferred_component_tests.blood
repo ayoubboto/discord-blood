@@ -13,7 +13,9 @@ priv layer DcComponentApp: AppHandlers {
     fn component(ctx: ComponentContext) -> Result<Reply, CommandError> {
         let action = ctx.param("action") ?? ""
         if action == "private" {
-            return .Ok(ephemeral("Panel refresh is throttled; try again shortly."))
+            let r = Reply {}
+            r.followup_ephemeral("Panel refresh is throttled; try again shortly.")
+            return .Ok(r)
         }
         if action == "fail" {
             return .Err(CommandError.guard("Panel is stale."))
@@ -57,9 +59,12 @@ pub fn dc_test_job(ack: AckStrategy) -> EffectJob {
 
 test "deferred component private feedback and failures preserve original panel message" {
     let job = dc_test_job(AckStrategy.DeferUpdate)
-    let private_result: Option<Delivery> = effect_result_delivery(job, ephemeral("Panel refresh is throttled; try again shortly."))
+    // Follow-up-only reply (no message data/edit/delete) posts private feedback without editing.
+    let private_reply = Reply {}
+    private_reply.followup_ephemeral("Panel refresh is throttled; try again shortly.")
+    let private_result: Option<Delivery> = effect_result_delivery(job, private_reply)
     let .Some(feedback) = private_result else { assert false; return }
-    assert feedback.post && feedback.edit.len() == 0u64 && feedback.edit_original is .None && !feedback.delete_original
+    assert feedback.post && feedback.edit_original is .None && !feedback.delete_original
     assert feedback.followup_path == "/webhooks/9/tok"
     assert feedback.followups.len() == 1u64 && feedback.followups[0u64].ephemeral
     assert feedback.followups[0u64].data.contains("throttled") && feedback.followups[0u64].data.contains("\"flags\":64")

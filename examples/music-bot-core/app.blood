@@ -176,6 +176,14 @@ priv fn music_bot_panel_update(config: MusicBotConfig, guild_id: str) -> bdiscor
     p.update()
 }
 
+/// Private feedback that does not edit or replace the source message. Used after a deferred
+/// component update (for example a throttled Refresh) so the original panel remains intact.
+priv fn music_bot_private_feedback(text: str) -> bdiscord.Reply {
+    let r = bdiscord.Reply {}
+    r.followup_ephemeral(text)
+    r
+}
+
 priv fn music_bot_handle_slash(
     state: std.sync.Mutex<MusicBotState>,
     config: MusicBotConfig,
@@ -493,7 +501,7 @@ priv fn music_bot_handle_component(
     let action = music_bot_component_action(action_name)?
     if action is bdiscord_voice.MusicAction.Refresh {
         if !music_bot_refresh_allowed(state, guild, ctx.now_ms, config.panel_refresh_min_ms) {
-            return .Ok(bdiscord.ephemeral("Panel refresh is throttled; try again shortly."))
+            return .Ok(music_bot_private_feedback("Panel refresh is throttled; try again shortly."))
         }
     }
     let actor = music_bot_actor(guild, ctx.event)

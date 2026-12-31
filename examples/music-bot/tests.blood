@@ -188,7 +188,7 @@ test "music bot policy enforces permissions ownership DJ cooldown limits confirm
             // update payload that could replace the panel); stale generation is rejected too.
             let rapid = bdiscord.AppHandlers.component(music_component_ctx("10", "20", "1000", test_mod_perms(), gen, "refresh", 1450u64))
             match rapid {
-                .Ok(r) => assert r.kind == 4u64 && r.data.contains("throttled") && r.data.contains("\"flags\":64"),
+                .Ok(r) => assert r.data.len() == 0u64 && r.followups.len() == 1u64 && r.followups[0u64].ephemeral && r.followups[0u64].data.contains("throttled") && r.followups[0u64].data.contains("\"flags\":64"),
                 .Err(_) => assert false,
             }
             let stale_after = bdiscord.AppHandlers.component(music_component_ctx("10", "20", "1000", test_mod_perms(), gen + 1u64, "refresh", 1460u64))
