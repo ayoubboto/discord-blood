@@ -16,6 +16,14 @@ pub const INTERACTION_HTTP_MAX_BODY_BYTES: u64 = 1_048_576u64;
 pub const INTERACTION_HTTP_PATH: str = "/interactions";
 /// Discord PING interaction response body (callback type 1).
 pub const INTERACTION_HTTP_PONG_BODY: str = "{\"type\":1}";
+/// Default bounded number of interaction ids remembered for HTTP duplicate suppression.
+pub const INTERACTION_HTTP_SEEN_CAP: u64 = 512u64;
+/// Maximum number of interaction ids configurable for HTTP duplicate suppression.
+pub const INTERACTION_HTTP_MAX_SEEN_CAP: u64 = 2_048u64;
+/// Duplicate responses with a retained body larger than this fall back to HTTP 202 with no body.
+pub const INTERACTION_HTTP_DUPLICATE_RESPONSE_MAX_BYTES: u64 = 16_384u64;
+/// Safe response returned for an in-flight duplicate or one whose callback body was not retained.
+pub const INTERACTION_HTTP_DUPLICATE_PENDING_STATUS: u16 = 202u16;
 
 /// Verification, validation and dispatch errors for the HTTP interaction endpoint.
 @derive(Copy, std.Eq, std.Show)
@@ -82,6 +90,8 @@ pub struct InteractionEndpointConfig {
     pub max_timestamp_skew_ms: u64 = INTERACTION_HTTP_MAX_SKEW_MS,
     /// Maximum accepted raw request body size in bytes.
     pub max_body_bytes: u64 = INTERACTION_HTTP_MAX_BODY_BYTES,
+    /// Bounded number of HTTP interaction ids retained for duplicate suppression.
+    pub max_seen_interactions: u64 = INTERACTION_HTTP_SEEN_CAP,
 }
 
 /// Build an endpoint configuration for `public_key_hex`, validating the Ed25519 public key.
@@ -105,11 +115,18 @@ pub fn InteractionEndpointConfig.with_max_body_bytes(c: InteractionEndpointConfi
     out
 }
 
+pub fn InteractionEndpointConfig.with_max_seen_interactions(c: InteractionEndpointConfig, count: u64) -> InteractionEndpointConfig {
+    let out = c.clone()
+    out.max_seen_interactions = count
+    out
+}
+
 /// Validate the configured public key and bounds. Called before verification and dispatch.
 pub fn InteractionEndpointConfig.validate(c: InteractionEndpointConfig) -> Result<(), HttpInteractionError> {
     if interaction_decode_public_key(c.public_key_hex) is .None { return .Err(HttpInteractionError.InvalidPublicKey) }
     if c.max_timestamp_skew_ms == 0u64 || c.max_timestamp_skew_ms > 3_600_000u64 { return .Err(HttpInteractionError.InvalidConfig) }
     if c.max_body_bytes == 0u64 || c.max_body_bytes > 4_194_304u64 { return .Err(HttpInteractionError.InvalidConfig) }
+    if c.max_seen_interactions == 0u64 || c.max_seen_interactions > INTERACTION_HTTP_MAX_SEEN_CAP { return .Err(HttpInteractionError.InvalidConfig) }
     .Ok(())
 }
 
@@ -244,26 +261,69 @@ priv fn interaction_reply_needs_worker(r: Reply) -> bool {
     r.followups.len() > 0u64 || r.edit_original is .Some(_) || r.delete_original || r.deferred_plan is .Some(_) || r.actions.len() > 0u64
 }
 
-/// Handle one verified HTTP interaction using the same `event_from` and `Client.dispatch_at`
-/// path as Gateway interactions. PING (`type: 1`) returns `{"type":1}` without dispatch.
-/// Slash commands, context menus, components, autocomplete and modals all share route policies,
-/// middleware, guards, cooldowns and typed contexts with Gateway delivery.
-pub fn Client.handle_http_interaction(bot: Client, mut state: DispatchState, config: InteractionEndpointConfig, request: InteractionHttpRequest, now_ms: u64) -> HttpInteractionResponse {
+priv enum HttpPreparedInteraction {
+    Pong,
+    Dispatch(Event),
+}
+
+priv fn hi_encode_duplicate_response(r: HttpInteractionResponse) -> str {
+    if r.body.len() > INTERACTION_HTTP_DUPLICATE_RESPONSE_MAX_BYTES { return "oversize" }
+    "r:{\"status\":${r.status},\"content_type\":${json_string(r.content_type)},\"body\":${json_string(r.body)}}"
+}
+
+priv fn hi_duplicate_response(value: str) -> HttpInteractionResponse {
+    if value.len() < 2u64 || !value.starts_with("r:") {
+        return HttpInteractionResponse.status(INTERACTION_HTTP_DUPLICATE_PENDING_STATUS)
+    }
+    let .Ok(v) = decode_json(value[2..value.len()].clone()) else {
+        return HttpInteractionResponse.status(INTERACTION_HTTP_DUPLICATE_PENDING_STATUS)
+    }
+    let status_num = strict_decimal(json_number(v, "status"))
+    if status_num == 0u64 || status_num > 65535u64 {
+        return HttpInteractionResponse.status(INTERACTION_HTTP_DUPLICATE_PENDING_STATUS)
+    }
+    HttpInteractionResponse {
+        status: status_num.to_u16(),
+        content_type: json_str(v, "content_type"),
+        body: json_str(v, "body"),
+    }
+}
+
+priv fn hi_reserve_seen(mut seen: InteractionSeen, id: str, now_ms: u64) -> Option<HttpInteractionResponse> {
+    if seen.has(id, now_ms) {
+        let value = seen.value(id, now_ms) ?? ""
+        return .Some(hi_duplicate_response(value))
+    }
+    seen.add_with_value(id, now_ms, "pending")
+    .None
+}
+
+priv fn hi_complete_seen(mut seen: InteractionSeen, id: str, now_ms: u64, response: HttpInteractionResponse) {
+    let encoded = hi_encode_duplicate_response(response)
+    let _ = seen.update_value(id, now_ms, encoded)
+}
+
+priv fn hi_prepare(bot: Client, config: InteractionEndpointConfig, request: InteractionHttpRequest, now_ms: u64) -> Result<HttpPreparedInteraction, HttpInteractionResponse> {
     match verify_http_interaction_request(config, request, now_ms) {
         .Ok(_) => (),
-        .Err(e) => return HttpInteractionResponse.status(http_interaction_error_status(e)),
+        .Err(e) => return .Err(HttpInteractionResponse.status(http_interaction_error_status(e))),
     }
     let text_body = std.text.from_utf8_slice(request.body.view_of()) ?? ""
-    let .Ok(value) = decode_json(text_body) else { return HttpInteractionResponse.status(400u16) }
-    if !(value is .Object) { return HttpInteractionResponse.status(400u16) }
+    let .Ok(value) = decode_json(text_body) else { return .Err(HttpInteractionResponse.status(400u16)) }
+    if !(value is .Object) { return .Err(HttpInteractionResponse.status(400u16)) }
     let type_text = json_number(value, "type")
     let interaction_type = strict_decimal(type_text)
-    if "${interaction_type}" != type_text { return HttpInteractionResponse.status(400u16) }
-    if interaction_type == 1u64 { return HttpInteractionResponse.ok(INTERACTION_HTTP_PONG_BODY) }
+    if "${interaction_type}" != type_text { return .Err(HttpInteractionResponse.status(400u16)) }
+    if interaction_type == 1u64 { return .Ok(HttpPreparedInteraction.Pong) }
     if interaction_type != 2u64 && interaction_type != 3u64 && interaction_type != 4u64 && interaction_type != 5u64 {
-        return HttpInteractionResponse.status(400u16)
+        return .Err(HttpInteractionResponse.status(400u16))
     }
-    let .Some(e) = event_from("INTERACTION_CREATE", value, bot.prefix) else { return HttpInteractionResponse.status(400u16) }
+    let .Some(e) = event_from("INTERACTION_CREATE", value, bot.prefix) else { return .Err(HttpInteractionResponse.status(400u16)) }
+    if !valid_id(e.id) { return .Err(HttpInteractionResponse.status(400u16)) }
+    .Ok(HttpPreparedInteraction.Dispatch(e))
+}
+
+priv fn hi_dispatch_event(bot: Client, mut state: DispatchState, e: Event, now_ms: u64) -> HttpInteractionResponse {
     let reply = match bot.dispatch_at(mut state, e, now_ms) {
         .Some(r) => r,
         .None => return HttpInteractionResponse.status(http_interaction_error_status(HttpInteractionError.UnhandledInteraction)),
@@ -272,6 +332,51 @@ pub fn Client.handle_http_interaction(bot: Client, mut state: DispatchState, con
         return HttpInteractionResponse.status(http_interaction_error_status(HttpInteractionError.AsyncReplyUnsupported))
     }
     HttpInteractionResponse.ok(interaction_callback_json(reply))
+}
+
+priv fn hi_wire_response(move response: HttpInteractionResponse) -> http.Response {
+    if response.body.len() == 0u64 { return http.Response.empty(response.status) }
+    let wire = http.Response.text(response.status, move response.body)
+    if response.content_type.len() > 0u64 { return wire.with_content_type(response.content_type) }
+    wire
+}
+
+priv fn hi_new_seen_store(config: InteractionEndpointConfig) -> std.sync.Shared<std.sync.Mutex<InteractionSeen>> {
+    std.sync.Shared.new_mutex<InteractionSeen>(InteractionSeen {
+        cap: config.max_seen_interactions,
+        ttl_ms: config.max_timestamp_skew_ms,
+    })
+}
+
+/// Handle one verified HTTP interaction using the same `event_from` and `Client.dispatch_at`
+/// path as Gateway interactions. PING (`type: 1`) returns `{"type":1}` without dispatch.
+/// Slash commands, context menus, components, autocomplete and modals all share route policies,
+/// middleware, guards, cooldowns and typed contexts with Gateway delivery.
+///
+/// Non-PING interactions are deduplicated by interaction id within the configured timestamp skew
+/// window: a duplicate replays the cached callback response (status/body within the response
+/// cache bound), while an in-flight duplicate or an uncached oversized response returns HTTP
+/// `202` with an empty body and does not dispatch again.
+pub fn Client.handle_http_interaction(bot: Client, mut state: DispatchState, config: InteractionEndpointConfig, request: InteractionHttpRequest, now_ms: u64) -> HttpInteractionResponse {
+    let prepared = match hi_prepare(bot, config, request, now_ms) {
+        .Ok(p) => p,
+        .Err(response) => return response,
+    }
+    let e = match prepared {
+        HttpPreparedInteraction.Pong => return HttpInteractionResponse.ok(INTERACTION_HTTP_PONG_BODY),
+        HttpPreparedInteraction.Dispatch(ev) => ev,
+    }
+    state.http_seen.cap = config.max_seen_interactions
+    state.http_seen.ttl_ms = config.max_timestamp_skew_ms
+    let seen = state.http_seen.clone()
+    let duplicate = hi_reserve_seen(mut seen, e.id, now_ms)
+    state.http_seen = seen
+    if duplicate is .Some(response) { return response }
+    let response = hi_dispatch_event(bot, mut state, e, now_ms)
+    let done_seen = state.http_seen.clone()
+    hi_complete_seen(mut done_seen, e.id, now_ms, response)
+    state.http_seen = done_seen
+    response
 }
 
 /// `pkg/http` application layer exposing `POST /interactions` with Discord signature
@@ -283,10 +388,15 @@ pub fn Client.handle_http_interaction(bot: Client, mut state: DispatchState, con
 /// }
 /// ```
 ///
-/// The layer uses `std.sys.Clock` for timestamp freshness. HTTP handlers are serialized through
-/// the bounded dispatch state; request bodies are bounded by `config.max_body_bytes`.
+/// The layer uses `std.sys.Clock` for timestamp freshness. Request validation, parse, PING and
+/// duplicate replay occur before the shared dispatch-state lock; duplicate ids are reserved under a
+/// separate bounded seen lock so concurrent replays return immediately without repeating handler
+/// side effects. Distinct accepted interactions still share the dispatch-state mutex for cooldown
+/// and dispatch-state correctness (slow handlers therefore serialize on that state). Body limits
+/// are checked before copying request bytes into a verification request.
 pub layer InteractionHttpApp(bot: Client, config: InteractionEndpointConfig): http.App needs { std.sys.Clock } {
     let store: std.sync.Shared<std.sync.Mutex<DispatchState>> = std.sync.Shared.new_mutex<DispatchState>(DispatchState.new())
+    let seen_store: std.sync.Shared<std.sync.Mutex<InteractionSeen>> = hi_new_seen_store(config)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Post, INTERACTION_HTTP_PATH, 0u32)?
@@ -295,17 +405,38 @@ pub layer InteractionHttpApp(bot: Client, config: InteractionEndpointConfig): ht
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(res) { return res }
         if req.route_id() != 0u32 { return http.Response.status(404u16) }
+        let head = req.head()
+        match InteractionEndpointConfig.validate(config) {
+            .Ok(_) => (),
+            .Err(e) => return hi_wire_response(HttpInteractionResponse.status(http_interaction_error_status(e))),
+        }
+        if head.content_length > config.max_body_bytes || req.body_bytes().len() > config.max_body_bytes {
+            return hi_wire_response(HttpInteractionResponse.status(http_interaction_error_status(HttpInteractionError.BodyTooLarge)))
+        }
         let signature = req.header("x-signature-ed25519") ?? ""
         let timestamp = req.header("x-signature-timestamp") ?? ""
         let raw = req.body_bytes()
         let request = InteractionHttpRequest.from_bytes(signature, timestamp, raw)
         let now_ms = std.sys.Clock.now() / 1_000_000u64
-        let response = std.sync.Shared.with_mutex<DispatchState, HttpInteractionResponse>(store, |mut state: DispatchState| -> HttpInteractionResponse {
-            bot.handle_http_interaction(mut state, config, request, now_ms)
+        let prepared = match hi_prepare(bot, config, request, now_ms) {
+            .Ok(p) => p,
+            .Err(response) => return hi_wire_response(response),
+        }
+        let e = match prepared {
+            HttpPreparedInteraction.Pong => return hi_wire_response(HttpInteractionResponse.ok(INTERACTION_HTTP_PONG_BODY)),
+            HttpPreparedInteraction.Dispatch(ev) => ev,
+        }
+        let eid = e.id.clone()
+        let duplicate = std.sync.Shared.with_mutex<InteractionSeen, Option<HttpInteractionResponse>>(seen_store, |mut seen: InteractionSeen| -> Option<HttpInteractionResponse> {
+            hi_reserve_seen(mut seen, eid.clone(), now_ms)
         })
-        if response.body.len() == 0u64 { return http.Response.empty(response.status) }
-        let wire = http.Response.text(response.status, response.body)
-        if response.content_type.len() > 0u64 { return wire.with_content_type(response.content_type) }
-        wire
+        if duplicate is .Some(response) { return hi_wire_response(response) }
+        let response = std.sync.Shared.with_mutex<DispatchState, HttpInteractionResponse>(store, |mut state: DispatchState| -> HttpInteractionResponse {
+            hi_dispatch_event(bot, mut state, e, now_ms)
+        })
+        std.sync.Shared.with_mutex<InteractionSeen, ()>(seen_store, |mut seen: InteractionSeen| {
+            hi_complete_seen(mut seen, eid.clone(), now_ms, response.clone())
+        })
+        hi_wire_response(response)
     }
 }

@@ -29,9 +29,23 @@ adapter needed for the endpoint path without changing existing bot handlers.
   modals are decoded with `event_from` and dispatched through `Client.dispatch_at`, so route
   permissions, checks, guards, middleware, cooldowns, interaction scope, typed contexts,
   resolved data and custom failure handlers behave the same as Gateway delivery.
+- **Duplicate/replay suppression:** verified non-PING interactions are deduplicated by interaction
+  id using the bounded `InteractionSeen` record (default cap 512 ids, configurable 1–2048 via
+  `max_seen_interactions`), with retention set to `max_timestamp_skew_ms` so it covers the accepted
+  timestamp replay window. An exact duplicate within that window is not dispatched again: a
+  completed duplicate replays the cached callback response (status/body when the body is within
+  16 KiB), while an in-flight duplicate or an uncached oversized response returns HTTP `202` with
+  an empty body. PING requests have no interaction id and are not deduplicated (they have no
+  handler side effects). The same protections apply to sequential calls through
+  `Client.handle_http_interaction` and concurrent requests through `InteractionHttpApp`.
 - **`pkg/http` adapter:** `InteractionHttpApp` mounts `POST /interactions` with a bounded shared
-  `DispatchState` (so cooldowns and middleware state persist across HTTP requests) and converts
-  the callback `Reply` to `{"type": <callback type>, "data": <reply data>}`.
+  `DispatchState` (so cooldowns and middleware state persist across HTTP requests) and a separate
+  bounded duplicate-seen state, and converts the callback `Reply` to
+  `{"type": <callback type>, "data": <reply data>}`. Route/config/body-size checks, signature
+  verification, JSON parsing, PING/PONG and duplicate replays happen before the dispatch-state
+  lock; body limits are checked before copying request bytes into `InteractionHttpRequest`.
+  Distinct accepted interactions still share the dispatch-state mutex for cooldown/state
+  consistency, so slow handlers serialize on that shared state.
 - **Synchronous replies only:** Discord requires the initial callback in the HTTP response. A
   handler that queues follow-ups, original-message edits/deletes, REST actions or a deferred plan
   returns `500` from this adapter because those tasks need an asynchronous delivery worker.
@@ -44,10 +58,10 @@ The additions are in the `bdiscord` namespace (`apps/bdiscord/http_interactions.
 
 | Symbol | Purpose |
 | --- | --- |
-| `InteractionEndpointConfig` | Public key hex, `max_timestamp_skew_ms` and `max_body_bytes` configuration. |
+| `InteractionEndpointConfig` | Public key hex, `max_timestamp_skew_ms`, `max_body_bytes` and `max_seen_interactions` configuration. |
 | `InteractionEndpointConfig.new(public_key_hex)` | Validates the 64-character hex Ed25519 public key and returns a config or `HttpInteractionError`. |
 | `InteractionEndpointConfig.validate(c)` | Validates key format/subgroup and bounds. |
-| `.with_max_timestamp_skew_ms(ms)` / `.with_max_body_bytes(bytes)` | Additive configuration helpers. |
+| `.with_max_timestamp_skew_ms(ms)` / `.with_max_body_bytes(bytes)` / `.with_max_seen_interactions(count)` | Additive non-mutating configuration helpers. |
 | `InteractionHttpRequest` | Signature header, timestamp header and exact raw body bytes. |
 | `InteractionHttpRequest.from_text(...)` / `.from_bytes(...)` | Construct requests from text or arbitrary raw bytes. |
 | `verify_interaction_signature(public_key_hex, signature_hex, timestamp, raw_body)` | Low-level official-crypto verification over `timestamp || raw_body`. |
@@ -57,7 +71,7 @@ The additions are in the `bdiscord` namespace (`apps/bdiscord/http_interactions.
 | `Client.handle_http_interaction(state, config, request, now_ms)` | Verify, PING/PONG and shared-dispatch one interaction without sockets. |
 | `interaction_callback_json(reply)` | Serialize a validated `Reply` as a Discord interaction callback body. |
 | `InteractionHttpApp(bot, config)` | `pkg/http` `App` layer mounting `POST /interactions`. |
-| `INTERACTION_HTTP_MAX_SKEW_MS`, `INTERACTION_HTTP_MAX_BODY_BYTES`, `INTERACTION_HTTP_PATH`, `INTERACTION_HTTP_PONG_BODY` | Defaults and constants. |
+| `INTERACTION_HTTP_MAX_SKEW_MS`, `INTERACTION_HTTP_MAX_BODY_BYTES`, `INTERACTION_HTTP_PATH`, `INTERACTION_HTTP_PONG_BODY`, `INTERACTION_HTTP_SEEN_CAP`, `INTERACTION_HTTP_MAX_SEEN_CAP`, `INTERACTION_HTTP_DUPLICATE_RESPONSE_MAX_BYTES`, `INTERACTION_HTTP_DUPLICATE_PENDING_STATUS` | Defaults and constants (including duplicate suppression cap, cached response bound and 202 pending status). |
 
 `HttpInteractionError` never stores signatures, interaction tokens or bodies. Error status codes
 are fixed by `http_interaction_error_status`.
@@ -106,8 +120,9 @@ signatures with Blood's official `std.crypto.ed25519_public` / `ed25519_sign` he
 tampered bodies, missing/malformed/wrong-length signatures, missing/invalid/stale/future
 timestamps, body bounds, cross-application signatures, PING/PONG, slash command policy parity,
 components, autocomplete, context menus, modal submissions, interaction scope filtering,
-unsupported asynchronous replies and the `pkg/http` adapter through `http.call` without opening
-a socket.
+unsupported asynchronous replies, duplicate/replay suppression (cached replay, in-flight 202,
+replay-window boundary and bounded seen cap/concurrent reservation), app-layer body-size
+prechecks and the `pkg/http` adapter through `http.call` without opening a socket.
 
 Live endpoint registration in the Discord Developer Portal and live HTTPS delivery remain
 deferred and were not performed during v0.19 offline development.
