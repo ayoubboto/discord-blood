@@ -81,6 +81,21 @@ test "v019 page collector enforces limits predicates duplicates and stalls" {
     let none: Vec<Message> = []
     let .Err(empty_err) = empty_stall.add_page(none, "5", true, "", pct_message_id, pct_message_id, .None) else { assert false; return }
     assert empty_err.kind == "stalled_cursor"
+
+    // Direct PageCollector users cannot bypass documented hard limits via constructor/add_page.
+    let over_items = PageCollector.new<Message>(PaginationLimits.new(10_001u64, 1u64))
+    let one_for_limit: Vec<Message> = [pct_msg("5")]
+    let .Err(over_items_err) = over_items.add_page(one_for_limit.clone(), "4", true, "", pct_message_id, pct_message_id, .None) else { assert false; return }
+    assert over_items_err.kind == "validation"
+    let over_pages = PageCollector.new<Message>(PaginationLimits.new(1u64, 1_001u64))
+    let .Err(over_pages_err) = over_pages.add_page(one_for_limit.clone(), "4", true, "", pct_message_id, pct_message_id, .None) else { assert false; return }
+    assert over_pages_err.kind == "validation"
+    let zero_items = PageCollector.new<Message>(PaginationLimits.new(0u64, 1u64))
+    let .Err(zero_err) = zero_items.add_page(one_for_limit.clone(), "4", true, "", pct_message_id, pct_message_id, .None) else { assert false; return }
+    assert zero_err.kind == "validation"
+    let max_ok = PageCollector.new<Message>(PaginationLimits.new(PAGINATION_MAX_ITEMS_LIMIT, PAGINATION_MAX_PAGES_LIMIT))
+    assert max_ok.add_page(one_for_limit, "4", false, "", pct_message_id, pct_message_id, .None).is_ok()
+    assert max_ok.pages == 1u64 && max_ok.items.len() == 1u64 && max_ok.stop_reason == "exhausted"
 }
 
 test "v019 collect messages bounds early termination and continuation" {
@@ -124,7 +139,7 @@ test "v019 collect members audit logs and archived threads merge state" {
         http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/guilds/1/audit-logs?limit=2&before=9" }, 200, pct_audit_json(["8"]))
         let encoded = percent_encode("2026-01-01T00:00:00Z")
         http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/channels/2/threads/archived/public?limit=2" }, 200, "{\"threads\":[${pct_thread_json("20", "2026-01-02T00:00:00Z")},${pct_thread_json("10", "2026-01-01T00:00:00Z")}],\"members\":[${pct_thread_member_json("20", "2")}],\"has_more\":true}")
-        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/channels/2/threads/archived/public?limit=2&before=${encoded}" }, 200, "{\"threads\":[${pct_thread_json("5", "2025-12-31T00:00:00Z")}],\"members\":[${pct_thread_member_json("20", "2")},${pct_thread_member_json("5", "4")}],\"has_more\":false}")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/channels/2/threads/archived/public?limit=2&before=${encoded}" }, 200, "{\"threads\":[${pct_thread_json("5", "2025-12-31T00:00:00Z")}],\"members\":[${pct_thread_member_json("20", "2")},${pct_thread_member_json("5", "2")},${pct_thread_member_json("5", "4")}],\"has_more\":false}")
         let api = Rest.new("stub")
         let g = Guild { id: "1", name: "Guild", owner: "9" }
         let .Ok(members) = g.collect_members(mut api, 2u64, "", PaginationLimits.new(10u64, 10u64), .None) else { assert false; return }
@@ -145,7 +160,23 @@ test "v019 collect members audit logs and archived threads merge state" {
         let ch = Channel { id: "2", guild: "3", name: "general", kind: "0", parent: "" }
         let .Ok(threads) = ch.collect_archived_threads(mut api, "public", "", 2u64, PaginationLimits.new(10u64, 10u64), .None) else { assert false; return }
         assert threads.items.len() == 3u64 && threads.pages == 2u64 && threads.stop_reason == "exhausted"
-        assert threads.items[2].id == "5" && threads.members.len() == 2u64
-        assert threads.members[0].user_id == "2" && threads.members[1].user_id == "4"
+        assert threads.items[2].id == "5" && threads.members.len() == 3u64
+        assert threads.members[0].id == "20" && threads.members[0].user_id == "2"
+        assert threads.members[1].id == "5" && threads.members[1].user_id == "2"
+        assert threads.members[2].id == "5" && threads.members[2].user_id == "4"
+    }
+}
+
+test "v019 archived thread timestamp cursors fail closed on identical timestamps" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        let encoded = percent_encode("2026-01-01T00:00:00Z")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/channels/2/threads/archived/public?limit=2" }, 200, "{\"threads\":[${pct_thread_json("20", "2026-01-01T00:00:00Z")},${pct_thread_json("10", "2026-01-01T00:00:00Z")}],\"members\":[],\"has_more\":true}")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/channels/2/threads/archived/public?limit=2&before=${encoded}" }, 200, "{\"threads\":[${pct_thread_json("5", "2026-01-01T00:00:00Z")}],\"members\":[],\"has_more\":false}")
+        let api = Rest.new("stub")
+        let ch = Channel { id: "2", guild: "3", name: "general", kind: "0", parent: "" }
+        let .Err(stalled) = ch.collect_archived_threads(mut api, "public", "", 2u64, PaginationLimits.new(10u64, 10u64), .None) else { assert false; return }
+        assert stalled.kind == "stalled_cursor"
+        assert http.ClientStubCtrl.request_count() == 2u64
     }
 }

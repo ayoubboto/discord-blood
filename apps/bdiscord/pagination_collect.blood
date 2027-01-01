@@ -59,13 +59,19 @@ pub struct PageCollector<T: Discard> {
     pub active: bool = true,
     priv max_items: u64 = PAGINATION_DEFAULT_MAX_ITEMS,
     priv max_pages: u64 = PAGINATION_DEFAULT_MAX_PAGES,
+    priv limits_valid: bool = true,
     priv seen: Vec<str> = [],
 }
 
 pub fn PageCollector.new<T>(limits: PaginationLimits) -> PageCollector<T> {
+    let valid = match limits.validate() {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
     PageCollector<T> {
         max_items: limits.max_items,
         max_pages: limits.max_pages,
+        limits_valid: valid,
         active: true,
         stop_reason: "",
     }
@@ -94,7 +100,10 @@ priv fn pc_seen_contains(values: Vec<str>, key: str) -> bool {
 /// `cursor_of` derives a continuation cursor when a page is stopped partway through.
 pub fn PageCollector.add_page<T: std.Clone>(mut c: PageCollector<T>, items: Vec<T>, next_cursor: str, has_more: bool, requested: str, key_of: fn(T) -> str, cursor_of: fn(T) -> str, stop_when: Option<fn(T) -> bool>) -> Result<(), ApiError> {
     if !c.active { return .Err(ApiError { kind: "validation" }) }
-    if c.max_items == 0u64 || c.max_pages == 0u64 { return .Err(ApiError { kind: "validation" }) }
+    if !c.limits_valid { return .Err(ApiError { kind: "validation" }) }
+    if c.max_items == 0u64 || c.max_pages == 0u64 || c.max_items > PAGINATION_MAX_ITEMS_LIMIT || c.max_pages > PAGINATION_MAX_PAGES_LIMIT {
+        return .Err(ApiError { kind: "validation" })
+    }
     if c.pages >= c.max_pages {
         c.active = false
         c.truncated = true
@@ -562,7 +571,7 @@ pub struct CollectedThreadsPage {
 priv fn pc_push_unique_member(mut values: Vec<ThreadMember>, item: ThreadMember) {
     if item.user_id.len() == 0u64 { return }
     for i in 0..values.len() {
-        if values[i].user_id == item.user_id { return }
+        if values[i].id == item.id && values[i].user_id == item.user_id { return }
     }
     values.push(item.clone())
 }
@@ -571,7 +580,11 @@ priv fn pc_merge_members(mut out: Vec<ThreadMember>, members: Vec<ThreadMember>)
     for i in 0..members.len() { pc_push_unique_member(mut out, members[i].clone()) }
 }
 
-/// Collect archived public or private threads across ISO8601 timestamp pages.
+/// Collect archived public or private threads across ISO8601 timestamp pages. Discord's timestamp
+/// cursor cannot distinguish multiple archived threads sharing the exact same `archive_timestamp`;
+/// the page helper rejects a repeated/non-progressing timestamp as `stalled_cursor` rather than
+/// looping or silently skipping ties. Members are deduplicated by `(thread id, user id)` so the
+/// same user's membership in different threads is preserved.
 pub fn Channel.collect_archived_threads(mut c: Channel, mut api: Rest, kind: str, before: str, limit: u64, limits: PaginationLimits, stop_when: Option<fn(Thread) -> bool>) -> Result<CollectedThreadsPage, ApiError> needs { http.Client, std.sys.Clock } {
     match limits.validate() {
         .Ok(_) => (),

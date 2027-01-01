@@ -16,7 +16,10 @@ write unbounded cursor loops by hand.
   values above the caps before any request. Limits are `Copy` values.
 - **`PageCollector<T>`**: caller-driven reusable accumulator for any page type. It checks duplicate
   item keys across pages, rejects non-progressing cursors (`stalled_cursor`), enforces item/page
-  limits, and supports an optional item stop predicate.
+  limits, and supports an optional item stop predicate. Direct `PageCollector.new(limits)` and
+  `add_page` paths validate the same documented limits as endpoint wrappers: zero/over-cap
+  `max_items`/`max_pages` (hard caps 10,000 items / 1,000 pages) fail closed with `validation`
+  instead of bypassing bounds.
 - **`CollectedPage<T>`**: returned result with `items`, `pages`, `next_cursor`, `has_more`,
   `truncated` and `stop_reason`, plus `is_empty()` and `has_continuation()`.
   `stop_reason` is `"exhausted"`, `"max_items"`, `"max_pages"` or `"predicate"`.
@@ -78,5 +81,16 @@ size, filters are preserved on every request, and `before`/`after` select the st
 - Duplicate item keys within or across pages fail with `duplicate_item`; malformed page/items
   remain rejected by the existing page parsers.
 - Request count is bounded by `min(max_pages, ceil(max_items / page_size) + 1)` in normal progress.
+- Archived-thread member merging deduplicates by `(thread id, user id)` together, preserving the
+  same user's memberships across different threads while removing exact duplicate memberships.
+  Joined-private archived-thread collection uses the same rule.
+- **Timestamp cursor limitation:** Discord's archived-thread and channel-pin endpoints use ISO8601
+  timestamp cursors. If multiple items share the exact same timestamp at a page boundary, a
+  timestamp cursor cannot disambiguate an ordering tie. The SDK fails closed with `stalled_cursor`
+  when a returned page does not strictly progress from the requested timestamp (or repeats the
+  same next timestamp) rather than looping or silently skipping ties; use snowflake-cursor
+  endpoints where available or accept that exact timestamp ties cannot be fully paginated through
+  these documented endpoints. Collectors propagate this error from the page helpers.
 - Collectors never perform authenticated live operations in tests; stubs cover pagination,
-  truncation, continuation, predicates, audit-log merging and archived-thread member dedupe.
+  truncation, continuation, predicates, direct hard-limit validation, identical-timestamp
+  stall handling, audit-log merging and archived-thread member dedupe.
