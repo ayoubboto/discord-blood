@@ -46,6 +46,46 @@ test "v020 handler queue supports bounded overflow priority and FIFO order" {
     handler_queue_release(move reject)
 }
 
+test "v020 handler queue drop-oldest prefers lowest priority and control protection is explicit" {
+    let drop_old = handler_queue_new(EventQueueConfig { cap: 2u64, overflow: .DropOldest })
+    let _ = handler_queue_push(drop_old, hi_job("i1"), EventPriority.Interaction, 1u64)
+    let _ = handler_queue_push(drop_old, hi_job("e1"), EventPriority.Event, 2u64)
+    // Queue is [older Interaction, newer Event]; DropOldest evicts the lower-priority Event.
+    assert handler_queue_push(drop_old, hi_job("e2"), EventPriority.Event, 3u64) is .EvictedOldest
+    let .Some(a) = handler_queue_pop(drop_old) else { assert false; return }
+    let .Some(b) = handler_queue_pop(drop_old) else { assert false; return }
+    assert a.event.id == "i1" && b.event.id == "e2"
+    handler_queue_release(move drop_old)
+
+    let protected = handler_queue_new(EventQueueConfig { cap: 2u64, overflow: .DropOldest })
+    let _ = handler_queue_push(protected, hi_job("c1"), EventPriority.Control, 1u64)
+    let _ = handler_queue_push(protected, hi_job("e1"), EventPriority.Event, 2u64)
+    assert handler_queue_push(protected, hi_job("e2"), EventPriority.Event, 3u64) is .EvictedOldest
+    let .Some(c) = handler_queue_pop(protected) else { assert false; return }
+    let .Some(e) = handler_queue_pop(protected) else { assert false; return }
+    assert c.event.id == "c1" && e.event.id == "e2"
+    handler_queue_release(move protected)
+
+    let all_control = handler_queue_new(EventQueueConfig { cap: 1u64, overflow: .DropOldest })
+    let _ = handler_queue_push(all_control, hi_job("c1"), EventPriority.Control, 1u64)
+    assert handler_queue_push(all_control, hi_job("c2"), EventPriority.Control, 2u64) is .EvictedOldest
+    let diag = handler_queue_diagnostics_json(all_control)
+    assert diag.contains("\"evicted_control\":1") && diag.contains("\"evicted_oldest\":1")
+    let .Some(last) = handler_queue_pop(all_control) else { assert false; return }
+    assert last.event.id == "c2"
+    handler_queue_release(move all_control)
+
+    let protect = handler_queue_new(EventQueueConfig { cap: 2u64, overflow: .DropNewest })
+    let _ = handler_queue_push(protect, hi_job("e1"), EventPriority.Event, 1u64)
+    let _ = handler_queue_push(protect, hi_job("i1"), EventPriority.Interaction, 2u64)
+    assert handler_queue_push(protect, hi_job("c"), EventPriority.Control, 3u64) is .EvictedLowerPriority
+    assert handler_queue_diagnostics_json(protect).contains("\"evicted_priority\":1")
+    let .Some(first) = handler_queue_pop(protect) else { assert false; return }
+    let .Some(second) = handler_queue_pop(protect) else { assert false; return }
+    assert first.event.id == "c" && second.event.id == "i1"
+    handler_queue_release(move protect)
+}
+
 test "v020 runtime config validates handler isolation bounds while preserving defaults" {
     let cfg = RuntimeConfig.default()
     assert RuntimeConfig.validate(cfg).is_ok()

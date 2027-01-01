@@ -20,6 +20,9 @@ pub struct HandlerQueueState {
     pub dropped_newest: u64 = 0u64,
     pub evicted_oldest: u64 = 0u64,
     pub evicted_priority: u64 = 0u64,
+    /// Subset of evictions that removed a control event (only when control events alone
+    /// exceed capacity, for example DropOldest on a control-only queue).
+    pub evicted_control: u64 = 0u64,
     pub rejected: u64 = 0u64,
     pub pushes_control: u64 = 0u64,
     pub pushes_interaction: u64 = 0u64,
@@ -40,26 +43,20 @@ priv fn hq_rank(p: EventPriority) -> u64 {
     2u64
 }
 
-priv fn hq_lower_index(s: HandlerQueueState) -> Option<u64> {
+/// Lowest-priority queued non-control entry (Event before Interaction), oldest within a class.
+priv fn hq_lowest_non_control(s: HandlerQueueState) -> Option<u64> {
     let found: Option<u64> = .None
-    let best_rank: u64 = 3u64
+    let best_rank: u64 = 0u64
     for i in 0..s.items.len() {
         let p = s.items[i].priority
         if p is .Control { continue }
         let rank = hq_rank(p)
-        if found is .None || rank < best_rank {
+        if found is .None || rank > best_rank {
             found = .Some(i)
             best_rank = rank
         }
     }
     found
-}
-
-priv fn hq_oldest_non_control(s: HandlerQueueState) -> Option<u64> {
-    for i in 0..s.items.len() {
-        if !(s.items[i].priority is .Control) { return .Some(i) }
-    }
-    .None
 }
 
 priv fn hq_remove(mut s: HandlerQueueState, idx: u64) {
@@ -68,6 +65,13 @@ priv fn hq_remove(mut s: HandlerQueueState, idx: u64) {
         if i != idx { kept.push(s.items[i].clone()) }
     }
     s.items = kept
+}
+
+priv fn hq_evict_at(mut s: HandlerQueueState, idx: u64, priority_evict: bool) {
+    let was_control = s.items[idx].priority is .Control
+    hq_remove(mut s, idx)
+    if priority_evict { s.evicted_priority += 1u64 } else { s.evicted_oldest += 1u64 }
+    if was_control { s.evicted_control += 1u64 }
 }
 
 priv fn hq_append(mut s: HandlerQueueState, item: QueuedEffectJob) {
@@ -80,7 +84,8 @@ priv fn hq_append(mut s: HandlerQueueState, item: QueuedEffectJob) {
 }
 
 /// Pushes one effect job through the bounded handler queue. Control priority is protected from
-/// lower-priority eviction; DropOldest evicts the oldest non-control entry; Reject fails closed.
+/// lower-priority eviction; DropOldest evicts the lowest-priority non-control entry (Event
+/// before Interaction, oldest within a class); Reject fails closed.
 pub fn handler_queue_push(
     state: std.sync.Shared<std.sync.Mutex<HandlerQueueState>>,
     job: EffectJob,
@@ -100,9 +105,8 @@ pub fn handler_queue_push(
             return .Enqueued
         }
         if priority is .Control {
-            if hq_lower_index(s) is .Some(idx) {
-                hq_remove(mut s, idx)
-                s.evicted_priority += 1u64
+            if hq_lowest_non_control(s) is .Some(idx) {
+                hq_evict_at(mut s, idx, true)
                 hq_append(mut s, item)
                 return .EvictedLowerPriority
             }
@@ -114,8 +118,7 @@ pub fn handler_queue_push(
                 s.dropped_newest += 1u64
                 return .DroppedNewest
             }
-            hq_remove(mut s, 0u64)
-            s.evicted_oldest += 1u64
+            hq_evict_at(mut s, 0u64, false)
             hq_append(mut s, item)
             return .EvictedOldest
         }
@@ -127,9 +130,8 @@ pub fn handler_queue_push(
             s.dropped_newest += 1u64
             return .DroppedNewest
         }
-        if hq_oldest_non_control(s) is .Some(idx) {
-            hq_remove(mut s, idx)
-            s.evicted_oldest += 1u64
+        if hq_lowest_non_control(s) is .Some(idx) {
+            hq_evict_at(mut s, idx, false)
             hq_append(mut s, item)
             return .EvictedOldest
         }
@@ -187,7 +189,7 @@ pub fn handler_queue_diagnostics_json(state: std.sync.Shared<std.sync.Mutex<Hand
         let out: str = std.text.with_capacity(384u64)
         out.push("{\"capacity\":${cap},\"depth\":${s.items.len()},\"high_water\":${s.high_water},\"saturated\":${if s.items.len() >= cap && cap > 0u64 { "true" } else { "false" }}")
         out.push(",\"saturation_permille\":${ratio},\"overflow\":${json_string(overflow_policy_label(s.config.overflow))}")
-        out.push(",\"enqueued\":${s.enqueued},\"popped\":${s.popped},\"dropped_newest\":${s.dropped_newest},\"evicted_oldest\":${s.evicted_oldest},\"evicted_priority\":${s.evicted_priority},\"rejected\":${s.rejected}")
+        out.push(",\"enqueued\":${s.enqueued},\"popped\":${s.popped},\"dropped_newest\":${s.dropped_newest},\"evicted_oldest\":${s.evicted_oldest},\"evicted_priority\":${s.evicted_priority},\"evicted_control\":${s.evicted_control},\"rejected\":${s.rejected}")
         out.push(",\"depth_by_priority\":{\"control\":${ctl},\"interaction\":${inter},\"event\":${evs}}")
         out.push(",\"accepted_by_priority\":{\"control\":${s.pushes_control},\"interaction\":${s.pushes_interaction},\"event\":${s.pushes_event}}}")
         out

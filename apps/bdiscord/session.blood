@@ -8,6 +8,7 @@ pub const GW_DISCONNECT_GRACEFUL: str = "graceful"
 pub const GW_DISCONNECT_MISSED_ACK: str = "missed_ack"
 pub const GW_DISCONNECT_RECONNECT: str = "server_reconnect"
 pub const GW_DISCONNECT_TRANSPORT: str = "transport"
+pub const GW_DISCONNECT_PROTOCOL: str = "protocol"
 pub const GW_DISCONNECT_INVALID_SESSION: str = "invalid_session"
 pub const GW_DISCONNECT_FATAL: str = "fatal"
 
@@ -28,6 +29,7 @@ pub fn exit_disconnect(cause: str) -> str {
     if cause == "missed_ack" { return GW_DISCONNECT_MISSED_ACK }
     if cause == "server_reconnect" { return GW_DISCONNECT_RECONNECT }
     if cause == "invalid_session" { return GW_DISCONNECT_INVALID_SESSION }
+    if cause == "protocol" { return GW_DISCONNECT_PROTOCOL }
     if cause == "fatal" { return GW_DISCONNECT_FATAL }
     GW_DISCONNECT_TRANSPORT
 }
@@ -92,6 +94,9 @@ pub struct RunReport {
     pub background: BackgroundJobMetrics = BackgroundJobMetrics {},
     /// Background jobs still queued when a cooperative stop ended the run.
     pub unfinished_background_jobs: u64 = 0,
+    /// True when the delivery/callback worker tasks failed or panicked during the run and
+    /// [[merge_worker_failure]] folded that failure into this report.
+    pub worker_failed: bool = false,
     /// Acknowledgement queue-wait and HTTP duration metrics for this run.
     pub ack_latency: AckLatencyMetrics = AckLatencyMetrics {},
     /// Presence update pacing counters for this run.
@@ -126,6 +131,7 @@ pub fn RunReport.diagnostics_json(r: RunReport) -> str {
     out.push(",\"effect\":{\"jobs_enqueued\":${r.effect.jobs_enqueued},\"jobs_completed\":${r.effect.jobs_completed},\"jobs_failed\":${r.effect.jobs_failed},\"jobs_timed_out\":${r.effect.jobs_timed_out},\"jobs_cancelled\":${r.effect.jobs_cancelled},\"queue_saturated\":${r.effect.queue_saturated},\"ack_deferred\":${r.effect.ack_deferred},\"ack_immediate\":${r.effect.ack_immediate},\"ack_failed\":${r.effect.ack_failed},\"authorization_denied\":${r.effect.authorization_denied},\"cooldown_denied\":${r.effect.cooldown_denied},\"ownership_denied\":${r.effect.ownership_denied},\"middleware_denied\":${r.effect.middleware_denied},\"rest_confirmed_success\":${r.effect.rest_confirmed_success},\"rest_confirmed_failure\":${r.effect.rest_confirmed_failure},\"rest_ambiguous\":${r.effect.rest_ambiguous},\"rest_not_sent\":${r.effect.rest_not_sent},\"event_queue_dropped\":${r.effect.event_queue_dropped},\"event_queue_evicted\":${r.effect.event_queue_evicted},\"event_queue_rejected\":${r.effect.event_queue_rejected},\"handler_samples\":${r.effect.handler_samples},\"handlers_slow\":${r.effect.handlers_slow},\"handler_total_ms\":${r.effect.handler_total_ms},\"handler_max_ms\":${r.effect.handler_max_ms}}")
     out.push(",\"background\":{\"scheduled\":${r.background.scheduled},\"started\":${r.background.started},\"completed\":${r.background.completed},\"skipped\":${r.background.skipped},\"failed\":${r.background.failed},\"ambiguous\":${r.background.ambiguous},\"cancelled\":${r.background.cancelled},\"timed_out\":${r.background.timed_out},\"saturated\":${r.background.saturated},\"coalesced\":${r.background.coalesced},\"persist_failed\":${r.background.persist_failed},\"restored\":${r.background.restored}}")
     out.push(",\"unfinished_effect_jobs\":${r.unfinished_effect_jobs},\"unfinished_background_jobs\":${r.unfinished_background_jobs}")
+    out.push(",\"worker_failed\":${if r.worker_failed { "true" } else { "false" }}")
     out.push(",\"presence\":${r.presence.json()}")
     out.push(",\"ack_latency\":${r.ack_latency.json()}")
     out.push(",\"reliability\":${r.reliability.json()}}")
@@ -203,6 +209,7 @@ pub fn merge_worker_failure(move outcome: RunReport, workers: WorkerStatus) -> R
         unfinished_effect_jobs: outcome.unfinished_effect_jobs,
         background: outcome.background.clone(),
         unfinished_background_jobs: outcome.unfinished_background_jobs,
+        worker_failed: true,
         ack_latency: outcome.ack_latency.clone(),
         presence: outcome.presence,
         reliability: outcome.reliability,
@@ -247,6 +254,9 @@ pub struct GatewaySession {
     pub connection_started_ns: u64 = 0u64,
     /// Reliability counters accumulated across socket reconnects in this run.
     pub reliability: GatewayReliabilityMetrics = GatewayReliabilityMetrics {},
+    /// Last peer close code recorded by [[GatewaySession.on_close]], consumed by
+    /// [[GatewaySession.note_disconnect]] for close-code failure classification.
+    pub closed_code: u16 = 0u16,
 }
 
 pub fn GatewaySession.new(shard_id: u64, shard_count: u64, intents: u64) -> GatewaySession {
@@ -267,11 +277,21 @@ pub fn GatewaySession.begin(mut s: GatewaySession, now: u64) {
     s.close_reason = ""
     s.heartbeat_sent_ns = 0u64
     s.connection_started_ns = now
+    s.closed_code = 0u16
 }
 
-/// Records a fatal or transient disconnect classification for diagnostics.
+/// Records a fatal or transient disconnect classification for diagnostics. A peer close code
+/// recorded by [[GatewaySession.on_close]] takes precedence so protocol/fresh-session/fatal
+/// close classifications are counted in runtime reliability metrics.
 pub fn GatewaySession.note_disconnect(mut s: GatewaySession, reason: str) {
-    let class = classify_disconnect_reason(reason)
+    let use_close = s.closed_code != 0u16 && (reason == GW_DISCONNECT_TRANSPORT || reason == GW_DISCONNECT_FATAL)
+    let close_code = s.closed_code
+    s.closed_code = 0u16
+    let class = if use_close {
+        classify_close_failure(close_code)
+    } else {
+        classify_disconnect_reason(reason)
+    }
     if class is .Fatal { s.reliability.failures_fatal += 1u64 }
     else if class is .InvalidSession { s.reliability.failures_invalid_session += 1u64 }
     else if class is .ServerReconnect { s.reliability.failures_server_reconnect += 1u64 }
@@ -451,6 +471,7 @@ pub fn GatewaySession.on_frame(mut s: GatewaySession, root: std.json.Value, now:
 pub fn GatewaySession.on_close(mut s: GatewaySession, code: u16) -> str {
     // 1000/1001 close codes invalidate a Discord session just like 4007/4009.
     if fresh_session(code) || code == 1000u16 || code == 1001u16 { s.clear_session() }
+    s.closed_code = code
     if is_fatal_close(code) {
         s.stopping = true
         s.fatal = true
@@ -458,7 +479,9 @@ pub fn GatewaySession.on_close(mut s: GatewaySession, code: u16) -> str {
         s.close_reason = GW_DISCONNECT_FATAL
         return "fatal"
     }
-    s.close_reason = GW_DISCONNECT_TRANSPORT
+    let close_class = classify_close_failure(code)
+    if close_class is .Protocol { s.close_reason = GW_DISCONNECT_PROTOCOL }
+    else { s.close_reason = GW_DISCONNECT_TRANSPORT }
     "reconnect"
 }
 
