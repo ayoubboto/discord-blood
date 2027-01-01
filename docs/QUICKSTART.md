@@ -109,6 +109,18 @@ let policy = bdiscord.CommandPolicy {
 let _ = module.policy("echo", policy)
 ```
 
+The same policy can be composed fluently (each helper returns a new value):
+
+```blood
+let policy = bdiscord.CommandPolicy.new()
+    .cooldown(1000u64, "user")
+    .check(bdiscord.Check.permission_all(bdiscord.PERM_MANAGE_CHANNELS))
+    .check(bdiscord.Check.guild_only())
+    .middleware(bdiscord.Middleware { name: "count", run: count_middleware })
+    .defer_ephemeral()
+let _ = module.policy("echo", policy)
+```
+
 Order is permission → policy checks → module guards → module middleware → route middleware → cooldown → handler. Parameterized component routes also run module guards and middleware before their handler. Rejected checks/middleware do not consume a cooldown. Cooldowns can be inspected with `DispatchState.cooldown_remaining`, `reset_cooldown` and `clear_cooldowns` using a `CooldownKey`.
 
 ## 4. Parameterized component routes
