@@ -1,4 +1,4 @@
-namespace bdiscord;
+﻿namespace bdiscord;
 
 // v0.18.0: simulator failure metadata, diagnostics, suggestions and CLI exit statuses.
 
@@ -77,7 +77,7 @@ priv fn v018_custom_failure(f: CommandFailure) -> str {
     "custom ${f.kind} denial"
 }
 
-priv fn v018_component_handler(c: ComponentContext, state: StateStore) -> Result<Reply, CommandError> {
+priv fn v018_sim_component_handler(c: ComponentContext, state: StateStore) -> Result<Reply, CommandError> {
     let _ = state.len()
     .Ok(ephemeral("component ${c.event.name}"))
 }
@@ -99,10 +99,10 @@ priv fn v018_sim_app() -> Client {
     let _ = bot.command_spec_typed(invalid, CommandPolicy {}, v018_validation_handler)
     let _ = bot.command_decl<V018SearchDecl>(v018_search_handler)
     let _ = bot.command_decl<V018ManageDecl>(v018_manage_handler)
-    let perm_route = ComponentRoute.new("button", "v018-perm:{id}", v018_component_handler)
+    let perm_route = ComponentRoute.new("button", "v018-perm:{id}", v018_sim_component_handler)
     perm_route.require_permission(PERM_MANAGE_CHANNELS)
     let _ = bot.component_route(perm_route)
-    let own_route = ComponentRoute.new("button", "v018-own:{owner}:{id}", v018_component_handler)
+    let own_route = ComponentRoute.new("button", "v018-own:{owner}:{id}", v018_sim_component_handler)
     own_route.owner_param("owner")
     let _ = bot.component_route(own_route)
     bot
