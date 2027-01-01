@@ -1,0 +1,154 @@
+namespace bdiscord;
+
+// v0.20.0 third batch: shared rate-limit foundation, atomic provider reservations,
+// reconciliation, concurrency, bounded retry and fail-closed provider behavior.
+
+test "v020 shared rate limits preserve route category global and reconciliation rules" {
+    let store = SharedRateLimitStore.new()
+    provide { RateLimitProvider.Memory(move store) } {
+        let r0 = RateLimitProvider.reserve("POST", "/channels/1/messages", 100u64, 0u64)
+        assert r0.granted && r0.category == "bot" && r0.id > 0u64
+        assert RateLimitProvider.complete(r0, RestReply { status: 200u16, bucket: "B1", limit: 2i64, remaining: 1i64, reset_after_ms: 1_000u64 }, 100u64)
+        // Duplicate completion is rejected without refunding or reopening capacity.
+        assert !RateLimitProvider.complete(r0, RestReply { status: 200u16, bucket: "B1", limit: 2i64, remaining: 1i64, reset_after_ms: 1_000u64 }, 100u64)
+        let r1 = RateLimitProvider.reserve("POST", "/channels/1/messages", 110u64, 0u64)
+        assert r1.granted && r1.category == "bot"
+        let r2 = RateLimitProvider.reserve("POST", "/channels/1/messages", 110u64, 0u64)
+        assert !r2.granted && r2.wait_ms == 990u64
+        assert RateLimitProvider.complete(r1, RestReply { status: 200u16, bucket: "B1", limit: 2i64, remaining: 0i64, reset_after_ms: 1_000u64 }, 110u64)
+        assert !RateLimitProvider.cancel(r1, 120u64)
+
+        let ri = RateLimitProvider.reserve("POST", "/interactions/1/tok/callback", 110u64, 0u64)
+        assert ri.granted && ri.category == "interaction"
+        let rw = RateLimitProvider.reserve("PATCH", "/webhooks/3/tok/messages/@original", 110u64, 0u64)
+        assert rw.granted && rw.category == "webhook"
+        assert RateLimitProvider.cancel(ri, 120u64)
+        assert !RateLimitProvider.cancel(ri, 120u64)
+        let ra = RateLimitProvider.reserve("POST", "/channels/2/messages", 300u64, 0u64)
+        assert ra.granted
+        assert RateLimitProvider.complete_ambiguous(ra, 310u64)
+        assert !RateLimitProvider.complete_ambiguous(ra, 310u64)
+
+        // Route-level 429 deadline only blocks that route/category; global 429 blocks the bot book.
+        assert RateLimitProvider.observe("POST", "/channels/3/messages", RestReply { status: 429u16, retry_after_ms: 4_000u64 }, 1_000u64)
+        assert RateLimitProvider.wait("POST", "/channels/3/messages", 1_000u64) == 4_000u64
+        assert !RateLimitProvider.global_waiting("/channels/3/messages", 1_000u64)
+        assert RateLimitProvider.wait("POST", "/interactions/1/tok/callback", 1_000u64) == 0u64
+        let rg = RateLimitProvider.reserve("GET", "/users/@me", 2_000u64, 0u64)
+        assert rg.granted
+        assert RateLimitProvider.complete(rg, RestReply { status: 429u16, body: "{\"global\":true,\"retry_after\":2}", retry_after_ms: 2_000u64 }, 2_000u64)
+        assert RateLimitProvider.global_waiting("/users/@me", 2_000u64)
+        assert RateLimitProvider.wait("GET", "/channels/9/messages", 2_500u64) == 1_500u64
+        assert !RateLimitProvider.global_waiting("/interactions/1/tok/callback", 2_500u64)
+        let snap = RateLimitProvider.snapshot()
+        assert RateLimitProvider.adopt(snap, 3_000u64)
+        let diag = RateLimitProvider.diagnostics_json(3_000u64)
+        let .Ok(v) = decode_json(diag) else { assert false; return }
+        assert json_str(v, "provider") == "shared_rate_limit_memory"
+        let .Some(ops) = json_field(v, "ops") else { assert false; return }
+        assert json_number(ops, "reserved") == "6" && json_number(ops, "completed") == "3"
+        assert json_number(ops, "ambiguous") == "1" && json_number(ops, "cancelled") == "1"
+        assert json_number(ops, "observed") == "1" && json_number(ops, "adopted") == "1"
+        assert !diag.contains("/channels") && !diag.contains("token") && !diag.contains("B1")
+    }
+}
+
+test "v020 shared rate limit provider coordinates concurrent reservations atomically" {
+    let store = SharedRateLimitStore.new()
+    provide { RateLimitProvider.Memory(move store), RateLimits.Provider, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let seed = RateLimits.reserve("POST", "/channels/1/messages", 0u64, 0u64)
+        assert seed.granted
+        RateLimits.complete(seed, RestReply { status: 200u16, bucket: "B1", limit: 2i64, remaining: 1i64, reset_after_ms: 10_000u64 }, 0u64)
+        let results = std.sync.Channel.new<bool>(4)
+        let latch = std.sync.Latch.new(1u64)
+        scope {
+            let t1 = fork {
+                latch.wait()
+                let r = RateLimits.reserve("POST", "/channels/1/messages", 10u64, 0u64)
+                let _ = results.try_send(r.granted)
+            }
+            let t2 = fork {
+                latch.wait()
+                let r = RateLimits.reserve("POST", "/channels/1/messages", 10u64, 0u64)
+                let _ = results.try_send(r.granted)
+            }
+            let t3 = fork {
+                latch.wait()
+                let r = RateLimits.reserve("POST", "/channels/1/messages", 10u64, 0u64)
+                let _ = results.try_send(r.granted)
+            }
+            let t4 = fork {
+                latch.wait()
+                let r = RateLimits.reserve("POST", "/channels/1/messages", 10u64, 0u64)
+                let _ = results.try_send(r.granted)
+            }
+            latch.count_down()
+            let _ = std.tasks.Task.join<(),std.tasks.NoError>(move t1)
+            let _ = std.tasks.Task.join<(),std.tasks.NoError>(move t2)
+            let _ = std.tasks.Task.join<(),std.tasks.NoError>(move t3)
+            let _ = std.tasks.Task.join<(),std.tasks.NoError>(move t4)
+        }
+        let got = std.sync.Channel.into_vec(move results)
+        let granted = 0u64
+        for g in got.view_of() { if g { granted += 1u64 } }
+        assert granted == 1u64
+        let blocked = RateLimits.reserve("POST", "/channels/1/messages", 10u64, 0u64)
+        assert !blocked.granted && blocked.wait_ms > 0u64
+        // Interaction book remains independent while bot route is constrained.
+        let inter = RateLimits.reserve("POST", "/interactions/2/tok/callback", 10u64, 0u64)
+        assert inter.granted && inter.category == "interaction"
+        RateLimits.cancel(inter, 10u64)
+    }
+}
+
+test "v020 shared rate limit provider fails closed and bounds retry behavior" {
+    let store = SharedRateLimitStore.new()
+    let handle = SharedRateLimitStore.share(store)
+    provide { RateLimitProvider.Memory(move store), RateLimits.Provider } {
+        let live = RateLimits.reserve("POST", "/channels/1/messages", 0u64, 0u64)
+        assert live.granted
+        RateLimits.complete(live, RestReply { status: 200u16, bucket: "B1", limit: 2i64, remaining: 1i64, reset_after_ms: 1_000u64 }, 0u64)
+        let in_flight = RateLimits.reserve("POST", "/channels/1/messages", 10u64, 0u64)
+        assert in_flight.granted
+        let before = RateLimits.snapshot()
+        handle.set_fault("unavailable")
+        let failed = RateLimits.reserve("POST", "/channels/1/messages", 20u64, 0u64)
+        assert !failed.granted && failed.provider_failed && failed.expired && failed.wait_ms == 0u64
+        assert RateLimits.wait("POST", "/channels/1/messages", 20u64) == SHARED_RATE_LIMIT_FAILURE_WAIT_MS
+        assert !RateLimitProvider.complete(in_flight, RestReply { status: 200u16 }, 20u64)
+        assert !RateLimitProvider.complete_ambiguous(in_flight, 20u64)
+        assert !RateLimitProvider.cancel(in_flight, 20u64)
+        assert !RateLimitProvider.observe("POST", "/channels/1/messages", RestReply { status: 429u16, retry_after_ms: 5_000u64 }, 20u64)
+        assert !RateLimitProvider.adopt(before, 20u64)
+        let after = RateLimits.snapshot()
+        // No local cooldown or capacity mutation occurred during the provider fault.
+        assert after.bot.global_until == before.bot.global_until
+        let diag = RateLimitProvider.diagnostics_json(20u64)
+        assert diag.contains("\"fault\":\"unavailable\"") && diag.contains("\"failed\":")
+        handle.set_fault("")
+        assert RateLimitProvider.complete(in_flight, RestReply { status: 200u16, bucket: "B1", limit: 2i64, remaining: 0i64, reset_after_ms: 1_000u64 }, 30u64)
+        let next = RateLimits.reserve("POST", "/channels/1/messages", 30u64, 0u64)
+        assert !next.granted && !next.provider_failed && next.wait_ms == 1_000u64
+    }
+    SharedRateLimitStore.close(move handle)
+}
+
+test "v020 shared rate limit retry helper respects deadline attempts and fail-closed provider" {
+    let store = SharedRateLimitStore.new()
+    let handle = SharedRateLimitStore.share(store)
+    provide { std.sim.SimClockStore, std.sim.SimClock, RateLimitProvider.Memory(move store), RateLimits.Provider } {
+        std.sim.ClockCtrl.set_mono(0u64)
+        let seed = RateLimits.reserve("POST", "/channels/1/messages", 0u64, 0u64)
+        assert seed.granted
+        RateLimits.complete(seed, RestReply { status: 200u16, bucket: "B1", limit: 1i64, remaining: 0i64, reset_after_ms: 5_000u64 }, 0u64)
+        let limited = shared_rate_limit_acquire("POST", "/channels/1/messages", 0u64, 1u64)
+        assert !limited.granted && limited.wait_ms == 5_000u64
+        let acquired = shared_rate_limit_acquire("POST", "/channels/1/messages", 0u64, 2u64)
+        assert acquired.granted
+        RateLimits.complete(acquired, RestReply { status: 200u16, bucket: "B1", limit: 1i64, remaining: 1i64, reset_after_ms: 1_000u64 }, std.sim.ClockCtrl.now_ns() / 1_000_000u64)
+        handle.set_fault("unavailable")
+        let failed = shared_rate_limit_acquire("POST", "/channels/1/messages", 0u64, 5u64)
+        assert !failed.granted && failed.provider_failed && failed.expired
+    }
+    SharedRateLimitStore.close(move handle)
+}
