@@ -1,0 +1,264 @@
+/// Offline project scaffolding for `bdiscord new <name>`.
+///
+/// Generates a minimal Blood 0.0.29 project pinned to the published `v0.17.0-preview` tag:
+/// `package.blood`, `main.blood` with an offline-testable `/ping` command, and a short README.
+/// No token, network request or Discord connection is used.
+namespace bdiscord;
+
+pub const SCAFFOLD_DEFAULT_TAG: str = "v0.17.0-preview";
+
+@derive(std.Eq, std.Show)
+pub struct ScaffoldFile {
+    pub path: str = "",
+    pub content: str = "",
+}
+
+/// Validate a project directory name and return the normalized Blood namespace.
+/// Names must start with an ASCII letter and contain only letters, digits, `-` or `_`.
+pub fn scaffold_validate_project_name(name: str) -> Result<str, str> {
+    if name.len() == 0u64 || name.len() > 48u64 {
+        return .Err("project name must be 1-48 characters")
+    }
+    let first = name.byte(0)
+    if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) {
+        return .Err("project name must start with an ASCII letter")
+    }
+    let ns = std.text.with_capacity(name.len())
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            ns.push_byte(c + 32u8)
+        } else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            ns.push_byte(c)
+        } else if c == '-' || c == '_' {
+            ns.push_byte('_')
+        } else {
+            return .Err("project name may contain only ASCII letters, digits, '-' and '_'")
+        }
+    }
+    .Ok(ns)
+}
+
+/// Validate a Git tag used in the generated manifest.
+pub fn scaffold_validate_tag(tag: str) -> Result<str, str> {
+    let t = tag.trim()
+    if t.len() == 0u64 || t.len() > 64u64 {
+        return .Err("tag must be 1-64 characters")
+    }
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '.' || c == '_' || c == '-' || c == '/' || c == '+'
+        if !ok { return .Err("tag contains unsupported characters") }
+    }
+    .Ok(t)
+}
+
+priv fn scaffold_package_manifest(ns: str, tag: str) -> str {
+    let out = std.text.with_capacity(1200u64)
+    out.push("Package {\n")
+    out.push("    name: \"${ns}\"\n")
+    out.push("    version: \"0.1.0\"\n")
+    out.push("    entry: \"${ns}.main\"\n")
+    out.push("    deps: [\n")
+    out.push("        Dep { name: \"http\", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }\n")
+    out.push("        Dep { name: \"tls\", source: .Blood, caps: [.Fs] }\n")
+    out.push("        Dep {\n")
+    out.push("            name: \"bdiscord\"\n")
+    out.push("            source: .Git {\n")
+    out.push("                url: \"https://github.com/ayoubboto/discord-blood.git\"\n")
+    out.push("                tag: \"${tag}\"\n")
+    out.push("                path: \"apps/bdiscord\"\n")
+    out.push("            }\n")
+    out.push("            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]\n")
+    out.push("        }\n")
+    out.push("    ]\n")
+    out.push("    grants: [\n")
+    out.push("        Grant { source: .Blood, via: [\"bdiscord\", \"http\", \"schedule\"], caps: [.Clock] }\n")
+    out.push("        Grant { source: .Blood, via: [\"bdiscord\", \"http\", \"tls.io\"], caps: [.Fs, .Net] }\n")
+    out.push("    ]\n")
+    out.push("}\n")
+    out
+}
+
+priv fn scaffold_main_source(ns: str) -> str {
+    let out = std.text.with_capacity(2200u64)
+    out.push("namespace ${ns};\n\n")
+    out.push("/// Reply with Pong.\n")
+    out.push("@derive(Copy, bdiscord.Command)\n")
+    out.push("pub struct Ping {\n")
+    out.push("}\n\n")
+    out.push("priv fn ping_handler(ctx: bdiscord.CommandContext, state: bdiscord.StateStore) -> Result<bdiscord.Reply, bdiscord.CommandError> {\n")
+    out.push("    let _ = ctx\n")
+    out.push("    let _ = state.len()\n")
+    out.push("    .Ok(bdiscord.reply(\"Pong!\"))\n")
+    out.push("}\n\n")
+    out.push("pub fn app() -> bdiscord.Client {\n")
+    out.push("    let bot = bdiscord.Client {}\n")
+    out.push("    let _ = bot.command_decl<Ping>(ping_handler)\n")
+    out.push("    bot\n")
+    out.push("}\n\n")
+    out.push("pub fn main() -> u8 {\n")
+    out.push("    provide {\n")
+    out.push("        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio,\n")
+    out.push("        std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live,\n")
+    out.push("        std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, http.DnsLookup,\n")
+    out.push("        tls.Unaudited, http.ClientFetch(http.ClientFetchConfig.default()), std.tasks.Tasks = std.tasks.PoolTasks,\n")
+    out.push("    } {\n")
+    out.push("        let args = std.os.args_bytes()\n")
+    out.push("        if args.len() > 0u64 {\n")
+    out.push("            let words: Vec<str> = Vec.with_capacity(args.len())\n")
+    out.push("            for a in args.view_of() {\n")
+    out.push("                words.push(std.text.from_utf8_lossy(a.view_of()))\n")
+    out.push("            }\n")
+    out.push("            bdiscord.simulator_exec_words(words, app)\n")
+    out.push("        } else {\n")
+    out.push("            let client = app()\n")
+    out.push("            client.start(86_400, false)\n")
+    out.push("        }\n")
+    out.push("    }\n")
+    out.push("}\n")
+    out
+}
+
+priv fn scaffold_readme(ns: str, tag: str) -> str {
+    let out = std.text.with_capacity(1000u64)
+    out.push("# ${ns}\n\n")
+    out.push("Minimal Discord Blood bot generated with `bdiscord new` and pinned to `v0.17.0-preview`.\n\n")
+    out.push("## Requirements\n\n")
+    out.push("Blood 0.0.29, Git and a native linker toolchain (MSVC on Windows, Clang/lld on Linux).\n\n")
+    out.push("## Try it offline\n\n")
+    out.push("```sh\n")
+    out.push("blood pkg lock\n")
+    out.push("blood check\n")
+    out.push("blood run -- try ping\n")
+    out.push("```\n\n")
+    out.push("Expected reply: `status=ok kind=slash name=ping reply_kind=4` and `reply={\"content\":\"Pong!\",\"allowed_mentions\":{\"parse\":[]}}`.\n\n")
+    out.push("## Run live\n\n")
+    out.push("Set `DISCORD_BOT_TOKEN` in the process environment, build, and run:\n\n")
+    out.push("```sh\n")
+    out.push("blood build --dev ${ns}.main -o ${ns}\n")
+    out.push("DISCORD_BOT_TOKEN=... ./${ns}\n")
+    out.push("```\n\n")
+    out.push("On Windows run `.\\${ns}.exe`. To register `/ping` once in a development guild, set\n")
+    out.push("`DISCORD_APPLICATION_ID` and `DISCORD_GUILD_ID`, change `client.start(86_400, false)` to `true`,\n")
+    out.push("run once, then switch back to `false`.\n\n")
+    out.push("The generated manifest pins the published tag `${tag}`.\n")
+    out
+}
+
+/// Build the three scaffold files in memory without touching the filesystem.
+pub fn scaffold_files(project_name: str, tag: str) -> Result<Vec<ScaffoldFile>, str> {
+    let ns = scaffold_validate_project_name(project_name)?
+    let resolved_tag = scaffold_validate_tag(tag)?
+    let files: Vec<ScaffoldFile> = [
+        ScaffoldFile { path: "package.blood", content: scaffold_package_manifest(ns, resolved_tag) },
+        ScaffoldFile { path: "main.blood", content: scaffold_main_source(ns) },
+        ScaffoldFile { path: "README.md", content: scaffold_readme(ns, resolved_tag) },
+    ]
+    .Ok(files)
+}
+
+priv fn scaffold_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => true }
+}
+
+/// Write scaffold files under `base_dir`. The directory must not already exist.
+pub fn scaffold_write_files(base_dir: str, files: Vec<ScaffoldFile>) -> Result<(), str> needs { std.sys.Fs } {
+    if scaffold_exists(base_dir) { return .Err("project directory already exists: ${base_dir}") }
+    let made = try { std.sys.Fs.make_dir_all(base_dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !made { return .Err("cannot create project directory: ${base_dir}") }
+    for f in files.view_of() {
+        let path = "${base_dir}/${f.path}"
+        let ok = try { std.sys.Fs.write(path, std.bytes.of_str(f.content))?; true } catch { std.sys.IoError { .. } => false }
+        if !ok { return .Err("cannot write ${path}") }
+    }
+    .Ok(())
+}
+
+priv fn scaffold_usage() -> str {
+    "usage: bdiscord new <NAME> [--tag TAG] [--dry-run]\n\nCreate a minimal Discord Blood bot project without a token or network connection."
+}
+
+/// Execute `bdiscord new ...`. Returns 0 on success, 1 on filesystem failure, 2 on usage error.
+pub fn scaffold_exec_words(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if words.len() <= 1u64 || words[1] == "--help" || words[1] == "-h" || words[1] == "help" {
+        if words.len() <= 1u64 {
+            std.sys.Stdio.eprintln("bdiscord: missing project name")
+            std.sys.Stdio.eprintln(scaffold_usage())
+            return 2u8
+        }
+        std.sys.Stdio.write_out_or_broken_pipe("${scaffold_usage()}\n") ?? false
+        return 0u8
+    }
+    let name = ""
+    let tag = SCAFFOLD_DEFAULT_TAG
+    let dry_run = false
+    let i = 1u64
+    while i < words.len() {
+        let w = words[i].clone()
+        if w == "--dry-run" {
+            dry_run = true
+            i += 1u64
+            continue
+        }
+        if w == "--tag" {
+            if i + 1u64 >= words.len() {
+                std.sys.Stdio.eprintln("bdiscord: --tag requires a value")
+                return 2u8
+            }
+            tag = words[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if w.starts_with("-") {
+            std.sys.Stdio.eprintln("bdiscord: unknown option ${w}")
+            std.sys.Stdio.eprintln(scaffold_usage())
+            return 2u8
+        }
+        if name.len() == 0u64 {
+            name = w.clone()
+            i += 1u64
+            continue
+        }
+        std.sys.Stdio.eprintln("bdiscord: unexpected argument ${w}")
+        return 2u8
+    }
+    if name.len() == 0u64 {
+        std.sys.Stdio.eprintln("bdiscord: missing project name")
+        return 2u8
+    }
+    let files = match scaffold_files(name, tag) {
+        .Ok(v) => v,
+        .Err(reason) => {
+            std.sys.Stdio.eprintln("bdiscord: ${reason}")
+            return 2u8
+        },
+    }
+    if dry_run {
+        let out = std.text.with_capacity(4096u64)
+        for f in files.view_of() {
+            out.push("--- ${name}/${f.path} ---\n${f.content}\n")
+        }
+        std.sys.Stdio.write_out_or_broken_pipe(out) ?? false
+        return 0u8
+    }
+    match scaffold_write_files(name, files) {
+        .Err(reason) => {
+            std.sys.Stdio.eprintln("bdiscord: ${reason}")
+            1u8
+        },
+        .Ok(_) => {
+            let out = std.text.with_capacity(512u64)
+            out.push("Created ${name}/\n")
+            out.push("  package.blood\n  main.blood\n  README.md\n\n")
+            out.push("Next steps:\n")
+            out.push("  cd ${name}\n")
+            out.push("  blood pkg lock\n")
+            out.push("  blood check\n")
+            out.push("  blood run -- try ping\n")
+            std.sys.Stdio.write_out_or_broken_pipe(out) ?? false
+            0u8
+        },
+    }
+}

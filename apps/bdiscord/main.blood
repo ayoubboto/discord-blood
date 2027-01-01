@@ -222,6 +222,15 @@ pub enum Cmd {
         @cli.Command(long: "channel", value_name: "ID", help: "Channel id for server commands")
         channel: Option<str>,
     },
+    @cli.Command(help: "Create a minimal Discord Blood bot project (offline, no token needed)")
+    New {
+        @cli.Command(positional: true, value_name: "NAME", help: "Project directory name")
+        name: str,
+        @cli.Command(long: "tag", value_name: "TAG", help: "Published Discord Blood tag (default v0.17.0-preview)")
+        tag: Option<str>,
+        @cli.Command(long: "dry-run", help: "Print generated files without writing them")
+        dry_run: bool,
+    },
 }
 
 /// Parses `bdiscord` argv words (excluding `argv[0]`).
@@ -277,6 +286,9 @@ pub fn exec_words(words: Vec<str>) -> u8 needs {
 } {
     if words.len() > 0u64 && (words[0] == "try" || words[0] == "inspect" || words[0] == "doctor") {
         return simulator_exec_words(words, simulator_demo_client)
+    }
+    if words.len() > 0u64 && words[0] == "new" {
+        return scaffold_exec_words(words)
     }
     let cmd: Cmd = try { parse_args(words)? } catch {
         u => return match u.kind {
@@ -875,6 +887,20 @@ pub fn exec_words(words: Vec<str>) -> u8 needs {
                     1u8
                 },
             }
+        },
+        Cmd.New { name, tag, dry_run } => {
+            // Normally handled before the token check in `exec_words`; keep this arm functional
+            // for callers that parse `Cmd` directly.
+            let args: Vec<str> = ["new", name]
+            if dry_run { args.push("--dry-run") }
+            match tag {
+                Option.Some(t) => {
+                    args.push("--tag")
+                    args.push(t)
+                },
+                Option.None => (),
+            }
+            scaffold_exec_words(args)
         },
     }
 }
