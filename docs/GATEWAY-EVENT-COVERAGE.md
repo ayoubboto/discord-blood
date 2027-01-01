@@ -1,6 +1,6 @@
-# Gateway event coverage (v0.19.0-preview development)
+# Gateway event coverage (v0.19.0-preview release candidate)
 
-Coverage rechecked against the official Discord Gateway event list on 2027-01-01; the original matrix was audited for the M4 checkpoint (2026-12-29). The current published baseline is `v0.18.0-preview` on Blood 0.0.30; `v0.19.0-preview` is in development. The SDK keeps the Gateway loop, heartbeat priority, RESUME, session-start budgets and rate limiting unchanged. Typed event models/accessors, intent metadata/filtering, bounded cache consistency and safe handling of unknown or optional fields are preserved from M4/M6; the Blood 0.0.30 baseline adds v0.18 gateway/cache fixes, and v0.19 development extends partial cache merges and scoped invalidation (see the cache consistency section). Optional voice/DAVE packages consume `VOICE_STATE_UPDATE`/`VOICE_SERVER_UPDATE` through the explicit Gateway bridge without moving native code into core `bdiscord`. Gateway WebSocket compression remains unsupported because `http.WsConn` exposes no compression negotiation.
+Coverage rechecked against the official Discord Gateway event list on 2027-01-01; the original matrix was audited for the M4 checkpoint (2026-12-29). The current published baseline is `v0.18.0-preview` on Blood 0.0.30; `v0.19.0-preview` is a prepared release candidate (unpublished; publication pending). The SDK keeps the Gateway loop, heartbeat priority, RESUME, session-start budgets and rate limiting unchanged. Typed event models/accessors, intent metadata/filtering, bounded cache consistency and safe handling of unknown or optional fields are preserved from M4/M6; the Blood 0.0.30 baseline adds v0.18 gateway/cache fixes, and v0.19.0-preview extends partial cache merges and scoped invalidation (see the cache consistency section). Optional voice/DAVE packages consume `VOICE_STATE_UPDATE`/`VOICE_SERVER_UPDATE` through the explicit Gateway bridge without moving native code into core `bdiscord`. Gateway WebSocket compression remains unsupported because `http.WsConn` exposes no compression negotiation.
 
 ## Event matrix
 
@@ -50,7 +50,7 @@ Coverage rechecked against the official Discord Gateway event list on 2027-01-01
 | `SUBSCRIPTION_CREATE`, `SUBSCRIPTION_UPDATE`, `SUBSCRIPTION_DELETE` | none | `id`, `user_id`, `subscription_data` | no snapshot |
 | `USER_UPDATE` | none | `Event.user_snapshot()` → `User` | no snapshot |
 
-## Cache consistency and partial updates (v0.19 development)
+## Cache consistency and partial updates (v0.19.0-preview)
 
 - **Partial merges:** `GUILD_UPDATE`, `CHANNEL_UPDATE`, `THREAD_UPDATE`, `GUILD_ROLE_UPDATE`,
   `GUILD_MEMBER_UPDATE`, `MESSAGE_UPDATE`, `PRESENCE_UPDATE`, scheduled-event and AutoMod rule
@@ -84,5 +84,5 @@ The transport uses `http.WsConn`. Its documented API does not expose zlib/zstd W
 ## Verification
 
 - `apps/bdiscord/m4_v016_tests.blood` covers the M4 typed models/accessors, unknown-event capture, intent metadata/filtering, cache updates/invalidation and opcode 8 member-request validation/encoding.
-- v0.19 development adds `apps/bdiscord/gateway_cache_tests.blood` for bounded partial merges, scoped `GUILD_DELETE` invalidation, deletion consistency and eviction-before-delete coverage (cached message guild/parent scope metadata removes stale messages even after channel/thread cache eviction while preserving other guilds and bounded caps); the existing cache and event tests remain unchanged. No authenticated live Gateway session was run for v0.18 or v0.19 development.
+- v0.19.0-preview adds `apps/bdiscord/gateway_cache_tests.blood` for bounded partial merges, scoped `GUILD_DELETE` invalidation, deletion consistency and eviction-before-delete coverage (cached message guild/parent scope metadata removes stale messages even after channel/thread cache eviction while preserving other guilds and bounded caps); the existing cache and event tests remain unchanged. No authenticated live Gateway session was run for v0.18 or v0.19.0-preview.
 - `apps/bdiscord-bench/bench.blood` includes the M4 `bench_gateway_ingest_message` and `bench_gateway_event_parse_chunk` benchmarks; the current workspace benchmark inventory is recorded in `PERFORMANCE.md`.

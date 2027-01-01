@@ -1,7 +1,7 @@
 # Minimal Discord Blood bot
 
 This folder is a **Blood 0.0.30** template for an independent Blood project. It is a
-workspace member on the published `v0.18.0-preview` pre-release tree, so its `package.blood` uses a local `.Path`
+workspace member on the `v0.19.0-preview` release-candidate tree (unpublished; current published is `v0.18.0-preview`), so its `package.blood` uses a local `.Path`
 dependency and relies on `workspace.blood` grants; that workspace shape is why it can be checked
 in this repository. The previous published `v0.17.0-preview` release remains on Blood 0.0.29, and
 the earlier `v0.16.0-preview` release remains on Blood 0.0.26; both are documented in
@@ -15,8 +15,8 @@ use the published release tag:
 ```sh
 blood new mybot
 cd mybot
-blood pkg add github:ayoubboto/discord-blood@v0.18.0-preview --path apps/bdiscord --dry-run
-blood pkg add github:ayoubboto/discord-blood@v0.18.0-preview --path apps/bdiscord
+blood pkg add github:ayoubboto/discord-blood@v0.19.0-preview --path apps/bdiscord --dry-run
+blood pkg add github:ayoubboto/discord-blood@v0.19.0-preview --path apps/bdiscord
 ```
 
 Write this `package.blood`, copy `main.blood` from this folder, then lock, check, build and run:
@@ -31,7 +31,7 @@ Package {
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep {
             name: "bdiscord"
-            source: .Git { url: "https://github.com/ayoubboto/discord-blood.git", tag: "v0.18.0-preview", path: "apps/bdiscord" }
+            source: .Git { url: "https://github.com/ayoubboto/discord-blood.git", tag: "v0.19.0-preview", path: "apps/bdiscord" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
     ]

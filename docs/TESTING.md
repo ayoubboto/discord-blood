@@ -1,63 +1,43 @@
-# Testing
+## v0.19.0-preview release-candidate verification (Windows x86-64, Blood 0.0.30, offline; unpublished)
 
-## v0.19.0-preview development verification snapshot (unreleased, PRs #38–#47)
+> **Status:** `v0.19.0-preview` is a prepared release candidate: this release-preparation PR aligns versions, documentation, verification records and artifacts, but the PR has **not been merged** and the tag has **not been published**. The current published GitHub pre-release remains `v0.18.0-preview` on Blood 0.0.30. The section below the divider remains the preserved published `v0.18.0-preview` evidence.
 
-> **Status:** unreleased development candidate after independent review corrections for PRs
-> #38–#42 and companion batch PRs #43–#47; no merge, release tag or publication has occurred.
-> The section below the divider remains the preserved published `v0.18.0-preview` evidence.
-
-| Line | Source unique tests | Pure/offline source | Strict native source | Executed in this correction batch |
+| Line | Unique tests | Pure/offline | Strict native | Notes |
 | --- | --- | --- | --- | --- |
-| Unreleased `v0.19.0-preview` development (PRs #38–#47) | **1011** | **989** | **22** | Focused `v019` regression **56/56 passed**; consolidated pure/offline lane **989/989 passed** (`picked=989 executed=989 passed=989 failed=0 skipped=0 refused=0`); strict native **22 not rerun**; **no claim of 1011 passing** |
+| Published `v0.18.0-preview` (baseline) | **955** | **933** | **22** | 23 new pure/offline tests over the 932-test v0.17 baseline; 87 benchmarks preserved |
+| `v0.19.0-preview` release candidate (unpublished) | **1011** | **989** | **22** | **56** new pure/offline tests over the 955-test v0.18 baseline; **0** baseline tests removed; **87** benchmarks preserved; **1011/1011 unique tests passed** = **989/989 pure/offline** + **22/22 strict native** |
 
-- **Correction results:** 38-package `blood check` ok and `blood lint` 0 findings after the local
-  receipt response-budget correction. Source inventory recalculated by listing the same CI package
-  selectors: **989 pure/offline + 22 strict native = 1011 unique** (published `v0.18.0-preview`
-  was 955 unique = 933 pure/offline + 22 strict native; the unreleased batch adds 56 new
-  pure/offline tests, including review regressions for #38–#47, OAuth2 callback
-  validation/endpoints/redaction, scoped autocomplete metadata and effectful prechecks plus legacy
-  manual `Command` trait compatibility, direct pagination hard limits/member dedupe/timestamp ties,
-  structured-error hardening and HTTP-interaction/Webhook-Events local-receipt duplicate-wait
-  deadline regressions for accepted future/past/normal timestamps, exhausted budgets and
-  completion within budget). The final correction was verified with focused `v019` regression
-  **56/56 passed**, workspace check/lint, the earlier independent consumer compile using the
-  original v0.18.0 `Command` trait contract, and the final consolidated pure/offline suite
-  **989/989 passed** on the integrated candidate. No benchmark campaign, soak, native-provider
-  consumer run or live Discord operation was performed for this correction batch.
-- **Review corrections covered:** #38 MESSAGE-menu snapshot kind guard; #39 guild/parent message
-  scope cleanup after channel/thread cache eviction; #40 bounded HTTP interaction duplicate
-  suppression (cached replay, no empty 202 responses, bounded waiting during concurrent pending
-  handlers up to the remaining 3-second response budget measured from local monotonic receipt
-  time with clock readings refreshed after validation/locks/waiting and explicit 500 failure on
-  expiry, explicit failure for oversized cached responses/capacity exhaustion/completion-recording
-  failures, protected pending reservations, replay-window retention, body-limit precheck and
-  narrowed mutex scope, with deterministic regressions for accepted future/past/normal timestamps
-  and exhausted budgets); #42 official SDK DM (`channel.id` fallback without duplicate
-  `channel_id`) and lobby-delete payload shapes without weakening `Message.parse`, documented
-  ISO8601 timestamp validation, bounded delivery-state deduplication (204 confirmed success and
-  duplicate success, no 202 pending acknowledgement, local-monotonic-receipt bounded waiting or
-  explicit 500 failure for pending deliveries with expired budgets failing promptly, protected
-  pending reservations/capacity handling, completion-recording failure release, failure release
-  for legitimate retries, 660 s retention > 10-minute retry window, plus accepted future/past/
-  normal timestamp and exhausted-budget regressions) and explicit delivery limitations; #43
-  public-client PKCE enforcement, `role_connections.write` rejection for
-  public/PKCE flows, authorization callback query validation, redaction before truncation and
-  `/oauth2/@me` / `/oauth2/applications/@me` helpers; #44 restored the original v0.18.0 `Command`
-  trait contract (`command_spec()` and `from_context(ctx)` only, no required autocomplete method),
-  computes flat/scoped autocomplete metadata from `T.command_spec()` via
-  `command_autocomplete_option_names`/`command_autocomplete_scopes`, preserves focused-option
-  validation before middleware/cooldown in pure and effectful paths plus simulator
-  subcommand/options/`--value` semantics, and adds a legacy manual-Command compatibility
-  regression; #45 direct
-  `PageCollector` hard-limit enforcement, archived-thread member dedupe by `(thread id, user id)`
-  and fail-closed identical-timestamp cursor handling; #46 consistent field-code/kind redaction,
-  post-redaction truncation flags and bounded serialization of manually constructed errors; #47
-  documentation reconciliation separating published v0.18 evidence from unreleased v0.19
-  development.
-- **Published `v0.18.0-preview` evidence below remains unchanged:** 955/955 unique tests passed
-  (933/933 pure/offline + 22/22 strict native), 36 packages, 87 benchmark availability. Do not
-  combine the published v0.18 strict-native run with the unreleased v0.19 pure/offline run as a
-  single "all passed" claim.
+### Source inventory and accounting
+
+- **Inventory method:** listed the same CI package selectors on the integrated release-candidate tree: **989 pure/offline + 22 strict native = 1011 unique tests**. The 56 new pure/offline tests cover PRs #38–#47 and review regressions (command framework/context menus/resolved entities/subcommand helpers, Gateway cache consistency and eviction-safe message scope cleanup, HTTP interactions and Webhook Events verification/deduplication/local-receipt budgets, widget PNG/invite CSV/role connections, OAuth2 callback/endpoints/redaction, scoped autocomplete metadata and legacy `Command` trait compatibility, bounded pagination limits/dedupe/timestamp ties, structured error redaction/serialization and documentation/API coverage). No baseline tests were removed.
+- **Accurate result statement:** all **1011/1011 unique workspace tests passed** on the release-candidate tree under Blood 0.0.30 on Windows x86-64: **989/989 pure/offline** + **22/22 strict native**. Strict native execution used an isolated temporary copy with hash-verified official libdave 1.3.0 and libopus 1.6.1 (providers remain ignored local dependencies and are not committed or bundled) plus FFmpeg 9.0.1.
+- **Package counts:** `apps/bdiscord` **811/811** pure/offline (+56 regression tests over v0.18's 755), `apps/bdiscord-voice` **115/115**, `apps/hello` **17/17**, production example **27 pure + 1 strict native**, `examples/music-bot` **7/7**, `examples/music-bot-core` **10/10**, `apps/bdiscord-voice-interop` pure **1/1**, `examples/m52-help` **1/1**, with provider pure tests and voice examples also passing. Strict native per package: libdave **6**, libopus **8**, FFmpeg **1**, interop **1**, workload **5**, production **1** = **22/22**.
+- **Standalone private bot accounting:** the private standalone bot declares **67** bot-owned tests under the current SDK (dependency tests are owned/executed by the SDK workspace); all **67/67** passed in an isolated copy with check ok, 0 lint findings, build and offline demo exit 0. Historical v0.17 reports of 76 bot tests included additional earlier-checkout tests and are not merged into the SDK's 1011-test count.
+
+### Release-candidate verification (Windows x86-64, Blood 0.0.30)
+
+| Check | Result |
+| --- | --- |
+| Toolchain | Official Blood 0.0.30 Windows x86-64 archive verified; `blood --version` = `blood 0.0.30 (#29ac5249, store vintage #0a10e4f8)` |
+| Workspace check / lint | Full **38-package** `blood check` ok; `blood lint` **0 findings**; `package.lock` unchanged official `.Blood` packages at `c28f09053cb2` (Blood 0.0.30) |
+| Pure/offline lane (`--engine native --skip-tag native`) | **989/989 passing** (`listed=0 picked=989 executed=989 passed=989 failed=0 skipped=0 refused=0`) |
+| Strict native lane (`--tag native`) | **22/22 passed** (`picked=22 executed=22 passed=22`) in an isolated temporary copy: libdave 6, libopus 8, FFmpeg 1, interop 1, workload 5, production 1; official libdave 1.3.0 SHA-256 `1764d01a717acc27e6f89d168b26674289999b36ff4690fd963e8c4acf84602e` (x64, 1,921,024 bytes) and official libopus 1.6.1 SHA-256 `00fdbcf1b0397c0c56d92cda3df15e84f89644cdb777be75c9858c543b83b4be` (x64, 532,480 bytes) verified; FFmpeg 9.0.1 on PATH; cleanup assertions passed |
+| Benchmarks | **87/87 available** (`ok=true`; 43 `bdiscord-bench` + 11 `bdiscord-bench-effect` + 3 `bdiscord-bench-scheduler` = 57 core + 30 voice/DAVE/audio/music; single-sample availability run `--samples 1 --min-ms 1 --json`, not a performance campaign) |
+| CLI / showcase / simulator | `blood build --dev apps/bdiscord-cli` and `apps/hello` pass; `bdiscord --version` prints `bdiscord 0.19.0`; `showcase --demo` exit 0; commands/dx/feature/management tours exit 0; music-bot simulator all 20 flags true (`active_udp=0`, `active_voice=0`); OAuth2 offline tour exit 0 and outputs RFC 7636 PKCE S256 challenge/scopes; HTTP interactions example without `DISCORD_PUBLIC_KEY` exits 2 without opening a socket; `m52` `try`/`inspect`/`doctor` pass |
+| Scaffold / deploy fixtures | `bdiscord new` dry-run and file creation validate offline; generated manifest pins `v0.19.0-preview` and README requires Blood 0.0.30 or newer for default and maps historical `v0.18.0-preview` to Blood 0.0.30 (older historical mappings and custom-tag guidance preserved); `bdiscord deploy --remote "[]"` read-only preview passes; missing/invalid `--commands-file` fails exit 2 |
+| Production preflight | **11/11 positive** with `blood 0.0.30`, `core/voice/production 0.19.0`, verified official libopus 1.6.1 and libdave 1.3.0; compiler/SDK/version/commit/build/config/audio/redaction/shutdown/manifest checks pass. Missing `M7_EXPECTED_SDK_COMMIT` fails closed on `sdk_commit` (exit 1); wrong/unavailable `M7_BLOOD_EXE` fails closed on `blood_compiler`/`production_build` (exit 1). |
+| Fresh isolated consumers | Against a local snapshot commit tagged `v0.19.0-preview-ci` (`BLOOD_PKG_ALLOW_LOCAL=1`): core **6** deps, check/lint, pure **1/1**, build, run exits 2 `Set DISCORD_BOT_TOKEN`; voice **7** deps, check/lint, pure **1/1**, build, run `voice-consumer-ok=true valid=true`; legacy manual `Command` trait consumer (only `command_spec`/`from_context`) check/lint, pure **1/1**, build, run `legacy-command-ok=true`; Opus/DAVE/FFmpeg **8** deps each, check/lint, native **1/1** each, build, run: Opus `available=true integrity=true version=1.6.1 active=0`, DAVE `available=true integrity=true protocol=1 active=0` (native logs discarded > 0), FFmpeg `available=true missing_fail_closed=true` |
+| Isolated standalone bot | **67/67** bot-owned pure tests, check ok, 0 lint findings, build and offline demo exit 0 in an isolated temporary copy (private source not included in public release); original bot files untouched |
+| Documentation / hygiene | Markdown UTF-8 and relative link/asset validation pass; badge SVG/XML parse and benchmark JSON parse; `scripts/blood-badge.mjs --check` passes for `BLOOD | 0.0.30`; no tracked credentials, private identifiers, personal paths or binaries; public archives exclude private tooling, credentials and provider binaries |
+| Archives (prepared, unpublished) | `tools/package-public.ps1 -Version 0.19.0-preview` built source zip/tar.gz outside the repository; Windows archive includes `bdiscord.exe` reporting `bdiscord 0.19.0`, `showcase.exe --demo` exit 0, source workspace, docs, examples, licenses and `PACKAGE-README.txt`; fresh extraction check/lint/build/smoke and SHA-256 checksum verification pass; artifacts remain unpublished pending approval |
+| Live Discord / OAuth2 / endpoints | **No live Discord, OAuth2, URL-registration or endpoint-delivery operation** was performed under Blood 0.0.29 or Blood 0.0.30; historical live evidence remains M7-B (Blood 0.0.26) and M7-C Phase C (Blood 0.0.28) only |
+
+### Release-preparation changes
+
+- **Version alignment:** release-facing `bdiscord`, CLI, showcase, core/voice benchmark packages, optional voice/audio/music packages and applicable release-facing examples (`examples/music-bot*`, `examples/voice-*`) are `0.19.0`; independent helper/demo/benchmark manifests retain `0.1.0` (new `examples/http-interactions`/`examples/oauth2-tour` use `0.1.0`); `apps/bdiscord/main.blood` `VERSION_TRIPLE = "0.19.0"`; production preflight expects `0.19.0`; `bdiscord new` defaults to `v0.19.0-preview` with Blood 0.0.30 or newer for default and Blood 0.0.30 for historical `v0.18.0-preview`; `tools/package-public.ps1` defaults to `0.19.0-preview`; CI consumer tag is `v0.19.0-preview-ci`; README version badge is `version-v0.19.0-preview.svg` and test badge is `offline-tests-989.svg` (989/989 pure/offline passing, alt text records 1011/1011 unique tests passed including 22 strict native); approved README design/logo/red Blood badge/assets preserved.
+- **Feature coverage:** 56 new regression tests and accompanying feature guides cover HTTP interactions, Webhook Events, OAuth2, role connections, widget PNG/invite CSV, derived context menus/resolved entities/subcommands, scoped autocomplete/legacy trait contract, Gateway cache consistency, bounded pagination collectors, structured error diagnostics and API/coverage documentation. Existing tests and APIs remain preserved.
+- **Documentation:** added [release-notes-0.19.0-preview.md](release-notes-0.19.0-preview.md), [HTTP-INTERACTIONS.md](HTTP-INTERACTIONS.md), [WEBHOOK-EVENTS.md](WEBHOOK-EVENTS.md), [OAUTH2.md](OAUTH2.md), [ROLE-CONNECTIONS.md](ROLE-CONNECTIONS.md) and [PAGINATION.md](PAGINATION.md); updated README, INSTALL, MIGRATION, API, COMPATIBILITY, PLATFORM-SUPPORT, PERFORMANCE, QUICKSTART, index, ROADMAP, V1-BACKLOG, SECURITY, CONTRIBUTING, THREAT-MODEL, endpoint/Gateway coverage, simulator/command guides and release badges without redesigning the README.
+- **Artifacts (prepared, unpublished):** `discord-blood-0.19.0-preview-source.zip`/`.tar.gz`, `discord-blood-0.19.0-preview-windows-x86_64.zip`, `SHA256SUMS` and `SHA256SUMS.txt` built from the final release candidate outside the repository; fresh extraction passed check/lint/build/smoke and checksum verification. See release notes and the release-preparation PR for hashes. **Merging the PR, tagging and publishing are not yet authorized.**
 
 ---
 
@@ -121,7 +101,7 @@
 
 ### Offline verification (no credentials)
 
-Run from the workspace root with Blood 0.0.30 (published `v0.18.0-preview` pre-release; the previous published `v0.17.0-preview` requires Blood 0.0.29) and a native linker toolchain:
+Run from the workspace root with Blood 0.0.30 (for the `v0.19.0-preview` release candidate, unpublished, or the current published `v0.18.0-preview`; the previous published `v0.17.0-preview` requires Blood 0.0.29) and a native linker toolchain:
 
 ```sh
 blood check apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-bench
