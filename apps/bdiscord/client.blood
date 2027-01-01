@@ -532,6 +532,9 @@ pub struct Route {
     /// Declared autocomplete option names for a derived autocomplete route; empty for manual
     /// routes that accept any focused option.
     pub autocomplete_options: Vec<str> = [],
+    /// Subcommand/group-path scoped autocomplete metadata for derived routes; empty for manual
+    /// routes that use the flat option list or accept any focused option.
+    pub autocomplete_scopes: Vec<AutocompleteScope> = [],
     pub failure_handler: Option<fn(CommandFailure) -> str> = .None,
     pub kind: str,
     pub key: str,

@@ -649,11 +649,19 @@ pub fn simulate_slash_sub(bot: Client, name: str, subcommand: str, options: Vec<
     sim_dispatch(bot, mut state, sim_slash_event(name, subcommand, options, opts), opts)
 }
 
-priv fn sim_autocomplete_event(name: str, focused: str, value: str, options: Vec<(str, str)>, opts: SimulatorOptions) -> Event {
+priv struct SimAutocompleteInput {
+    pub name: str = "",
+    pub subcommand: str = "",
+    pub focused: str = "",
+    pub value: str = "",
+}
+
+priv fn sim_autocomplete_event(input: SimAutocompleteInput, options: Vec<(str, str)>, opts: SimulatorOptions) -> Event {
     let e = Event {
         kind: "autocomplete",
-        name: name.clone(),
-        focused: focused.clone(),
+        name: input.name.clone(),
+        subcommand: input.subcommand.clone(),
+        focused: input.focused.clone(),
         id: "900000000000000005",
         application_id: "1",
         interaction_type: 4u64,
@@ -666,21 +674,37 @@ priv fn sim_autocomplete_event(name: str, focused: str, value: str, options: Vec
     }
     let focus_present = false
     for i in 0..options.len() {
+        if options[i].0 == input.focused && input.focused.len() > 0u64 {
+            if !focus_present {
+                focus_present = true
+                e.keys.push(input.focused.clone())
+                let value = if input.value.len() > 0u64 { input.value.clone() } else { options[i].1.clone() }
+                e.values.push(value)
+            }
+            continue
+        }
         e.keys.push(options[i].0.clone())
         e.values.push(options[i].1.clone())
-        if options[i].0 == focused { focus_present = true }
     }
-    if focused.len() > 0u64 && !focus_present {
-        e.keys.push(focused.clone())
-        e.values.push(value.clone())
+    if input.focused.len() > 0u64 && !focus_present {
+        e.keys.push(input.focused.clone())
+        e.values.push(input.value.clone())
     }
     e
 }
 
 /// Simulate an autocomplete interaction for `name` with the focused option and typed value.
 pub fn simulate_autocomplete(bot: Client, name: str, focused: str, value: str, opts: SimulatorOptions) -> SimulatorResult {
+    simulate_autocomplete_sub(bot, name, "", [], focused, value, opts)
+}
+
+/// Simulate an autocomplete interaction with an explicit subcommand/group path and sibling
+/// options. An explicit non-empty `value` overrides any matching focused option in `options`;
+/// otherwise the option value for the focused key is used.
+pub fn simulate_autocomplete_sub(bot: Client, name: str, subcommand: str, options: Vec<(str, str)>, focused: str, value: str, opts: SimulatorOptions) -> SimulatorResult {
     let state = DispatchState { capacity: 4096u64 }
-    sim_dispatch(bot, mut state, sim_autocomplete_event(name, focused, value, [], opts), opts)
+    let input = SimAutocompleteInput { name: name.clone(), subcommand: subcommand.clone(), focused: focused.clone(), value: value.clone() }
+    sim_dispatch(bot, mut state, sim_autocomplete_event(input, options, opts), opts)
 }
 
 priv fn sim_button_event(custom_id: str, source_message: str, origin_id: str, opts: SimulatorOptions) -> Event {
@@ -837,7 +861,13 @@ pub fn simulate_script(bot: Client, script_json: str, opts: SimulatorOptions) ->
         } else if kind == "modal" {
             sim_dispatch(bot, mut state, sim_modal_event(name, sim_parse_pairs(step, "fields"), source, origin, o), o)
         } else if kind == "autocomplete" {
-            sim_dispatch(bot, mut state, sim_autocomplete_event(name, json_str(step, "focused"), json_str(step, "value"), sim_parse_pairs(step, "options"), o), o)
+            let input = SimAutocompleteInput {
+                name: name.clone(),
+                subcommand: subcommand.clone(),
+                focused: json_str(step, "focused"),
+                value: json_str(step, "value"),
+            }
+            sim_dispatch(bot, mut state, sim_autocomplete_event(input, sim_parse_pairs(step, "options"), o), o)
         } else {
             SimulatorResult { ok: false, status: "error", kind: kind, name: name, error_kind: "script", error: "unknown script step kind", suggestion: "Use slash, button, select, modal or autocomplete as the script step kind." }
         }
@@ -1208,7 +1238,8 @@ pub fn simulator_exec_words(words: Vec<str>, app: fn() -> Client) -> u8 needs { 
         } else if kind == "modal" {
             simulate_modal(bot, name, fields, source, origin, opts)
         } else if kind == "autocomplete" {
-            simulate_autocomplete(bot, name, focused, values.get(0) ?? "", opts)
+            if values.len() > 1u64 { return sim_arg_error("--value may only be specified once for autocomplete") }
+            simulate_autocomplete_sub(bot, name, subcommand, options, focused, values.get(0) ?? "", opts)
         } else {
             simulate_slash_sub(bot, name, subcommand, options, opts)
         }

@@ -20,7 +20,7 @@ bdiscord doctor [--json]
 | `--option key=value` | Slash option; repeat for multiple options. |
 | `--button`, `--select`, `--modal`, `--autocomplete` | Simulate a component or autocomplete interaction instead of a slash command. |
 | `--focused OPTION` | Focused option name for `--autocomplete`. |
-| `--value VALUE` | Select value (repeat for multi-select input) or partial value for `--autocomplete`. |
+| `--value VALUE` | Select value (repeat for multi-select input) or partial value for `--autocomplete` (at most once for autocomplete; duplicates are a usage error). |
 | `--field key=value` | Modal field; repeat for multiple fields. |
 | `--source-message ID`, `--origin-id ID` | Component source/origin ids. |
 | `--user ID`, `--guild ID`, `--channel ID` | Invoking user, guild and channel context. |
@@ -50,7 +50,7 @@ Scripts are a JSON array. Each step is an object; `kind` defaults to `slash`.
   { "kind": "button", "name": "confirm:1", "source_message": "10", "origin_id": "20", "user_id": "100" },
   { "kind": "select", "name": "pick:1", "values": ["a", "b"] },
   { "kind": "modal", "name": "feedback:1", "fields": { "name": "Ada" } },
-  { "kind": "autocomplete", "name": "search", "focused": "query", "value": "al" }
+  { "kind": "autocomplete", "name": "search", "subcommand": "items", "focused": "query", "value": "al", "options": { "limit": "5" } }
 ]
 ```
 

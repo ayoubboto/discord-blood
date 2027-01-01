@@ -992,6 +992,15 @@ priv fn Client.dispatch_inner(bot: Client,mut state: DispatchState,e: Event,now_
         if valid_id(e.origin_id) && e.name.starts_with("db:p:${e.origin_id}:") {return .Some(ephemeral("Panel expired. Run the command again."))}
     }
     if e.kind == "autocomplete" {
+        // Reject undeclared focused options before any middleware or cooldown reservation. Scoped
+        // metadata is bounded to the actual subcommand/group path.
+        let auto_precheck: Option<Route> = .None
+        for r in bot.routes.view_of() {
+            if r.kind == "autocomplete" && r.key == e.name { auto_precheck = .Some(r.clone()); break }
+        }
+        if auto_precheck is .Some(ar) && !route_autocomplete_focus_valid(ar, e) {
+            return .Some(suggestions([]))
+        }
         for parent in bot.routes.view_of() {
             if parent.kind == "slash" && parent.key == e.name {
                 if !has_permission(e.permissions,parent.permission) || !permitted(parent,e) { return .Some(suggestions([])) }
@@ -1022,11 +1031,8 @@ priv fn Client.dispatch_inner(bot: Client,mut state: DispatchState,e: Event,now_
             if !c.evaluate(e) { return rejected_with(bot,r.failure_handler,e,"guard","",0) }
         }
         if !permitted(r,e) { return rejected_with(bot,r.failure_handler,e,"guard","",0) }
-        if e.kind == "autocomplete" && r.autocomplete_options.len() > 0u64 {
-            let declared = for i in 0..r.autocomplete_options.len() {
-                if r.autocomplete_options[i] == e.focused { break true }
-            } else { false }
-            if !declared { return .Some(suggestions([])) }
+        if e.kind == "autocomplete" && !route_autocomplete_focus_valid(r, e) {
+            return .Some(suggestions([]))
         }
         for mw in r.middleware.view_of() {
             let ctx = CommandContext {
@@ -1068,7 +1074,7 @@ priv fn Client.dispatch_inner(bot: Client,mut state: DispatchState,e: Event,now_
                 subcommand: input.subcommand.clone(),
                 options: CommandOptions { event: input.clone() },
                 now_ms: now_ms,
-                autocomplete_options: r.autocomplete_options.clone(),
+                autocomplete_options: route_autocomplete_options_for_event(r, e),
             }
             match handler(ctx, state.state) {
                 .Ok(answer) => answer.clone(),
@@ -1274,16 +1280,21 @@ pub fn prepare_effectful(bot: Client, mut state: DispatchState, e: Event, now_ms
         let .Some(p) = parent else {
             return PreparedEffect { allowed: false, reason: "not_found", reply: rejected_with(bot, .None, e, "guard", "", 0) }
         }
-        let parent_policy = effect_policy(bot, mut state, e, now_ms, p.permission, p.checks, p.guards, p.middleware, p.failure_handler, Cooldown {}, "", "")
-        if !parent_policy.allowed { return PreparedEffect { allowed: false, reason: parent_policy.reason, reply: parent_policy.reply } }
         let auto: Option<Route> = .None
         for r in bot.routes.view_of() {
             if r.kind == "autocomplete" && r.key == e.name { auto = .Some(r.clone()); break }
         }
         if auto is .Some(a) {
+            if !route_autocomplete_focus_valid(a, e) {
+                return PreparedEffect { allowed: false, reason: "validation", reply: .Some(suggestions([])) }
+            }
+        }
+        let parent_policy = effect_policy(bot, mut state, e, now_ms, p.permission, p.checks, p.guards, p.middleware, p.failure_handler, Cooldown {}, "", "")
+        if !parent_policy.allowed { return PreparedEffect { allowed: false, reason: parent_policy.reason, reply: parent_policy.reply } }
+        if auto is .Some(a) {
             let ap = effect_policy(bot, mut state, e, now_ms, a.permission, a.checks, a.guards, a.middleware, a.failure_handler, a.cooldown, "", "")
             if !ap.allowed { return PreparedEffect { allowed: false, reason: ap.reason, reply: ap.reply } }
-            return PreparedEffect { allowed: true, route_kind: "autocomplete", cooldown_key: ap.cooldown_key, autocomplete_options: a.autocomplete_options.clone(), ack: AckStrategy.Autocomplete }
+            return PreparedEffect { allowed: true, route_kind: "autocomplete", cooldown_key: ap.cooldown_key, autocomplete_options: route_autocomplete_options_for_event(a, e), ack: AckStrategy.Autocomplete }
         }
         return PreparedEffect { allowed: true, route_kind: "autocomplete", ack: AckStrategy.Autocomplete }
     }

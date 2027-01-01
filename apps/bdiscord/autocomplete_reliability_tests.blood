@@ -25,6 +25,8 @@ pub enum AutoGroup {
         /// Search text.
         @Command(autocomplete: true)
         query: str,
+        /// Optional limit.
+        limit: Option<u64>,
     },
     /// Filter records.
     Filter {
@@ -32,6 +34,14 @@ pub enum AutoGroup {
         @Command(autocomplete: true)
         tag: str,
     },
+}
+
+/// Nested autocomplete group path declaration.
+@derive(Command)
+@Command(name: "auto-tree")
+pub enum AutoTree {
+    /// Manage records.
+    Manage(AutoGroup),
 }
 
 /// Command without autocomplete options.
@@ -60,6 +70,23 @@ priv fn ar_pick_complete(ctx: CommandContext, state: StateStore) -> Result<Reply
         return .Ok(suggestions(["tag-${ctx.focused_value()}"]))
     }
     .Ok(suggestions([]))
+}
+
+priv fn ar_group_complete(ctx: CommandContext, state: StateStore) -> Result<Reply, CommandError> {
+    let _ = state.len()
+    let names = ctx.autocomplete_option_names()
+    let first = names.get(0) ?? ""
+    let focused = ctx.focused_option() ?? ""
+    let decl = if ctx.focused_option_declared() { "true" } else { "false" }
+    .Ok(suggestions([
+        "sub=${ctx.event.subcommand};focus=${focused};value=${ctx.focused_value()};limit=${ctx.event.option("limit")};names=${names.len()};first=${first};decl=${decl}",
+    ]))
+}
+
+priv fn ar_middleware(ctx: CommandContext, state: StateStore) -> Result<(), CommandError> {
+    let _ = ctx
+    let _ = state.increment("mw", 0u64, 1u64, 0u64)
+    .Ok(())
 }
 
 priv fn ar_manual_complete(ctx: CommandContext, state: StateStore) -> Result<Reply, CommandError> {
@@ -97,6 +124,19 @@ test "v019 derived autocomplete exposes declared option metadata and validates f
     assert group_names.len() == 2u64
     assert group_names.contains("query") && group_names.contains("tag")
     assert command_autocomplete_option_names(group_spec) == group_names
+    let group_scopes = command_autocomplete_scopes(group_spec)
+    assert group_scopes.len() == 2u64
+    assert group_scopes[0].path == "search" && group_scopes[0].options == ["query"]
+    assert group_scopes[1].path == "filter" && group_scopes[1].options == ["tag"]
+
+    let .Ok(tree_spec) = AutoTree.command_spec() else { assert false; return }
+    let tree_scopes = command_autocomplete_scopes(tree_spec)
+    assert tree_scopes.len() == 2u64
+    assert tree_scopes[0].path == "manage search" && tree_scopes[0].options == ["query"]
+    assert tree_scopes[1].path == "manage filter" && tree_scopes[1].options == ["tag"]
+    assert autocomplete_scoped_options(tree_scopes, " manage   search ") == .Some(["query"])
+    assert autocomplete_scoped_options(tree_scopes, "manage unknown") == .Some([])
+    assert autocomplete_scoped_options([], "anything") is .None
 
     let bot = Client {}
     assert bot.command_decl_autocomplete<AutoPick>(ar_pick_slash, ar_pick_complete).is_ok()
@@ -105,6 +145,7 @@ test "v019 derived autocomplete exposes declared option metadata and validates f
     let auto_route = bot.routes.view_of()[1].clone()
     assert auto_route.kind == "autocomplete" && auto_route.key == "auto-pick"
     assert auto_route.autocomplete_options == ["query", "tag"]
+    assert auto_route.autocomplete_scopes == [AutocompleteScope { path: "", options: ["query", "tag"] }]
 
     let .Some(query) = bot.dispatch(ar_event("auto-pick", "query", "al")) else { assert false; return }
     assert query.kind == 8u64 && query.data.contains("\"value\":\"query-al\"")
@@ -160,6 +201,136 @@ priv fn ar_sim_app() -> Client {
     bot
 }
 
+priv fn ar_sim_group_app() -> Client {
+    let bot = Client {}
+    let _ = bot.command_decl_autocomplete<AutoTree>(ar_pick_slash, ar_group_complete)
+    bot
+}
+
+test "v019 autocomplete scopes metadata and validates effectful focus before middleware and cooldown" {
+    let bot = Client {}
+    assert bot.command_decl_autocomplete<AutoGroup>(ar_pick_slash, ar_group_complete).is_ok()
+    let search = Event {
+        kind: "autocomplete",
+        name: "auto-group",
+        subcommand: "search",
+        focused: "query",
+        user_id: "100",
+        guild: "1",
+        channel: "2",
+        keys: ["query", "limit"],
+        values: ["al", "5"],
+    }
+    let .Some(ok) = bot.dispatch(search) else { assert false; return }
+    assert ok.kind == 8u64
+    assert ok.data.contains("sub=search;focus=query;value=al;limit=5;names=1;first=query;decl=true")
+    let wrong_focus = Event {
+        kind: "autocomplete",
+        name: "auto-group",
+        subcommand: "search",
+        focused: "tag",
+        user_id: "100",
+        guild: "1",
+        channel: "2",
+    }
+    let .Some(wrong) = bot.dispatch(wrong_focus) else { assert false; return }
+    assert wrong.kind == 8u64 && wrong.data == "{\"choices\":[]}"
+    let wrong_sub = Event {
+        kind: "autocomplete",
+        name: "auto-group",
+        subcommand: "filter",
+        focused: "query",
+        user_id: "100",
+        guild: "1",
+        channel: "2",
+    }
+    let .Some(wrong_sub_reply) = bot.dispatch(wrong_sub) else { assert false; return }
+    assert wrong_sub_reply.data == "{\"choices\":[]}"
+    let unknown_path = Event {
+        kind: "autocomplete",
+        name: "auto-group",
+        subcommand: "unknown",
+        focused: "query",
+        user_id: "100",
+        guild: "1",
+        channel: "2",
+    }
+    let .Some(unknown_reply) = bot.dispatch(unknown_path) else { assert false; return }
+    assert unknown_reply.data == "{\"choices\":[]}"
+
+    let tree_bot = Client {}
+    assert tree_bot.command_decl_autocomplete<AutoTree>(ar_pick_slash, ar_group_complete).is_ok()
+    let tree_event = Event {
+        kind: "autocomplete",
+        name: "auto-tree",
+        subcommand: "manage search",
+        focused: "query",
+        user_id: "100",
+        guild: "1",
+        channel: "2",
+        keys: ["query"],
+        values: ["al"],
+    }
+    let .Some(tree_reply) = tree_bot.dispatch(tree_event) else { assert false; return }
+    assert tree_reply.data.contains("sub=manage search;focus=query;value=al;limit=;names=1;first=query;decl=true")
+    let tree_wrong = Event {
+        kind: "autocomplete",
+        name: "auto-tree",
+        subcommand: "manage search",
+        focused: "tag",
+        user_id: "100",
+        guild: "1",
+        channel: "2",
+    }
+    let .Some(tree_wrong_reply) = tree_bot.dispatch(tree_wrong) else { assert false; return }
+    assert tree_wrong_reply.data == "{\"choices\":[]}"
+
+    // Effectful path validates before parent middleware and any cooldown reservation.
+    let guarded = Client {}
+    let policy = CommandPolicy {
+        cooldown: Cooldown { ms: 1_000u64, scope: "user" },
+        middleware: [Middleware { name: "mw", run: ar_middleware }],
+    }
+    assert guarded.command_decl_autocomplete_policy<AutoPick>(policy.clone(), ar_pick_slash, ar_pick_complete).is_ok()
+    for i in 0..guarded.routes.len() {
+        if guarded.routes[i].kind == "autocomplete" {
+            guarded.routes[i].cooldown = Cooldown { ms: 1_000u64, scope: "user" }
+        }
+    }
+    let state = DispatchState.new()
+    let invalid = Event {
+        kind: "autocomplete",
+        name: "auto-pick",
+        focused: "limit",
+        user_id: "100",
+        guild: "1",
+        channel: "2",
+    }
+    let blocked = prepare_effectful(guarded, mut state, invalid, 0u64)
+    assert !blocked.allowed && blocked.reason == "validation"
+    let .Some(blocked_reply) = blocked.reply else { assert false; return }
+    assert blocked_reply.kind == 8u64 && blocked_reply.data == "{\"choices\":[]}"
+    assert state.state.get("mw", 0u64) is .None
+    assert state.entries.len() == 0u64
+
+    let valid = Event {
+        kind: "autocomplete",
+        name: "auto-pick",
+        focused: "query",
+        user_id: "100",
+        guild: "1",
+        channel: "2",
+        keys: ["query"],
+        values: ["al"],
+    }
+    let allowed = prepare_effectful(guarded, mut state, valid.clone(), 0u64)
+    assert allowed.allowed && allowed.route_kind == "autocomplete"
+    assert allowed.autocomplete_options == ["query", "tag"]
+    assert state.state.get("mw", 0u64) is .Some("1")
+    let cooled = prepare_effectful(guarded, mut state, valid, 100u64)
+    assert !cooled.allowed && cooled.reason == "cooldown"
+}
+
 test "v019 autocomplete simulator supports direct script and CLI flows" {
     let bot = ar_sim_app()
     let opts = SimulatorOptions.new()
@@ -175,9 +346,30 @@ test "v019 autocomplete simulator supports direct script and CLI flows" {
     assert report.ok && report.results.len() == 1u64
     assert report.results[0].kind == "autocomplete" && report.results[0].reply_data.contains("\"value\":\"tag-ne\"")
 
+    let group_bot = ar_sim_group_app()
+    let scoped = simulate_autocomplete_sub(group_bot, "auto-tree", "manage search", [("limit", "5")], "query", "al", opts)
+    assert scoped.ok && scoped.reply_data.contains("sub=manage search;focus=query;value=al;limit=5;names=1;first=query;decl=true")
+    let fallback = simulate_autocomplete_sub(group_bot, "auto-tree", "manage search", [("query", "from-option"), ("limit", "7")], "query", "", opts)
+    assert fallback.ok && fallback.reply_data.contains("value=from-option;limit=7")
+    let omitted_value = simulate_autocomplete_sub(group_bot, "auto-tree", "manage search", [("query", "from-option")], "query", "", opts)
+    assert omitted_value.reply_data.contains("value=from-option")
+    let wrong_scope = simulate_autocomplete_sub(group_bot, "auto-tree", "manage search", [], "tag", "x", opts)
+    assert wrong_scope.ok && wrong_scope.reply_data == "{\"choices\":[]}"
+    let script_scoped = r#"[{"kind":"autocomplete","name":"auto-tree","subcommand":"manage search","focused":"query","value":"al","options":{"limit":"9"}},{"kind":"autocomplete","name":"auto-tree","subcommand":"manage filter","focused":"tag","value":"ne"}]"#
+    let scoped_report = simulate_script(group_bot, script_scoped, SimulatorOptions.new())
+    assert scoped_report.ok && scoped_report.results.len() == 2u64
+    assert scoped_report.results[0].reply_data.contains("sub=manage search;focus=query;value=al;limit=9;names=1;first=query;decl=true")
+    assert scoped_report.results[1].reply_data.contains("sub=manage filter;focus=tag;value=ne;limit=;names=1;first=tag;decl=true")
+    let script_option_focus = r#"[{"kind":"autocomplete","name":"auto-tree","subcommand":"manage search","focused":"query","options":{"query":"from-option"}}]"#
+    let option_report = simulate_script(group_bot, script_option_focus, SimulatorOptions.new())
+    assert option_report.ok && option_report.results[0].reply_data.contains("value=from-option")
+
     let env = std.sys.EnvMap.from_in(.Exact, [])?
     provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.Fs.Empty } {
         assert simulator_exec_words(["try", "auto-pick", "--autocomplete", "--focused", "query", "--value", "al", "--json"], ar_sim_app) == 0u8
         assert simulator_exec_words(["try", "auto-pick", "--autocomplete", "--focused"], ar_sim_app) == 2u8
+        assert simulator_exec_words(["try", "auto-tree", "--autocomplete", "--subcommand", "manage search", "--focused", "query", "--option", "limit=5", "--value", "al", "--json"], ar_sim_group_app) == 0u8
+        assert simulator_exec_words(["try", "auto-tree", "--autocomplete", "--subcommand", "manage search", "--focused", "query", "--option", "query=from-option", "--json"], ar_sim_group_app) == 0u8
+        assert simulator_exec_words(["try", "auto-tree", "--autocomplete", "--focused", "query", "--value", "a", "--value", "b", "--json"], ar_sim_group_app) == 2u8
     }
 }

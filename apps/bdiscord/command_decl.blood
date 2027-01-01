@@ -429,6 +429,106 @@ pub fn command_autocomplete_option_names(spec: ApplicationCommandSpec) -> Vec<st
     out
 }
 
+/// Declared autocomplete option names scoped to one subcommand/group path (`""` for a command
+/// without subcommands). Paths are whitespace-normalized single-space token sequences.
+@derive(std.Eq, std.Show)
+pub struct AutocompleteScope {
+    pub path: str = "",
+    pub options: Vec<str> = [],
+}
+
+pub fn autocomplete_normalize_path(path: str) -> str {
+    let out = std.text.with_capacity(path.len())
+    let i: u64 = 0u64
+    while i < path.len() {
+        while i < path.len() && path.byte(i) <= 32u8 { i += 1u64 }
+        let start = i
+        while i < path.len() && path.byte(i) > 32u8 { i += 1u64 }
+        if i > start {
+            if out.len() > 0u64 { out.push(" ") }
+            out.push(path[start..i].clone())
+        }
+    }
+    out
+}
+
+/// Build declared autocomplete metadata scoped to the actual subcommand/group path. Commands
+/// without subcommands use one scope with path `""`; enum subcommands/groups include a scope for
+/// every subcommand path (including paths whose autocomplete option list is empty) so focused
+/// options cannot leak across subcommands.
+pub fn command_autocomplete_scopes(spec: ApplicationCommandSpec) -> Vec<AutocompleteScope> {
+    let has_subcommands = for i in 0..spec.options.len() {
+        if spec.options[i].kind == COMMAND_OPTION_SUB_COMMAND || spec.options[i].kind == COMMAND_OPTION_SUB_COMMAND_GROUP {
+            break true
+        }
+    } else { false }
+    if !has_subcommands {
+        let names = command_autocomplete_option_names(spec)
+        if names.len() == 0u64 { return [] }
+        return [AutocompleteScope { path: "", options: names }]
+    }
+    let scopes: Vec<AutocompleteScope> = []
+    for i in 0..spec.options.len() {
+        let option = spec.options[i].clone()
+        if option.kind == COMMAND_OPTION_SUB_COMMAND {
+            let names: Vec<str> = []
+            command_collect_autocomplete_names(option.options, mut names)
+            scopes.push(AutocompleteScope { path: autocomplete_normalize_path(option.name), options: names })
+        } else if option.kind == COMMAND_OPTION_SUB_COMMAND_GROUP {
+            for j in 0..option.options.len() {
+                let child = option.options[j].clone()
+                if child.kind == COMMAND_OPTION_SUB_COMMAND {
+                    let names: Vec<str> = []
+                    command_collect_autocomplete_names(child.options, mut names)
+                    scopes.push(AutocompleteScope {
+                        path: autocomplete_normalize_path("${option.name} ${child.name}"),
+                        options: names,
+                    })
+                }
+            }
+        }
+    }
+    scopes
+}
+
+/// Look up scoped option names for `subcommand`. Returns `.None` when the route has no scoped
+/// metadata (manual flat-option or unrestricted route), `.Some(options)` for a matching path and
+/// `.Some([])` when scoped metadata exists but no subcommand path matches.
+pub fn autocomplete_scoped_options(scopes: Vec<AutocompleteScope>, subcommand: str) -> Option<Vec<str>> {
+    if scopes.len() == 0u64 { return .None }
+    let want = autocomplete_normalize_path(subcommand)
+    for i in 0..scopes.len() {
+        if autocomplete_normalize_path(scopes[i].path) == want {
+            return .Some(scopes[i].options.clone())
+        }
+    }
+    .Some([])
+}
+
+/// Whether a route's declared autocomplete metadata accepts the event's focused option. Routes
+/// with no declared metadata preserve the legacy/manual behavior of accepting any focus.
+pub fn route_autocomplete_options_for_event(r: Route, e: Event) -> Vec<str> {
+    if r.autocomplete_scopes.len() > 0u64 {
+        match autocomplete_scoped_options(r.autocomplete_scopes, e.subcommand) {
+            .Some(options) => options,
+            .None => [],
+        }
+    } else {
+        r.autocomplete_options.clone()
+    }
+}
+
+pub fn route_autocomplete_focus_valid(r: Route, e: Event) -> bool {
+    let declared = r.autocomplete_scopes.len() > 0u64 || r.autocomplete_options.len() > 0u64
+    if !declared { return true }
+    if e.focused.len() == 0u64 { return false }
+    let options = route_autocomplete_options_for_event(r, e)
+    for i in 0..options.len() {
+        if options[i] == e.focused { return true }
+    }
+    false
+}
+
 /// Derive helper: return autocomplete option names from a command spec result, or an empty list
 /// if the generated spec failed validation.
 pub fn command_autocomplete_names_from_spec_result(spec: Result<ApplicationCommandSpec, str>) -> Vec<str> {
@@ -458,6 +558,7 @@ pub fn Client.command_decl_autocomplete_policy<T: Command>(mut bot: Client, poli
     if auto_options.len() == 0u64 {
         return .Err("command has no autocomplete options")
     }
+    let auto_scopes = command_autocomplete_scopes(spec)
     for r in bot.routes.view_of() {
         if r.kind == "autocomplete" && r.key == spec.name && r.typed_auto is .Some(_) {
             return .Err("duplicate autocomplete route")
@@ -465,7 +566,7 @@ pub fn Client.command_decl_autocomplete_policy<T: Command>(mut bot: Client, poli
     }
     let name = spec.name.clone()
     bot.command_spec_typed(spec, policy, handler)?
-    bot.autocomplete_typed_options(name, auto_options, autocomplete)
+    bot.autocomplete_typed_scopes(name, auto_options, auto_scopes, autocomplete)
 }
 
 /// Register a derived command and typed autocomplete callback on a module.
@@ -484,6 +585,7 @@ pub fn CommandModule.command_decl_autocomplete_policy<T: Command>(mut m: Command
         m.invalid = true
         return .Err("command has no autocomplete options")
     }
+    let auto_scopes = command_autocomplete_scopes(spec)
     for r in m.routes.view_of() {
         if r.kind == "autocomplete" && r.key == spec.name {
             m.invalid = true
@@ -492,7 +594,7 @@ pub fn CommandModule.command_decl_autocomplete_policy<T: Command>(mut m: Command
     }
     let name = spec.name.clone()
     m.command_spec_typed(spec, policy, handler)?
-    m.autocomplete_typed_options(name, auto_options, autocomplete)
+    m.autocomplete_typed_scopes(name, auto_options, auto_scopes, autocomplete)
 }
 
 // ---------------------------------------------------------------------------
