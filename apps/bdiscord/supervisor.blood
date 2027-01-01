@@ -340,7 +340,8 @@ priv fn run_shards_controlled_effectful_with_transport_core(bot: Client, token: 
                         if reply.status != 200u16 || !refresh_gate(gate, plan.count, reply.body, gen) { break }
                         if !gate_should_retry_bounded(gate, report, true, attempts, max_attempts) { break }
                         if config.restart_backoff_ms > 0u64 {
-                            if sup_sleep_or_stop(config.restart_backoff_ms, control) { break }
+                            let wait_ms = restart_backoff_wait_ms(config, attempts, std.sys.Clock.now())
+                            if sup_sleep_or_stop(wait_ms, control) { break }
                         }
                         attempts += 1u64
                         report = run_report_with_limits_effectful(shard, token, seconds, gate, control)

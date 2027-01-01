@@ -45,14 +45,19 @@ pub struct ShutdownReport {
     pub unfinished_jobs: u64 = 0u64,
     pub unfinished_effect_jobs: u64 = 0u64,
     pub unfinished_background_jobs: u64 = 0u64,
+    pub worker_failed: bool = false,
+    /// Always false: Blood tasks are cooperative and cancellation cannot preempt a handler or
+    /// blocking HTTP call that ignores its cancellation signal.
+    pub task_termination_guaranteed: bool = false,
     pub cleanup_complete: bool = false,
 }
 
 pub fn ShutdownReport.json(r: ShutdownReport) -> str {
     let elapsed = if r.finished_ns > r.started_ns { (r.finished_ns - r.started_ns) / 1_000_000u64 } else { 0u64 }
-    let out: str = std.text.with_capacity(384u64)
+    let out: str = std.text.with_capacity(448u64)
     out.push("{\"requested\":${if r.requested { "true" } else { "false" }},\"grace_ms\":${r.grace_ms},\"expired\":${if r.expired { "true" } else { "false" }}")
     out.push(",\"elapsed_ms\":${elapsed},\"cleanup_complete\":${if r.cleanup_complete { "true" } else { "false" }}")
+    out.push(",\"worker_failed\":${if r.worker_failed { "true" } else { "false" }},\"task_termination_guaranteed\":${if r.task_termination_guaranteed { "true" } else { "false" }}")
     out.push(",\"unfinished\":{\"acks\":${r.unfinished_acks},\"jobs\":${r.unfinished_jobs},\"effect_jobs\":${r.unfinished_effect_jobs},\"background_jobs\":${r.unfinished_background_jobs}}")
     out.push("}")
     out
@@ -114,33 +119,44 @@ pub fn ShutdownTracker.finish(mut t: ShutdownTracker, now_ns: u64, unfinished: S
         unfinished_jobs: unfinished.unfinished_jobs,
         unfinished_effect_jobs: unfinished.unfinished_effect_jobs,
         unfinished_background_jobs: unfinished.unfinished_background_jobs,
-        cleanup_complete: t.requested && clean,
+        worker_failed: unfinished.worker_failed,
+        task_termination_guaranteed: false,
+        cleanup_complete: t.requested && clean && !unfinished.worker_failed,
     }
 }
 
 /// Captures a report from a [[RunControl]] and a [[RunReport]] after a controlled run. The
-/// resulting JSON is identifier-free and safe for structured logs.
+/// resulting JSON is identifier-free and safe for structured logs. `started_ns`/`deadline_ns`/
+/// `grace_ms` come from the immutable shutdown transition captured by `RunControl` (no
+/// subtraction underflow). `cleanup_complete` is false when any reported queue is unfinished,
+/// the deadline expired, or a delivery/ack worker failed; it does not claim preemptive task
+/// termination.
 pub fn shutdown_report_from_run(control: RunControl, report: RunReport, now_ns: u64) -> ShutdownReport {
     let requested = control.is_stopping()
-    let started = if requested { control.arm_shutdown(now_ns) - control.grace_ms() * 1_000_000u64 } else { 0u64 }
+    if requested { let _ = control.arm_shutdown(now_ns) }
+    let started = control.started_ns()
     let deadline = control.deadline_ns()
-    let expired = requested && now_ns >= deadline && deadline != 0u64
+    let grace = control.grace_ms()
+    let expired = requested && deadline != 0u64 && now_ns >= deadline
     let unfinished_acks = report.unfinished_acks
     let unfinished_jobs = report.unfinished_jobs
     let unfinished_effect = report.unfinished_effect_jobs
     let unfinished_bg = report.unfinished_background_jobs
-    let clean = !expired && unfinished_acks == 0u64 && unfinished_jobs == 0u64 && unfinished_effect == 0u64 && unfinished_bg == 0u64
+    let worker_failed = report.worker_failed
+    let clean = !expired && !worker_failed && unfinished_acks == 0u64 && unfinished_jobs == 0u64 && unfinished_effect == 0u64 && unfinished_bg == 0u64
     ShutdownReport {
         requested: requested,
         started_ns: started,
         deadline_ns: deadline,
-        grace_ms: control.grace_ms(),
+        grace_ms: grace,
         expired: expired,
         finished_ns: now_ns,
         unfinished_acks: unfinished_acks,
         unfinished_jobs: unfinished_jobs,
         unfinished_effect_jobs: unfinished_effect,
         unfinished_background_jobs: unfinished_bg,
+        worker_failed: worker_failed,
+        task_termination_guaranteed: false,
         cleanup_complete: requested && clean,
     }
 }
