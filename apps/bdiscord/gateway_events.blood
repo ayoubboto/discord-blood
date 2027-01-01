@@ -1271,74 +1271,78 @@ pub fn Event.unknown_was_truncated(e: Event) -> bool {
     e.unknown && e.unknown_truncated
 }
 
-pub fn StreamState.cached_guild(state: StreamState, id: str) -> Option<Guild> {
-    let .Some(body) = state.cache.guilds.get(ge_key("g", "", id), 0u64) else { return .None }
+/// Cached resource read accessors. These use the tracked cache lookup path so reads update
+/// hit/miss counters and the monotonic LRU access tick (including when the configured policy
+/// is [[CacheEviction.Lru]]); they pass `now_ms = 0`, preserving the historical behavior of not
+/// expiring entries against a wall clock inside these read helpers.
+pub fn StreamState.cached_guild(mut state: StreamState, id: str) -> Option<Guild> {
+    let .Some(body) = state.cache.guilds.lookup(ge_key("g", "", id), 0u64) else { return .None }
     let .Ok(v) = decode_json(body) else { return .None }
     Guild.parse(v)
 }
 
-pub fn StreamState.cached_channel(state: StreamState, guild: str, id: str) -> Option<Channel> {
-    let .Some(body) = state.cache.channels.get(ge_key("c", guild, id), 0u64) else { return .None }
+pub fn StreamState.cached_channel(mut state: StreamState, guild: str, id: str) -> Option<Channel> {
+    let .Some(body) = state.cache.channels.lookup(ge_key("c", guild, id), 0u64) else { return .None }
     let .Ok(v) = decode_json(body) else { return .None }
     Channel.parse(v)
 }
 
-pub fn StreamState.cached_thread(state: StreamState, guild: str, id: str) -> Option<Thread> {
-    let .Some(body) = state.cache.threads.get(ge_key("t", guild, id), 0u64) else { return .None }
+pub fn StreamState.cached_thread(mut state: StreamState, guild: str, id: str) -> Option<Thread> {
+    let .Some(body) = state.cache.threads.lookup(ge_key("t", guild, id), 0u64) else { return .None }
     let .Ok(v) = decode_json(body) else { return .None }
     Thread.parse(v)
 }
 
-pub fn StreamState.cached_role(state: StreamState, guild: str, id: str) -> Option<Role> {
-    let .Some(body) = state.cache.roles.get(ge_key("r", guild, id), 0u64) else { return .None }
+pub fn StreamState.cached_role(mut state: StreamState, guild: str, id: str) -> Option<Role> {
+    let .Some(body) = state.cache.roles.lookup(ge_key("r", guild, id), 0u64) else { return .None }
     let .Ok(v) = decode_json(body) else { return .None }
     Role.parse(v)
 }
 
-pub fn StreamState.cached_member(state: StreamState, guild: str, user: str) -> Option<Member> {
-    let .Some(body) = state.cache.members.get(ge_key("m", guild, user), 0u64) else { return .None }
+pub fn StreamState.cached_member(mut state: StreamState, guild: str, user: str) -> Option<Member> {
+    let .Some(body) = state.cache.members.lookup(ge_key("m", guild, user), 0u64) else { return .None }
     let .Ok(v) = decode_json(body) else { return .None }
     Member.parse(guild, v)
 }
 
-pub fn StreamState.cached_message(state: StreamState, channel: str, id: str) -> Option<Message> {
-    let .Some(body) = state.cache.messages.get(ge_key("msg", channel, id), 0u64) else { return .None }
+pub fn StreamState.cached_message(mut state: StreamState, channel: str, id: str) -> Option<Message> {
+    let .Some(body) = state.cache.messages.lookup(ge_key("msg", channel, id), 0u64) else { return .None }
     let .Ok(v) = decode_json(body) else { return .None }
     Message.parse(v)
 }
 
-pub fn StreamState.cached_presence(state: StreamState, guild: str, user: str) -> Option<Presence> {
-    let .Some(body) = state.cache.presences.get(ge_key("p", guild, user), 0u64) else { return .None }
+pub fn StreamState.cached_presence(mut state: StreamState, guild: str, user: str) -> Option<Presence> {
+    let .Some(body) = state.cache.presences.lookup(ge_key("p", guild, user), 0u64) else { return .None }
     let .Ok(v) = decode_json(body) else { return .None }
     Presence.parse(v)
 }
 
-pub fn StreamState.cached_voice_state(state: StreamState, guild: str, user: str) -> Option<VoiceState> {
-    let .Some(body) = state.cache.voice_states.get(ge_key("v", guild, user), 0u64) else { return .None }
+pub fn StreamState.cached_voice_state(mut state: StreamState, guild: str, user: str) -> Option<VoiceState> {
+    let .Some(body) = state.cache.voice_states.lookup(ge_key("v", guild, user), 0u64) else { return .None }
     let .Ok(v) = decode_json(body) else { return .None }
     VoiceState.parse(v)
 }
 
-pub fn StreamState.cached_scheduled_event(state: StreamState, guild: str, id: str) -> Option<ScheduledEvent> {
-    let .Some(body) = state.cache.scheduled_events.get(ge_key("se", guild, id), 0u64) else { return .None }
+pub fn StreamState.cached_scheduled_event(mut state: StreamState, guild: str, id: str) -> Option<ScheduledEvent> {
+    let .Some(body) = state.cache.scheduled_events.lookup(ge_key("se", guild, id), 0u64) else { return .None }
     let .Ok(v) = decode_json(body) else { return .None }
     ScheduledEvent.parse(v)
 }
 
-pub fn StreamState.cached_automod_rule(state: StreamState, guild: str, id: str) -> Option<AutoModerationRule> {
-    let .Some(body) = state.cache.automod_rules.get(ge_key("am", guild, id), 0u64) else { return .None }
+pub fn StreamState.cached_automod_rule(mut state: StreamState, guild: str, id: str) -> Option<AutoModerationRule> {
+    let .Some(body) = state.cache.automod_rules.lookup(ge_key("am", guild, id), 0u64) else { return .None }
     let .Ok(v) = decode_json(body) else { return .None }
     AutoModerationRule.parse(v)
 }
 
-pub fn StreamState.cached_invite(state: StreamState, code: str) -> Option<Invite> {
-    let .Some(body) = state.cache.invites.get(ge_key("inv", "", code), 0u64) else { return .None }
+pub fn StreamState.cached_invite(mut state: StreamState, code: str) -> Option<Invite> {
+    let .Some(body) = state.cache.invites.lookup(ge_key("inv", "", code), 0u64) else { return .None }
     let .Ok(v) = decode_json(body) else { return .None }
     Invite.parse(v)
 }
 
-pub fn StreamState.cached_command_permissions(state: StreamState, guild: str, command: str) -> Option<GuildApplicationCommandPermissions> {
-    let .Some(body) = state.cache.command_permissions.get(ge_key("cp", guild, command), 0u64) else { return .None }
+pub fn StreamState.cached_command_permissions(mut state: StreamState, guild: str, command: str) -> Option<GuildApplicationCommandPermissions> {
+    let .Some(body) = state.cache.command_permissions.lookup(ge_key("cp", guild, command), 0u64) else { return .None }
     let .Ok(v) = decode_json(body) else { return .None }
     GuildApplicationCommandPermissions.parse(v)
 }

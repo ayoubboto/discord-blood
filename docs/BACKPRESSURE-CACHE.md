@@ -11,15 +11,27 @@ existing bounded acknowledgement/delivery/effect/background queues and `Delivery
 
 - `Oldest` — historical default; oldest inserted entry is evicted first.
 - `ExpiringFirst` — earliest expiry is evicted first; entries without expiry are last.
-- `Lru` — least-recently-used entry is evicted first; recency is updated by
-  `Cache.lookup` / `Cache.get_touch`.
+- `Lru` — least-recently-used entry is evicted first. Recency is updated by
+  `Cache.lookup`, `Cache.get_touch` and the public `StreamState.cached_*` Gateway cache
+  read accessors. Each tracked access advances a logical monotonic access tick beyond any
+  previously observed timestamp, so LRU stays effective even when reads supply the same
+  or a zero `now_ms` (as `cached_*` does to preserve historical TTL semantics).
 
 New additive helpers:
 
 - `Cache.new_with_eviction(cap, ttl_ms, eviction)` and `Cache.configure(policy)`;
   `Cache.new`, `get`, `put`, `remove`, `clear`, `prune` remain compatible.
+  `Cache.new_with_eviction` is an unchecked constructor: callers that need the
+  `CachePolicy` bounds (`cap <= 65536`, `ttl_ms <= 86400000`) must validate or use
+  `Cache.configure`, which ignores out-of-range policies with no changes.
+- `Cache.configure` applies `ttl_ms` only to subsequent `Cache.put` writes. Entries
+  already stored keep their original `expires_ms` (including 0 = never expire) until they
+  expire, are removed or are rewritten; configure does not retroactively retag or prune.
 - `Cache.lookup` / `Cache.get_touch` track hit/miss counters and LRU recency; the
-  immutable `Cache.get` remains available for read-only borrows.
+  immutable `Cache.get` remains available for read-only borrows without counters or
+  recency changes. `StreamState.cached_*` read accessors use the tracked lookup path
+  (updating hits/misses and LRU recency) while still passing `now_ms = 0` so their
+  historical no-wall-clock TTL behavior is unchanged.
 - `Cache.stats()` returns a `CacheStats` snapshot (entry count, cap, TTL, eviction name,
   hits, misses, puts, evictions, expirations, removals, clears and invalidations) with
   identifier-free JSON.
@@ -54,18 +66,27 @@ report cache policy, generation and counters for one stream/session.
 `backpressure.blood` adds an opt-in `BoundedEventQueue` for custom dispatch pipelines:
 
 - `EventQueueConfig` (`cap` 1-4096, default 256; `overflow` policy) is validated before use.
-- `OverflowPolicy.DropNewest` drops the incoming reference; `DropOldest` evicts the oldest
-  non-control reference; `Reject` refuses admission with an explicit `QueuePushOutcome`.
+- `OverflowPolicy.DropNewest` drops the incoming reference; `DropOldest` evicts the
+  lowest-priority non-control reference (Event before Interaction, oldest within the
+  lowest-priority class) to make room; `Reject` refuses admission with an explicit
+  `QueuePushOutcome`. If only control events are queued, non-control `DropOldest` traffic
+  is dropped instead of evicting a control event.
 - `EventPriority` (`Control`, `Interaction`, `Event`) gives control events priority on pop
-  (FIFO within each class). When full, a control event evicts the oldest lower-priority
-  queued reference if present. Control events are never evicted by non-control traffic; if
-  the queue is full of control events the configured overflow policy applies so memory
-  stays strictly bounded by `cap`.
+  (FIFO within each class). When full, a control event evicts the lowest-priority
+  non-control queued reference if present. Control events are never evicted by non-control
+  traffic; if the queue is full of control events the configured overflow policy applies so
+  memory stays strictly bounded by `cap`.
+- `BoundedEventQueue.configure(new_config)` validates the new config and, when the capacity
+  shrinks below the current depth, trims excess entries using the same protection policy:
+  lowest-priority non-control entries first (lowest priority class, oldest within class).
+  Control events are preserved while any non-control entry remains; only when control
+  events alone exceed the requested capacity are the oldest control events evicted. That
+  forced case is tracked by the explicit `evicted_control` counter.
 - Retained `kind` and `key` strings are truncated (`64`/`128` character budget, with the
   existing ellipsis helper) and event payloads/tokens are not stored by the queue.
 - `BoundedEventQueue.diagnostics_json()` reports capacity, depth, high-water mark,
-  saturation flag/ratio, overflow policy, accepted/popped/dropped/evicted/rejected counts
-  and counts by priority class.
+  saturation flag/ratio, overflow policy, accepted/popped/dropped/evicted/rejected counts,
+  `evicted_control`, and counts by priority class.
 - `StreamState.configure_event_queue`, `StreamState.ingest_queued` (intent-filtered ingest
   plus bounded enqueue), `StreamState.queue_diagnostics_json` and `EventQueue.remove_kind`
   / `clear` provide integration and cleanup hooks.
