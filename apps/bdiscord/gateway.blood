@@ -597,9 +597,10 @@ priv fn gateway_bridge_drain(conn: u64, mut pacer: GatewayPacer, now: u64, now_m
         }
     }
     if unsent.len() > 0u64 {
-        let requeued = GatewayBridgeService.requeue_outbound_front(unsent.clone())
-        if requeued < unsent.len() {
-            GatewayBridgeService.note_outbound_dropped(unsent.len() - requeued)
+        let unsent_len = unsent.len()
+        let requeued = GatewayBridgeService.requeue_outbound_front(unsent)
+        if requeued < unsent_len {
+            GatewayBridgeService.note_outbound_dropped(unsent_len - requeued)
         }
     }
     failed
