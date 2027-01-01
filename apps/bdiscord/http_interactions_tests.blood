@@ -1,0 +1,294 @@
+namespace bdiscord;
+
+// v0.19.0: deterministic offline HTTP interaction endpoint verification/dispatch coverage.
+
+priv const HI_SEED_HEX: str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+priv const HI_PUBLIC_HEX: str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+priv const HI_NOW_MS: u64 = 1_700_000_000_000u64;
+priv const HI_TIMESTAMP: str = "1700000000";
+
+priv fn hi_seed() -> [u8; 32] {
+    let bytes: Vec<u8> = std.text.from_hex(HI_SEED_HEX) ?? []
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { seed[i] = bytes[i] }
+    seed
+}
+
+priv fn hi_sign(timestamp: str, body: str) -> str {
+    let raw: [u8] = body
+    let msg = std.bytes.Bytes.with_capacity(timestamp.len() + raw.len)
+    msg.push_str(timestamp)
+    msg.push_bytes(raw)
+    let signature = std.crypto.ed25519_sign(hi_seed(), msg.into_vec())
+    std.text.to_hex(signature)
+}
+
+priv fn hi_request_at(timestamp: str, body: str) -> InteractionHttpRequest {
+    InteractionHttpRequest.from_text(hi_sign(timestamp, body), timestamp, body)
+}
+
+priv fn hi_request(body: str) -> InteractionHttpRequest {
+    hi_request_at(HI_TIMESTAMP, body)
+}
+
+/// Verify the public key used by the tests is the RFC 8032 vector key rather than a custom key.
+priv fn hi_public_key() -> str {
+    let public = std.crypto.ed25519_public(hi_seed())
+    let bytes: Vec<u8> = Vec.with_capacity(32u64)
+    for b in public { bytes.push(b) }
+    let out = std.text.to_hex(bytes)
+    assert out == HI_PUBLIC_HEX
+    out
+}
+
+priv fn hi_config() -> InteractionEndpointConfig {
+    match InteractionEndpointConfig.new(hi_public_key()) {
+        .Ok(c) => c,
+        .Err(_) => InteractionEndpointConfig {},
+    }
+}
+
+priv fn hi_echo_handler(e: Event) -> Reply {
+    reply("echo:${e.text}")
+}
+
+priv fn hi_secret_handler(e: Event) -> Reply {
+    let _ = e
+    reply("secret-ok")
+}
+
+priv fn hi_button_handler(e: Event) -> Reply {
+    let _ = e
+    reply("button-ok")
+}
+
+priv fn hi_modal_handler(e: Event) -> Reply {
+    reply("modal:${e.option("message")}")
+}
+
+priv fn hi_autocomplete_handler(e: Event) -> Reply {
+    let _ = e
+    suggestions_pairs([("Alpha", "alpha"), ("Alpine", "alpine")])
+}
+
+priv fn hi_async_handler(e: Event) -> Reply {
+    let _ = e
+    let r = reply("async")
+    r.followup("later")
+    r
+}
+
+priv fn hi_menu_handler(ctx: ContextMenuContext, state: StateStore) -> Result<Reply, CommandError> {
+    let _ = state.len()
+    match ctx.target_user() {
+        .Some(u) => .Ok(reply("user:${u.id}")),
+        .None => .Err(CommandError.validation("target", "Missing target.")),
+    }
+}
+
+priv fn hi_ping_body() -> str {
+    "{\"type\":1}"
+}
+
+priv fn hi_slash_body(name: str, text: str, permissions: str) -> str {
+    "{\"id\":\"100\",\"application_id\":\"200\",\"type\":2,\"token\":\"tok\",\"guild_id\":\"1\",\"channel_id\":\"2\",\"member\":{\"user\":{\"id\":\"6\",\"username\":\"alice\"},\"permissions\":\"${permissions}\"},\"data\":{\"id\":\"300\",\"name\":\"${name}\",\"type\":1,\"options\":[{\"name\":\"text\",\"type\":3,\"value\":\"${text}\"}]}}"
+}
+
+test "v019 http interaction config validates public keys and bounds" {
+    let cfg = hi_config()
+    assert cfg.public_key_hex == HI_PUBLIC_HEX
+    assert cfg.max_timestamp_skew_ms == INTERACTION_HTTP_MAX_SKEW_MS
+    assert cfg.max_body_bytes == INTERACTION_HTTP_MAX_BODY_BYTES
+    assert InteractionEndpointConfig.validate(cfg).is_ok()
+
+    assert InteractionEndpointConfig.new("").is_err()
+    assert InteractionEndpointConfig.new("zzzz").is_err()
+    assert InteractionEndpointConfig.new("00").is_err()
+    assert InteractionEndpointConfig.new(std.text.repeat("a", 64u64)).is_err()
+    let bad = hi_config()
+    assert InteractionEndpointConfig.validate(bad.with_max_timestamp_skew_ms(0u64)).is_err()
+    assert InteractionEndpointConfig.validate(bad.with_max_timestamp_skew_ms(3_600_001u64)).is_err()
+    assert InteractionEndpointConfig.validate(bad.with_max_body_bytes(0u64)).is_err()
+    assert InteractionEndpointConfig.validate(bad.with_max_body_bytes(4_194_305u64)).is_err()
+    let tight = bad.with_max_timestamp_skew_ms(1u64)
+    let tight = tight.with_max_body_bytes(1u64)
+    assert InteractionEndpointConfig.validate(tight).is_ok()
+    assert InteractionEndpointConfig.validate(InteractionEndpointConfig {}).is_err()
+}
+
+test "v019 http interaction PING verifies signature and returns pong without dispatch" {
+    let cfg = hi_config()
+    let bot = Client {}
+    let state = DispatchState.new()
+    let ping = hi_request(hi_ping_body())
+    assert verify_interaction_signature(HI_PUBLIC_HEX, ping.signature, ping.timestamp, ping.body.view_of())
+    assert verify_http_interaction_request(cfg, ping, HI_NOW_MS).is_ok()
+    let response = bot.handle_http_interaction(mut state, cfg, ping, HI_NOW_MS)
+    assert response.status == 200u16 && response.body == "{\"type\":1}"
+    assert response.content_type == "application/json"
+    assert state.scope_filtered == 0u64
+    assert interaction_callback_json(reply("pong")) == "{\"type\":4,\"data\":{\"content\":\"pong\",\"allowed_mentions\":{\"parse\":[]}}}"
+    let deferred = Reply.defer()
+    assert interaction_callback_json(deferred) == "{\"type\":5}"
+}
+
+test "v019 http interaction rejects tampered bodies signatures timestamps and oversized bodies" {
+    let cfg = hi_config()
+    let bot = Client {}
+    bot.on("slash", "echo", hi_echo_handler)
+    let state = DispatchState.new()
+    let body = hi_slash_body("echo", "hello", "0")
+    let valid = hi_request(body)
+    assert verify_http_interaction_request(cfg, valid, HI_NOW_MS).is_ok()
+
+    // Tampered raw body while reusing the valid signature.
+    let tampered_body = hi_slash_body("echo", "changed", "0")
+    let tampered = InteractionHttpRequest.from_text(valid.signature, valid.timestamp, tampered_body)
+    assert verify_http_interaction_request(cfg, tampered, HI_NOW_MS) is .Err(HttpInteractionError.InvalidSignature)
+    let r_bad_body = bot.handle_http_interaction(mut state, cfg, tampered, HI_NOW_MS)
+    assert r_bad_body.status == 401u16 && r_bad_body.body == ""
+
+    // Missing and malformed signature headers.
+    let no_sig = InteractionHttpRequest.from_text("", valid.timestamp, body)
+    assert verify_http_interaction_request(cfg, no_sig, HI_NOW_MS) is .Err(HttpInteractionError.MissingSignature)
+    assert bot.handle_http_interaction(mut state, cfg, no_sig, HI_NOW_MS).status == 401u16
+    let bad_sig = InteractionHttpRequest.from_text("zz", valid.timestamp, body)
+    assert verify_http_interaction_request(cfg, bad_sig, HI_NOW_MS) is .Err(HttpInteractionError.InvalidSignature)
+    let wrong_len = hi_sign(HI_TIMESTAMP, body)
+    let short_sig = InteractionHttpRequest.from_text(wrong_len[0..126u64].clone(), valid.timestamp, body)
+    assert verify_http_interaction_request(cfg, short_sig, HI_NOW_MS) is .Err(HttpInteractionError.InvalidSignature)
+
+    // Missing, non-numeric and oversized timestamp values.
+    let no_ts = InteractionHttpRequest.from_text(valid.signature, "", body)
+    assert verify_http_interaction_request(cfg, no_ts, HI_NOW_MS) is .Err(HttpInteractionError.MissingTimestamp)
+    let bad_ts = InteractionHttpRequest.from_text(valid.signature, "17e9", body)
+    assert verify_http_interaction_request(cfg, bad_ts, HI_NOW_MS) is .Err(HttpInteractionError.InvalidTimestamp)
+    let huge_ts = InteractionHttpRequest.from_text(valid.signature, "999999999999999999999", body)
+    assert verify_http_interaction_request(cfg, huge_ts, HI_NOW_MS) is .Err(HttpInteractionError.InvalidTimestamp)
+
+    // Correctly signed but stale/future timestamps fail freshness after signature verification.
+    let stale_req = hi_request_at("1699999699", body) // 301 seconds old
+    assert verify_http_interaction_request(cfg, stale_req, HI_NOW_MS) is .Err(HttpInteractionError.TimestampOutsideWindow)
+    assert bot.handle_http_interaction(mut state, cfg, stale_req, HI_NOW_MS).status == 401u16
+    let stale_ok = hi_request_at("1699999700", body) // exactly 300 seconds old
+    assert verify_http_interaction_request(cfg, stale_ok, HI_NOW_MS).is_ok()
+    let future = hi_request_at("1700000301", body)
+    assert verify_http_interaction_request(cfg, future, HI_NOW_MS) is .Err(HttpInteractionError.TimestampOutsideWindow)
+
+    // Body bound is enforced before JSON parsing and signature work.
+    let bounded = cfg.with_max_body_bytes(8u64)
+    let large = hi_request(body)
+    assert verify_http_interaction_request(bounded, large, HI_NOW_MS) is .Err(HttpInteractionError.BodyTooLarge)
+    assert bot.handle_http_interaction(mut state, bounded, large, HI_NOW_MS).status == 413u16
+
+    // Cross-application key/signature rejection.
+    let other_cfg = match InteractionEndpointConfig.new("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c") {
+        .Ok(c) => c,
+        .Err(_) => InteractionEndpointConfig {},
+    }
+    assert verify_http_interaction_request(other_cfg, valid, HI_NOW_MS) is .Err(HttpInteractionError.InvalidSignature)
+    assert http_interaction_error_status(HttpInteractionError.InvalidSignature) == 401u16
+    assert http_interaction_error_status(HttpInteractionError.BodyTooLarge) == 413u16
+    assert http_interaction_error_status(HttpInteractionError.AsyncReplyUnsupported) == 500u16
+    assert http_interaction_error_code(HttpInteractionError.TimestampOutsideWindow) == "timestamp_outside_window"
+}
+
+test "v019 http interaction dispatches slash components autocomplete modals and shared policy" {
+    let cfg = hi_config()
+    let bot = Client {}
+    bot.on("slash", "echo", hi_echo_handler)
+    bot.on_command("secret", "Secret", "text", 8192u64, hi_secret_handler)
+    bot.on("button", "counter", hi_button_handler)
+    bot.on("modal", "feedback", hi_modal_handler)
+    bot.on("autocomplete", "search", hi_autocomplete_handler)
+    let state = DispatchState.new()
+
+    // Slash command.
+    let slash = bot.handle_http_interaction(mut state, cfg, hi_request(hi_slash_body("echo", "hello", "0")), HI_NOW_MS)
+    assert slash.status == 200u16
+    assert slash.body.starts_with("{\"type\":4,\"data\":")
+    assert slash.body.contains("\"content\":\"echo:hello\"")
+
+    // Shared permission policy: denied uses the same ephemeral failure path as Gateway dispatch.
+    let denied = bot.handle_http_interaction(mut state, cfg, hi_request(hi_slash_body("secret", "x", "0")), HI_NOW_MS)
+    assert denied.status == 200u16 && denied.body.contains("Missing permission.") && denied.body.contains("\"flags\":64")
+    let allowed = bot.handle_http_interaction(mut state, cfg, hi_request(hi_slash_body("secret", "x", "8192")), HI_NOW_MS)
+    assert allowed.status == 200u16 && allowed.body.contains("\"content\":\"secret-ok\"")
+
+    // Component interaction.
+    let button_body = r#"{"id":"101","application_id":"200","type":3,"token":"tok2","guild_id":"1","channel_id":"2","member":{"user":{"id":"6","username":"alice"},"permissions":"0"},"data":{"component_type":2,"custom_id":"counter","id":9,"values":["ignored"]}}"#
+    let button = bot.handle_http_interaction(mut state, cfg, hi_request(button_body), HI_NOW_MS)
+    assert button.status == 200u16 && button.body.contains("\"content\":\"button-ok\"")
+
+    // Modal submission with a decoded text input.
+    let modal_body = r#"{"id":"102","application_id":"200","type":5,"token":"tok3","guild_id":"1","channel_id":"2","member":{"user":{"id":"6","username":"alice"},"permissions":"0"},"data":{"custom_id":"feedback","components":[{"type":1,"components":[{"type":4,"custom_id":"message","value":"nice"}]}]}}"#
+    let modal = bot.handle_http_interaction(mut state, cfg, hi_request(modal_body), HI_NOW_MS)
+    assert modal.status == 200u16 && modal.body.contains("\"content\":\"modal:nice\"")
+
+    // Autocomplete focused option and suggestions.
+    let auto_body = r#"{"id":"103","application_id":"200","type":4,"token":"tok4","guild_id":"1","channel_id":"2","member":{"user":{"id":"6","username":"alice"},"permissions":"0"},"data":{"name":"search","type":1,"options":[{"name":"query","type":3,"value":"al","focused":true}]}}"#
+    let auto = bot.handle_http_interaction(mut state, cfg, hi_request(auto_body), HI_NOW_MS)
+    assert auto.status == 200u16 && auto.body.starts_with("{\"type\":8,\"data\":")
+    assert auto.body.contains("\"name\":\"Alpha\",\"value\":\"alpha\"")
+    assert auto.body.contains("\"name\":\"Alpine\",\"value\":\"alpine\"")
+
+    // Context-menu interactions also use event_from/dispatch_at.
+    let menu_bot = Client {}
+    assert menu_bot.context_menu_typed(ContextMenuBuilder.new("Inspect", "user"), hi_menu_handler).is_ok()
+    let menu_body = r#"{"id":"104","application_id":"200","type":2,"token":"tok5","guild_id":"1","channel_id":"2","member":{"user":{"id":"6","username":"alice"},"permissions":"0"},"data":{"name":"Inspect","type":2,"target_id":"42","resolved":{"users":{"42":{"id":"42","username":"bob"}}}}}"#
+    let menu = menu_bot.handle_http_interaction(mut state, cfg, hi_request(menu_body), HI_NOW_MS)
+    assert menu.status == 200u16 && menu.body.contains("\"content\":\"user:42\"")
+}
+
+test "v019 http interaction rejects malformed unsupported scoped and async replies" {
+    let cfg = hi_config()
+    let bot = Client {}
+    bot.on("slash", "echo", hi_echo_handler)
+    bot.on("slash", "later", hi_async_handler)
+    let state = DispatchState.new()
+
+    let bad_json = bot.handle_http_interaction(mut state, cfg, hi_request("{bad"), HI_NOW_MS)
+    assert bad_json.status == 400u16 && bad_json.body == ""
+    let missing_type = bot.handle_http_interaction(mut state, cfg, hi_request(r#"{"id":"100"}"#), HI_NOW_MS)
+    assert missing_type.status == 400u16
+    let bad_type = bot.handle_http_interaction(mut state, cfg, hi_request(r#"{"id":"100","type":"2"}"#), HI_NOW_MS)
+    assert bad_type.status == 400u16
+    let unsupported_type = bot.handle_http_interaction(mut state, cfg, hi_request(r#"{"id":"100","type":9}"#), HI_NOW_MS)
+    assert unsupported_type.status == 400u16
+    let unknown = bot.handle_http_interaction(mut state, cfg, hi_request(hi_slash_body("missing", "x", "0")), HI_NOW_MS)
+    assert unknown.status == 404u16 && unknown.body == ""
+    let async_reply = bot.handle_http_interaction(mut state, cfg, hi_request(hi_slash_body("later", "x", "0")), HI_NOW_MS)
+    assert async_reply.status == 500u16 && async_reply.body == ""
+    assert http_interaction_error_code(HttpInteractionError.AsyncReplyUnsupported) == "async_reply_unsupported"
+
+    let scoped = Client { interaction_scope: .Some(InteractionScope { guild: "9", channel: "8" }) }
+    scoped.on("slash", "echo", hi_echo_handler)
+    let scoped_state = DispatchState.new()
+    let filtered = scoped.handle_http_interaction(mut scoped_state, cfg, hi_request(hi_slash_body("echo", "x", "0")), HI_NOW_MS)
+    assert filtered.status == 404u16
+    assert scoped_state.scope_filtered == 1u64
+}
+
+test "v019 http app layer verifies served requests and returns pong or callback" {
+    let cfg = hi_config()
+    let bot = Client {}
+    bot.on("slash", "echo", hi_echo_handler)
+    let ping_body = hi_ping_body()
+    let ping = hi_request_at("0", ping_body)
+    let slash_body = hi_slash_body("echo", "via-http", "0")
+    let slash = hi_request_at("0", slash_body)
+    let bad = InteractionHttpRequest.from_text("deadbeef", "0", ping_body)
+    provide { InteractionHttpApp(bot, cfg), std.sys.Clock.Fixed } {
+        let pong_resp = http.call(http.Method.Post, "/interactions", "X-Signature-Ed25519: ${ping.signature}\r\nX-Signature-Timestamp: ${ping.timestamp}\r\n", ping_body)
+        assert pong_resp.status == 200u16
+        assert std.text.from_utf8_lossy(pong_resp.body.as_bytes()) == "{\"type\":1}"
+        let slash_resp = http.call(http.Method.Post, "/interactions", "X-Signature-Ed25519: ${slash.signature}\r\nX-Signature-Timestamp: ${slash.timestamp}\r\n", slash_body)
+        assert slash_resp.status == 200u16
+        let slash_text = std.text.from_utf8_lossy(slash_resp.body.as_bytes())
+        assert slash_text.contains("\"content\":\"echo:via-http\"")
+        let bad_resp = http.call(http.Method.Post, "/interactions", "X-Signature-Ed25519: ${bad.signature}\r\nX-Signature-Timestamp: ${bad.timestamp}\r\n", ping_body)
+        assert bad_resp.status == 401u16
+        assert http.call(http.Method.Get, "/interactions").status == 405u16
+        assert http.call(http.Method.Post, "/missing", "", ping_body).status == 404u16
+    }
+}
