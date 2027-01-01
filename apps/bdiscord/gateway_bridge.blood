@@ -164,6 +164,22 @@ pub fn GatewayBridge.take_outbound(b: GatewayBridge) -> Vec<str> {
     })
 }
 
+/// Removes and returns at most `max` queued outbound frames in FIFO order. Remaining frames stay
+/// in the bounded queue for later paced loop slices.
+pub fn GatewayBridge.take_outbound_limited(b: GatewayBridge, max: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if max == 0u64 { return out }
+    std.sync.Shared.with_mutex<GatewayBridgeState, Vec<str>>(b.state, |mut s: GatewayBridgeState| -> Vec<str> {
+        let take = if s.outbound.len() < max { s.outbound.len() } else { max }
+        let kept: Vec<str> = []
+        for i in 0..s.outbound.len() {
+            if i < take { out.push(s.outbound[i].clone()) } else { kept.push(s.outbound[i].clone()) }
+        }
+        s.outbound = kept
+        out.clone()
+    })
+}
+
 pub fn GatewayBridge.has_outbound(b: GatewayBridge) -> bool {
     std.sync.Shared.with_mutex<GatewayBridgeState, bool>(b.state, |mut s: GatewayBridgeState| -> bool {
         s.outbound.len() > 0u64
@@ -195,6 +211,7 @@ pub fn GatewayBridge.delivered_voice_events(b: GatewayBridge) -> u64 {
 pub service GatewayBridgeService {
     fn on_voice_event(event: GatewayVoiceEvent);
     fn take_outbound() -> Vec<str>;
+    fn take_outbound_limited(max: u64) -> Vec<str>;
     fn has_outbound() -> bool;
     fn active() -> bool;
 }
@@ -202,6 +219,7 @@ pub service GatewayBridgeService {
 pub layer GatewayBridgeService.None: GatewayBridgeService {
     fn on_voice_event(_event: GatewayVoiceEvent) {}
     fn take_outbound() -> Vec<str> { [] }
+    fn take_outbound_limited(_max: u64) -> Vec<str> { [] }
     fn has_outbound() -> bool { false }
     fn active() -> bool { false }
 }
@@ -212,6 +230,7 @@ pub layer GatewayBridgeService.Shared(move bridge: GatewayBridge): GatewayBridge
     defer GatewayBridge.close(move bridge)
     fn on_voice_event(event: GatewayVoiceEvent) { GatewayBridge.push_voice_event(bridge, event) }
     fn take_outbound() -> Vec<str> { GatewayBridge.take_outbound(bridge) }
+    fn take_outbound_limited(max: u64) -> Vec<str> { GatewayBridge.take_outbound_limited(bridge, max) }
     fn has_outbound() -> bool { GatewayBridge.has_outbound(bridge) }
     fn active() -> bool { true }
 }
