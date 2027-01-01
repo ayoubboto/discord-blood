@@ -627,6 +627,110 @@ pub fn ComponentRoute.cooldown(mut r: ComponentRoute, limit: Cooldown) -> Compon
     r.clone()
 }
 
+/// Fluent policy for parameterized component routes. Mirrors `CommandPolicy` with component
+/// ownership, permissions, checks, guards, middleware, cooldown, acknowledgement and private
+/// deferred behavior. Apply with [[ComponentRoute.with_policy]].
+pub struct ComponentPolicy {
+    pub owner_param: str = "",
+    pub require_permission: u64 = 0u64,
+    pub checks: Vec<Check> = [],
+    pub guards: Vec<Guard> = [],
+    pub middleware: Vec<Middleware> = [],
+    pub cooldown: Cooldown = Cooldown {},
+    pub ack: AckStrategy = AckStrategy.Defer,
+    pub defer_ephemeral: bool = false,
+}
+
+/// Start a component policy with defaults. Chain [[ComponentPolicy.owner_param]],
+/// [[ComponentPolicy.require_permission]], [[ComponentPolicy.check]], [[ComponentPolicy.guard]],
+/// [[ComponentPolicy.middleware]], [[ComponentPolicy.cooldown]], [[ComponentPolicy.ack]] and
+/// [[ComponentPolicy.defer_ephemeral]].
+pub fn ComponentPolicy.new() -> ComponentPolicy { ComponentPolicy {} }
+
+/// Derive component policy defaults from a command policy (checks, middleware, cooldown,
+/// acknowledgement and private deferred flag); ownership and permission default to none.
+pub fn ComponentPolicy.from_command(p: CommandPolicy) -> ComponentPolicy {
+    ComponentPolicy {
+        checks: p.checks.clone(),
+        middleware: p.middleware.clone(),
+        cooldown: p.cooldown.clone(),
+        ack: p.ack,
+        defer_ephemeral: p.defer_ephemeral,
+    }
+}
+
+pub fn ComponentPolicy.owner_param(p: ComponentPolicy, name: str) -> ComponentPolicy {
+    let out = p.clone()
+    out.owner_param = name.clone()
+    out
+}
+
+pub fn ComponentPolicy.require_permission(p: ComponentPolicy, mask: u64) -> ComponentPolicy {
+    let out = p.clone()
+    out.require_permission = mask
+    out
+}
+
+pub fn ComponentPolicy.check(p: ComponentPolicy, check: Check) -> ComponentPolicy {
+    let out = p.clone()
+    out.checks.push(check.clone())
+    out
+}
+
+pub fn ComponentPolicy.guard(p: ComponentPolicy, guard: Guard) -> ComponentPolicy {
+    let out = p.clone()
+    out.guards.push(guard)
+    out
+}
+
+pub fn ComponentPolicy.middleware(p: ComponentPolicy, middleware: Middleware) -> ComponentPolicy {
+    let out = p.clone()
+    out.middleware.push(middleware.clone())
+    out
+}
+
+pub fn ComponentPolicy.cooldown(p: ComponentPolicy, ms: u64, scope: str) -> ComponentPolicy {
+    let out = p.clone()
+    out.cooldown = Cooldown { ms: ms, scope: scope.clone() }
+    out
+}
+
+pub fn ComponentPolicy.ack(p: ComponentPolicy, strategy: AckStrategy) -> ComponentPolicy {
+    let out = p.clone()
+    out.ack = strategy
+    out
+}
+
+/// Request a private deferred acknowledgement for this component policy when it is applied to an
+/// effectful route.
+pub fn ComponentPolicy.defer_ephemeral(p: ComponentPolicy) -> ComponentPolicy {
+    let out = p.clone()
+    out.defer_ephemeral = true
+    out
+}
+
+/// Apply a fluent [[ComponentPolicy]] to a component route, returning a copy. Cooldown bounds and
+/// the 16-middleware bound are validated; ownership/pattern validity is still enforced when the
+/// route is registered. Existing route fields are replaced by the policy values.
+pub fn ComponentRoute.with_policy(r: ComponentRoute, policy: ComponentPolicy) -> Result<ComponentRoute, str> {
+    if policy.cooldown.ms > 86_400_000u64 || (policy.cooldown.scope != "user" && policy.cooldown.scope != "channel" && policy.cooldown.scope != "guild") {
+        return .Err("invalid cooldown")
+    }
+    if policy.middleware.len() > 16u64 {
+        return .Err("invalid middleware")
+    }
+    let out = r.clone()
+    out.owner_param = policy.owner_param.clone()
+    out.require_permission = policy.require_permission
+    out.checks = policy.checks.clone()
+    out.guards = policy.guards.clone()
+    out.middleware = policy.middleware.clone()
+    out.cooldown = policy.cooldown.clone()
+    out.ack = policy.ack
+    out.defer_ephemeral = policy.defer_ephemeral
+    .Ok(out)
+}
+
 /// Typed component context. `params` are decoded from the custom id for routing only; handlers
 /// must still verify resource ownership and authorization through `owner_matches`, checks, or
 /// their own server-side lookups.

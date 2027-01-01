@@ -140,6 +140,23 @@ let _ = bot.component_route(route)
 
 Patterns are colon-delimited; `{name}` captures one segment and a final `*` captures the remainder. Ownership, permission masks and checks are enforced server-side before the handler runs. Custom-id parameters are routing data only; handlers must still verify resource ownership through their own server-side lookups.
 
+Component routes also support the fluent policy style used for commands. `ComponentPolicy` covers ownership, permissions, checks, guards, middleware, cooldown, acknowledgement and private deferred behavior; `ComponentPolicy.from_command(policy)` reuses command policy defaults:
+
+```blood
+let policy = bdiscord.ComponentPolicy.new()
+    .owner_param("owner")
+    .require_permission(bdiscord.PERM_MANAGE_CHANNELS)
+    .check(bdiscord.Check.guild_only())
+    .middleware(bdiscord.Middleware { name: "audit", run: component_middleware })
+    .cooldown(1000u64, "user")
+    .defer_ephemeral()
+let route = bdiscord.ComponentRoute.new("button", "tour:{owner}:{id}", component)
+let .Ok(route) = route.with_policy(policy) else { return }
+let _ = bot.component_route(route)
+```
+
+Existing `ComponentRoute.owner_param`, `require_permission`, `check`, `cooldown` and direct field assignments remain supported. Denied component interactions stay private (ephemeral) and do not run the handler. Mounting a module preserves the route's policy fields (ownership, permission, cooldown, acknowledgement and private deferred behavior) and prepends module guards/middleware before route guards/middleware.
+
 ## 5. Acknowledgement-first deferred plans
 
 Blood function pointers cannot cross the bounded worker queues, so deferred work is a bounded `DeferredPlan` rather than an arbitrary callback:
