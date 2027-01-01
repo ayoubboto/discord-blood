@@ -1,0 +1,192 @@
+/// Gateway reliability primitives: failure classification, deterministic jittered reconnect
+/// backoff and identifier-free reliability diagnostics.
+namespace bdiscord;
+
+/// Coarse classification of a Gateway failure. Used for counters, retry decisions and
+/// diagnostics only; the classification never carries peer text, tokens or identifiers.
+@derive(Copy, std.Eq, std.Show)
+pub enum GatewayFailureClass {
+    Fatal,
+    InvalidSession,
+    ServerReconnect,
+    Heartbeat,
+    Transport,
+    Protocol,
+    Timeout,
+    Graceful,
+}
+
+pub fn gateway_failure_label(c: GatewayFailureClass) -> str {
+    if c is .Fatal { return "fatal" }
+    if c is .InvalidSession { return "invalid_session" }
+    if c is .ServerReconnect { return "server_reconnect" }
+    if c is .Heartbeat { return "heartbeat" }
+    if c is .Transport { return "transport" }
+    if c is .Protocol { return "protocol" }
+    if c is .Timeout { return "timeout" }
+    "graceful"
+}
+
+/// Fatal failures stop the run; a graceful disconnect is an intentional completion. All other
+/// classes are transient Gateway/transport failures that may reconnect.
+pub fn gateway_failure_retryable(c: GatewayFailureClass) -> bool {
+    !(c is .Fatal) && !(c is .Graceful)
+}
+
+/// Classifies a documented Gateway close code. 4004 and 4010-4014 are fatal authentication,
+/// shard and intent errors. 4007/4009 and 1000/1001 require a fresh session. Protocol-level
+/// close codes are distinguished from transient transport and reconnect requests.
+pub fn classify_close_failure(code: u16) -> GatewayFailureClass {
+    if is_fatal_close(code) { return .Fatal }
+    if fresh_session(code) || code == 1000u16 || code == 1001u16 { return .InvalidSession }
+    if code == 4001u16 || code == 4002u16 || code == 4003u16 || code == 4005u16 { return .Protocol }
+    if code == 4008u16 { return .ServerReconnect }
+    .Transport
+}
+
+/// Classifies a canonical disconnect reason recorded by the Gateway loop.
+pub fn classify_disconnect_reason(reason: str) -> GatewayFailureClass {
+    if reason == GW_DISCONNECT_FATAL { return .Fatal }
+    if reason == GW_DISCONNECT_INVALID_SESSION { return .InvalidSession }
+    if reason == GW_DISCONNECT_RECONNECT { return .ServerReconnect }
+    if reason == GW_DISCONNECT_MISSED_ACK { return .Heartbeat }
+    if reason == GW_DISCONNECT_GRACEFUL { return .Graceful }
+    if reason == "protocol" { return .Protocol }
+    .Transport
+}
+
+/// Classifies a structured Gateway transport error.
+pub fn classify_transport_failure(kind: GatewayTransportErrorKind) -> GatewayFailureClass {
+    if kind is .Fatal { return .Fatal }
+    if kind is .Protocol { return .Protocol }
+    if kind is .Timeout { return .Timeout }
+    if kind is .Closed { return .InvalidSession }
+    .Transport
+}
+
+/// Jitter strategy for reconnect delays. `Quarter` preserves the historical 25% subtractive
+/// jitter; `Equal` keeps half the delay and randomizes the other half; `Full` spreads the
+/// whole delay; `None` is deterministic.
+@derive(Copy, std.Eq, std.Show)
+pub enum BackoffJitter { None, Quarter, Equal, Full }
+
+/// Bounded exponential reconnect policy with deterministic jitter. The seed is supplied by the
+/// caller (for example a monotonic clock), keeping tests and offline replays reproducible.
+@derive(Copy, std.Eq, std.Show)
+pub struct ReconnectBackoffPolicy {
+    pub base_ms: u64 = 1_000u64,
+    pub max_ms: u64 = 10_000u64,
+    pub jitter: BackoffJitter = BackoffJitter.Quarter,
+}
+
+pub fn ReconnectBackoffPolicy.default() -> ReconnectBackoffPolicy {
+    ReconnectBackoffPolicy {}
+}
+
+pub fn ReconnectBackoffPolicy.validate(p: ReconnectBackoffPolicy) -> Result<(), str> {
+    if p.base_ms == 0u64 || p.max_ms < p.base_ms || p.max_ms > 60_000u64 { return .Err("reconnect backoff out of range") }
+    .Ok(())
+}
+
+/// Unjittered exponential delay for `attempt` (0-based), capped at `max_ms`.
+pub fn ReconnectBackoffPolicy.raw_ms(p: ReconnectBackoffPolicy, attempt: u64) -> u64 {
+    let base = if p.base_ms == 0u64 { 1u64 } else { p.base_ms }
+    let cap = if p.max_ms < base { base } else { p.max_ms }
+    let shift: u64 = if attempt > 16u64 { 16u64 } else { attempt }
+    let mult: u64 = 1u64 << shift
+    if base > cap / mult { cap } else { base * mult }
+}
+
+/// Jittered delay for `attempt`; always at least 1 ms and never above `max_ms`.
+pub fn ReconnectBackoffPolicy.delay(p: ReconnectBackoffPolicy, attempt: u64, seed: u64) -> u64 {
+    let raw = p.raw_ms(attempt)
+    let out = if p.jitter is .None {
+        raw
+    } else if p.jitter is .Quarter {
+        raw - jitter_offset(raw / 4u64, seed)
+    } else if p.jitter is .Equal {
+        raw / 2u64 + jitter_offset(raw - raw / 2u64, seed)
+    } else {
+        jitter_offset(raw, seed)
+    }
+    if out == 0u64 { 1u64 } else if out > p.max_ms && p.max_ms > 0u64 { p.max_ms } else { out }
+}
+
+/// Historical reconnect wait used by the Gateway loop: cap at 25% subtractive jitter.
+pub fn reconnect_wait_ms(backoff_ms: u64, seed: u64) -> u64 {
+    if backoff_ms <= 1u64 { return 1u64 }
+    let wait = backoff_ms - jitter_offset(backoff_ms / 4u64, seed)
+    if wait == 0u64 { 1u64 } else { wait }
+}
+
+/// Identifier-free reliability counters for one Gateway run. Latency/total values are
+/// nanoseconds; diagnostics expose counts and aggregates only.
+@derive(std.Eq, std.Show)
+pub struct GatewayReliabilityMetrics {
+    pub heartbeats_sent: u64 = 0u64,
+    pub heartbeat_acks: u64 = 0u64,
+    pub missed_acks: u64 = 0u64,
+    pub heartbeat_rtt_samples: u64 = 0u64,
+    pub heartbeat_rtt_total_ns: u64 = 0u64,
+    pub heartbeat_rtt_max_ns: u64 = 0u64,
+    pub last_heartbeat_rtt_ns: u64 = 0u64,
+    pub duplicate_events: u64 = 0u64,
+    pub ready_latency_samples: u64 = 0u64,
+    pub ready_latency_total_ns: u64 = 0u64,
+    pub ready_latency_max_ns: u64 = 0u64,
+    pub last_ready_latency_ns: u64 = 0u64,
+    pub connect_failures: u64 = 0u64,
+    pub reconnects: u64 = 0u64,
+    pub backoff_sleeps: u64 = 0u64,
+    pub backoff_total_ms: u64 = 0u64,
+    pub failures_fatal: u64 = 0u64,
+    pub failures_invalid_session: u64 = 0u64,
+    pub failures_server_reconnect: u64 = 0u64,
+    pub failures_heartbeat: u64 = 0u64,
+    pub failures_transport: u64 = 0u64,
+    pub failures_protocol: u64 = 0u64,
+    pub failures_graceful: u64 = 0u64,
+}
+
+/// Adds another run's reliability counters into this aggregate. Maxima take the larger value.
+pub fn GatewayReliabilityMetrics.merge(mut a: GatewayReliabilityMetrics, b: GatewayReliabilityMetrics) -> GatewayReliabilityMetrics {
+    a.heartbeats_sent += b.heartbeats_sent
+    a.heartbeat_acks += b.heartbeat_acks
+    a.missed_acks += b.missed_acks
+    a.heartbeat_rtt_samples += b.heartbeat_rtt_samples
+    a.heartbeat_rtt_total_ns += b.heartbeat_rtt_total_ns
+    if b.heartbeat_rtt_max_ns > a.heartbeat_rtt_max_ns { a.heartbeat_rtt_max_ns = b.heartbeat_rtt_max_ns }
+    if b.heartbeat_rtt_samples > 0u64 { a.last_heartbeat_rtt_ns = b.last_heartbeat_rtt_ns }
+    a.duplicate_events += b.duplicate_events
+    a.ready_latency_samples += b.ready_latency_samples
+    a.ready_latency_total_ns += b.ready_latency_total_ns
+    if b.ready_latency_max_ns > a.ready_latency_max_ns { a.ready_latency_max_ns = b.ready_latency_max_ns }
+    if b.ready_latency_samples > 0u64 { a.last_ready_latency_ns = b.last_ready_latency_ns }
+    a.connect_failures += b.connect_failures
+    a.reconnects += b.reconnects
+    a.backoff_sleeps += b.backoff_sleeps
+    a.backoff_total_ms += b.backoff_total_ms
+    a.failures_fatal += b.failures_fatal
+    a.failures_invalid_session += b.failures_invalid_session
+    a.failures_server_reconnect += b.failures_server_reconnect
+    a.failures_heartbeat += b.failures_heartbeat
+    a.failures_transport += b.failures_transport
+    a.failures_protocol += b.failures_protocol
+    a.failures_graceful += b.failures_graceful
+    a
+}
+
+/// Identifier-free JSON for structured logs and diagnostics pipelines.
+pub fn GatewayReliabilityMetrics.json(r: GatewayReliabilityMetrics) -> str {
+    let avg_hb: u64 = if r.heartbeat_rtt_samples == 0u64 { 0u64 } else { r.heartbeat_rtt_total_ns / r.heartbeat_rtt_samples }
+    let avg_ready: u64 = if r.ready_latency_samples == 0u64 { 0u64 } else { r.ready_latency_total_ns / r.ready_latency_samples }
+    let out: str = std.text.with_capacity(512u64)
+    out.push("{\"heartbeats_sent\":${r.heartbeats_sent},\"heartbeat_acks\":${r.heartbeat_acks},\"missed_acks\":${r.missed_acks}")
+    out.push(",\"heartbeat_rtt_samples\":${r.heartbeat_rtt_samples},\"heartbeat_rtt_avg_ns\":${avg_hb},\"heartbeat_rtt_max_ns\":${r.heartbeat_rtt_max_ns},\"last_heartbeat_rtt_ns\":${r.last_heartbeat_rtt_ns}")
+    out.push(",\"duplicate_events\":${r.duplicate_events}")
+    out.push(",\"ready_latency_samples\":${r.ready_latency_samples},\"ready_latency_avg_ns\":${avg_ready},\"ready_latency_max_ns\":${r.ready_latency_max_ns},\"last_ready_latency_ns\":${r.last_ready_latency_ns}")
+    out.push(",\"connect_failures\":${r.connect_failures},\"reconnects\":${r.reconnects},\"backoff_sleeps\":${r.backoff_sleeps},\"backoff_total_ms\":${r.backoff_total_ms}")
+    out.push(",\"failures\":{\"fatal\":${r.failures_fatal},\"invalid_session\":${r.failures_invalid_session},\"server_reconnect\":${r.failures_server_reconnect},\"heartbeat\":${r.failures_heartbeat},\"transport\":${r.failures_transport},\"protocol\":${r.failures_protocol},\"graceful\":${r.failures_graceful}}")
+    out.push("}")
+    out
+}

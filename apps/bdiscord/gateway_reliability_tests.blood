@@ -1,0 +1,305 @@
+namespace bdiscord;
+
+// v0.20.0: gateway failure classification, heartbeat/reconnect statistics, duplicate-event
+// accounting and deterministic jittered backoff.
+
+test "v020 gateway failure classification covers close codes transport errors and disconnect reasons" {
+    assert gateway_failure_label(classify_close_failure(4004u16)) == "fatal"
+    assert gateway_failure_label(classify_close_failure(4014u16)) == "fatal"
+    assert classify_close_failure(4014u16) is .Fatal
+    assert !gateway_failure_retryable(.Fatal)
+    assert classify_close_failure(4007u16) is .InvalidSession
+    assert classify_close_failure(4009u16) is .InvalidSession
+    assert classify_close_failure(1000u16) is .InvalidSession
+    assert classify_close_failure(1001u16) is .InvalidSession
+    assert classify_close_failure(4001u16) is .Protocol
+    assert classify_close_failure(4002u16) is .Protocol
+    assert classify_close_failure(4003u16) is .Protocol
+    assert classify_close_failure(4005u16) is .Protocol
+    assert classify_close_failure(4008u16) is .ServerReconnect
+    assert classify_close_failure(4000u16) is .Transport
+    assert classify_transport_failure(GatewayTransportErrorKind.Fatal) is .Fatal
+    assert classify_transport_failure(GatewayTransportErrorKind.Protocol) is .Protocol
+    assert classify_transport_failure(GatewayTransportErrorKind.Timeout) is .Timeout
+    assert classify_transport_failure(GatewayTransportErrorKind.Closed) is .InvalidSession
+    assert classify_transport_failure(GatewayTransportErrorKind.Transport) is .Transport
+    assert classify_disconnect_reason(GW_DISCONNECT_FATAL) is .Fatal
+    assert classify_disconnect_reason(GW_DISCONNECT_INVALID_SESSION) is .InvalidSession
+    assert classify_disconnect_reason(GW_DISCONNECT_RECONNECT) is .ServerReconnect
+    assert classify_disconnect_reason(GW_DISCONNECT_MISSED_ACK) is .Heartbeat
+    assert classify_disconnect_reason(GW_DISCONNECT_TRANSPORT) is .Transport
+    assert classify_disconnect_reason(GW_DISCONNECT_GRACEFUL) is .Graceful
+    assert gateway_failure_retryable(.Graceful) == false
+    assert gateway_failure_retryable(.Transport) && gateway_failure_retryable(.Heartbeat)
+    assert gateway_failure_label(.ServerReconnect) == "server_reconnect"
+    assert gateway_failure_label(.Timeout) == "timeout"
+}
+
+test "v020 reconnect backoff jitter is bounded deterministic and capped" {
+    let p = ReconnectBackoffPolicy.default()
+    assert ReconnectBackoffPolicy.validate(p).is_ok()
+    assert ReconnectBackoffPolicy.validate(ReconnectBackoffPolicy { base_ms: 0u64 }).is_err()
+    assert ReconnectBackoffPolicy.validate(ReconnectBackoffPolicy { base_ms: 2_000u64, max_ms: 1_000u64 }).is_err()
+    assert ReconnectBackoffPolicy.validate(ReconnectBackoffPolicy { max_ms: 60_001u64 }).is_err()
+    assert p.raw_ms(0u64) == 1_000u64 && p.raw_ms(1u64) == 2_000u64 && p.raw_ms(2u64) == 4_000u64
+    assert p.raw_ms(3u64) == 8_000u64 && p.raw_ms(4u64) == 10_000u64 && p.raw_ms(40u64) == 10_000u64
+    let none = ReconnectBackoffPolicy { jitter: .None }
+    assert none.delay(0u64, 123u64) == 1_000u64 && none.delay(4u64, 123u64) == 10_000u64
+    let quarter = ReconnectBackoffPolicy { jitter: .Quarter }
+    let equal = ReconnectBackoffPolicy { jitter: .Equal }
+    let full = ReconnectBackoffPolicy { jitter: .Full }
+    for seed in [0u64, 1u64, 7u64, 999u64, 123_456u64] {
+        let q1 = quarter.delay(2u64, seed)
+        let q2 = quarter.delay(2u64, seed)
+        assert q1 == q2 && q1 >= 3_000u64 && q1 <= 4_000u64
+        let e = equal.delay(2u64, seed)
+        assert e >= 2_000u64 && e <= 4_000u64
+        let f = full.delay(2u64, seed)
+        assert f >= 1u64 && f <= 4_000u64
+        assert quarter.delay(20u64, seed) <= 10_000u64
+        assert equal.delay(20u64, seed) >= 1u64 && equal.delay(20u64, seed) <= 10_000u64
+        assert full.delay(20u64, seed) >= 1u64 && full.delay(20u64, seed) <= 10_000u64
+        let legacy = reconnect_wait_ms(8_000u64, seed)
+        assert legacy >= 6_000u64 && legacy <= 8_000u64 && reconnect_wait_ms(0u64, seed) == 1u64
+    }
+    assert quarter.delay(0u64, 0u64) == 1_000u64
+    let small = ReconnectBackoffPolicy { base_ms: 2u64, max_ms: 4u64, jitter: .Full }
+    for seed in 0..20u64 {
+        let d = small.delay(3u64, seed)
+        assert d >= 1u64 && d <= 4u64
+    }
+}
+
+test "v020 reliability merge preserves last heartbeat and ready latency when incoming is empty" {
+    let sampled = GatewayReliabilityMetrics {
+        heartbeat_rtt_samples: 2u64,
+        heartbeat_rtt_total_ns: 700u64,
+        heartbeat_rtt_max_ns: 400u64,
+        last_heartbeat_rtt_ns: 300u64,
+        ready_latency_samples: 1u64,
+        ready_latency_total_ns: 1_000u64,
+        ready_latency_max_ns: 1_000u64,
+        last_ready_latency_ns: 1_000u64,
+        heartbeats_sent: 2u64,
+        heartbeat_acks: 2u64,
+    }
+    let empty = GatewayReliabilityMetrics {}
+    let kept = sampled.merge(empty.clone())
+    assert kept.last_heartbeat_rtt_ns == 300u64 && kept.last_ready_latency_ns == 1_000u64
+    assert kept.heartbeat_rtt_samples == 2u64 && kept.ready_latency_samples == 1u64
+    assert kept.heartbeat_rtt_total_ns == 700u64 && kept.ready_latency_total_ns == 1_000u64
+    let base = empty.clone()
+    let reverse = base.merge(sampled.clone())
+    assert reverse.last_heartbeat_rtt_ns == 300u64 && reverse.last_ready_latency_ns == 1_000u64
+    let newer = GatewayReliabilityMetrics { heartbeat_rtt_samples: 1u64, heartbeat_rtt_total_ns: 120u64, heartbeat_rtt_max_ns: 120u64, last_heartbeat_rtt_ns: 120u64, ready_latency_samples: 1u64, ready_latency_total_ns: 250u64, ready_latency_max_ns: 250u64, last_ready_latency_ns: 250u64 }
+    let updated = sampled.merge(newer)
+    assert updated.last_heartbeat_rtt_ns == 120u64 && updated.last_ready_latency_ns == 250u64
+    assert updated.heartbeat_rtt_samples == 3u64 && updated.heartbeat_rtt_max_ns == 400u64 && updated.ready_latency_max_ns == 1_000u64
+}
+
+test "v020 close-code and transport-error classification are wired into runtime counters" {
+    let s = GatewaySession.new(0u64, 1u64, 0u64)
+    s.begin(0u64)
+    assert s.on_close(4001u16) == "reconnect" && s.close_reason == GW_DISCONNECT_PROTOCOL
+    s.note_disconnect(s.close_reason)
+    assert s.reliability.failures_protocol == 1u64 && s.reliability.failures_transport == 0u64
+    let fresh = GatewaySession.new(0u64, 1u64, 0u64)
+    fresh.begin(0u64)
+    fresh.session_id = "sess"
+    assert fresh.on_close(4009u16) == "reconnect" && fresh.session_id == ""
+    fresh.note_disconnect(fresh.close_reason)
+    assert fresh.reliability.failures_invalid_session == 1u64 && fresh.reliability.failures_transport == 0u64
+    assert classify_transport_failure(GatewayTransportErrorKind.Protocol) is .Protocol
+    let policy = ReconnectBackoffPolicy { base_ms: 1_000u64, max_ms: 10_000u64, jitter: .Quarter }
+    let curve: Vec<u64> = [1_000u64, 2_000u64, 4_000u64, 8_000u64, 10_000u64]
+    for attempt in 0..5u64 {
+        for seed in [0u64, 3u64, 99u64, 7_123u64] {
+            let raw = curve[attempt]
+            assert policy.delay(attempt, seed) == reconnect_wait_ms(raw, seed)
+        }
+    }
+}
+
+test "v020 scripted protocol transport error increments protocol classification and resumes" {
+    let steps: Vec<ScriptStep> = [
+        script_hello_interval(2000u64),
+        script_ready(),
+        ScriptStep.Error { detail: "gateway protocol error", kind: GatewayTransportErrorKind.Protocol },
+        script_hello_interval(2000u64),
+        ScriptStep.Text { text: "{\"op\":0,\"s\":2,\"t\":\"RESUMED\",\"d\":{}}" },
+    ]
+    for i in 0..60u64 { steps.push(ScriptStep.Timeout) }
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    provide { std.sim.SimClockStore, std.sim.SimClock, ScriptedGateway(move steps, 100_000_000u64), RunLimits, RunDelivery, http.Client.Stub(move cfg), std.sys.Env.Fixed(move env), std.sys.Stdio.Capture } {
+        std.sim.ClockCtrl.advance(10_000_000_000u64)
+        let gate = std.sync.Channel.new<StartGate>(1)
+        let _ = gate.send(StartGate.new(SessionStartLimit { remaining: 1u64, max_concurrency: 1u64 }))
+        let urgent = std.sync.Channel.new<Delivery>(4)
+        let jobs = std.sync.Channel.new<Delivery>(4)
+        let bot = Client {}
+        let report = listen_loop(bot, "token", 4u64, urgent, jobs, gate)
+        assert report.ok && report.established
+        assert report.reliability.reconnects == 1u64
+        assert report.reliability.failures_protocol == 1u64
+        assert report.reliability.failures_transport == 0u64
+        assert report.metrics.resumed == 1u64
+        let diag = report.diagnostics_json()
+        assert diag.contains("\"protocol\":1") && !diag.contains("token")
+        let _ = std.sync.Channel.into_vec(move urgent)
+        let _ = std.sync.Channel.into_vec(move jobs)
+        let _ = std.sync.Channel.into_vec(move gate)
+    }
+}
+
+test "v020 heartbeat acknowledgements record rtt averages and missed ack accounting" {
+    let s = GatewaySession.new(0, 1, 0)
+    s.begin(100u64)
+    s.identified = true
+    s.interval_ns = 1_000u64
+    s.next_beat = 2_000u64
+    assert s.beat(1_000u64).contains("\"op\":1")
+    assert s.heartbeat_sent_ns == 1_000u64 && s.reliability.heartbeats_sent == 1u64
+    let .Ok(ack) = decode_json(r#"{"op":11}"#) else { assert false; return }
+    assert s.on_frame(ack, 1_250u64) == "ok"
+    assert s.reliability.heartbeat_acks == 1u64 && s.reliability.heartbeat_rtt_samples == 1u64
+    assert s.reliability.last_heartbeat_rtt_ns == 250u64 && s.reliability.heartbeat_rtt_total_ns == 250u64
+    assert s.heartbeat_sent_ns == 0u64
+    let .Ok(req) = decode_json(r#"{"op":1}"#) else { assert false; return }
+    assert s.on_frame(req, 5_000u64) == "send"
+    assert s.reliability.heartbeats_sent == 2u64 && s.heartbeat_sent_ns == 5_000u64
+    assert s.on_frame(ack, 5_400u64) == "ok"
+    assert s.reliability.heartbeat_rtt_max_ns == 400u64 && s.reliability.heartbeat_rtt_total_ns == 650u64
+    s.note_missed_ack()
+    assert s.reliability.missed_acks == 1u64 && s.heartbeat_sent_ns == 0u64
+    let m = s.reliability_metrics()
+    assert m.heartbeat_rtt_samples == 2u64 && m.heartbeat_acks == 2u64
+    let text = m.json()
+    let .Ok(v) = decode_json(text) else { assert false; return }
+    assert json_number(v, "heartbeats_sent") == "2" && json_number(v, "heartbeat_acks") == "2"
+    assert json_number(v, "missed_acks") == "1" && json_number(v, "heartbeat_rtt_avg_ns") == "325"
+    assert json_number(v, "heartbeat_rtt_max_ns") == "400"
+    assert !text.contains("token") && !text.contains("secret") && !text.contains("username")
+}
+
+test "v020 duplicate dispatch frames are counted and ready latency is measured" {
+    let s = GatewaySession.new(0, 1, 0)
+    s.begin(100u64)
+    let .Ok(hello) = decode_json(r#"{"op":10,"d":{"heartbeat_interval":41250}}"#) else { assert false; return }
+    assert s.on_frame(hello, 200u64) == "identify"
+    let _ = s.hello("tok", 300u64)
+    let .Ok(ready) = decode_json(r#"{"op":0,"s":1,"t":"READY","d":{"session_id":"sess","resume_gateway_url":"wss://gateway.discord.gg/","application":{"id":"9"},"user":{"username":"bot","id":"1"}}}"#) else { assert false; return }
+    assert s.on_frame(ready, 1_100u64) == "dispatch"
+    assert s.reliability.ready_latency_samples == 1u64 && s.reliability.last_ready_latency_ns == 1_000u64
+    assert s.reliability.ready_latency_total_ns == 1_000u64 && s.connection_started_ns == 0u64
+    assert s.on_frame(ready, 1_200u64) == "ignore" && s.reliability.duplicate_events == 1u64
+    let .Ok(next) = decode_json(r#"{"op":0,"s":2,"t":"MESSAGE_CREATE","d":{"channel_id":"3"}}"#) else { assert false; return }
+    assert s.on_frame(next, 1_300u64) == "dispatch" && s.seq == 2i64
+    let .Ok(older) = decode_json(r#"{"op":0,"s":1,"t":"MESSAGE_CREATE","d":{"channel_id":"3"}}"#) else { assert false; return }
+    assert s.on_frame(older, 1_400u64) == "ignore" && s.reliability.duplicate_events == 2u64
+    s.begin(2_000u64)
+    assert s.on_frame(hello, 2_100u64) == "resume" && s.connection_started_ns == 2_000u64
+    let _ = s.hello("tok", 2_200u64)
+    let .Ok(resumed) = decode_json(r#"{"op":0,"s":3,"t":"RESUMED","d":{}}"#) else { assert false; return }
+    assert s.on_frame(resumed, 2_600u64) == "dispatch"
+    assert s.reliability.ready_latency_samples == 2u64 && s.reliability.last_ready_latency_ns == 600u64
+    assert s.reliability.ready_latency_max_ns == 1_000u64 && s.reliability.ready_latency_total_ns == 1_600u64
+}
+
+test "v020 invalid session reconnect and close classifications update reliability metrics" {
+    let s = GatewaySession.new(4, 8, 1)
+    s.begin(0u64)
+    s.identified = true
+    s.session_id = "sess"
+    s.got_seq = true
+    s.seq = 7i64
+    let .Ok(inv) = decode_json(r#"{"op":9,"d":false}"#) else { assert false; return }
+    assert s.on_frame(inv, 10u64) == "reconnect" && s.session_id == "" && !s.got_seq
+    assert s.on_close(4000u16) == "reconnect"
+    s.note_disconnect(exit_disconnect("invalid_session"))
+    assert s.reliability.failures_invalid_session == 1u64
+    s.note_connect_failure()
+    assert s.reliability.connect_failures == 1u64 && s.reliability.failures_transport == 1u64
+    s.note_reconnect(750u64)
+    s.note_reconnect(1_500u64)
+    assert s.reliability.reconnects == 2u64 && s.reliability.backoff_sleeps == 2u64
+    assert s.reliability.backoff_total_ms == 2_250u64
+    s.note_disconnect(GW_DISCONNECT_FATAL)
+    s.note_disconnect(GW_DISCONNECT_RECONNECT)
+    s.note_disconnect(GW_DISCONNECT_MISSED_ACK)
+    s.note_disconnect(GW_DISCONNECT_GRACEFUL)
+    assert s.reliability.failures_fatal == 1u64 && s.reliability.failures_server_reconnect == 1u64
+    assert s.reliability.failures_heartbeat == 1u64 && s.reliability.failures_graceful == 1u64
+    let base = s.reliability_metrics()
+    let merged = base.merge(GatewayReliabilityMetrics { reconnects: 3u64, missed_acks: 2u64 })
+    assert merged.reconnects == 5u64 && merged.missed_acks == 2u64 && merged.failures_invalid_session == 1u64
+    assert merged.backoff_total_ms == 2_250u64
+}
+
+test "v020 run diagnostics expose reliability without transcripts or identifiers" {
+    let report = RunReport {
+        ok: true,
+        established: true,
+        completion: RUN_COMPLETED,
+        transcript: "gateway ready as secret-user (id 123)\n",
+        reliability: GatewayReliabilityMetrics {
+            heartbeats_sent: 4u64,
+            heartbeat_acks: 3u64,
+            missed_acks: 1u64,
+            heartbeat_rtt_samples: 3u64,
+            heartbeat_rtt_total_ns: 900u64,
+            heartbeat_rtt_max_ns: 400u64,
+            duplicate_events: 2u64,
+            reconnects: 1u64,
+            backoff_sleeps: 1u64,
+            backoff_total_ms: 800u64,
+            failures_transport: 1u64,
+        },
+    }
+    let text = report.diagnostics_json()
+    let .Ok(v) = decode_json(text) else { assert false; return }
+    let .Some(rel) = json_field(v, "reliability") else { assert false; return }
+    assert json_number(rel, "heartbeats_sent") == "4" && json_number(rel, "heartbeat_acks") == "3"
+    assert json_number(rel, "missed_acks") == "1" && json_number(rel, "duplicate_events") == "2"
+    assert json_number(rel, "reconnects") == "1" && json_number(rel, "heartbeat_rtt_avg_ns") == "300"
+    let .Some(fail) = json_field(rel, "failures") else { assert false; return }
+    assert json_number(fail, "transport") == "1"
+    assert !text.contains("secret-user") && !text.contains("123") && !text.contains("transcript")
+    let failed = merge_worker_failure(report, WorkerStatus { sends_failed: true })
+    assert failed.reliability.heartbeats_sent == 4u64 && failed.reliability.reconnects == 1u64
+    let again = RunReport { reliability: GatewayReliabilityMetrics { heartbeats_sent: 2u64 } }
+    assert !again.reliability.json().contains("token")
+}
+
+test "v020 scripted gateway records reconnect failure and heartbeat reliability counters" {
+    let steps: Vec<ScriptStep> = [
+        script_hello_interval(2000u64),
+        script_ready(),
+        ScriptStep.Error { detail: "gateway transport error", kind: GatewayTransportErrorKind.Transport },
+        script_hello_interval(2000u64),
+        ScriptStep.Text { text: "{\"op\":0,\"s\":2,\"t\":\"RESUMED\",\"d\":{}}" },
+    ]
+    for i in 0..40u64 { steps.push(ScriptStep.Timeout) }
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    provide { std.sim.SimClockStore, std.sim.SimClock, ScriptedGateway(move steps, 100_000_000u64), RunLimits, RunDelivery, http.Client.Stub(move cfg), std.sys.Env.Fixed(move env), std.sys.Stdio.Capture } {
+        std.sim.ClockCtrl.advance(10_000_000_000u64)
+        let gate = std.sync.Channel.new<StartGate>(1)
+        let _ = gate.send(StartGate.new(SessionStartLimit { remaining: 1u64, max_concurrency: 1u64 }))
+        let urgent = std.sync.Channel.new<Delivery>(4)
+        let jobs = std.sync.Channel.new<Delivery>(4)
+        let bot = Client {}
+        let report = listen_loop(bot, "token", 4u64, urgent, jobs, gate)
+        assert report.ok && report.established
+        assert report.reliability.reconnects == 1u64
+        assert report.reliability.failures_transport >= 1u64
+        assert report.reliability.ready_latency_samples == 2u64
+        assert report.reliability.ready_latency_max_ns > 0u64
+        assert report.reliability.heartbeats_sent >= 1u64
+        let diag = report.diagnostics_json()
+        assert diag.contains("\"reliability\"") && !diag.contains("token") && !diag.contains("session_id")
+        let _ = std.sync.Channel.into_vec(move urgent)
+        let _ = std.sync.Channel.into_vec(move jobs)
+        let _ = std.sync.Channel.into_vec(move gate)
+    }
+}

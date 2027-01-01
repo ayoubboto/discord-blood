@@ -604,8 +604,10 @@ priv fn listen_loop_controlled_presence_bridge(bot: Client, token: str, seconds:
             .Err(m) => {
                 out.push("gateway connect failed: $m\n")
                 cap_log(mut out)
+                machine.note_connect_failure()
                 if std.sys.Clock.now() + machine.backoff_ms * 1_000_000u64 < deadline {
-                    let wait_ms = machine.backoff_ms - jitter_offset(machine.backoff_ms / 4,std.sys.Clock.now())
+                    let wait_ms = reconnect_wait_ms(machine.backoff_ms, std.sys.Clock.now())
+                    machine.note_reconnect(wait_ms)
                     if sleep_or_stop(wait_ms, control) {
                         stopped = true
                         machine.stopping = true
@@ -636,7 +638,7 @@ priv fn listen_loop_controlled_presence_bridge(bot: Client, token: str, seconds:
             let _ = stream.sweep(now / 1_000_000u64)
             let due = machine.due(now)
             if due == "timeout" { out.push("Gateway HELLO timed out\n"); disc = "transport"; break }
-            if due == "lost" { out.push("heartbeat not acknowledged - reconnecting\n"); disc = "missed_ack"; break }
+            if due == "lost" { out.push("heartbeat not acknowledged - reconnecting\n"); machine.note_missed_ack(); disc = "missed_ack"; break }
             if due == "beat" {
                 let hb: str = machine.beat(now)
                 let hb_err: Option<str> = try {
@@ -813,10 +815,13 @@ priv fn listen_loop_controlled_presence_bridge(bot: Client, token: str, seconds:
                     // are re-evaluated at the top of the loop.
                     if m.kind is .Timeout { continue }
                     out.push("gateway error: $m\n")
-                    if m.kind is .Fatal {
+                    let fail_class = classify_transport_failure(m.kind)
+                    if fail_class is .Fatal {
                         machine.fatal = true
                         machine.stopping = true
                         disc = "fatal"
+                    } else if fail_class is .Protocol {
+                        disc = "protocol"
                     } else {
                         disc = "transport"
                     }
@@ -825,6 +830,7 @@ priv fn listen_loop_controlled_presence_bridge(bot: Client, token: str, seconds:
             }
         }
         let reason = exit_disconnect(disc)
+        machine.note_disconnect(reason)
         if closes_normally(reason) {
             // http.WsConn.close reports no handshake result: record only that a close frame was
             // requested, never that the peer confirmed it.
@@ -838,7 +844,8 @@ priv fn listen_loop_controlled_presence_bridge(bot: Client, token: str, seconds:
             out.push("gateway reconnecting within ${machine.backoff_ms} ms\n")
             cap_log(mut out)
             if std.sys.Clock.now() + machine.backoff_ms * 1_000_000u64 < deadline {
-                let wait_ms = machine.backoff_ms - jitter_offset(machine.backoff_ms / 4,std.sys.Clock.now())
+                let wait_ms = reconnect_wait_ms(machine.backoff_ms, std.sys.Clock.now())
+                machine.note_reconnect(wait_ms)
                 if sleep_or_stop(wait_ms, control) {
                     stopped = true
                     machine.stopping = true
@@ -869,6 +876,7 @@ priv fn listen_loop_controlled_presence_bridge(bot: Client, token: str, seconds:
     report.tasks = task_metrics
     report.close = close_state.clone()
     report.presence = pacer.metrics()
+    report.reliability = machine.reliability_metrics()
     report
 }
 
@@ -941,8 +949,10 @@ priv fn listen_loop_effectful_controlled_presence_bridge(bot: Client, token: str
             .Err(m) => {
                 out.push("gateway connect failed: $m\n")
                 cap_log(mut out)
+                machine.note_connect_failure()
                 if std.sys.Clock.now() + machine.backoff_ms * 1_000_000u64 < deadline {
-                    let wait_ms = machine.backoff_ms - jitter_offset(machine.backoff_ms / 4,std.sys.Clock.now())
+                    let wait_ms = reconnect_wait_ms(machine.backoff_ms, std.sys.Clock.now())
+                    machine.note_reconnect(wait_ms)
                     if sleep_or_stop(wait_ms, control) {
                         stopped = true
                         machine.stopping = true
@@ -973,7 +983,7 @@ priv fn listen_loop_effectful_controlled_presence_bridge(bot: Client, token: str
             let _ = stream.sweep(now / 1_000_000u64)
             let due = machine.due(now)
             if due == "timeout" { out.push("Gateway HELLO timed out\n"); disc = "transport"; break }
-            if due == "lost" { out.push("heartbeat not acknowledged - reconnecting\n"); disc = "missed_ack"; break }
+            if due == "lost" { out.push("heartbeat not acknowledged - reconnecting\n"); machine.note_missed_ack(); disc = "missed_ack"; break }
             if due == "beat" {
                 let hb: str = machine.beat(now)
                 let hb_err: Option<str> = try {
@@ -1150,10 +1160,13 @@ priv fn listen_loop_effectful_controlled_presence_bridge(bot: Client, token: str
                     // are re-evaluated at the top of the loop.
                     if m.kind is .Timeout { continue }
                     out.push("gateway error: $m\n")
-                    if m.kind is .Fatal {
+                    let fail_class = classify_transport_failure(m.kind)
+                    if fail_class is .Fatal {
                         machine.fatal = true
                         machine.stopping = true
                         disc = "fatal"
+                    } else if fail_class is .Protocol {
+                        disc = "protocol"
                     } else {
                         disc = "transport"
                     }
@@ -1162,6 +1175,7 @@ priv fn listen_loop_effectful_controlled_presence_bridge(bot: Client, token: str
             }
         }
         let reason = exit_disconnect(disc)
+        machine.note_disconnect(reason)
         if closes_normally(reason) {
             // http.WsConn.close reports no handshake result: record only that a close frame was
             // requested, never that the peer confirmed it.
@@ -1175,7 +1189,8 @@ priv fn listen_loop_effectful_controlled_presence_bridge(bot: Client, token: str
             out.push("gateway reconnecting within ${machine.backoff_ms} ms\n")
             cap_log(mut out)
             if std.sys.Clock.now() + machine.backoff_ms * 1_000_000u64 < deadline {
-                let wait_ms = machine.backoff_ms - jitter_offset(machine.backoff_ms / 4,std.sys.Clock.now())
+                let wait_ms = reconnect_wait_ms(machine.backoff_ms, std.sys.Clock.now())
+                machine.note_reconnect(wait_ms)
                 if sleep_or_stop(wait_ms, control) {
                     stopped = true
                     machine.stopping = true
@@ -1206,6 +1221,7 @@ priv fn listen_loop_effectful_controlled_presence_bridge(bot: Client, token: str
     report.tasks = task_metrics
     report.close = close_state.clone()
     report.presence = pacer.metrics()
+    report.reliability = machine.reliability_metrics()
     report
 }
 
