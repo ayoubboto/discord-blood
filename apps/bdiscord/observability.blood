@@ -100,7 +100,7 @@ pub fn RuntimeObservability.from_run(report: RunReport, control: RunControl, now
         tasks: report.tasks,
         effect: report.effect.clone(),
         background: report.background.clone(),
-        presence: report.presence,
+        presence: report.presence.clone(),
         shutdown: shutdown,
         queues: q,
     }
@@ -139,7 +139,7 @@ pub fn RuntimeObservability.from_supervisor(report: ShardSupervisorReport, contr
         tasks: report.tasks,
         effect: report.effect.clone(),
         background: report.background.clone(),
-        presence: report.presence,
+        presence: report.presence.clone(),
         health: report.health.clone(),
         rolling: report.rolling.clone(),
         identify_budget: report.identify_budget,
