@@ -1,4 +1,4 @@
-namespace bdiscord;
+﻿namespace bdiscord;
 
 // v0.18.0: Mentionable option support in derived commands.
 
@@ -101,6 +101,105 @@ test "v018 derived named permissions and command policy helpers compose" {
     assert bot.help_text().contains("/v018-lock - Restrict a command with named permissions. [permission 8194]")
     let inferred = CommandPolicy.new().ack(AckStrategy.DeferUpdate)
     assert inferred.ack is AckStrategy.DeferUpdate
+}
+
+/// Restrict a command with high permission names (bits 48-52).
+@derive(Copy, Command)
+@Command(name: "v018-high-perms", permissions: "set_voice_channel_status,send_polls,use_external_apps,pin_messages,bypass_slowmode")
+pub struct HighPermissionDecl {
+}
+
+test "v018 named permissions map to shared constants and detect zero conflicts" {
+    let pairs: Vec<(str, u64)> = [
+        ("create_instant_invite", PERM_CREATE_INSTANT_INVITE),
+        ("kick_members", PERM_KICK_MEMBERS),
+        ("ban_members", PERM_BAN_MEMBERS),
+        ("administrator", PERM_ADMINISTRATOR),
+        ("manage_channels", PERM_MANAGE_CHANNELS),
+        ("manage_guild", PERM_MANAGE_GUILD),
+        ("add_reactions", PERM_ADD_REACTIONS),
+        ("view_audit_log", PERM_VIEW_AUDIT_LOG),
+        ("priority_speaker", PERM_PRIORITY_SPEAKER),
+        ("stream", PERM_STREAM),
+        ("view_channel", PERM_VIEW_CHANNEL),
+        ("send_messages", PERM_SEND_MESSAGES),
+        ("send_tts_messages", PERM_SEND_TTS_MESSAGES),
+        ("manage_messages", PERM_MANAGE_MESSAGES),
+        ("embed_links", PERM_EMBED_LINKS),
+        ("attach_files", PERM_ATTACH_FILES),
+        ("read_message_history", PERM_READ_MESSAGE_HISTORY),
+        ("mention_everyone", PERM_MENTION_EVERYONE),
+        ("use_external_emojis", PERM_USE_EXTERNAL_EMOJIS),
+        ("view_guild_insights", PERM_VIEW_GUILD_INSIGHTS),
+        ("connect", PERM_CONNECT),
+        ("speak", PERM_SPEAK),
+        ("mute_members", PERM_MUTE_MEMBERS),
+        ("deafen_members", PERM_DEAFEN_MEMBERS),
+        ("move_members", PERM_MOVE_MEMBERS),
+        ("use_vad", PERM_USE_VAD),
+        ("change_nickname", PERM_CHANGE_NICKNAME),
+        ("manage_nicknames", PERM_MANAGE_NICKNAMES),
+        ("manage_roles", PERM_MANAGE_ROLES),
+        ("manage_webhooks", PERM_MANAGE_WEBHOOKS),
+        ("manage_guild_expressions", PERM_MANAGE_GUILD_EXPRESSIONS),
+        ("use_application_commands", PERM_USE_APPLICATION_COMMANDS),
+        ("request_to_speak", PERM_REQUEST_TO_SPEAK),
+        ("manage_events", PERM_MANAGE_EVENTS),
+        ("manage_threads", PERM_MANAGE_THREADS),
+        ("create_public_threads", PERM_CREATE_PUBLIC_THREADS),
+        ("create_private_threads", PERM_CREATE_PRIVATE_THREADS),
+        ("use_external_stickers", PERM_USE_EXTERNAL_STICKERS),
+        ("send_messages_in_threads", PERM_SEND_MESSAGES_IN_THREADS),
+        ("use_embedded_activities", PERM_USE_EMBEDDED_ACTIVITIES),
+        ("moderate_members", PERM_MODERATE_MEMBERS),
+        ("view_creator_monetization_analytics", PERM_VIEW_CREATOR_MONETIZATION_ANALYTICS),
+        ("use_soundboard", PERM_USE_SOUNDBOARD),
+        ("create_guild_expressions", PERM_CREATE_GUILD_EXPRESSIONS),
+        ("create_events", PERM_CREATE_EVENTS),
+        ("use_external_sounds", PERM_USE_EXTERNAL_SOUNDS),
+        ("send_voice_messages", PERM_SEND_VOICE_MESSAGES),
+        ("set_voice_channel_status", PERM_SET_VOICE_CHANNEL_STATUS),
+        ("send_polls", PERM_SEND_POLLS),
+        ("use_external_apps", PERM_USE_EXTERNAL_APPS),
+        ("pin_messages", PERM_PIN_MESSAGES),
+        ("bypass_slowmode", PERM_BYPASS_SLOWMODE),
+    ]
+    assert pairs.len() == 52u64
+    let all_names = ""
+    let expected = 0u64
+    for i in 0..pairs.len() {
+        let name = pairs[i].0.clone()
+        let .Ok(bit) = command_permission_mask(Option.None, name) else { assert false; return }
+        assert bit == pairs[i].1
+        if i > 0u64 { all_names.push(",") }
+        all_names.push(name)
+        expected = expected | pairs[i].1
+    }
+    let .Ok(mask) = command_permission_mask(Option.None, all_names) else { assert false; return }
+    assert mask == expected
+
+    let .Ok(normalized) = command_permission_mask(Option.None, " MANAGE_MESSAGES, perm_kick_members, pin-messages ") else { assert false; return }
+    assert normalized == (PERM_MANAGE_MESSAGES | PERM_KICK_MEMBERS | PERM_PIN_MESSAGES)
+    assert command_permission_mask(Option.None, "set_voice_channel_status") is .Ok(PERM_SET_VOICE_CHANNEL_STATUS)
+    assert command_permission_mask(Option.None, "send_polls") is .Ok(PERM_SEND_POLLS)
+    assert command_permission_mask(Option.None, "use_external_apps") is .Ok(PERM_USE_EXTERNAL_APPS)
+    assert command_permission_mask(Option.None, "pin_messages") is .Ok(PERM_PIN_MESSAGES)
+    assert command_permission_mask(Option.None, "bypass_slowmode") is .Ok(PERM_BYPASS_SLOWMODE)
+    assert command_permission_mask(Option.None, "not_a_permission").is_err()
+    assert command_permission_mask(Option.None, "manage_messages,").is_err()
+    assert command_permission_mask(Option.None, ",").is_err()
+    assert command_permission_mask(Option.None, "").is_ok()
+    assert command_permission_mask(Option.Some(0i64), "manage_messages").is_err()
+    assert command_permission_mask(Option.Some(8192i64), "manage_messages").is_err()
+    assert command_permission_mask(Option.Some(-1i64), "").is_err()
+    let .Ok(zero) = command_permission_mask(Option.Some(0i64), "") else { assert false; return }
+    assert zero == 0u64
+    let .Ok(numeric) = command_permission_mask(Option.Some(8192i64), "") else { assert false; return }
+    assert numeric == PERM_MANAGE_MESSAGES
+
+    let .Ok(high) = HighPermissionDecl.command_spec() else { assert false; return }
+    let expected_high = PERM_SET_VOICE_CHANNEL_STATUS | PERM_SEND_POLLS | PERM_USE_EXTERNAL_APPS | PERM_PIN_MESSAGES | PERM_BYPASS_SLOWMODE
+    assert high.default_member_permissions == "${expected_high}"
 }
 
 test "v018 derived mentionable works through command registration and simulator" {
