@@ -332,6 +332,9 @@ pub struct CommandContext {
     pub subcommand: str = "",
     pub options: CommandOptions,
     pub now_ms: u64 = 0u64,
+    /// Declared `autocomplete: true` option names for derived autocomplete routes; empty for
+    /// manual (`Client.autocomplete_typed`) routes and non-autocomplete contexts.
+    pub autocomplete_options: Vec<str> = [],
     /// Cooperative cancellation token supplied by the effectful runtime; `.None` for pure handlers.
     pub cancel: Option<std.tasks.CancelToken> = .None,
     /// Absolute deadline in milliseconds for effectful handlers; 0 means no deadline.
@@ -473,13 +476,71 @@ pub fn CommandContext.focused_is(ctx: CommandContext, name: str) -> bool {
     ctx.event.focused == name
 }
 
+/// Declared `autocomplete: true` option names for this derived route, or an empty list for
+/// manual routes without declared metadata.
+pub fn CommandContext.autocomplete_option_names(ctx: CommandContext) -> Vec<str> {
+    ctx.autocomplete_options.clone()
+}
+
+/// Whether the focused option is one of the declared `autocomplete: true` options for a derived
+/// route. Manual routes without metadata report false (they have no declared option list).
+pub fn CommandContext.focused_option_declared(ctx: CommandContext) -> bool {
+    if ctx.event.focused.len() == 0u64 { return false }
+    for i in 0..ctx.autocomplete_options.len() {
+        if ctx.autocomplete_options[i] == ctx.event.focused { return true }
+    }
+    false
+}
+
+priv fn autocomplete_route_options_valid(options: Vec<str>) -> bool {
+    for i in 0..options.len() {
+        if !valid_key(options[i]) { return false }
+        for j in 0..i { if options[i] == options[j] { return false } }
+    }
+    true
+}
+
 /// Register a typed autocomplete route for `command` on a client. Existing manual
 /// `Client.on("autocomplete", command, fn(Event) -> Reply)` routes remain supported; if both
-/// exist, the first registered matching route handles the event.
+/// exist, the first registered matching route handles the event. This overload accepts any
+/// focused option (no declared metadata).
 pub fn Client.autocomplete_typed(mut bot: Client, command: str, handler: fn(CommandContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    bot.autocomplete_typed_options(command, [], handler)
+}
+
+priv fn autocomplete_scopes_valid(scopes: Vec<AutocompleteScope>) -> bool {
+    for i in 0..scopes.len() {
+        let path = scopes[i].path.clone()
+        if path != autocomplete_normalize_path(path) { return false }
+        if !autocomplete_route_options_valid(scopes[i].options) { return false }
+        if path.len() > 0u64 {
+            let tokens = path.split(" ")
+            for j in 0..tokens.len() {
+                if !valid_key(tokens[j]) { return false }
+            }
+        }
+        for j in 0..i {
+            if scopes[i].path == scopes[j].path { return false }
+        }
+    }
+    true
+}
+
+/// Register a typed autocomplete route with declared autocomplete option names. Focused options
+/// outside `options` are rejected with an empty choice list before invoking the handler.
+pub fn Client.autocomplete_typed_options(mut bot: Client, command: str, options: Vec<str>, handler: fn(CommandContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    bot.autocomplete_typed_scopes(command, options, [], handler)
+}
+
+/// Register a typed autocomplete route with both flat option names and subcommand/group-scoped
+/// metadata. Scoped metadata takes precedence during dispatch; `options` remains the compatibility
+/// flat list and must still be non-empty valid names when provided.
+pub fn Client.autocomplete_typed_scopes(mut bot: Client, command: str, options: Vec<str>, scopes: Vec<AutocompleteScope>, handler: fn(CommandContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
     if std.text.char_count(command) == 0u64 || std.text.char_count(command) > 100u64 {
         return .Err("invalid autocomplete route")
     }
+    if !autocomplete_route_options_valid(options) { return .Err("invalid autocomplete options") }
+    if !autocomplete_scopes_valid(scopes) { return .Err("invalid autocomplete scopes") }
     for r in bot.routes.view_of() {
         if r.kind == "autocomplete" && r.key == command && r.typed_auto is .Some(_) {
             return .Err("duplicate autocomplete route")
@@ -490,16 +551,36 @@ pub fn Client.autocomplete_typed(mut bot: Client, command: str, handler: fn(Comm
         key: command.clone(),
         handle: unavailable_event,
         typed_auto: .Some(handler),
+        autocomplete_options: options.clone(),
+        autocomplete_scopes: scopes.clone(),
     })
     .Ok(())
 }
 
 /// Register a typed autocomplete route on a module. Duplicate autocomplete routes invalidate the
-/// module, matching duplicate command validation.
+/// module, matching duplicate command validation. This overload accepts any focused option.
 pub fn CommandModule.autocomplete_typed(mut m: CommandModule, command: str, handler: fn(CommandContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    m.autocomplete_typed_options(command, [], handler)
+}
+
+/// Register a typed autocomplete route with declared autocomplete option names on a module.
+pub fn CommandModule.autocomplete_typed_options(mut m: CommandModule, command: str, options: Vec<str>, handler: fn(CommandContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    m.autocomplete_typed_scopes(command, options, [], handler)
+}
+
+/// Register a typed autocomplete route with scoped subcommand/group metadata on a module.
+pub fn CommandModule.autocomplete_typed_scopes(mut m: CommandModule, command: str, options: Vec<str>, scopes: Vec<AutocompleteScope>, handler: fn(CommandContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
     if std.text.char_count(command) == 0u64 || std.text.char_count(command) > 100u64 {
         m.invalid = true
         return .Err("invalid autocomplete route")
+    }
+    if !autocomplete_route_options_valid(options) {
+        m.invalid = true
+        return .Err("invalid autocomplete options")
+    }
+    if !autocomplete_scopes_valid(scopes) {
+        m.invalid = true
+        return .Err("invalid autocomplete scopes")
     }
     for r in m.routes.view_of() {
         if r.kind == "autocomplete" && r.key == command {
@@ -512,6 +593,8 @@ pub fn CommandModule.autocomplete_typed(mut m: CommandModule, command: str, hand
         key: command.clone(),
         handle: unavailable_event,
         typed_auto: .Some(handler),
+        autocomplete_options: options.clone(),
+        autocomplete_scopes: scopes.clone(),
     })
     .Ok(())
 }
