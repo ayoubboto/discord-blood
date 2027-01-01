@@ -5,19 +5,28 @@ single-process shard supervisor. It extends the planning primitives from
 [SHARDING-SCALABILITY.md](SHARDING-SCALABILITY.md) without changing existing supervisor entry
 points.
 
-## New supervisor entry point
+## Supervisor entry points
 
-`rolling_supervisor.blood` adds:
+`rolling_supervisor.blood` adds the non-effectful supervisor entry points:
 
 - `Client.run_shards_rolling_restart_controlled_with_transport(bot, token, seconds, config, rolling, control)`
 - `Client.run_shards_rolling_restart_controlled_with_transport_factory(...)`
 
-Both launch all discovered shards through the existing `ShardClientFactory` and
-`run_report_with_limits_transport` path, wait for all shards to confirm initial READY/RESUMED,
-then restart each shard once in controlled batches while the remaining shards keep serving.
-After the rolling cycle completes, shards continue serving until the requested run duration
-or an external stop/fatal failure. The pure non-effectful runtime is implemented; an
-effectful rolling variant is not added in this batch.
+`rolling_effectful.blood` adds the effectful supervisor entry points:
+
+- `Client.run_shards_rolling_restart_controlled_effectful_with_transport(...)`
+- `Client.run_shards_rolling_restart_controlled_effectful_with_transport_factory(...)`
+- `Client.run_shards_rolling_restart_controlled_effectful_jobs_with_transport(...)`
+- `Client.run_shards_rolling_restart_controlled_effectful_jobs_with_transport_factory(...)`
+
+All variants launch all discovered shards through the existing `ShardClientFactory` and
+per-shard Gateway runner path, wait for all shards to confirm initial READY/RESUMED, then
+restart each shard once in controlled batches while remaining shards keep serving. The
+effectful variants use `run_report_with_limits_effectful` with a per-shard
+`HandlerRuntime.Live`, preserving shard identity/configuration, isolated event/effect/ack
+workers, per-generation worker shutdown/join and handler lifecycle. After the rolling cycle
+completes, shards continue serving until the requested run duration or an external
+stop/fatal failure.
 
 ## Configuration
 
@@ -83,10 +92,15 @@ readiness with stagger/drain and rolling-phase operation timeout checks, disconn
 clearing, readiness timeout fail-closed behavior and pre-cancelled control. A test transport
 advances simulated time deterministically without opening sockets.
 
+`rolling_effectful_tests.blood` covers effectful rolling restart execution with per-shard
+HandlerRuntime instances, readiness/budget accounting, factory entry point, worker cleanup
+counters, fail-closed readiness timeout and pre-cancelled control.
+
 ## Limits
 
 - Coordination remains single-process; cross-process shard ownership/coordinator leases are
   covered only by the in-memory shared-state provider foundation in this batch.
 - Rolling restart launches fresh IDENTIFY sessions after graceful closes; the operator must
   provide sufficient session-start budget and allow the 5.1 s bucket cooldown.
-- Effectful rolling restart integration is not included in this PR.
+- Effectful rolling restart uses the pure Gateway/worker lifecycle per generation and does not
+  add a shared cross-process coordinator; single-process coordination only.

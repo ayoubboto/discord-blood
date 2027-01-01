@@ -1,0 +1,113 @@
+namespace bdiscord;
+
+// v0.20.0 third batch: effectful rolling shard restart execution with readiness, availability,
+// cancellation, IDENTIFY budget rules and per-generation worker cleanup.
+
+priv layer RollingEffectFactory: ShardClientFactory {
+    fn make(shard_id: u64, shard_count: u64) -> Client {
+        let c = Client { intents: 1u64 }
+        c.shard_id = shard_id
+        c.shard_count = shard_count
+        c
+    }
+}
+
+priv layer RollingEffectApp: AppHandlers {
+    fn slash(ctx: CommandContext) -> Result<Reply, CommandError> { let _ = ctx; .Ok(Reply {}) }
+    fn component(ctx: ComponentContext) -> Result<Reply, CommandError> { let _ = ctx; .Ok(Reply {}) }
+    fn context_menu(ctx: ContextMenuContext) -> Result<Reply, CommandError> { let _ = ctx; .Ok(Reply {}) }
+    fn modal(ctx: CommandContext) -> Result<Reply, CommandError> { let _ = ctx; .Ok(Reply {}) }
+    fn autocomplete(ctx: CommandContext) -> Result<Reply, CommandError> { let _ = ctx; .Ok(Reply {}) }
+    fn event(ctx: EventContext) -> Result<Reply, CommandError> { let _ = ctx; .Ok(Reply {}) }
+}
+
+test "v020 effectful rolling restart restarts shards with readiness and budget rules" {
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    let runtime = RuntimeConfig { application_id: "9", guild_id: "7" }
+    provide { std.sim.SimClockStore, std.sim.SimClock, RollingTestGateway(50_000_000u64, 0u64, 0u64), RateLimits.Local, http.Client.Stub(move cfg), http.LiteralLookup, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, std.tasks.Tasks = std.tasks.PoolTasks, RollingEffectApp, HandlerRuntime.Live("fixture", runtime), std.Log.Null } {
+        http.ClientStubCtrl.on_get("/api/v10/gateway/bot", 200, m5v15_discovery(2u64, 2u64, 2u64))
+        std.sim.ClockCtrl.advance(10_000_000_000u64)
+        let bot = Client { intents: 1u64 }
+        let control = RunControl.new()
+        let rolling = RollingRestartExecutionConfig { batch_size: 1u64, max_unavailable: 1u64, readiness_timeout_ms: 9_000u64, operation_timeout_ms: 30_000u64, max_restart_failures: 1u64 }
+        let report = bot.run_shards_rolling_restart_controlled_effectful_with_transport("fixture", 8u64, ShardSupervisorConfig {}, rolling, control)
+        assert report.rolling.ok && !report.rolling.failed && !report.rolling.cancelled && !report.rolling.timed_out
+        assert report.ok && report.shard_count == 2u64 && report.completed == 2u64
+        assert report.rolling.batches_completed == 2u64 && report.rolling.restarts_requested == 2u64 && report.rolling.restarts_ready == 2u64
+        assert report.rolling.max_unavailable_observed <= 1u64 && report.rolling.readiness_timeouts == 0u64
+        assert report.shards[0].attempts == 2u64 && report.shards[1].attempts == 2u64 && report.restarts == 2u64
+        for i in 0..2u64 {
+            assert !report.shards[i].report.worker_failed
+            assert report.shards[i].report.unfinished_jobs == 0u64 && report.shards[i].report.unfinished_effect_jobs == 0u64
+        }
+        assert report.health.len() == 2u64 && report.health[0].healthy && report.health[1].healthy
+        assert RtCtrl.connects() == 4u64 && RtCtrl.ready_emitted() == 4u64
+        let sent = RtCtrl.sent()
+        let ident0: u64 = 0u64
+        let ident1: u64 = 0u64
+        for f in sent.view_of() {
+            if f.contains("\"op\":2") && f.contains("\"shard\":[0,2]") { ident0 += 1u64 }
+            if f.contains("\"op\":2") && f.contains("\"shard\":[1,2]") { ident1 += 1u64 }
+        }
+        assert ident0 == 2u64 && ident1 == 2u64
+        assert report.identify_budget.remaining == 1u64 && report.identify_budget.generation == 6u64
+        let diag = report.diagnostics_json()
+        let .Ok(v) = decode_json(diag) else { assert false; return }
+        let .Some(rv) = json_field(v, "rolling") else { assert false; return }
+        assert json_bool(rv, "ok") && json_number(rv, "restarts_ready") == "2"
+        assert !diag.contains("transcript") && !diag.contains("token")
+    }
+}
+
+test "v020 effectful rolling restart factory variant preserves effective defaults" {
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    let runtime = RuntimeConfig { application_id: "9", guild_id: "7" }
+    provide { std.sim.SimClockStore, std.sim.SimClock, RollingTestGateway(50_000_000u64, 0u64, 0u64), RateLimits.Local, http.Client.Stub(move cfg), http.LiteralLookup, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, std.tasks.Tasks = std.tasks.PoolTasks, RollingEffectApp, RollingEffectFactory, HandlerRuntime.Live("fixture", runtime), std.Log.Null } {
+        http.ClientStubCtrl.on_get("/api/v10/gateway/bot", 200, m5v15_discovery(2u64, 2u64, 2u64))
+        std.sim.ClockCtrl.advance(10_000_000_000u64)
+        let bot = Client { intents: 1u64 }
+        let control = RunControl.new()
+        let rolling = RollingRestartExecutionConfig { batch_size: 1u64, max_unavailable: 1u64, readiness_timeout_ms: 9_000u64, operation_timeout_ms: 30_000u64, max_restart_failures: 1u64 }
+        let report = bot.run_shards_rolling_restart_controlled_effectful_with_transport_factory("fixture", 8u64, ShardSupervisorConfig {}, rolling, control)
+        assert report.rolling.ok && report.ok && report.shard_count == 2u64
+        assert report.rolling.batches_completed == 2u64 && report.rolling.restarts_ready == 2u64
+        assert RtCtrl.connects() == 4u64
+    }
+}
+
+test "v020 effectful rolling restart fail-closed readiness timeout and cancellation" {
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    let runtime = RuntimeConfig { application_id: "9", guild_id: "7" }
+    // Both initial generations become ready; replacement generations never become ready.
+    provide { std.sim.SimClockStore, std.sim.SimClock, RollingTestGateway(50_000_000u64, 2u64, 0u64), RateLimits.Local, http.Client.Stub(move cfg), http.LiteralLookup, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, std.tasks.Tasks = std.tasks.PoolTasks, RollingEffectApp, HandlerRuntime.Live("fixture", runtime), std.Log.Null } {
+        http.ClientStubCtrl.on_get("/api/v10/gateway/bot", 200, m5v15_discovery(2u64, 4u64, 2u64))
+        std.sim.ClockCtrl.advance(10_000_000_000u64)
+        let bot = Client { intents: 1u64 }
+        let control = RunControl.new()
+        let rolling = RollingRestartExecutionConfig { batch_size: 1u64, max_unavailable: 1u64, readiness_timeout_ms: 300u64, operation_timeout_ms: 30_000u64, max_restart_failures: 0u64 }
+        let report = bot.run_shards_rolling_restart_controlled_effectful_with_transport("fixture", 8u64, ShardSupervisorConfig {}, rolling, control)
+        assert !report.ok && report.rolling.enabled && !report.rolling.ok
+        assert report.rolling.failed && report.rolling.error == "restart_readiness_timeout"
+        assert report.rolling.readiness_timeouts == 1u64 && report.rolling.restart_failures == 1u64
+        assert report.rolling.restarts_requested == 1u64 && report.rolling.restarts_ready == 0u64
+    }
+
+    let cfg2 = http.ClientStubConfig.empty()
+    let env2 = std.sys.EnvMap.from_in(.Exact, [])?
+    let runtime2 = RuntimeConfig { application_id: "9", guild_id: "7" }
+    provide { std.sim.SimClockStore, std.sim.SimClock, RollingTestGateway(50_000_000u64, 0u64, 0u64), RateLimits.Local, http.Client.Stub(move cfg2), http.LiteralLookup, std.sys.Env.Fixed(move env2), std.sys.Stdio.Capture, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, std.tasks.Tasks = std.tasks.PoolTasks, RollingEffectApp, HandlerRuntime.Live("fixture", runtime2), std.Log.Null } {
+        http.ClientStubCtrl.on_get("/api/v10/gateway/bot", 200, m5v15_discovery(1u64, 2u64, 1u64))
+        std.sim.ClockCtrl.advance(10_000_000_000u64)
+        let bot = Client { intents: 1u64 }
+        let control = RunControl.new()
+        let _ = control.stop()
+        let report = bot.run_shards_rolling_restart_controlled_effectful_with_transport("fixture", 2u64, ShardSupervisorConfig {}, RollingRestartExecutionConfig.default(), control)
+        assert !report.ok && report.rolling.enabled && !report.rolling.ok
+        assert report.rolling.cancelled && report.rolling.error == "cancelled_before_ready"
+        assert report.rolling.restarts_requested == 0u64 && report.rolling.batches_completed == 0u64
+        assert RtCtrl.connects() == 0u64
+    }
+}
