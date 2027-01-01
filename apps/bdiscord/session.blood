@@ -92,6 +92,9 @@ pub struct RunReport {
     pub background: BackgroundJobMetrics = BackgroundJobMetrics {},
     /// Background jobs still queued when a cooperative stop ended the run.
     pub unfinished_background_jobs: u64 = 0,
+    /// True when the delivery/callback worker tasks failed or panicked during the run and
+    /// [[merge_worker_failure]] folded that failure into this report.
+    pub worker_failed: bool = false,
     /// Acknowledgement queue-wait and HTTP duration metrics for this run.
     pub ack_latency: AckLatencyMetrics = AckLatencyMetrics {},
     /// Presence update pacing counters for this run.
@@ -124,6 +127,7 @@ pub fn RunReport.diagnostics_json(r: RunReport) -> str {
     out.push(",\"effect\":{\"jobs_enqueued\":${r.effect.jobs_enqueued},\"jobs_completed\":${r.effect.jobs_completed},\"jobs_failed\":${r.effect.jobs_failed},\"jobs_timed_out\":${r.effect.jobs_timed_out},\"jobs_cancelled\":${r.effect.jobs_cancelled},\"queue_saturated\":${r.effect.queue_saturated},\"ack_deferred\":${r.effect.ack_deferred},\"ack_immediate\":${r.effect.ack_immediate},\"ack_failed\":${r.effect.ack_failed},\"authorization_denied\":${r.effect.authorization_denied},\"cooldown_denied\":${r.effect.cooldown_denied},\"ownership_denied\":${r.effect.ownership_denied},\"middleware_denied\":${r.effect.middleware_denied},\"rest_confirmed_success\":${r.effect.rest_confirmed_success},\"rest_confirmed_failure\":${r.effect.rest_confirmed_failure},\"rest_ambiguous\":${r.effect.rest_ambiguous},\"rest_not_sent\":${r.effect.rest_not_sent}}")
     out.push(",\"background\":{\"scheduled\":${r.background.scheduled},\"started\":${r.background.started},\"completed\":${r.background.completed},\"skipped\":${r.background.skipped},\"failed\":${r.background.failed},\"ambiguous\":${r.background.ambiguous},\"cancelled\":${r.background.cancelled},\"timed_out\":${r.background.timed_out},\"saturated\":${r.background.saturated},\"coalesced\":${r.background.coalesced},\"persist_failed\":${r.background.persist_failed},\"restored\":${r.background.restored}}")
     out.push(",\"unfinished_effect_jobs\":${r.unfinished_effect_jobs},\"unfinished_background_jobs\":${r.unfinished_background_jobs}")
+    out.push(",\"worker_failed\":${if r.worker_failed { "true" } else { "false" }}")
     out.push(",\"presence\":${r.presence.json()}")
     out.push(",\"ack_latency\":${r.ack_latency.json()}}")
     out
@@ -200,6 +204,7 @@ pub fn merge_worker_failure(move outcome: RunReport, workers: WorkerStatus) -> R
         unfinished_effect_jobs: outcome.unfinished_effect_jobs,
         background: outcome.background.clone(),
         unfinished_background_jobs: outcome.unfinished_background_jobs,
+        worker_failed: true,
         ack_latency: outcome.ack_latency.clone(),
         presence: outcome.presence,
         metrics: outcome.metrics,
