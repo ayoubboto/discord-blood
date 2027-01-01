@@ -1,4 +1,4 @@
-# Shared-state provider foundation (v0.20.0-preview second batch)
+# Shared-state provider foundation (v0.20.0-preview second and third batches)
 
 This guide documents the in-memory reference foundation for the shared-state direction proposed
 in [V020-SHARED-STATE-PROPOSAL.md](V020-SHARED-STATE-PROPOSAL.md). It adds no external
@@ -74,6 +74,12 @@ atomically:
 All rejected reservations leave remaining permits, bucket slots and generation unchanged.
 RESUME remains exempt from consuming permits at the Gateway layer.
 
+`rolling_restart_issue(lease_name, owner, fence, shard_id, shard_count,
+expected_generation, now_ms)` requires a live coordinator-role lease whose owner and fence match
+and whose exact issuance generation matches. Generic and shard-role leases are rejected as
+`wrong_role`; faults, stale/expired leases, invalid shards, stale generations and capacity
+rejections fail closed without advancing the issuance generation or changing records.
+
 ## In-memory reference provider
 
 `SharedStateStore` is a bounded, mutex-protected in-memory store with:
@@ -96,14 +102,15 @@ RESUME remains exempt from consuming permits at the Gateway layer.
 process only (a deterministic simulation of multiple logical workers). It is **not** actual
 cross-process coordination. A real deployment needs an external provider package implementing
 `SharedStateProvider` with durable/network shared storage; core `bdiscord` does not require or
-bundle such a package. Shared rate-limit provider/adapter work remains deferred; its semantics
-and failure defaults are derived from our own SDK (`rate_limits.blood`, `limits.blood`,
-`ratelimit.blood`) in
+bundle such a package. The optional in-memory shared rate-limit provider foundation is documented
+in [SHARED-RATE-LIMITS.md](SHARED-RATE-LIMITS.md); production cross-process rate-limit adapters
+remain deferred, with semantics and failure defaults derived from our own SDK
+(`rate_limits.blood`, `limits.blood`, `ratelimit.blood`) in
 [V020-SHARED-STATE-PROPOSAL.md](V020-SHARED-STATE-PROPOSAL.md).
 
-**Known foundation gaps to close in later work:** shared rate-limit provider coordination is not
-implemented, the in-memory store does not enforce clock-skew bounds beyond caller-supplied
-`now_ms`, and there is no real network/durable cross-process provider package in core. See
+**Deferred production distributed features:** the in-memory store and reference rate-limit
+provider do not enforce clock-skew bounds beyond caller-supplied `now_ms`, and core contains no
+real network/durable cross-process provider package. See
 [SHARED-STATE-RUNTIME.md](SHARED-STATE-RUNTIME.md) for the opt-in lease-loss, renewal and
 coordinator-fenced runtime integration.
 
@@ -113,5 +120,6 @@ coordinator-fenced runtime integration.
 assignment binding, cross-role configure/refresh rejection, cross-shard reservation rejection,
 the bounded lease record cap and expired-record reclamation, scheduler leadership, lease-gated
 IDENTIFY configure/refresh/reserve with stale-generation and fault rejection, generation/refresh/
-exhaustion semantics, invalid shard rejection, bounded expiring CAS state with versioned
-deletes, fault injection, secret-free diagnostics and the in-memory service layer.
+exhaustion semantics, invalid shard rejection, coordinator-fenced rolling-restart issuance with
+role/stale-fence/generation preservation, bounded expiring CAS state with versioned deletes,
+fault injection, secret-free diagnostics and the in-memory service layer.

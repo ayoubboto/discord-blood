@@ -6,6 +6,9 @@
 namespace bdiscord;
 
 pub const SHARED_DEFAULT_COORDINATOR_LEASE: str = "rolling:coordinator";
+/// Conservative local clock-skew margin subtracted from the lease TTL when computing a
+/// worker-local safe-until deadline. Provider-authoritative time still decides remote expiry.
+pub const SHARED_RUNTIME_SKEW_MARGIN_MS: u64 = 250u64;
 
 @derive(std.Eq, std.Show)
 pub struct SharedRuntimeConfig {
@@ -23,14 +26,26 @@ pub fn SharedRuntimeConfig.validate(c: SharedRuntimeConfig) -> Result<(), str> {
         let ch = c.owner_id.byte(i)
         if ch < 33u8 || ch > 126u8 { return .Err("owner_id out of range") }
     }
-    if c.lease_ttl_ms == 0u64 || c.lease_ttl_ms > 3_600_000u64 { return .Err("lease_ttl_ms out of range") }
-    if c.renew_interval_ms == 0u64 || c.renew_interval_ms >= c.lease_ttl_ms { return .Err("renew_interval_ms out of range") }
+    if c.lease_ttl_ms < 2u64 * SHARED_RUNTIME_SKEW_MARGIN_MS + 1_000u64 || c.lease_ttl_ms > 3_600_000u64 { return .Err("lease_ttl_ms out of range") }
+    if c.renew_interval_ms == 0u64 || c.renew_interval_ms > c.lease_ttl_ms / 3u64 { return .Err("renew_interval_ms out of range") }
     if c.coordinator_lease_name.len() == 0u64 || c.coordinator_lease_name.len() > 128u64 { return .Err("coordinator_lease_name out of range") }
     .Ok(())
 }
 
 pub fn shared_shard_lease_name(shard_id: u64) -> str {
     "shard:${shard_id}"
+}
+
+priv fn sr_safe_until(now_ms: u64, ttl_ms: u64) -> u64 {
+    if ttl_ms <= SHARED_RUNTIME_SKEW_MARGIN_MS { return now_ms }
+    let span = ttl_ms - SHARED_RUNTIME_SKEW_MARGIN_MS
+    if now_ms > std.u64.MAX - span { std.u64.MAX } else { now_ms + span }
+}
+
+/// True for provider replies that definitively terminate ownership rather than a transient
+/// outage. Transient failures may retry only until the local safe-until deadline.
+pub fn shared_lease_definitive_loss(reason: str) -> bool {
+    reason == "expired" || reason == "stale_owner" || reason == "missing" || reason == "missing_lease" || reason == "invalid_lease" || reason == "wrong_role"
 }
 
 @derive(std.Eq, std.Show)
@@ -41,21 +56,24 @@ pub struct SharedShardOwnership {
     pub lease_name: str = "",
     pub fence: u64 = 0u64,
     pub expires_ms: u64 = 0u64,
+    pub safe_until_ms: u64 = 0u64,
     pub acquired: bool = false,
     pub active: bool = false,
+    pub confirmed: bool = false,
     pub renewals: u64 = 0u64,
     pub reason: str = "",
 }
 
-/// Acquires exclusive shard ownership through the shared lease provider. Duplicate ownership,
-/// expired/released re-acquisition rules and provider faults are enforced by the provider and
-/// fail closed without granting ownership.
+/// Acquires exclusive shard-role ownership through the shared lease provider. Duplicate
+/// ownership, expired/released re-acquisition rules and provider faults are enforced by the
+/// provider and fail closed without granting ownership. The local safe-until deadline is
+/// derived conservatively from receipt time, TTL and the fixed skew margin.
 pub fn shared_acquire_shard_lease(shard_id: u64, shard_count: u64, owner: str, ttl_ms: u64, now_ms: u64) -> SharedShardOwnership needs { SharedStateProvider } {
     let lease_name = shared_shard_lease_name(shard_id)
     if shard_count == 0u64 || shard_count > 64u64 || shard_id >= shard_count {
         return SharedShardOwnership { shard_id: shard_id, shard_count: shard_count, owner: owner.clone(), lease_name: lease_name.clone(), reason: "invalid_shard" }
     }
-    let g = SharedStateProvider.lease_acquire(lease_name, owner, ttl_ms, now_ms)
+    let g = SharedStateProvider.lease_acquire_shard(shard_id, shard_count, owner, ttl_ms, now_ms)
     SharedShardOwnership {
         shard_id: shard_id,
         shard_count: shard_count,
@@ -63,36 +81,68 @@ pub fn shared_acquire_shard_lease(shard_id: u64, shard_count: u64, owner: str, t
         lease_name: lease_name.clone(),
         fence: g.fence,
         expires_ms: g.expires_ms,
+        safe_until_ms: if g.acquired { sr_safe_until(now_ms, ttl_ms) } else { 0u64 },
         acquired: g.acquired,
         active: g.acquired,
+        confirmed: g.acquired,
         renewals: 0u64,
         reason: g.reason.clone(),
     }
 }
 
 pub fn shared_renew_shard_lease(lease: SharedShardOwnership, ttl_ms: u64, now_ms: u64) -> SharedShardOwnership needs { SharedStateProvider } {
-    let g = SharedStateProvider.lease_renew(lease.lease_name, lease.owner, lease.fence, ttl_ms, now_ms)
     let out = lease.clone()
+    if !lease.acquired || !lease.active { return out }
+    if lease.safe_until_ms == 0u64 || now_ms >= lease.safe_until_ms {
+        out.acquired = false
+        out.active = false
+        out.confirmed = false
+        out.reason = "safe_until_expired"
+        return out
+    }
+    let g = SharedStateProvider.lease_renew(lease.lease_name, lease.owner, lease.fence, ttl_ms, now_ms)
     out.acquired = g.acquired
     out.reason = g.reason.clone()
     if g.acquired {
         out.expires_ms = g.expires_ms
         out.fence = g.fence
         out.active = true
+        out.confirmed = true
         out.renewals += 1u64
+        out.safe_until_ms = sr_safe_until(now_ms, ttl_ms)
     } else {
         out.active = false
+        out.confirmed = false
     }
     out
 }
 
-/// Renews ownership or marks the shard's lease lost on the shared RunControl. Loss clears the
-/// shard's readiness and makes the Gateway loop abort/invalidate local session state rather than
-/// performing a graceful close.
+/// Renews ownership and applies the failure default: transient provider failures keep the
+/// existing local safe-until deadline and can retry until then, while definitive loss or
+/// reaching safe-until marks the shard lost on the shared RunControl. Genuine loss clears the
+/// shard's readiness and makes the Gateway loop abort/invalidate local session state rather
+/// than performing a graceful close.
 pub fn shared_renew_or_mark_lost(lease: SharedShardOwnership, ttl_ms: u64, now_ms: u64, control: RunControl) -> SharedShardOwnership needs { SharedStateProvider } {
+    if !lease.active { return lease.clone() }
     let next = shared_renew_shard_lease(lease, ttl_ms, now_ms)
-    if !next.acquired { control.mark_lease_lost(next.shard_id) }
-    next
+    if next.acquired { return next }
+    let definitive = shared_lease_definitive_loss(next.reason)
+    let deadline_hit = lease.safe_until_ms == 0u64 || now_ms >= lease.safe_until_ms
+    if definitive || deadline_hit {
+        let lost = next.clone()
+        if !definitive { lost.reason = "safe_until_expired" }
+        lost.acquired = false
+        lost.active = false
+        lost.confirmed = false
+        control.mark_lease_lost(lost.shard_id)
+        return lost
+    }
+    let pending = lease.clone()
+    pending.active = true
+    pending.acquired = true
+    pending.confirmed = false
+    pending.reason = next.reason
+    pending
 }
 
 pub fn shared_release_shard_lease(lease: SharedShardOwnership) -> bool needs { SharedStateProvider } {
@@ -104,10 +154,13 @@ pub fn shared_release_shard_lease(lease: SharedShardOwnership) -> bool needs { S
 @derive(std.Eq, std.Show)
 pub struct SharedRollingCoordinatorState {
     pub acquired: bool = false,
+    pub confirmed: bool = false,
     pub owner: str = "",
     pub lease_name: str = "",
     pub fence: u64 = 0u64,
     pub expires_ms: u64 = 0u64,
+    pub safe_until_ms: u64 = 0u64,
+    pub renewals: u64 = 0u64,
     pub generation: u64 = 0u64,
     pub issued: u64 = 0u64,
     pub denied: u64 = 0u64,
@@ -115,13 +168,16 @@ pub struct SharedRollingCoordinatorState {
 }
 
 pub fn shared_rolling_coordinator_acquire(owner: str, lease_name: str, ttl_ms: u64, now_ms: u64) -> SharedRollingCoordinatorState needs { SharedStateProvider } {
-    let g = SharedStateProvider.lease_acquire(lease_name, owner, ttl_ms, now_ms)
+    let g = SharedStateProvider.lease_acquire_coordinator(lease_name, owner, ttl_ms, now_ms)
     SharedRollingCoordinatorState {
         acquired: g.acquired,
+        confirmed: g.acquired,
         owner: owner.clone(),
         lease_name: lease_name.clone(),
         fence: g.fence,
         expires_ms: g.expires_ms,
+        safe_until_ms: if g.acquired { sr_safe_until(now_ms, ttl_ms) } else { 0u64 },
+        renewals: 0u64,
         generation: 0u64,
         issued: 0u64,
         denied: 0u64,
@@ -129,9 +185,45 @@ pub fn shared_rolling_coordinator_acquire(owner: str, lease_name: str, ttl_ms: u
     }
 }
 
+/// Renews the rolling coordinator lease with safe-until semantics. A transient failure marks
+/// the lease unconfirmed so issuance stops immediately, but preserves the local safe-until
+/// deadline for bounded retries. Definitive rejection (stale owner/fence, missing/expired or
+/// invalid role) or reaching safe-until clears ownership immediately.
+pub fn shared_renew_rolling_coordinator(coord: SharedRollingCoordinatorState, ttl_ms: u64, now_ms: u64) -> SharedRollingCoordinatorState needs { SharedStateProvider } {
+    let out = coord.clone()
+    if !coord.acquired {
+        out.confirmed = false
+        return out
+    }
+    if coord.safe_until_ms == 0u64 || now_ms >= coord.safe_until_ms {
+        out.acquired = false
+        out.confirmed = false
+        out.safe_until_ms = 0u64
+        out.last_reason = "safe_until_expired"
+        return out
+    }
+    let g = SharedStateProvider.lease_renew(coord.lease_name, coord.owner, coord.fence, ttl_ms, now_ms)
+    if g.acquired {
+        out.expires_ms = g.expires_ms
+        out.confirmed = true
+        out.safe_until_ms = sr_safe_until(now_ms, ttl_ms)
+        out.renewals += 1u64
+        out.last_reason = "renewed"
+    } else {
+        out.confirmed = false
+        out.last_reason = g.reason.clone()
+        if shared_lease_definitive_loss(g.reason) {
+            out.acquired = false
+            out.safe_until_ms = 0u64
+        }
+    }
+    out
+}
+
 /// Service seam used by the rolling coordinator to gate every restart batch. The default Local
-/// implementation preserves existing single-process behavior; Shared enforces a live provider
-/// coordinator lease fence and exact issuance generation.
+/// implementation preserves existing single-process behavior; Shared requires a live,
+/// confirmed coordinator-role lease within its local safe-until deadline and an exact issuance
+/// generation.
 pub service RollingIssuanceGate {
     fn issue(shard_id: u64, shard_count: u64, now_ms: u64) -> bool;
 }
@@ -150,19 +242,36 @@ pub layer RollingIssuanceGate.Shared(move coord_state: std.sync.Shared<std.sync.
         std.sync.Shared.with_mutex<SharedRollingCoordinatorState, bool>(coord_state, |mut s: SharedRollingCoordinatorState| -> bool {
             if !s.acquired {
                 s.denied += 1u64
-                s.last_reason = "missing_lease"
+                if s.last_reason.len() == 0u64 { s.last_reason = "missing_lease" }
+                return false
+            }
+            if !s.confirmed {
+                s.denied += 1u64
+                if s.last_reason.len() == 0u64 { s.last_reason = "lease_unconfirmed" }
+                return false
+            }
+            if s.safe_until_ms == 0u64 || now_ms >= s.safe_until_ms {
+                s.acquired = false
+                s.confirmed = false
+                s.safe_until_ms = 0u64
+                s.denied += 1u64
+                s.last_reason = "safe_until_expired"
                 return false
             }
             let issue = SharedStateProvider.rolling_restart_issue(s.lease_name, s.owner, s.fence, shard_id, shard_count, s.generation, now_ms)
             if issue.issued {
                 s.generation = issue.generation
                 s.issued += 1u64
-                s.expires_ms = issue.issued_ms
                 s.last_reason = "issued"
                 true
             } else {
                 s.denied += 1u64
                 s.last_reason = issue.reason.clone()
+                if shared_lease_definitive_loss(issue.reason) {
+                    s.acquired = false
+                    s.confirmed = false
+                    s.safe_until_ms = 0u64
+                }
                 false
             }
         })
@@ -188,6 +297,7 @@ pub struct SharedRuntimeReport {
     pub shard_renewals: u64 = 0u64,
     pub lease_losses: u64 = 0u64,
     pub coordinator_owned: bool = false,
+    pub coordinator_renewals: u64 = 0u64,
     pub rolling_issued: u64 = 0u64,
     pub rolling_denied: u64 = 0u64,
     pub leases: Vec<SharedShardLeaseSummary> = [],
@@ -198,7 +308,7 @@ pub fn SharedRuntimeReport.json(r: SharedRuntimeReport) -> str {
     let out: str = std.text.with_capacity(1536u64)
     out.push("{\"ok\":${if r.ok { "true" } else { "false" }},\"invalid\":${if r.invalid { "true" } else { "false" }},\"error\":${json_string(r.error)}")
     out.push(",\"shards_acquired\":${r.shards_acquired},\"shards_released\":${r.shards_released},\"shard_renewals\":${r.shard_renewals},\"lease_losses\":${r.lease_losses}")
-    out.push(",\"rolling\":{\"coordinator_owned\":${if r.coordinator_owned { "true" } else { "false" }},\"issued\":${r.rolling_issued},\"denied\":${r.rolling_denied}}")
+    out.push(",\"rolling\":{\"coordinator_owned\":${if r.coordinator_owned { "true" } else { "false" }},\"coordinator_renewals\":${r.coordinator_renewals},\"issued\":${r.rolling_issued},\"denied\":${r.rolling_denied}}")
     out.push(",\"leases\":[")
     for i in 0..r.leases.len() {
         if i > 0u64 { out.push(",") }
@@ -209,12 +319,12 @@ pub fn SharedRuntimeReport.json(r: SharedRuntimeReport) -> str {
     out
 }
 
-priv fn sr_sleep_monitor(ms: u64, control: RunControl, stop: RunControl) {
+priv fn sr_sleep_monitor(ms: u64, control: RunControl, stop: RunControl) needs { std.tasks.Tasks } {
     let remaining = ms
     while remaining > 0u64 {
         if control.is_stopping() || stop.is_stopping() { return }
         let slice = if remaining > 10u64 { 10u64 } else { remaining }
-        rs_sleep(slice)
+        let _ = try { std.tasks.sleep(std.time.millis(slice.to_i64()))?; true } catch { std.tasks.Cancelled { .. } => false }
         remaining -= slice
     }
 }
@@ -236,7 +346,15 @@ priv fn sr_renew_all(leases_state: std.sync.Shared<std.sync.Mutex<Vec<SharedShar
     })
 }
 
-priv fn sr_lease_monitor(move leases_state: std.sync.Shared<std.sync.Mutex<Vec<SharedShardOwnership>>>, cfg: SharedRuntimeConfig, control: RunControl, stop: RunControl, run_deadline_ns: u64) needs { SharedStateProvider, std.sys.Clock } {
+priv fn sr_renew_coordinator(coord_state: std.sync.Shared<std.sync.Mutex<SharedRollingCoordinatorState>>, cfg: SharedRuntimeConfig, now_ms: u64) needs { SharedStateProvider } {
+    std.sync.Shared.with_mutex<SharedRollingCoordinatorState, ()>(coord_state, |mut s: SharedRollingCoordinatorState| {
+        let next = shared_renew_rolling_coordinator(s, cfg.lease_ttl_ms, now_ms)
+        let _ = std.mem.replace(mut s, next)
+        ()
+    })
+}
+
+priv fn sr_lease_monitor(move leases_state: std.sync.Shared<std.sync.Mutex<Vec<SharedShardOwnership>>>, cfg: SharedRuntimeConfig, control: RunControl, stop: RunControl, run_deadline_ns: u64) needs { SharedStateProvider, std.sys.Clock, std.tasks.Tasks } {
     let now0 = std.sys.Clock.now() / 1_000_000u64
     sr_renew_all(leases_state, cfg, control, now0)
     while !stop.is_stopping() && !control.is_stopping() && std.sys.Clock.now() < run_deadline_ns {
@@ -246,6 +364,18 @@ priv fn sr_lease_monitor(move leases_state: std.sync.Shared<std.sync.Mutex<Vec<S
         sr_renew_all(leases_state, cfg, control, now)
     }
     std.sync.Shared.release_mutex<Vec<SharedShardOwnership>>(move leases_state)
+}
+
+priv fn sr_coordinator_monitor(move coord_state: std.sync.Shared<std.sync.Mutex<SharedRollingCoordinatorState>>, cfg: SharedRuntimeConfig, control: RunControl, stop: RunControl, run_deadline_ns: u64) needs { SharedStateProvider, std.sys.Clock, std.tasks.Tasks } {
+    let now0 = std.sys.Clock.now() / 1_000_000u64
+    sr_renew_coordinator(coord_state, cfg, now0)
+    while !stop.is_stopping() && !control.is_stopping() && std.sys.Clock.now() < run_deadline_ns {
+        sr_sleep_monitor(cfg.renew_interval_ms, control, stop)
+        if stop.is_stopping() || control.is_stopping() { break }
+        let now = std.sys.Clock.now() / 1_000_000u64
+        sr_renew_coordinator(coord_state, cfg, now)
+    }
+    std.sync.Shared.release_mutex<SharedRollingCoordinatorState>(move coord_state)
 }
 
 priv fn sr_acquire_all(plan_count: u64, cfg: SharedRuntimeConfig, now_ms: u64) -> Vec<SharedShardOwnership> needs { SharedStateProvider } {
@@ -429,10 +559,15 @@ pub fn Client.run_shards_rolling_restart_shared_state_with_transport(
     let monitor_stop = RunControl.new()
     let run_deadline_ns = std.sys.Clock.now() + seconds * 1_000_000_000u64
     let supervisor = scope {
-        let monitor_cfg = shared_cfg.clone()
+        let shard_monitor_cfg = shared_cfg.clone()
         let monitor = fork {
             let monitor_leases = leases_state.share()
-            sr_lease_monitor(move monitor_leases, monitor_cfg, control, monitor_stop, run_deadline_ns)
+            sr_lease_monitor(move monitor_leases, shard_monitor_cfg, control, monitor_stop, run_deadline_ns)
+        }
+        let coord_monitor_cfg = shared_cfg.clone()
+        let coord_monitor = fork {
+            let monitor_coord = coord_state.share()
+            sr_coordinator_monitor(move monitor_coord, coord_monitor_cfg, control, monitor_stop, run_deadline_ns)
         }
         let gate_state = coord_state.share()
         let sup = provide { ShardClientFactory.Config(bot.to_config()), HttpPoolMetrics.Noop, RollingIssuanceGate.Shared(move gate_state) } {
@@ -440,11 +575,14 @@ pub fn Client.run_shards_rolling_restart_shared_state_with_transport(
         }
         monitor_stop.stop()
         let _ = std.tasks.Task.join<(),std.tasks.NoError>(move monitor)
+        let _ = std.tasks.Task.join<(),std.tasks.NoError>(move coord_monitor)
         sup
     }
     let coord_final = std.sync.Shared.with_mutex<SharedRollingCoordinatorState, SharedRollingCoordinatorState>(coord_state, |mut s: SharedRollingCoordinatorState| -> SharedRollingCoordinatorState { s.clone() })
     std.sync.Shared.release_mutex<SharedRollingCoordinatorState>(move coord_state)
-    let _ = SharedStateProvider.lease_release(coord_final.lease_name, coord_final.owner, coord_final.fence)
+    if coord_final.acquired && coord_final.fence != 0u64 {
+        let _ = SharedStateProvider.lease_release(coord_final.lease_name, coord_final.owner, coord_final.fence)
+    }
     let final_leases = std.sync.Shared.with_mutex<Vec<SharedShardOwnership>, Vec<SharedShardOwnership>>(leases_state, |mut v: Vec<SharedShardOwnership>| -> Vec<SharedShardOwnership> { v.clone() })
     std.sync.Shared.release_mutex<Vec<SharedShardOwnership>>(move leases_state)
     let released = sr_release_leases(final_leases.clone())
@@ -454,15 +592,21 @@ pub fn Client.run_shards_rolling_restart_shared_state_with_transport(
         renewals += lease.renewals
         if lease.acquired && !lease.active { losses += 1u64 }
     }
+    let coord_ok = coord_final.acquired && coord_final.confirmed
+    let coord_error = if coord_final.denied > 0u64 { "issuance_denied:${coord_final.last_reason}" }
+        else if !coord_final.acquired { "coordinator_lost:${coord_final.last_reason}" }
+        else if !coord_final.confirmed { "coordinator_unconfirmed:${coord_final.last_reason}" }
+        else { "" }
     let report = SharedRuntimeReport {
-        ok: supervisor.ok && losses == 0u64 && coord_final.denied == 0u64 && !supervisor.invalid,
+        ok: supervisor.ok && losses == 0u64 && coord_final.denied == 0u64 && coord_ok && !supervisor.invalid,
         invalid: supervisor.invalid,
-        error: if coord_final.denied > 0u64 { "issuance_denied:${coord_final.last_reason}" } else if losses > 0u64 { "lease_lost" } else if supervisor.invalid { "supervisor_invalid" } else { "" },
+        error: if coord_error.len() > 0u64 { coord_error } else if losses > 0u64 { "lease_lost" } else if supervisor.invalid { "supervisor_invalid" } else { "" },
         shards_acquired: acquired_count,
         shards_released: released,
         shard_renewals: renewals,
         lease_losses: losses,
-        coordinator_owned: coord_final.acquired,
+        coordinator_owned: coord_ok,
+        coordinator_renewals: coord_final.renewals,
         rolling_issued: coord_final.issued,
         rolling_denied: coord_final.denied,
         leases: sr_summarize_leases(final_leases),
