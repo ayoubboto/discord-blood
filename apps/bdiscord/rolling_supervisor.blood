@@ -101,7 +101,7 @@ priv fn rs_run_core(
     rolling: RollingRestartExecutionConfig,
     control: RunControl,
 ) -> ShardSupervisorReport needs {
-    std.sys.Clock, std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks, RateLimits, GatewayTransport, HttpPoolMetrics, ShardClientFactory
+    std.sys.Clock, std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks, RateLimits, GatewayTransport, HttpPoolMetrics, ShardClientFactory, RollingIssuanceGate
 } {
     if ShardSupervisorConfig.validate(config) is .Err(reason) {
         let rep = RollingRestartExecutionReport { enabled: true, invalid: true, failed: true, error: reason.clone() }
@@ -156,6 +156,7 @@ priv fn rs_run_core(
                                         final_report = run_report_with_limits_transport(shard, token, run_secs, gate, control)
                                         if std.sys.Clock.now() >= run_deadline_ns { break }
                     if control.is_stopping() { break }
+                    if control.lease_lost(i) { break }
                     if control.shard_restart_requested(i) {
                         if !rs_refresh_gate(token, plan.count, gate) { break }
                         continue
@@ -272,13 +273,24 @@ priv fn rs_run_core(
                             let batch_ok = false
                             let attempts = 0u64
                             while !batch_ok && !stop_coordinator {
-                                for j in 0..due.len() {
+                                let issuance_ok = for j in 0..due.len() {
                                     let id = due[j]
+                                    // Coordinator-fenced issuance gate: default Local always
+                                    // approves; shared-state mode requires a live coordinator
+                                    // lease fence and exact issuance generation.
+                                    if !RollingIssuanceGate.issue(id, plan.count, rs_now_ms()) {
+                                        rolling_report.failed = true
+                                        rolling_report.error = "issuance_denied"
+                                        let _ = control.stop()
+                                        stop_coordinator = true
+                                        break false
+                                    }
                                     // Request first (gating stale readiness), then clear any
                                     // ready bit so an old generation cannot satisfy this batch.
                                     if control.request_shard_restart(id) { rolling_report.restarts_requested += 1u64 }
                                     control.clear_shard_ready(id)
-                                }
+                                } else { true }
+                                if !issuance_ok { break }
                                 let batch_timeout_ms = rolling.batch_readiness_timeout_ms(due.len(), plan.limit.max_concurrency)
                                 let wait = rs_wait_batch_ready(control, due, batch_timeout_ms, op_deadline_ms, run_deadline_ns)
                                 let after_unavailable = plan.count - control.ready_shard_count()
@@ -376,7 +388,7 @@ pub fn Client.run_shards_rolling_restart_controlled_with_transport(
 ) -> ShardSupervisorReport needs {
     std.sys.Clock, std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks, GatewayTransport
 } {
-    provide { ShardClientFactory.Config(bot.to_config()), RunLimits, HttpPoolMetrics.Noop } {
+    provide { ShardClientFactory.Config(bot.to_config()), RunLimits, HttpPoolMetrics.Noop, RollingIssuanceGate.Local } {
         rs_run_core(bot, token, seconds, config, rolling, control)
     }
 }
@@ -392,7 +404,7 @@ pub fn Client.run_shards_rolling_restart_controlled_with_transport_factory(
 ) -> ShardSupervisorReport needs {
     std.sys.Clock, std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks, GatewayTransport, ShardClientFactory
 } {
-    provide { RunLimits, HttpPoolMetrics.Noop } {
+    provide { RunLimits, HttpPoolMetrics.Noop, RollingIssuanceGate.Local } {
         rs_run_core(bot, token, seconds, config, rolling, control)
     }
 }

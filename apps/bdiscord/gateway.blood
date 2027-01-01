@@ -632,6 +632,10 @@ priv fn listen_loop_controlled_presence_bridge(bot: Client, token: str, seconds:
         return RunReport { invalid: true, transcript: "lifecycle starting hook failed\n" }
     }
     while !machine.stopping && std.sys.Clock.now() < deadline {
+        if control.lease_lost(bot.shard_id) {
+            machine.invalidate_local_session()
+            break
+        }
         if control.is_stopping_for_shard(bot.shard_id, std.sys.Clock.now()) {
             stopped = true
             machine.stopping = true
@@ -679,6 +683,11 @@ priv fn listen_loop_controlled_presence_bridge(bot: Client, token: str, seconds:
         // socket so the session stays resumable (Discord invalidates sessions closed 1000/1001).
         let disc = ""
         while !machine.stopping && std.sys.Clock.now() < deadline {
+            if control.lease_lost(bot.shard_id) {
+                machine.invalidate_local_session()
+                disc = "lease_lost"
+                break
+            }
             if control.is_stopping_for_shard(bot.shard_id, std.sys.Clock.now()) {
                 stopped = true
                 machine.stopping = true
@@ -970,6 +979,10 @@ priv fn listen_loop_effectful_controlled_presence_bridge(bot: Client, token: str
         return RunReport { invalid: true, transcript: "lifecycle starting hook failed\n" }
     }
     while !machine.stopping && std.sys.Clock.now() < deadline {
+        if control.lease_lost(bot.shard_id) {
+            machine.invalidate_local_session()
+            break
+        }
         if control.is_stopping_for_shard(bot.shard_id, std.sys.Clock.now()) {
             stopped = true
             machine.stopping = true
@@ -1017,6 +1030,11 @@ priv fn listen_loop_effectful_controlled_presence_bridge(bot: Client, token: str
         // socket so the session stays resumable (Discord invalidates sessions closed 1000/1001).
         let disc = ""
         while !machine.stopping && std.sys.Clock.now() < deadline {
+            if control.lease_lost(bot.shard_id) {
+                machine.invalidate_local_session()
+                disc = "lease_lost"
+                break
+            }
             if control.is_stopping_for_shard(bot.shard_id, std.sys.Clock.now()) {
                 stopped = true
                 machine.stopping = true

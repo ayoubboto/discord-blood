@@ -336,6 +336,25 @@ pub fn GatewaySession.clear_session(mut s: GatewaySession) {
     s.seq = 0i64
 }
 
+/// Invalidates all local resumable session state without touching the network. Used for
+/// shard-ownership lease loss so a stale worker cannot attempt RESUME with old credentials.
+pub fn GatewaySession.invalidate_local_session(mut s: GatewaySession) {
+    s.clear_session()
+    s.app_id = ""
+    s.identified = false
+    s.awaiting_ack = false
+    s.next_beat = 0u64
+    s.hello_deadline = 0u64
+    s.dispatch_t = ""
+    s.frame = ""
+    s.reason = ""
+    s.close_reason = ""
+    s.heartbeat_sent_ns = 0u64
+    s.connection_started_ns = 0u64
+    s.closed_code = 0u16
+    s.stopping = true
+}
+
 /// Timed decision at `now`: "timeout" (no HELLO in time), "lost" (a heartbeat is due and the
 /// previous one was never acknowledged), "beat" (send a heartbeat), or "" for nothing to do.
 pub fn GatewaySession.due(s: GatewaySession, now: u64) -> str {

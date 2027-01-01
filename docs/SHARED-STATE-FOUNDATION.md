@@ -11,7 +11,10 @@ single-process simulation used for contract tests and future adapter integration
 
 - **Leases:** `lease_acquire`, `lease_renew`, `lease_release`, `lease_view`.
 - **Shared IDENTIFY budget:** `identify_configure`, `identify_refresh`,
-  `identify_reserve`, `identify_view`.
+  `identify_reserve`, `identify_view` (configure/refresh are coordinator-lease-gated;
+  reserve is shard-lease-gated).
+- **Rolling-restart issuance:** coordinator-fenced `rolling_restart_issue` and
+  `rolling_restart_issue_view`.
 - **Scheduler leadership:** `scheduler_acquire`, `scheduler_renew`,
   `scheduler_release`, `scheduler_leader` (dedicated lease name internally).
 - **Bounded key/value state:** `state_put`, `state_get`, `state_cas`, `state_delete`.
@@ -86,12 +89,11 @@ and failure defaults are derived from our own SDK (`rate_limits.blood`, `limits.
 `ratelimit.blood`) in
 [V020-SHARED-STATE-PROPOSAL.md](V020-SHARED-STATE-PROPOSAL.md).
 
-**Known foundation gaps to close in later work:** there is no coordinator-fenced
-rolling-restart issuance operation yet, shared rate-limit provider coordination is not
-implemented, lease-loss socket abort/session-clear behavior is not wired into the
-supervisor/Gateway paths, and the in-memory store does not enforce clock-skew bounds beyond
-caller-supplied `now_ms`. See the proposal's "Relationship to the implemented second-batch
-foundation" section for the required semantics.
+**Known foundation gaps to close in later work:** shared rate-limit provider coordination is not
+implemented, the in-memory store does not enforce clock-skew bounds beyond caller-supplied
+`now_ms`, and there is no real network/durable cross-process provider package in core. See
+[SHARED-STATE-RUNTIME.md](SHARED-STATE-RUNTIME.md) for the opt-in lease-loss, renewal and
+coordinator-fenced runtime integration.
 
 ## Deterministic contract tests
 

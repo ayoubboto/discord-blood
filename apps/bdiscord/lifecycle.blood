@@ -119,6 +119,9 @@ pub struct RunControl {
     priv restart_mask: std.sync.Atomic<u64>,
     /// Per-shard readiness bits set on READY/RESUMED for rolling-restart coordination.
     priv ready_mask: std.sync.Atomic<u64>,
+    /// Per-shard ownership lease-loss bits (max 64 shards). Lease loss forces abort without
+    /// RESUME credentials and clears readiness instead of a graceful restart close.
+    priv lease_lost_mask: std.sync.Atomic<u64>,
     /// Monotonic time captured by the first shutdown request (stop_with_deadline or arming).
     priv started_ns: std.sync.Atomic<u64>,
     /// Short critical-section lock serializing stop/grace/deadline accounting transitions.
@@ -132,6 +135,7 @@ pub fn RunControl.new() -> RunControl {
         deadline_ns: std.sync.Atomic.new<u64>(0u64),
         restart_mask: std.sync.Atomic.new<u64>(0u64),
         ready_mask: std.sync.Atomic.new<u64>(0u64),
+        lease_lost_mask: std.sync.Atomic.new<u64>(0u64),
         started_ns: std.sync.Atomic.new<u64>(0u64),
         transition_lock: std.sync.Atomic.new<u64>(0u64),
     }
@@ -208,10 +212,38 @@ pub fn RunControl.ready_shard_count(c: RunControl) -> u64 {
     n
 }
 
-/// True when a controlled run for `shard_id` should stop: global stop/deadline or an individual
-/// shard restart request. Heartbeat and socket handling use this so only the target shard exits.
+/// Marks a shard as having lost its shared-state ownership lease. Readiness is cleared so
+/// availability accounting reflects the unavailable shard; the Gateway loop aborts and
+/// invalidates local session state rather than performing a graceful close.
+pub fn RunControl.mark_lease_lost(c: RunControl, shard_id: u64) {
+    let .Some(bit) = run_control_bit(shard_id) else { return }
+    rc_lock(c)
+    let lost = c.lease_lost_mask.load(std.sync.Ordering.Acquire)
+    c.lease_lost_mask.store(lost | bit, std.sync.Ordering.Release)
+    let ready = c.ready_mask.load(std.sync.Ordering.Acquire)
+    if (ready & bit) != 0u64 { c.ready_mask.store(ready ^ bit, std.sync.Ordering.Release) }
+    rc_unlock(c)
+}
+
+pub fn RunControl.clear_lease_lost(c: RunControl, shard_id: u64) {
+    let .Some(bit) = run_control_bit(shard_id) else { return }
+    rc_lock(c)
+    let lost = c.lease_lost_mask.load(std.sync.Ordering.Acquire)
+    if (lost & bit) != 0u64 { c.lease_lost_mask.store(lost ^ bit, std.sync.Ordering.Release) }
+    rc_unlock(c)
+}
+
+pub fn RunControl.lease_lost(c: RunControl, shard_id: u64) -> bool {
+    let .Some(bit) = run_control_bit(shard_id) else { return false }
+    (c.lease_lost_mask.load(std.sync.Ordering.Acquire) & bit) != 0u64
+}
+
+/// True when a controlled run for `shard_id` should stop: global stop/deadline, an individual
+/// shard restart request or ownership lease loss. Heartbeat and socket handling use this so
+/// only the target shard exits.
 pub fn RunControl.is_stopping_for_shard(c: RunControl, shard_id: u64, now_ns: u64) -> bool {
     if c.is_stopping_or_expired(now_ns) { return true }
+    if c.lease_lost(shard_id) { return true }
     c.shard_restart_requested(shard_id)
 }
 

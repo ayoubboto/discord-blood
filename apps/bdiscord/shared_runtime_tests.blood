@@ -1,0 +1,188 @@
+namespace bdiscord;
+
+// v0.20.0 third batch: shared-state runtime integration, ownership leases, lease-loss socket
+// invalidation and coordinator-fenced rolling restart issuance simulations.
+
+test "v020 shared runtime ownership leases renew release and reject duplicates or loss" {
+    let cfg = SharedRuntimeConfig { owner_id: "worker-a", lease_ttl_ms: 1_000u64, renew_interval_ms: 100u64 }
+    assert SharedRuntimeConfig.validate(cfg).is_ok()
+    assert SharedRuntimeConfig.validate(SharedRuntimeConfig { owner_id: "" }).is_err()
+    assert SharedRuntimeConfig.validate(SharedRuntimeConfig { lease_ttl_ms: 0u64 }).is_err()
+    assert SharedRuntimeConfig.validate(SharedRuntimeConfig { lease_ttl_ms: 100u64, renew_interval_ms: 100u64 }).is_err()
+    assert SharedRuntimeConfig.validate(SharedRuntimeConfig { coordinator_lease_name: "" }).is_err()
+    let store = SharedStateStore.new()
+    provide { SharedStateProvider.Memory(move store) } {
+        let l0 = shared_acquire_shard_lease(0u64, 2u64, "worker-a", 1_000u64, 100u64)
+        assert l0.acquired && l0.active && l0.fence == 1u64 && l0.lease_name == "shard:0"
+        let dup = shared_acquire_shard_lease(0u64, 2u64, "worker-b", 1_000u64, 100u64)
+        assert !dup.acquired && !dup.active && dup.reason == "held" && dup.fence == l0.fence
+        let invalid = shared_acquire_shard_lease(2u64, 2u64, "worker-a", 1_000u64, 100u64)
+        assert !invalid.acquired && invalid.reason == "invalid_shard"
+        let l1 = shared_acquire_shard_lease(1u64, 2u64, "worker-a", 1_000u64, 100u64)
+        assert l1.acquired && l1.fence == 2u64
+        let renewed = shared_renew_shard_lease(l0, 1_000u64, 900u64)
+        assert renewed.acquired && renewed.active && renewed.renewals == 1u64 && renewed.expires_ms == 1_900u64
+        let expired = shared_renew_shard_lease(l0, 1_000u64, 2_500u64)
+        assert !expired.acquired && !expired.active && expired.reason == "expired"
+        let takeover = shared_acquire_shard_lease(0u64, 2u64, "worker-a", 1_000u64, 2_500u64)
+        assert takeover.acquired && takeover.fence == 3u64 && takeover.expires_ms == 3_500u64
+        let control = RunControl.new()
+        control.mark_shard_ready(0u64)
+        assert control.shard_ready(0u64)
+        let lost = shared_renew_or_mark_lost(takeover, 1_000u64, 3_600u64, control)
+        assert !lost.acquired && !lost.active && lost.reason == "expired"
+        assert control.lease_lost(0u64) && !control.shard_ready(0u64)
+        assert control.is_stopping_for_shard(0u64, 0u64)
+        assert shared_release_shard_lease(takeover)
+        assert !shared_release_shard_lease(takeover)
+    }
+}
+
+test "v020 local session invalidation clears resume credentials and resets timers" {
+    let s = GatewaySession.new(0u64, 1u64, 1u64)
+    s.begin(100u64)
+    s.session_id = "secret-session-id"
+    s.resume_base = "wss://gateway.discord.gg"
+    s.app_id = "9"
+    s.got_seq = true
+    s.seq = 42i64
+    s.identified = true
+    s.awaiting_ack = true
+    s.heartbeat_sent_ns = 777u64
+    s.connection_started_ns = 100u64
+    s.invalidate_local_session()
+    assert s.session_id == "" && s.resume_base == "" && s.app_id == ""
+    assert !s.got_seq && s.seq == 0i64 && !s.identified && !s.awaiting_ack
+    assert s.heartbeat_sent_ns == 0u64 && s.connection_started_ns == 0u64
+    assert s.next_beat == 0u64 && s.hello_deadline == 0u64 && s.stopping
+}
+
+test "v020 gateway lease loss aborts socket and clears readiness instead of graceful close" {
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    provide { std.sim.SimClockStore, std.sim.SimClock, RollingTestGateway(50_000_000u64, 0u64, 0u64), http.Client.Stub(move cfg), std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, RunLimits } {
+        std.sim.ClockCtrl.advance(10_000_000_000u64)
+        let gate = std.sync.Channel.new<StartGate>(1)
+        let _ = gate.send(StartGate.new(SessionStartLimit { remaining: 1u64, max_concurrency: 1u64 }))
+        let bot = Client { intents: 1u64 }
+        let control = RunControl.new()
+        let report = scope {
+            let stopper = fork {
+                let waited = 0u64
+                while !control.shard_ready(0u64) && waited < 2_000u64 {
+                    rs_sleep(1u64)
+                    waited += 1u64
+                }
+                control.mark_lease_lost(0u64)
+            }
+            let r = bot.run_report_controlled_shared_with_transport("token", 4u64, gate, control)
+            let _ = std.tasks.Task.join<(),std.tasks.NoError>(move stopper)
+            r
+        }
+        let _ = std.sync.Channel.into_vec(move gate)
+        assert report.established && !report.ok && report.completion == RUN_TRANSPORT_EXHAUSTED
+        assert report.close == CLOSE_ABORTED
+        assert RtCtrl.aborted() >= 1u64
+        assert control.lease_lost(0u64) && !control.shard_ready(0u64)
+    }
+}
+
+test "v020 rolling issuance gate enforces coordinator lease fence and expiry" {
+    let store = SharedStateStore.new()
+    provide { SharedStateProvider.Memory(move store) } {
+        let coord = shared_rolling_coordinator_acquire("coord-a", "rolling:coordinator", 100u64, 1_000u64)
+        assert coord.acquired && coord.fence == 1u64
+        let state = std.sync.Shared.new_mutex<SharedRollingCoordinatorState>(coord)
+        let gate_handle = state.share()
+        provide { RollingIssuanceGate.Shared(move gate_handle) } {
+            assert RollingIssuanceGate.issue(0u64, 2u64, 1_000u64)
+            assert RollingIssuanceGate.issue(1u64, 2u64, 1_000u64)
+            assert !RollingIssuanceGate.issue(0u64, 2u64, 1_200u64)
+        }
+        let final = std.sync.Shared.with_mutex<SharedRollingCoordinatorState, SharedRollingCoordinatorState>(state, |mut s: SharedRollingCoordinatorState| -> SharedRollingCoordinatorState { s.clone() })
+        std.sync.Shared.release_mutex<SharedRollingCoordinatorState>(move state)
+        assert final.issued == 2u64 && final.denied == 1u64 && final.generation == 2u64 && final.last_reason == "expired"
+        assert SharedStateProvider.rolling_restart_issue_view(0u64) is .Some(_)
+    }
+}
+
+test "v020 shared runtime supervisor acquires renews and releases shard ownership leases" {
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    let store = SharedStateStore.new()
+    let shared = SharedRuntimeConfig { owner_id: "worker-a", lease_ttl_ms: 60_000u64, renew_interval_ms: 1_000u64 }
+    provide { std.sim.SimClockStore, std.sim.SimClock, RollingTestGateway(50_000_000u64, 0u64, 0u64), http.Client.Stub(move cfg), std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, RunLimits, SharedStateProvider.Memory(move store) } {
+        http.ClientStubCtrl.on_get("/api/v10/gateway/bot", 200, m5v15_discovery(2u64, 2u64, 2u64))
+        std.sim.ClockCtrl.advance(10_000_000_000u64)
+        let bot = Client { intents: 1u64 }
+        let control = RunControl.new()
+        let report = bot.run_shards_shared_state_controlled_with_transport("token", 2u64, ShardSupervisorConfig {}, shared, control)
+        assert report.ok && !report.invalid && report.error == ""
+        assert report.supervisor.ok && report.supervisor.shard_count == 2u64
+        assert report.shards_acquired == 2u64 && report.shards_released == 2u64
+        assert report.shard_renewals >= 2u64 && report.lease_losses == 0u64
+        assert report.leases.len() == 2u64 && report.leases[0].acquired && report.leases[1].acquired
+        let json = report.json()
+        assert json.contains("\"shards_acquired\":2") && json.contains("\"lease_losses\":0")
+        assert !json.contains("worker-a") && !json.contains("token") && !json.contains("transcript")
+    }
+}
+
+test "v020 shared runtime supervisor fails closed on duplicate ownership or provider fault" {
+    let store = SharedStateStore.new()
+    provide { SharedStateProvider.Memory(move store) } {
+        let held = SharedStateProvider.lease_acquire("shard:0", "other-worker", 1_000_000u64, 100u64)
+        assert held.acquired
+        let cfg = http.ClientStubConfig.empty()
+        let env = std.sys.EnvMap.from_in(.Exact, [])?
+        provide { std.sim.SimClockStore, std.sim.SimClock, RollingTestGateway(50_000_000u64, 0u64, 0u64), http.Client.Stub(move cfg), std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, RunLimits } {
+            http.ClientStubCtrl.on_get("/api/v10/gateway/bot", 200, m5v15_discovery(2u64, 2u64, 2u64))
+            std.sim.ClockCtrl.advance(10_000_000_000u64)
+            let bot = Client { intents: 1u64 }
+            let shared = SharedRuntimeConfig { owner_id: "worker-a", lease_ttl_ms: 60_000u64, renew_interval_ms: 1_000u64 }
+            let report = bot.run_shards_shared_state_controlled_with_transport("token", 2u64, ShardSupervisorConfig {}, shared, RunControl.new())
+            assert report.invalid && !report.ok && report.error == "lease_unavailable:held"
+            assert report.shards_acquired == 0u64 && report.leases.len() == 2u64 && !report.leases[0].acquired
+            assert RtCtrl.connects() == 0u64
+        }
+    }
+    let fault_store = SharedStateStore.new()
+    fault_store.set_fault("unavailable")
+    provide { SharedStateProvider.Memory(move fault_store) } {
+        let cfg2 = http.ClientStubConfig.empty()
+        let env2 = std.sys.EnvMap.from_in(.Exact, [])?
+        provide { std.sim.SimClockStore, std.sim.SimClock, RollingTestGateway(50_000_000u64, 0u64, 0u64), http.Client.Stub(move cfg2), std.sys.Env.Fixed(move env2), std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, RunLimits } {
+            http.ClientStubCtrl.on_get("/api/v10/gateway/bot", 200, m5v15_discovery(1u64, 1u64, 1u64))
+            std.sim.ClockCtrl.advance(10_000_000_000u64)
+            let bot = Client { intents: 1u64 }
+            let shared = SharedRuntimeConfig { owner_id: "worker-a", lease_ttl_ms: 60_000u64, renew_interval_ms: 1_000u64 }
+            let report = bot.run_shards_shared_state_controlled_with_transport("token", 2u64, ShardSupervisorConfig {}, shared, RunControl.new())
+            assert report.invalid && report.error == "lease_unavailable:unavailable"
+            assert RtCtrl.connects() == 0u64
+        }
+    }
+}
+
+test "v020 shared rolling restart supervisor issues coordinator-fenced batches" {
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    let store = SharedStateStore.new()
+    let shared = SharedRuntimeConfig { owner_id: "worker-a", lease_ttl_ms: 60_000u64, renew_interval_ms: 1_000u64, coordinator_lease_name: "rolling:coordinator" }
+    provide { std.sim.SimClockStore, std.sim.SimClock, RollingTestGateway(50_000_000u64, 0u64, 0u64), http.Client.Stub(move cfg), std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, RunLimits, SharedStateProvider.Memory(move store) } {
+        http.ClientStubCtrl.on_get("/api/v10/gateway/bot", 200, m5v15_discovery(2u64, 2u64, 2u64))
+        std.sim.ClockCtrl.advance(10_000_000_000u64)
+        let bot = Client { intents: 1u64 }
+        let control = RunControl.new()
+        let rolling = RollingRestartExecutionConfig { batch_size: 1u64, max_unavailable: 1u64, readiness_timeout_ms: 9_000u64, operation_timeout_ms: 30_000u64, max_restart_failures: 1u64 }
+        let report = bot.run_shards_rolling_restart_shared_state_with_transport("token", 8u64, ShardSupervisorConfig {}, rolling, shared, control)
+        assert report.ok && !report.invalid && report.error == ""
+        assert report.supervisor.rolling.ok && report.supervisor.rolling.batches_completed == 2u64
+        assert report.coordinator_owned && report.rolling_issued == 2u64 && report.rolling_denied == 0u64
+        assert report.shards_acquired == 2u64 && report.shards_released == 2u64 && report.shard_renewals >= 2u64
+        assert report.lease_losses == 0u64
+        assert report.supervisor.rolling.restarts_requested == 2u64 && report.supervisor.rolling.restarts_ready == 2u64
+        let json = report.json()
+        assert json.contains("\"issued\":2") && json.contains("\"coordinator_owned\":true")
+        assert !json.contains("rolling:coordinator") && !json.contains("worker-a")
+    }
+}

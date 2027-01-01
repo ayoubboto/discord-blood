@@ -228,7 +228,7 @@ priv fn run_shards_controlled_with_transport_core(bot: Client, token: str, secon
                 let attempts = 1u64
                 let report: RunReport = run_report_with_limits_transport(shard, token, seconds, gate, control)
                 let done = report.ok
-                while !done && report.retryable() && !control.is_stopping() && attempts < max_attempts {
+                while !done && report.retryable() && !control.is_stopping() && !control.lease_lost(i) && attempts < max_attempts {
                     let .Some(gen) = gate_generation(gate) else { break }
                     let call = RestRequest { token: token.clone(), method: "GET", path: "/gateway/bot", body: "" }
                     let .Ok(reply) = rest_call(call) else { break }
