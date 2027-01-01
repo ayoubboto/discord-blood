@@ -124,7 +124,7 @@ pub fn presence_payload(p: PresenceUpdate) -> Result<str, str> {
 
 /// Presence counters for one run. `critical` counts heartbeat/IDENTIFY/RESUME frames that were
 /// sent immediately and never delayed by presence pacing.
-@derive(Copy, std.Eq, std.Show)
+@derive(std.Eq, std.Show)
 pub struct PresenceMetrics {
     pub sent: u64 = 0u64,
     pub dropped: u64 = 0u64,
