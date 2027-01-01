@@ -553,6 +553,58 @@ priv fn listen_loop_controlled_presence(bot: Client, token: str, seconds: u64, u
     }
 }
 
+/// Drains at most one paced slice of bridge outbound frames. Pacing reservations, send
+/// attempts and successful transmissions are tracked separately. If a send fails, that frame's
+/// delivery is ambiguous and is not retried; only never-attempted following frames are requeued
+/// at the front of the bridge queue in their original order, with explicit drop accounting.
+priv fn gateway_bridge_drain(conn: u64, mut pacer: GatewayPacer, now: u64, now_ms: u64, mut out: str) -> bool needs { GatewayTransport, GatewayBridgeService } {
+    if !GatewayBridgeService.has_outbound() { return false }
+    let app_slots = pacer.application_slots(now_ms)
+    if app_slots == 0u64 {
+        pacer.note_outbound_blocked()
+        return false
+    }
+    let take = if app_slots > GATEWAY_APPLICATION_BURST { GATEWAY_APPLICATION_BURST } else { app_slots }
+    let frames = GatewayBridgeService.take_outbound_limited(take)
+    let unsent: Vec<str> = []
+    let failed = false
+    let stop_attempts = false
+    for i in 0..frames.len() {
+        let frame = frames[i].clone()
+        if stop_attempts {
+            unsent.push(frame)
+        } else if !pacer.claim_application(now_ms) {
+            pacer.note_outbound_blocked()
+            unsent.push(frame)
+            stop_attempts = true
+        } else {
+            pacer.note_application_attempt()
+            let err: Option<str> = try {
+                GatewayTransport.send_text(conn, frame, now + 5_000_000_000u64)?
+                Option.None
+            } catch {
+                e => Option.Some("${e}")
+            }
+            if err is .Some(m) {
+                out.push("gateway bridge send failed: $m\n")
+                pacer.note_application_failed()
+                GatewayBridgeService.note_outbound_ambiguous()
+                failed = true
+                stop_attempts = true
+            } else {
+                pacer.note_application_sent()
+            }
+        }
+    }
+    if unsent.len() > 0u64 {
+        let requeued = GatewayBridgeService.requeue_outbound_front(unsent.clone())
+        if requeued < unsent.len() {
+            GatewayBridgeService.note_outbound_dropped(unsent.len() - requeued)
+        }
+    }
+    failed
+}
+
 priv fn listen_loop_controlled_presence_bridge(bot: Client, token: str, seconds: u64, urgent: std.sync.Channel<Delivery>, jobs: std.sync.Channel<Delivery>, gate: std.sync.Channel<StartGate>, control: RunControl) -> RunReport needs {
     std.sys.Clock, std.sys.Env, RateLimits, DeliveryCount, std.sys.Stdio, http.Client, GatewayTransport, GatewayPresence, GatewayBridgeService
 } {
@@ -652,32 +704,8 @@ priv fn listen_loop_controlled_presence_bridge(bot: Client, token: str, seconds:
             }
             if online {
                 let now_ms = now / 1_000_000u64
-                if GatewayBridgeService.has_outbound() {
-                    let app_slots = pacer.application_slots(now_ms)
-                    if app_slots > 0u64 {
-                        let take = if app_slots > GATEWAY_APPLICATION_BURST { GATEWAY_APPLICATION_BURST } else { app_slots }
-                        let bridge_frames = GatewayBridgeService.take_outbound_limited(take)
-                        let bridge_failed = for frame in move bridge_frames {
-                            if !pacer.claim_application(now_ms) {
-                                pacer.note_outbound_blocked()
-                                break false
-                            }
-                            let err: Option<str> = try {
-                                GatewayTransport.send_text(conn, frame, now + 5_000_000_000u64)?
-                                Option.None
-                            } catch {
-                                e => Option.Some("${e}")
-                            }
-                            if err is .Some(m) {
-                                out.push("gateway bridge send failed: $m\n")
-                                break true
-                            }
-                        } else { false }
-                        if bridge_failed { disc = "transport"; break }
-                    } else {
-                        pacer.note_outbound_blocked()
-                    }
-                }
+                let bridge_failed = gateway_bridge_drain(conn, mut pacer, now, now_ms, mut out)
+                if bridge_failed { disc = "transport"; break }
                 if GatewayPresence.take() is .Some(p) {
                     match presence_payload(p) {
                         .Ok(frame) => pacer.queue_presence(frame, now / 1_000_000u64),
@@ -1012,32 +1040,8 @@ priv fn listen_loop_effectful_controlled_presence_bridge(bot: Client, token: str
             }
             if online {
                 let now_ms = now / 1_000_000u64
-                if GatewayBridgeService.has_outbound() {
-                    let app_slots = pacer.application_slots(now_ms)
-                    if app_slots > 0u64 {
-                        let take = if app_slots > GATEWAY_APPLICATION_BURST { GATEWAY_APPLICATION_BURST } else { app_slots }
-                        let bridge_frames = GatewayBridgeService.take_outbound_limited(take)
-                        let bridge_failed = for frame in move bridge_frames {
-                            if !pacer.claim_application(now_ms) {
-                                pacer.note_outbound_blocked()
-                                break false
-                            }
-                            let err: Option<str> = try {
-                                GatewayTransport.send_text(conn, frame, now + 5_000_000_000u64)?
-                                Option.None
-                            } catch {
-                                e => Option.Some("${e}")
-                            }
-                            if err is .Some(m) {
-                                out.push("gateway bridge send failed: $m\n")
-                                break true
-                            }
-                        } else { false }
-                        if bridge_failed { disc = "transport"; break }
-                    } else {
-                        pacer.note_outbound_blocked()
-                    }
-                }
+                let bridge_failed = gateway_bridge_drain(conn, mut pacer, now, now_ms, mut out)
+                if bridge_failed { disc = "transport"; break }
                 if GatewayPresence.take() is .Some(p) {
                     match presence_payload(p) {
                         .Ok(frame) => pacer.queue_presence(frame, now / 1_000_000u64),
