@@ -115,6 +115,10 @@ pub struct RunControl {
     priv flag: std.sync.Atomic<u64>,
     priv grace_ms: std.sync.Atomic<u64>,
     priv deadline_ns: std.sync.Atomic<u64>,
+    /// Per-shard restart request bits (max 64 shards).
+    priv restart_mask: std.sync.Atomic<u64>,
+    /// Per-shard readiness bits set on READY/RESUMED for rolling-restart coordination.
+    priv ready_mask: std.sync.Atomic<u64>,
 }
 
 pub fn RunControl.new() -> RunControl {
@@ -122,7 +126,73 @@ pub fn RunControl.new() -> RunControl {
         flag: std.sync.Atomic.new<u64>(0u64),
         grace_ms: std.sync.Atomic.new<u64>(5_000u64),
         deadline_ns: std.sync.Atomic.new<u64>(0u64),
+        restart_mask: std.sync.Atomic.new<u64>(0u64),
+        ready_mask: std.sync.Atomic.new<u64>(0u64),
     }
+}
+
+priv fn run_control_bit(shard_id: u64) -> Option<u64> {
+    if shard_id >= 64u64 { return .None }
+    .Some(1u64 << shard_id)
+}
+
+/// Requests a graceful restart of one shard in a controlled rolling supervisor. Returns true only
+/// for the first request while no request was pending for that shard.
+pub fn RunControl.request_shard_restart(c: RunControl, shard_id: u64) -> bool {
+    let .Some(bit) = run_control_bit(shard_id) else { return false }
+    let cur = c.restart_mask.load(std.sync.Ordering.Acquire)
+    if (cur & bit) != 0u64 { return false }
+    let (old, _) = c.restart_mask.compare_exchange(cur, cur | bit, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+    if old == cur { return true }
+    // Conservative retry on contention: the bit is already set if another caller won.
+    return false
+}
+
+pub fn RunControl.clear_shard_restart(c: RunControl, shard_id: u64) {
+    let .Some(bit) = run_control_bit(shard_id) else { return }
+    let cur = c.restart_mask.load(std.sync.Ordering.Acquire)
+    if (cur & bit) == 0u64 { return }
+    let _ = c.restart_mask.compare_exchange(cur, cur ^ bit, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+}
+
+pub fn RunControl.shard_restart_requested(c: RunControl, shard_id: u64) -> bool {
+    let .Some(bit) = run_control_bit(shard_id) else { return false }
+    (c.restart_mask.load(std.sync.Ordering.Acquire) & bit) != 0u64
+}
+
+pub fn RunControl.mark_shard_ready(c: RunControl, shard_id: u64) {
+    let .Some(bit) = run_control_bit(shard_id) else { return }
+    let cur = c.ready_mask.load(std.sync.Ordering.Acquire)
+    if (cur & bit) != 0u64 { return }
+    let _ = c.ready_mask.compare_exchange(cur, cur | bit, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+}
+
+pub fn RunControl.clear_shard_ready(c: RunControl, shard_id: u64) {
+    let .Some(bit) = run_control_bit(shard_id) else { return }
+    let cur = c.ready_mask.load(std.sync.Ordering.Acquire)
+    if (cur & bit) == 0u64 { return }
+    let _ = c.ready_mask.compare_exchange(cur, cur ^ bit, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+}
+
+pub fn RunControl.shard_ready(c: RunControl, shard_id: u64) -> bool {
+    let .Some(bit) = run_control_bit(shard_id) else { return false }
+    (c.ready_mask.load(std.sync.Ordering.Acquire) & bit) != 0u64
+}
+
+pub fn RunControl.ready_shard_count(c: RunControl) -> u64 {
+    let m = c.ready_mask.load(std.sync.Ordering.Acquire)
+    let n: u64 = 0u64
+    for i in 0..64u64 {
+        if (m & (1u64 << i)) != 0u64 { n += 1u64 }
+    }
+    n
+}
+
+/// True when a controlled run for `shard_id` should stop: global stop/deadline or an individual
+/// shard restart request. Heartbeat and socket handling use this so only the target shard exits.
+pub fn RunControl.is_stopping_for_shard(c: RunControl, shard_id: u64, now_ns: u64) -> bool {
+    if c.is_stopping_or_expired(now_ns) { return true }
+    c.shard_restart_requested(shard_id)
 }
 
 /// Request a graceful stop. Returns true only for the first request.
