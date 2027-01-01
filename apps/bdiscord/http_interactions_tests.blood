@@ -103,6 +103,8 @@ priv fn hi_count_handler(ctx: CommandContext, state: StateStore) -> Result<Reply
     .Ok(reply("calls:${calls}"))
 }
 
+
+
 test "v019 http interaction config validates public keys and bounds" {
     let cfg = hi_config()
     assert cfg.public_key_hex == HI_PUBLIC_HEX
@@ -327,11 +329,13 @@ test "v019 http interaction deduplicates replays and bounds replay retention" {
     let other = bot.handle_http_interaction(mut state, cfg, hi_request(other_body), HI_NOW_MS)
     assert other.status == 200u16 && other.body.contains("calls:2")
 
-    // An in-flight reservation returns the explicit safe duplicate response (202, empty body).
+    // An in-flight reservation cannot be waited on by this single-state entry point: explicit
+    // failure instead of an empty 202 acknowledgement.
     let pending_body = hi_slash_body_id("152", "count", "x", "0")
     state.http_seen.add_with_value("152", HI_NOW_MS, "pending")
     let pending = bot.handle_http_interaction(mut state, cfg, hi_request(pending_body), HI_NOW_MS)
-    assert pending.status == INTERACTION_HTTP_DUPLICATE_PENDING_STATUS && pending.body == ""
+    assert pending.status == INTERACTION_HTTP_DUPLICATE_FAILURE_STATUS && pending.body == ""
+    assert INTERACTION_HTTP_DUPLICATE_FAILURE_STATUS != 202u16
     let after_pending = bot.handle_http_interaction(mut state, cfg, hi_request(hi_slash_body_id("153", "count", "x", "0")), HI_NOW_MS)
     assert after_pending.status == 200u16 && after_pending.body.contains("calls:3")
 
@@ -393,6 +397,85 @@ test "v019 http app layer suppresses sequential and concurrent duplicate request
         assert reserved == "pending"
         std.sync.Shared.release_mutex<InteractionSeen>(move shared_seen)
     }
+}
+
+test "v019 http duplicate failures stay explicit for oversized responses and capacity exhaustion" {
+    let cfg = hi_config()
+    let bot = Client {}
+    bot.command_typed("count", "Count", hi_count_handler)
+
+    // An oversized callback is recorded as "oversize" in the bounded cache and a later duplicate
+    // fails explicitly instead of acknowledging an undelivered callback with an empty 202.
+    let big_seen = InteractionSeen { cap: 4u64, ttl_ms: INTERACTION_HTTP_MAX_SKEW_MS }
+    big_seen.add_with_value("205", HI_NOW_MS, "pending")
+    let oversized = HttpInteractionResponse.ok(std.text.repeat("x", INTERACTION_HTTP_DUPLICATE_RESPONSE_MAX_BYTES + 1u64))
+    assert hi_complete_seen(mut big_seen, "205", HI_NOW_MS, oversized)
+    assert big_seen.value("205", HI_NOW_MS) == .Some("oversize")
+    let oversized_state = DispatchState.new()
+    oversized_state.http_seen = big_seen
+    let replay = bot.handle_http_interaction(mut oversized_state, cfg, hi_request(hi_slash_body_id("205", "count", "x", "0")), HI_NOW_MS)
+    assert replay.status == INTERACTION_HTTP_DUPLICATE_FAILURE_STATUS && replay.body == ""
+    assert replay.status != 202u16
+
+    // Capacity exhaustion with a protected pending reservation fails safely without dispatching
+    // the new interaction or evicting the pending owner.
+    let cap_cfg = cfg.with_max_seen_interactions(1u64)
+    let cap_state = DispatchState.new()
+    cap_state.http_seen.add_with_value("207", HI_NOW_MS, "pending")
+    let blocked = bot.handle_http_interaction(mut cap_state, cap_cfg, hi_request(hi_slash_body_id("208", "count", "x", "0")), HI_NOW_MS)
+    assert blocked.status == INTERACTION_HTTP_DUPLICATE_FAILURE_STATUS && blocked.body == ""
+    assert cap_state.http_seen.value("207", HI_NOW_MS) == .Some("pending")
+    assert !cap_state.http_seen.has("208", HI_NOW_MS)
+
+    // Under capacity pressure completed entries are evicted before pending reservations.
+    let seen = InteractionSeen { cap: 2u64, ttl_ms: 5_000u64 }
+    seen.add_with_value("pending-id", HI_NOW_MS, "pending")
+    seen.add_with_value("completed-id", HI_NOW_MS, "r:{\"status\":200,\"content_type\":\"application/json\",\"body\":\"ok\"}")
+    assert seen.add_preserving("new-id", HI_NOW_MS, "pending", "pending")
+    assert seen.value("pending-id", HI_NOW_MS) == .Some("pending")
+    assert seen.value("new-id", HI_NOW_MS) == .Some("pending")
+    assert !seen.has("completed-id", HI_NOW_MS)
+    let full = InteractionSeen { cap: 1u64, ttl_ms: 5_000u64 }
+    full.add_with_value("only-pending", HI_NOW_MS, "pending")
+    assert !full.add_preserving("new-pending", HI_NOW_MS, "pending", "pending")
+    assert full.value("only-pending", HI_NOW_MS) == .Some("pending")
+    assert !full.has("new-pending", HI_NOW_MS)
+}
+
+test "v019 http duplicate waiter is bounded and replays cached callback response" {
+    let shared = std.sync.Shared.new_mutex<InteractionSeen>(InteractionSeen { cap: 8u64, ttl_ms: INTERACTION_HTTP_MAX_SKEW_MS })
+    let _ = std.sync.Shared.with_mutex<InteractionSeen, bool>(shared, |mut seen: InteractionSeen| -> bool {
+        seen.add_with_value("215", HI_NOW_MS, "pending")
+        true
+    })
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let writer = fork {
+                let _ = std.sync.Shared.with_mutex<InteractionSeen, bool>(shared, |mut seen: InteractionSeen| -> bool {
+                    seen.update_value("215", HI_NOW_MS, "r:{\"status\":200,\"content_type\":\"application/json\",\"body\":\"calls:1\"}")
+                })
+            }
+            let got = hi_acquire_seen_wait(shared, "215", HI_NOW_MS, HI_NOW_MS + 3_000u64)
+            let _ = std.tasks.Task.join(move writer)
+            match got {
+                HiReserveOutcome.Response(response) => {
+                    assert response.status == 200u16 && response.body == "calls:1"
+                },
+                _ => assert false,
+            }
+        }
+        // A pending reservation at the response deadline fails explicitly instead of waiting forever.
+        let _ = std.sync.Shared.with_mutex<InteractionSeen, bool>(shared, |mut seen: InteractionSeen| -> bool {
+            seen.add_with_value("216", HI_NOW_MS, "pending")
+            true
+        })
+        let expired = hi_acquire_seen_wait(shared, "216", HI_NOW_MS + 3_000u64, HI_NOW_MS + 3_000u64)
+        match expired {
+            HiReserveOutcome.Failure => (),
+            _ => assert false,
+        }
+    }
+    std.sync.Shared.release_mutex<InteractionSeen>(move shared)
 }
 
 test "v019 http app layer rejects oversized bodies before request copying" {
