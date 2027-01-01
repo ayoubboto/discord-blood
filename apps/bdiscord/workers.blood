@@ -567,6 +567,12 @@ priv fn run_report_with_limits_effectful_presence_bridge(bot: Client, token: str
     if !HandlerRuntime.config_valid() { return RunReport { invalid: true, transcript: "invalid runtime configuration" } }
     control.configure_shutdown_grace(bot.shutdown_grace_ms)
     let config = HandlerRuntime.config()
+    let event_config = EventQueueConfig { cap: config.event_queue_capacity, overflow: config.event_overflow }
+    if EventQueueConfig.validate(event_config) is .Err(reason) { return RunReport { invalid: true, transcript: reason } }
+    let event_queue = match handler_queue_new(event_config) {
+        .Ok(queue) => queue,
+        .Err(reason) => return RunReport { invalid: true, transcript: reason },
+    }
     let run_scheduler = bot.shard_id == 0u64
     let urgent = std.sync.Channel.new<Delivery>(64)
     let jobs = std.sync.Channel.new<Delivery>(64)
@@ -577,7 +583,6 @@ priv fn run_report_with_limits_effectful_presence_bridge(bot: Client, token: str
     let scheduler_stop = RunControl.new()
     let event_stop = RunControl.new()
     let effect_state = std.sync.Shared.new_mutex<DispatchState>(DispatchState.new())
-    let event_queue = handler_queue_new(EventQueueConfig { cap: config.event_queue_capacity, overflow: config.event_overflow })
     let report: RunReport = provide { RunDelivery, RunEffect, RunAckMetrics } {
         let merged = scope {
             let sender = fork { deliveries_controlled(token, jobs, control) }
@@ -701,7 +706,9 @@ priv fn run_report_with_limits_effectful_presence_bridge(bot: Client, token: str
                 RunReport { invalid: true, transcript: "background scheduler failed to start\n" }
             }
             scheduler_stop.stop()
-            event_stop.stop()
+            // Normal completion drains queued event handlers only within the configured shutdown
+            // grace; expiry stops further dispatch and accounts remaining work as discarded.
+            let _ = event_stop.stop_with_deadline(std.sys.Clock.now(), bot.shutdown_grace_ms)
             effect_jobs.close()
             autocomplete_jobs.close()
             let _ = std.tasks.Task.join(move w1)
@@ -719,7 +726,7 @@ priv fn run_report_with_limits_effectful_presence_bridge(bot: Client, token: str
             let _ = std.tasks.Task.join(move bw2)
             let _ = std.tasks.Task.join(move bw3)
             let _ = std.tasks.Task.join(move bw4)
-            EffectCount.unfinished_effect_jobs(effect_jobs.len() + autocomplete_jobs.len() + handler_queue_len(event_queue))
+            EffectCount.unfinished_effect_jobs(effect_jobs.len() + autocomplete_jobs.len() + handler_queue_len(event_queue) + EffectCount.discarded_snapshot())
             urgent.close()
             let a1 = std.tasks.Task.join(move aw1)
             let a2 = std.tasks.Task.join(move aw2)

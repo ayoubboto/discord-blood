@@ -24,13 +24,17 @@ pub struct HandlerQueueState {
     /// exceed capacity, for example DropOldest on a control-only queue).
     pub evicted_control: u64 = 0u64,
     pub rejected: u64 = 0u64,
+    pub discarded: u64 = 0u64,
     pub pushes_control: u64 = 0u64,
     pub pushes_interaction: u64 = 0u64,
     pub pushes_event: u64 = 0u64,
 }
 
-pub fn handler_queue_new(config: EventQueueConfig) -> std.sync.Shared<std.sync.Mutex<HandlerQueueState>> {
-    std.sync.Shared.new_mutex<HandlerQueueState>(HandlerQueueState { config: config })
+/// Creates a validated bounded handler queue. Invalid `EventQueueConfig` capacities/policies
+/// (for example cap 0 or > 4096) are rejected explicitly.
+pub fn handler_queue_new(config: EventQueueConfig) -> Result<std.sync.Shared<std.sync.Mutex<HandlerQueueState>>, str> {
+    if EventQueueConfig.validate(config) is .Err(reason) { return .Err(reason) }
+    .Ok(std.sync.Shared.new_mutex<HandlerQueueState>(HandlerQueueState { config: config }))
 }
 
 pub fn handler_queue_release(move state: std.sync.Shared<std.sync.Mutex<HandlerQueueState>>) {
@@ -169,6 +173,7 @@ pub fn handler_queue_clear(state: std.sync.Shared<std.sync.Mutex<HandlerQueueSta
     std.sync.Shared.with_mutex<HandlerQueueState, u64>(state, |mut s: HandlerQueueState| -> u64 {
         let n = s.items.len()
         s.items = []
+        s.discarded += n
         n
     })
 }
@@ -189,7 +194,7 @@ pub fn handler_queue_diagnostics_json(state: std.sync.Shared<std.sync.Mutex<Hand
         let out: str = std.text.with_capacity(384u64)
         out.push("{\"capacity\":${cap},\"depth\":${s.items.len()},\"high_water\":${s.high_water},\"saturated\":${if s.items.len() >= cap && cap > 0u64 { "true" } else { "false" }}")
         out.push(",\"saturation_permille\":${ratio},\"overflow\":${json_string(overflow_policy_label(s.config.overflow))}")
-        out.push(",\"enqueued\":${s.enqueued},\"popped\":${s.popped},\"dropped_newest\":${s.dropped_newest},\"evicted_oldest\":${s.evicted_oldest},\"evicted_priority\":${s.evicted_priority},\"evicted_control\":${s.evicted_control},\"rejected\":${s.rejected}")
+        out.push(",\"enqueued\":${s.enqueued},\"popped\":${s.popped},\"dropped_newest\":${s.dropped_newest},\"evicted_oldest\":${s.evicted_oldest},\"evicted_priority\":${s.evicted_priority},\"evicted_control\":${s.evicted_control},\"rejected\":${s.rejected},\"discarded\":${s.discarded}")
         out.push(",\"depth_by_priority\":{\"control\":${ctl},\"interaction\":${inter},\"event\":${evs}}")
         out.push(",\"accepted_by_priority\":{\"control\":${s.pushes_control},\"interaction\":${s.pushes_interaction},\"event\":${s.pushes_event}}}")
         out

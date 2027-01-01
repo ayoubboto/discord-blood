@@ -66,6 +66,8 @@ priv fn sup_merge_effect(a: EffectMetrics, b: EffectMetrics) -> EffectMetrics {
         event_queue_dropped: a.event_queue_dropped + b.event_queue_dropped,
         event_queue_evicted: a.event_queue_evicted + b.event_queue_evicted,
         event_queue_rejected: a.event_queue_rejected + b.event_queue_rejected,
+        event_queue_cancelled: a.event_queue_cancelled + b.event_queue_cancelled,
+        event_queue_discarded: a.event_queue_discarded + b.event_queue_discarded,
         handler_samples: a.handler_samples + b.handler_samples,
         handlers_slow: a.handlers_slow + b.handlers_slow,
         handler_total_ms: a.handler_total_ms + b.handler_total_ms,
