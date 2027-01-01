@@ -8,18 +8,21 @@
 
 | Line | Source unique tests | Pure/offline source | Strict native source | Executed in this correction batch |
 | --- | --- | --- | --- | --- |
-| Unreleased `v0.19.0-preview` development (PRs #38–#47) | **1008** | **986** | **22** | Pure/offline **986/986 passed** (`picked=986 executed=986 passed=986 failed=0 skipped=0 refused=0`); strict native **22 not rerun**; **no claim of 1008 passing** |
+| Unreleased `v0.19.0-preview` development (PRs #38–#47) | **1009** | **987** | **22** | Focused `v019` regression **54/54 passed** after the Command-trait compatibility fix; prior consolidated pure/offline lane **986/986 passed**; strict native **22 not rerun**; **no claim of 1009 passing** |
 
-- **Correction results:** 38-package `blood check` ok and `blood lint` 0 findings; pure/offline lane
-  **986/986 passed** on the local consolidated integration candidate. Source inventory recalculated
-  by listing the same CI package selectors: 986 pure/offline + 22 strict native = **1008 unique**
-  (published `v0.18.0-preview` was 955 unique = 933 pure/offline + 22 strict native; the unreleased
-  batch adds 53 new pure/offline tests, including review regressions for #38–#47, OAuth2 callback
-  validation/endpoints/redaction, scoped autocomplete metadata and effectful prechecks, direct
-  pagination hard limits/member dedupe/timestamp ties, structured-error hardening and final
-  HTTP-interaction/Webhook-Events duplicate-wait/explicit-failure semantics). No benchmark
-  campaign, soak, native-provider consumer run or live Discord operation was performed for this
-  correction batch.
+- **Correction results:** 38-package `blood check` ok and `blood lint` 0 findings after the final
+  Command-trait compatibility correction. Source inventory recalculated by listing the same CI
+  package selectors: **987 pure/offline + 22 strict native = 1009 unique** (published
+  `v0.18.0-preview` was 955 unique = 933 pure/offline + 22 strict native; the unreleased batch adds
+  54 new pure/offline tests, including review regressions for #38–#47, OAuth2 callback
+  validation/endpoints/redaction, scoped autocomplete metadata and effectful prechecks plus legacy
+  manual `Command` trait compatibility, direct pagination hard limits/member dedupe/timestamp ties,
+  structured-error hardening and final HTTP-interaction/Webhook-Events
+  duplicate-wait/explicit-failure semantics). The final correction was verified with focused
+  `v019` regression **54/54 passed**, workspace check/lint and an independent consumer compile
+  using the original v0.18.0 `Command` trait contract; the previous consolidated pure/offline lane
+  passed **986/986** before the added compatibility regression. No benchmark campaign, soak,
+  native-provider consumer run or live Discord operation was performed for this correction batch.
 - **Review corrections covered:** #38 MESSAGE-menu snapshot kind guard; #39 guild/parent message
   scope cleanup after channel/thread cache eviction; #40 bounded HTTP interaction duplicate
   suppression (cached replay, no empty 202 responses, bounded waiting during concurrent pending
@@ -34,9 +37,13 @@
   release for legitimate retries, 660 s retention > 10-minute retry window) and explicit delivery
   limitations; #43 public-client PKCE enforcement, `role_connections.write` rejection for
   public/PKCE flows, authorization callback query validation, redaction before truncation and
-  `/oauth2/@me` / `/oauth2/applications/@me` helpers; #44 scoped autocomplete metadata by
-  subcommand/group path with focused-option validation before middleware/cooldown in pure and
-  effectful paths plus simulator subcommand/options/`--value` semantics; #45 direct
+  `/oauth2/@me` / `/oauth2/applications/@me` helpers; #44 restored the original v0.18.0 `Command`
+  trait contract (`command_spec()` and `from_context(ctx)` only, no required autocomplete method),
+  computes flat/scoped autocomplete metadata from `T.command_spec()` via
+  `command_autocomplete_option_names`/`command_autocomplete_scopes`, preserves focused-option
+  validation before middleware/cooldown in pure and effectful paths plus simulator
+  subcommand/options/`--value` semantics, and adds a legacy manual-Command compatibility
+  regression; #45 direct
   `PageCollector` hard-limit enforcement, archived-thread member dedupe by `(thread id, user id)`
   and fail-closed identical-timestamp cursor handling; #46 consistent field-code/kind redaction,
   post-redaction truncation flags and bounded serialization of manually constructed errors; #47
