@@ -1,6 +1,6 @@
 # HTTP interactions endpoint
 
-> **Status:** v0.19.0-preview development (not yet released). Requires **Blood 0.0.30**.
+> **Status:** v0.19.0-preview published pre-release. Requires **Blood 0.0.30**.
 > The existing Gateway interaction loop is unchanged and remains supported.
 
 Discord can deliver interactions either over the Gateway (`INTERACTION_CREATE`) or to an HTTPS
@@ -145,4 +145,4 @@ For the related inbound Webhook Events endpoint (PING `type: 0` → 204 and even
 timestamp and raw-body verification.
 
 Live endpoint registration in the Discord Developer Portal and live HTTPS delivery remain
-deferred and were not performed during v0.19 offline development.
+deferred and were not performed during v0.19.0-preview offline development.

@@ -1,6 +1,6 @@
 # Bounded typed pagination
 
-> **Status:** v0.19.0-preview development (not yet released). Requires **Blood 0.0.30**.
+> **Status:** v0.19.0-preview published pre-release. Requires **Blood 0.0.30**.
 > No authenticated Discord requests were made for this work; all checks use deterministic HTTP stubs.
 
 Discord Blood keeps the existing single-page helpers (`Channel.history`, `Page.next_before`,

@@ -3,7 +3,7 @@
 /// (which requires the root machine capability) to independent consumers.
 Package {
     name: "bdiscord_bench"
-    version: "0.18.0"
+    version: "0.19.0"
     src: "."
     deps: [
         Dep { name: "bdiscord", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }

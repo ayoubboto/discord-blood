@@ -1,6 +1,19 @@
 # Migration guide
 
-## Migrating to v0.18.0-preview (Blood 0.0.30)
+## Migrating to v0.19.0-preview (Blood 0.0.30)
+
+The published **`v0.19.0-preview`** pre-release requires **Blood 0.0.30**; the previous published `v0.18.0-preview` remains on Blood 0.0.30 and `v0.17.0-preview` remains on Blood 0.0.29. Release features, examples, verification and limitations: [release-notes-0.19.0-preview.md](release-notes-0.19.0-preview.md).
+
+- **Toolchain and lockfile:** keep verified official **Blood 0.0.30** and the existing `package.lock` (`c28f09053cb2` / Blood 0.0.30 official `.Blood` packages). There is no compiler migration, no `std/`/`pkg/` API migration and no automatic symbol rewrite.
+- **Consumer upgrade steps:**
+  1. Change your `bdiscord` dependency and any optional `bdiscord_*` packages to the same published `v0.19.0-preview` tag.
+  2. Refresh the lockfile with `blood pkg update` and `blood pkg lock`.
+  3. Run `blood check`, `blood lint`, `blood test --engine native --skip-tag native` and `blood build --dev`.
+- **Source compatibility (additive):** existing REST, Gateway, command/deployment, voice/DAVE/audio/music, CLI, simulator and page-helper public APIs remain source-compatible. The `Command` trait keeps its original `command_spec()`/`from_context(ctx)` contract; manual autocomplete routes, `CommandPolicy`/`ComponentRoute` literals and legacy `sync_*`/`plan_*` deployment calls remain supported. New APIs are optional: HTTP interactions/Webhook Events adapters, OAuth2 framework, role connections, widget PNG, invite `target_users_file`, derived context menus/resolved entities/subcommand helpers, scoped autocomplete metadata/validation, pagination collectors and structured error diagnostics.
+- **Behavior changes and limits to review:** HTTP interaction and Webhook Events handlers must return synchronous callbacks (worker-managed follow-ups/deferred plans fail closed with `500`); in-flight duplicate waits use the remaining 3-second local-receipt budget and fail explicitly with `500` when unavailable (no empty `202`); dedupe is bounded process-local memory, not a distributed lock—use `WebhookEvent.idempotency_key()` for durable side effects. OAuth2 is separate from bot-token `Rest`, performs no per-request local scope verification or token persistence, rejects `role_connections.write` for public/PKCE flows and has no live verification. Pagination collectors fail closed on duplicate items, stalled/identical timestamp cursors and limits above caps. `bdiscord new` now defaults to `v0.19.0-preview` and documents Blood 0.0.30 or newer for the default and Blood 0.0.30 for historical `v0.18.0-preview`.
+- **Verification:** Windows x86-64 offline under Blood 0.0.30: **38-package** check ok, 0 lint findings, **1011/1011 unique tests passed** (**989/989 pure/offline** + **22/22 strict native**; **56** new pure/offline regression tests over the 955-test v0.18 baseline, **0** removed), **87/87 benchmark availability**, CLI/showcase/tours/simulator, scaffold/deploy fixtures, fresh core/voice/Opus/DAVE/FFmpeg/legacy-`Command` consumers, production preflight **11/11 positive** with fail-closed negatives, currently available older private standalone bot checkout **67/67** bot-owned tests (historical 76 = 67 preserved + 6 M7-A + 3 M7-B; later nine-test branch unavailable), archive extraction/smoke, documentation and hygiene checks pass. Strict native tests and provider consumers ran in an isolated temporary copy with hash-verified official libdave 1.3.0 and libopus 1.6.1 plus FFmpeg 9.0.1 (providers not bundled). No live Discord/OAuth2/endpoint-delivery operation was performed under Blood 0.0.29 or Blood 0.0.30; Linux/macOS and GitHub Actions remain unverified. Published as a GitHub pre-release from the verified release commit.
+
+## Migrating to v0.18.0-preview (Blood 0.0.30; previous published, historical)
 
 The published **`v0.18.0-preview`** pre-release requires
 **Blood 0.0.30** and preserves the previous published **`v0.17.0-preview`** pre-release on Blood 0.0.29

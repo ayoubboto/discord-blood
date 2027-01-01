@@ -1,5 +1,7 @@
 # Offline simulator, inspect and doctor
 
+> **Status:** included in the published `v0.19.0-preview` pre-release (baseline in previous published `v0.18.0-preview`), with scoped autocomplete simulation flags and script support. Requires **Blood 0.0.30**.
+
 The simulator exercises registered slash commands, component routes and scripts without a bot
 token, gateway connection or HTTP request. It is intended for command authoring, CI checks and
 deterministic offline tests.

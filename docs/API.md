@@ -1,8 +1,8 @@
-# API reference (v0.18.0-preview published pre-release; v0.17.0-preview previous published; v0.16.0-preview earlier)
+# API reference (v0.19.0-preview published pre-release; v0.18.0-preview previous published; v0.17.0-preview earlier published; v0.16.0-preview earlier)
 
-> **Packaging note:** the SDK is the `bdiscord` library package in `apps/bdiscord`; the `bdiscord` executable is built from the separate `apps/bdiscord-cli` package. The published `v0.18.0-preview` library is installed with `blood pkg add github:ayoubboto/discord-blood@v0.18.0-preview --path apps/bdiscord` under Blood 0.0.30. The previous published `v0.17.0-preview` library is installed with `v0.17.0-preview` under Blood 0.0.29, and the earlier `v0.16.0-preview` release remains on Blood 0.0.26. The SDK requires `source:` root grants and explicit `tls.Tls` wiring; install it as documented in [Installation](INSTALL.md) (do not use older tags with Blood 0.0.30). The public `bdiscord` namespace and API are additive from 0.12.1. See [release-notes-0.18.0-preview.md](release-notes-0.18.0-preview.md), [release-notes-0.17.0-preview.md](release-notes-0.17.0-preview.md) and [QUICKSTART.md](QUICKSTART.md) for runnable examples. **Status:** `v0.18.0-preview` is published as the current GitHub pre-release on Blood 0.0.30 with **955/955 unique tests passing** (**933/933 pure/offline** + **22/22 strict native**) and **87/87 benchmark availability** on Windows x86-64. No live Discord operation was performed under Blood 0.0.29 or Blood 0.0.30. **Previous published `v0.17.0-preview`** (Blood 0.0.29) had **932 unique tests** (910 pure/offline + 22 strict native; historically reported as 942 executions because 10 `music-bot-core` tests were repeated). `v0.16.0-preview` remains on Blood 0.0.26 (**736** tests, **57** benchmarks), with focused live verification executed on 2026-12-29. Linux and macOS remain unverified and GitHub Actions remains blocked by the existing billing restriction.
+> **Packaging note:** the SDK is the `bdiscord` library package in `apps/bdiscord`; the `bdiscord` executable is built from the separate `apps/bdiscord-cli` package. The published `v0.19.0-preview` library is installed with `blood pkg add github:ayoubboto/discord-blood@v0.19.0-preview --path apps/bdiscord` under Blood 0.0.30. The previous published `v0.18.0-preview` library remains installed with `v0.18.0-preview` under Blood 0.0.30; the earlier `v0.17.0-preview` library is installed with `v0.17.0-preview` under Blood 0.0.29, and `v0.16.0-preview` remains on Blood 0.0.26. The SDK requires `source:` root grants and explicit `tls.Tls` wiring; install it as documented in [Installation](INSTALL.md) (do not use older tags with Blood 0.0.30). The public `bdiscord` namespace and API are additive from 0.12.1. See [release-notes-0.19.0-preview.md](release-notes-0.19.0-preview.md), [release-notes-0.18.0-preview.md](release-notes-0.18.0-preview.md), [release-notes-0.17.0-preview.md](release-notes-0.17.0-preview.md) and [QUICKSTART.md](QUICKSTART.md) for runnable examples. **Status:** the published `v0.19.0-preview` pre-release has passed **1011/1011 unique tests** (**989/989 pure/offline** + **22/22 strict native**), **38-package** check/lint (0 findings) and **87/87 benchmark availability** on Windows x86-64 under Blood 0.0.30, adding **56** new pure/offline tests over the 955-test baseline with **0** removed. The previous published `v0.18.0-preview` pre-release on Blood 0.0.30 remains at **955/955 unique tests passing** (**933/933 pure/offline** + **22/22 strict native**) and **87/87 benchmark availability**. No live Discord, OAuth2 or endpoint-delivery operation was performed under Blood 0.0.29 or Blood 0.0.30. **Previous published `v0.17.0-preview`** (Blood 0.0.29) had **932 unique tests** (910 pure/offline + 22 strict native; historically reported as 942 executions because 10 `music-bot-core` tests were repeated). `v0.16.0-preview` remains on Blood 0.0.26 (**736** tests, **57** benchmarks), with focused live verification executed on 2026-12-29. Linux and macOS remain unverified and GitHub Actions remains blocked by the existing billing restriction.
 
-## HTTP interactions (v0.19 development, additive)
+## HTTP interactions (v0.19.0-preview published; additive)
 
 `bdiscord` now includes `InteractionEndpointConfig`, `InteractionHttpRequest`,
 `HttpInteractionResponse`, `HttpInteractionError`, `verify_interaction_signature`,
@@ -14,9 +14,9 @@ routes slash commands, context menus, components, autocomplete and modals throug
 `event_from` + `Client.dispatch_at` path as Gateway interactions. Synchronous callback replies are
 supported; handlers that queue worker-managed follow-ups/deferred plans fail closed with `500`.
 See [HTTP-INTERACTIONS.md](HTTP-INTERACTIONS.md) for configuration, status codes, examples and
-security notes. This addition is unreleased and does not alter existing Gateway-only APIs.
+security notes. This addition is part of the published v0.19.0-preview release and does not alter existing Gateway-only APIs.
 
-## Inbound Webhook Events (v0.19 development, additive)
+## Inbound Webhook Events (v0.19.0-preview published; additive)
 
 `WebhookEventEndpointConfig`, `WebhookEventRequest`, `WebhookEvent`, `WebhookEventResponse`,
 `parse_webhook_event_request`, `handle_webhook_event`, `WebhookApplicationAuthorized`,
@@ -27,7 +27,7 @@ return `204 No Content`. Typed accessors decode `APPLICATION_AUTHORIZED`,
 `APPLICATION_DEAUTHORIZED`, entitlement and lobby/game direct-message data; unknown event types
 remain available with raw `data`. See [WEBHOOK-EVENTS.md](WEBHOOK-EVENTS.md).
 
-## Command framework additions (v0.19 development, additive)
+## Command framework additions (v0.19.0-preview published; additive)
 
 - **Resolved entity option decoding:** derived commands accept `User`, `Member` and `Channel`
   fields that decode snapshots from interaction `resolved` data (`Role` prefers resolved data
@@ -47,10 +47,9 @@ remain available with raw `data`. See [WEBHOOK-EVENTS.md](WEBHOOK-EVENTS.md).
   inspect group/leaf paths.
 
 See [M5.2-COMMAND-DECLARATIONS.md](M5.2-COMMAND-DECLARATIONS.md) for examples and type mapping.
-These additions are unreleased and do not alter existing command, context-menu, autocomplete or
-policy APIs.
+These additions are part of the published v0.19.0-preview release and do not alter existing command, context-menu, autocomplete or policy APIs.
 
-## REST coverage additions (v0.19 development, additive)
+## REST coverage additions (v0.19.0-preview published; additive)
 
 - **Binary widget images:** `BinaryReply` (`status`, `content_type`, `bytes`, `is_png()`) and
   `Rest.widget_image(guild, style)` / `fetch_widget_image(guild, style)` fetch
@@ -69,7 +68,7 @@ policy APIs.
   `update_current_user_role_connection` / `delete_current_user_role_connection` (using a Bearer
   client from `Rest.new_bearer` or `OAuth2Token.rest()`), and `OAUTH_SCOPE_ROLE_CONNECTIONS_WRITE`.
   See [ROLE-CONNECTIONS.md](ROLE-CONNECTIONS.md) for examples and validation rules.
-## Gateway cache and event decoding reliability (v0.19 development, additive)
+## Gateway cache and event decoding reliability (v0.19.0-preview published; additive)
 
 - Gateway cache update events (`GUILD_UPDATE`, `CHANNEL_UPDATE`, `THREAD_UPDATE`,
   `GUILD_ROLE_UPDATE`, `GUILD_MEMBER_UPDATE`, `MESSAGE_UPDATE`, `PRESENCE_UPDATE`, scheduled
@@ -86,7 +85,7 @@ policy APIs.
   `unknown_data` empty, so `unknown_payload()` returns `.None`. See
   [GATEWAY-EVENT-COVERAGE.md](GATEWAY-EVENT-COVERAGE.md).
 
-## OAuth2 framework (v0.19 development, additive)
+## OAuth2 framework (v0.19.0-preview published; additive)
 
 New `OAuth2Scope` (all documented scopes with typed parse/format helpers), `OAuth2Pkce` using
 official Blood SHA-256/base64url and `std.sys.Random`, `OAuth2Client` (authorization URL, PKCE
@@ -96,7 +95,7 @@ code exchange, refresh, client credentials, revocation; separate from bot-token 
 form-encoded and tested offline with deterministic stubs. See [OAUTH2.md](OAUTH2.md) and
 `examples/oauth2-tour`.
 
-## OAuth2 callback and current-authorization additions (v0.19 development, additive)
+## OAuth2 callback and current-authorization additions (v0.19.0-preview published; additive)
 
 - **Authorization URL and callback validation:** public clients must use PKCE and cannot request
   `role_connections.write`; PKCE also rejects `role_connections.write`, and
@@ -114,9 +113,9 @@ form-encoded and tested offline with deterministic stubs. See [OAUTH2.md](OAUTH2
 - **Redaction:** OAuth2 client/token/error/PKCE/callback `Show` and error parsing redact
   credentials before truncation.
 
-## Blood 0.0.30 compiler migration (v0.18.0-preview published)
+## Blood 0.0.30 compiler migration (previous published v0.18.0-preview release)
 
-Blood 0.0.30 (published `v0.18.0-preview` pre-release) preserves the public API and optional-provider boundaries. The migration moves the six official `.Blood` lockfile packages from `e81cbcb1b714` (`v0.0.29`) to `c28f09053cb2` (`v0.0.30`) with unchanged content hashes; aligns release-facing `bdiscord`, CLI, showcase, core/voice benchmark packages, optional voice/audio/music packages and applicable release-facing examples (`examples/music-bot*`, `examples/voice-*`) to `0.18.0` (`VERSION_TRIPLE = "0.18.0"`), while independent helper/demo/benchmark manifests retain `0.1.0`; and requires Blood 0.0.30 in production preflight, CI and docs. Stricter ownership/borrowing rules in 0.0.30 required no SDK source changes. The 0.18.0 additions are detailed below; `bdiscord new` defaults to `v0.18.0-preview` and generates a Blood 0.0.30 project. Offline verification on Windows x86-64: full 36-package check ok, `0 lint findings`, **955/955 unique tests passed** = **933/933 pure/offline** + **22/22 strict native** (23 new regression tests over the 932-test baseline, zero baseline tests removed; strict native run in an isolated temporary copy with verified official libdave 1.3.0 and libopus 1.6.1 plus FFmpeg 9.0.1), **87/87** benchmark availability, production **27 pure + 1 strict native**, voice **115/115**, music-bot **7/7**, CLI/showcase versions `0.18.0`, scaffold/consumer/deploy fixtures, Opus/DAVE/FFmpeg consumers, production preflight **11/11 positive**, isolated 76-test bot copy, archive extraction/smoke and documentation/hygiene checks pass. **No live Discord operation was performed under Blood 0.0.30**; historical M7-B (0.0.26) and M7-C Phase C (0.0.28) live evidence remains the only live record, M7-C Phase D is paused and broader live checks remain UNVERIFIED. See [MIGRATION-0.0.30.md](MIGRATION-0.0.30.md), [release-notes-0.18.0-preview.md](release-notes-0.18.0-preview.md) and [TESTING.md](TESTING.md).
+Blood 0.0.30 (previous published `v0.18.0-preview` pre-release) preserves the public API and optional-provider boundaries. The migration moves the six official `.Blood` lockfile packages from `e81cbcb1b714` (`v0.0.29`) to `c28f09053cb2` (`v0.0.30`) with unchanged content hashes; aligns release-facing `bdiscord`, CLI, showcase, core/voice benchmark packages, optional voice/audio/music packages and applicable release-facing examples (`examples/music-bot*`, `examples/voice-*`) to `0.18.0` (`VERSION_TRIPLE = "0.18.0"`), while independent helper/demo/benchmark manifests retain `0.1.0`; and requires Blood 0.0.30 in production preflight, CI and docs. Stricter ownership/borrowing rules in 0.0.30 required no SDK source changes. The 0.18.0 additions are detailed below; `bdiscord new` defaults to `v0.18.0-preview` and generates a Blood 0.0.30 project. Offline verification on Windows x86-64: full 36-package check ok, `0 lint findings`, **955/955 unique tests passed** = **933/933 pure/offline** + **22/22 strict native** (23 new regression tests over the 932-test baseline, zero baseline tests removed; strict native run in an isolated temporary copy with verified official libdave 1.3.0 and libopus 1.6.1 plus FFmpeg 9.0.1), **87/87** benchmark availability, production **27 pure + 1 strict native**, voice **115/115**, music-bot **7/7**, CLI/showcase versions `0.18.0`, scaffold/consumer/deploy fixtures, Opus/DAVE/FFmpeg consumers, production preflight **11/11 positive**, isolated 76-test bot copy, archive extraction/smoke and documentation/hygiene checks pass. **No live Discord operation was performed under Blood 0.0.30**; historical M7-B (0.0.26) and M7-C Phase C (0.0.28) live evidence remains the only live record, M7-C Phase D is paused and broader live checks remain UNVERIFIED. See [MIGRATION-0.0.30.md](MIGRATION-0.0.30.md), [release-notes-0.18.0-preview.md](release-notes-0.18.0-preview.md) and [TESTING.md](TESTING.md).
 
 ## Blood 0.0.29 compiler migration (historical for published `v0.17.0-preview`; `v0.16.0-preview` previous)
 
@@ -387,7 +386,7 @@ See [MUSIC.md](MUSIC.md) for the full music API, commands, queue semantics, pane
 All additions are additive and source-compatible. `CommandPolicy.defer_ephemeral` and `ComponentRoute.defer_ephemeral` request private deferred acknowledgements without changing the `AckStrategy` enum. See [release-notes-0.16.0-preview.md](release-notes-0.16.0-preview.md), [LIVE-VERIFICATION-0.16.0.md](LIVE-VERIFICATION-0.16.0.md) and [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md).
 
 - **REST path consistency:** `valid_rest_path` applies `..`/`//` and percent-encoded traversal/separator checks only to the path component; legitimate encoded query parameters (`...`, `%2F`, `%2E`, `%25`) remain accepted. `%00` remains rejected everywhere.
-- **Command-permission scope clarity:** `Rest.guild_command_permissions`/`command_permissions` read guild command permissions; `Rest.edit_command_permissions` PUT requires a caller-supplied Bearer token and documents `applications.commands.permissions.update`. At the v0.16.0 checkpoint OAuth2 authorization flows, token acquisition/refresh and local scope verification were not implemented; unreleased v0.19 development adds the OAuth2 framework (authorization URL/PKCE, code exchange, refresh, client credentials, revocation, callback validation and `/oauth2/@me` / `/oauth2/applications/@me` helpers), while per-request local scope verification remains absent. The batch edit endpoint is disabled by Discord and not implemented.
+- **Command-permission scope clarity:** `Rest.guild_command_permissions`/`command_permissions` read guild command permissions; `Rest.edit_command_permissions` PUT requires a caller-supplied Bearer token and documents `applications.commands.permissions.update`. At the v0.16.0 checkpoint OAuth2 authorization flows, token acquisition/refresh and local scope verification were not implemented; the published v0.19.0-preview release adds the OAuth2 framework (authorization URL/PKCE, code exchange, refresh, client credentials, revocation, callback validation and `/oauth2/@me` / `/oauth2/applications/@me` helpers), while per-request local scope verification remains absent. The batch edit endpoint is disabled by Discord and not implemented.
 - **M7-A/M7-B tests/benchmarks:** 729 M7-A tests preserved + 7 M7-B privacy/reply regressions (**736** total) and all 57 benchmarks preserved. Final baseline remains `docs/performance-baseline-0.16.0-m6.json` (no performance change claimed).
 
 ## 0.16.0 M6 additions (in v0.16.0-preview)
@@ -399,7 +398,7 @@ All additions are additive; existing APIs and literals remain source-compatible.
 - **Version:** SDK/CLI/showcase/benchmark package versions and `VERSION_TRIPLE` are `0.16.0` in the published `v0.16.0-preview`.
 - **M6 tests/benchmarks:** 9 additional tests (727 total) and the existing 57 benchmarks preserved. Final baseline: `docs/performance-baseline-0.16.0-m6.json`.
 
-## 0.19.0 additions (v0.19 development, additive)
+## 0.19.0 additions (v0.19.0-preview published; additive)
 
 - **Bounded pagination collectors:** `PaginationLimits` (`max_items`, `max_pages`; defaults 1,000/10, caps 10,000/1,000), `PageCollector<T>` and `CollectedPage<T>` add bounded multi-page collection on top of the existing `*_page` helpers. `CollectedPage` exposes `items`, `pages`, `next_cursor`, `has_more`, `truncated`, `stop_reason`, `is_empty()` and `has_continuation()`. Collectors reject duplicate items across pages (`duplicate_item`) and non-progressing cursors (`stalled_cursor`), enforce item/page limits on direct `PageCollector.new`/`add_page` paths as well as wrappers (zero/over-cap limits return `validation`), and support optional item stop predicates for early termination. Archived-thread member merging deduplicates by `(thread id, user id)` and preserves the same user across different threads. ISO8601 timestamp cursors cannot order exact timestamp ties; identical/repeated timestamp cursors fail closed as `stalled_cursor` (documented limitation).
 - **Endpoint collectors:** `Rest.collect_messages`, `Guild.collect_members`, `Guild.collect_bans`, `Rest.collect_reaction_users`, `Rest.collect_poll_voters`, `ScheduledEvent.collect_users`, `Thread.collect_members`, `Rest.collect_current_user_guilds`, `Rest.collect_entitlements`, `Rest.collect_sku_subscriptions`, `Rest.collect_audit_log` (`CollectedAuditLog` merges/deduplicates related objects), `Channel.collect_archived_threads`, `Channel.collect_joined_private_archived_threads` (`CollectedThreadsPage` merges/deduplicates members) and `Rest.collect_channel_pins`. Existing single-page helpers and legacy `Channel.history`/`Page.next_before` remain unchanged. See [PAGINATION.md](PAGINATION.md).
@@ -487,7 +486,7 @@ All additions are additive; existing public APIs, literals and the 664 M1 baseli
 - **Invites:** `Rest.delete_invite_typed`, `invite_target_users`, `add_invite_target_user`, `remove_invite_target_user`, `update_invite_target_users` (multipart CSV), `bulk_add_invite_target_users`, `bulk_remove_invite_target_users`, `invite_target_users_job_status` (`InviteTargetUsersJobStatus`); `InviteOptions` adds `target_user_ids`/`role_ids`; `Invite` parses `roles` and partial guild fields.
 - **Applications:** `Rest.current_application`, `Rest.modify_current_application` (`ApplicationEdit`, `InstallParams`), `Rest.application_activity_instance` (`ActivityInstance`, `ActivityLocation`); `Application` parses additional documented fields.
 - **Shared typed REST helpers:** `Rest.checked_shared`, `checked_reason_shared`, `checked_multipart`, `checked_multipart_reason`, `checked_multipart_shared`, `checked_multipart_reason_shared`, `checked_json_shared`, `checked_json_reason_shared`. The REST layer retries only confirmed 429 responses; transport/5xx failures are never retried automatically, so destructive operations are not replayed on ambiguous outcomes.
-- **M2 limitations:** no command deployment APIs (future APIs must default to read-only planning; destructive pruning/replacement require explicit opt-in); OAuth2 role connections, guild widget PNG, outgoing webhook events, Create Channel Invite `target_users_file` multipart and full application-command CRUD remain deferred; no authenticated Discord operations or publication. (Historical M2 limitations; unreleased v0.19 development subsequently adds OAuth2 role connections, a guild widget PNG `BinaryReply`, the verified inbound Webhook Events endpoint, invite `target_users_file` multipart, typed read-only-by-default command deployment, the OAuth2 framework and bounded pagination collectors.)
+- **M2 limitations:** no command deployment APIs (future APIs must default to read-only planning; destructive pruning/replacement require explicit opt-in); OAuth2 role connections, guild widget PNG, outgoing webhook events, Create Channel Invite `target_users_file` multipart and full application-command CRUD remain deferred; no authenticated Discord operations or publication. (Historical M2 limitations; the published v0.19.0-preview release subsequently adds OAuth2 role connections, a guild widget PNG `BinaryReply`, the verified inbound Webhook Events endpoint, invite `target_users_file` multipart, typed read-only-by-default command deployment, the OAuth2 framework and bounded pagination collectors.)
 
 ## 0.16.0 M1 additions (0.16.0 checkpoint)
 
@@ -509,7 +508,7 @@ All additions are additive; existing public APIs and the 635 M5 baseline tests a
 - **Async logging accounting:** `LogControl` gained default `attempted()`, `filtered()`, `enqueued()`, `in_flight()`, `rejected()` and `failed()` counters. `Log.AsyncFile` implements all of them; `Log.File`/`Log.Stdio` implement `attempted()`, `filtered()` and `failed()` (async-only counters return 0). General identity: `attempted == filtered + written + rejected + failed + queued + in_flight`; `dropped == rejected + failed`; `enqueued == written + failed + queued + in_flight`. `rejected` counts pre-enqueue drops (invalid config, oversized record, closed logger or full queue); `failed` counts post-enqueue write/rotation failures. Queue-overload behavior: when the bounded queue is full, `emit` increments `rejected` and `dropped`, does not block and does not set `last_error`; the record is not enqueued. The async worker now merges per-record deltas into shared counters instead of publishing a stale local snapshot, so concurrent `emit` drops and errors are preserved.
 - **Standalone bot M6 composition:** the separate standalone bot project composes `http.Client.Reactor` + `HttpPoolMetrics.Reactor`, `StateBackend.Journal`, `Log.AsyncFile` with a forked worker and shutdown/join, and `RateLimits.Shared` together in its live path. Its configuration adds `BOT_LOG_ASYNC_QUEUE_CAPACITY` (1..=65536, default 1024) and `log_file_config`/`state_backend_config` helpers. The SDK remains general-purpose; no bot-specific APIs were added.
 - **Sharding and coordination boundaries:** the supervisor accepts at most 64 shards (`ShardSupervisorConfig.max_shards` 1..=64); discovery rejects counts outside that bound and explicit counts below Discord's recommendation. Background scheduling and background workers run only on shard zero; reminders and scheduled tasks remain shard-zero-only. All coordination is single-process only: separate processes have independent IDENTIFY gates, rate-limit books, presence pacing and scheduler state, with no cross-process lock, leader election, shared IDENTIFY budget or exactly-once scheduled-job guarantee. Persistent scheduler state may duplicate jobs across processes; manual shard processes must coordinate IDENTIFY externally.
-- **M6 limitations:** POSIX mode tightening is a no-op on Windows; no cross-process state/log lock is provided; no audited TLS/crypto, HTTP interaction signature verification or voice/DAVE support is claimed at the v0.16.0 checkpoint. Per-command guild application-command permission REST endpoints (`Rest.guild_command_permissions`, `Rest.command_permissions`, `Rest.edit_command_permissions`) are implemented and offline-tested; the PUT requires a caller-supplied Bearer token with documented `applications.commands.permissions.update` scope. At that checkpoint OAuth2 authorization flows, token acquisition/refresh and local scope verification were not implemented; unreleased v0.19 development adds the OAuth2 framework (including callback validation and `/oauth2/@me` helpers) and verified inbound HTTP interactions/Webhook Events, while per-request local scope verification remains absent; the batch edit-permissions endpoint is disabled by Discord and not implemented. No authenticated live verification or publication was performed for v0.15.0-preview.
+- **M6 limitations:** POSIX mode tightening is a no-op on Windows; no cross-process state/log lock is provided; no audited TLS/crypto, HTTP interaction signature verification or voice/DAVE support is claimed at the v0.16.0 checkpoint. Per-command guild application-command permission REST endpoints (`Rest.guild_command_permissions`, `Rest.command_permissions`, `Rest.edit_command_permissions`) are implemented and offline-tested; the PUT requires a caller-supplied Bearer token with documented `applications.commands.permissions.update` scope. At that checkpoint OAuth2 authorization flows, token acquisition/refresh and local scope verification were not implemented; the published v0.19.0-preview release adds the OAuth2 framework (including callback validation and `/oauth2/@me` helpers) and verified inbound HTTP interactions/Webhook Events, while per-request local scope verification remains absent; the batch edit-permissions endpoint is disabled by Discord and not implemented. No authenticated live verification or publication was performed for v0.15.0-preview.
 
 ## 0.15.0 M5 additions
 
@@ -1294,7 +1293,7 @@ The public API is the set of Blood functions and types another app imports from 
 
 ## First run
 
-Open the directory containing workspace.blood. Install Blood 0.0.30 for the published v0.18.0-preview pre-release (`v0.17.0-preview` remains the previous published pre-release on Blood 0.0.29; `v0.16.0-preview` remains an earlier release on Blood 0.0.26) and a compatible native linker. Start with apps/hello/package.blood for the dependency declaration (including direct `tls` and `source:` grants) and apps/hello/main.blood for the providers required by Client.start (including `tls.Unaudited`). Build the example using the README commands. Run the offline demo before using credentials.
+Open the directory containing workspace.blood. Install Blood 0.0.30 for the published `v0.19.0-preview` pre-release (previous published `v0.18.0-preview` also uses Blood 0.0.30; `v0.17.0-preview` remains on Blood 0.0.29; `v0.16.0-preview` remains an earlier release on Blood 0.0.26) and a compatible native linker. Start with apps/hello/package.blood for the dependency declaration (including direct `tls` and `source:` grants) and apps/hello/main.blood for the providers required by Client.start (including `tls.Unaudited`). Build the example using the README commands. Run the offline demo before using credentials.
 
 ## Add a typed command
 
@@ -1332,7 +1331,7 @@ This preview has no hosted API, full object model, or guarantee of feature parit
 
 ## Preview features and live modes
 
-All SDK, application and test sources are Blood. Run from the workspace root with Blood 0.0.30 (published v0.18.0-preview pre-release; v0.17.0-preview remains the previous published pre-release on Blood 0.0.29; v0.16.0-preview remains an earlier release on Blood 0.0.26) and a native linker. No external service is required for offline checks. See TESTING.md.
+All SDK, application and test sources are Blood. Run from the workspace root with Blood 0.0.30 (for the published `v0.19.0-preview` or previous published `v0.18.0-preview`; `v0.17.0-preview` remains on Blood 0.0.29; `v0.16.0-preview` remains an earlier release on Blood 0.0.26) and a native linker. No external service is required for offline checks. See TESTING.md.
 
 ## Run the example
 

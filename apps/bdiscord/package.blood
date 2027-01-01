@@ -2,7 +2,7 @@
 /// WebSocket loop that identifies, heartbeats and answers messages.
 Package {
     name: "bdiscord"
-    version: "0.18.0"
+    version: "0.19.0"
     src: "."
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
