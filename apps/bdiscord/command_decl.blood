@@ -406,6 +406,62 @@ pub fn CommandModule.command_decl_policy<T: Command>(mut m: CommandModule, polic
     m.command_spec_typed(spec, policy, handler)
 }
 
+priv fn command_options_have_autocomplete(options: Vec<ApplicationCommandOption>) -> bool {
+    for i in 0..options.len() {
+        if options[i].autocomplete { return true }
+        if command_options_have_autocomplete(options[i].options) { return true }
+    }
+    false
+}
+
+/// Register a derived command and a typed autocomplete callback on a client. The command must
+/// declare at least one option with `autocomplete: true`; the callback receives a
+/// `CommandContext` with `focused_option()`/`focused_value()` helpers. Existing manual
+/// `Client.on("autocomplete", ...)` routes remain supported.
+pub fn Client.command_decl_autocomplete<T: Command>(mut bot: Client, handler: fn(CommandContext, StateStore) -> Result<Reply, CommandError>, autocomplete: fn(CommandContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    bot.command_decl_autocomplete_policy<T>(CommandPolicy {}, handler, autocomplete)
+}
+
+/// Register a derived command and typed autocomplete callback with route-level policy.
+pub fn Client.command_decl_autocomplete_policy<T: Command>(mut bot: Client, policy: CommandPolicy, handler: fn(CommandContext, StateStore) -> Result<Reply, CommandError>, autocomplete: fn(CommandContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    let spec = match T.command_spec() {
+        .Ok(s) => s,
+        .Err(reason) => return .Err(reason),
+    }
+    if !command_options_have_autocomplete(spec.options) {
+        return .Err("command has no autocomplete options")
+    }
+    let name = spec.name.clone()
+    bot.command_spec_typed(spec, policy, handler)?
+    bot.autocomplete_typed(name, autocomplete)
+}
+
+/// Register a derived command and typed autocomplete callback on a module.
+pub fn CommandModule.command_decl_autocomplete<T: Command>(mut m: CommandModule, handler: fn(CommandContext, StateStore) -> Result<Reply, CommandError>, autocomplete: fn(CommandContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    m.command_decl_autocomplete_policy<T>(CommandPolicy {}, handler, autocomplete)
+}
+
+/// Register a derived command and typed autocomplete callback on a module with route-level policy.
+pub fn CommandModule.command_decl_autocomplete_policy<T: Command>(mut m: CommandModule, policy: CommandPolicy, handler: fn(CommandContext, StateStore) -> Result<Reply, CommandError>, autocomplete: fn(CommandContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    let spec = match T.command_spec() {
+        .Ok(s) => s,
+        .Err(reason) => { m.invalid = true; return .Err(reason) },
+    }
+    if !command_options_have_autocomplete(spec.options) {
+        m.invalid = true
+        return .Err("command has no autocomplete options")
+    }
+    for r in m.routes.view_of() {
+        if r.kind == "autocomplete" && r.key == spec.name {
+            m.invalid = true
+            return .Err("duplicate autocomplete route")
+        }
+    }
+    let name = spec.name.clone()
+    m.command_spec_typed(spec, policy, handler)?
+    m.autocomplete_typed(name, autocomplete)
+}
+
 // ---------------------------------------------------------------------------
 // Compile-time deriver helpers
 // ---------------------------------------------------------------------------
