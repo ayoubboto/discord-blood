@@ -817,10 +817,13 @@ priv fn listen_loop_controlled_presence_bridge(bot: Client, token: str, seconds:
                     // are re-evaluated at the top of the loop.
                     if m.kind is .Timeout { continue }
                     out.push("gateway error: $m\n")
-                    if m.kind is .Fatal {
+                    let fail_class = classify_transport_failure(m.kind)
+                    if fail_class is .Fatal {
                         machine.fatal = true
                         machine.stopping = true
                         disc = "fatal"
+                    } else if fail_class is .Protocol {
+                        disc = "protocol"
                     } else {
                         disc = "transport"
                     }
@@ -1161,10 +1164,13 @@ priv fn listen_loop_effectful_controlled_presence_bridge(bot: Client, token: str
                     // are re-evaluated at the top of the loop.
                     if m.kind is .Timeout { continue }
                     out.push("gateway error: $m\n")
-                    if m.kind is .Fatal {
+                    let fail_class = classify_transport_failure(m.kind)
+                    if fail_class is .Fatal {
                         machine.fatal = true
                         machine.stopping = true
                         disc = "fatal"
+                    } else if fail_class is .Protocol {
+                        disc = "protocol"
                     } else {
                         disc = "transport"
                     }

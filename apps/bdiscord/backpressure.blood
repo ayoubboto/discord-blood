@@ -12,7 +12,9 @@ pub enum EventPriority { Control, Interaction, Event }
 pub enum OverflowPolicy {
     /// Drop the incoming event and keep queued events.
     DropNewest,
-    /// Evict the oldest non-control queued event to make room.
+    /// Evict the lowest-priority non-control queued event (Event before Interaction, oldest
+    /// within that class) to make room. Control events are protected; if the queue holds only
+    /// control events the incoming non-control event is dropped.
     DropOldest,
     /// Refuse the incoming event with an explicit rejected outcome.
     Reject,
@@ -80,6 +82,10 @@ pub struct BoundedEventQueue {
     pub dropped_newest: u64 = 0u64,
     pub evicted_oldest: u64 = 0u64,
     pub evicted_priority: u64 = 0u64,
+    /// Subset of evictions that removed a control event. This only happens when the queue
+    /// contains control events alone and exceeds capacity (for example DropOldest on a
+    /// control-only queue or a capacity shrink forced below the protected control count).
+    pub evicted_control: u64 = 0u64,
     pub rejected: u64 = 0u64,
     pub pushes_control: u64 = 0u64,
     pub pushes_interaction: u64 = 0u64,
@@ -91,11 +97,20 @@ pub fn BoundedEventQueue.new(config: EventQueueConfig) -> Result<BoundedEventQue
     .Ok(BoundedEventQueue { config: config })
 }
 
+/// Reconfigures queue bounds and overflow policy. When the new capacity is below the current
+/// depth, excess entries are trimmed lowest-priority non-control first (Event before
+/// Interaction, oldest within a class). Control events are protected while any non-control
+/// entry remains; only when control events alone exceed the requested capacity are the oldest
+/// control events evicted (`evicted_control` records that case).
 pub fn BoundedEventQueue.configure(mut q: BoundedEventQueue, config: EventQueueConfig) -> Result<(), str> {
     if EventQueueConfig.validate(config) is .Err(reason) { return .Err(reason) }
     q.config = config
     while q.items.len() > q.config.cap {
-        q.evict_index(0u64, false)
+        if event_queue_lowest_index(q) is .Some(idx) {
+            q.evict_index(idx, true)
+        } else {
+            q.evict_index(0u64, false)
+        }
     }
     .Ok(())
 }
@@ -112,27 +127,21 @@ priv fn event_queue_trim(text: str, max_chars: u64) -> str {
     truncate_chars(text, max_chars)
 }
 
-/// Finds the oldest queued non-control event, preferring the lowest priority class first.
-priv fn event_queue_lower_index(q: BoundedEventQueue) -> Option<u64> {
+/// Finds the lowest-priority queued non-control event (Event before Interaction), breaking
+/// ties by the oldest position within that class.
+priv fn event_queue_lowest_index(q: BoundedEventQueue) -> Option<u64> {
     let found: Option<u64> = .None
-    let best_rank: u64 = 3u64
+    let best_rank: u64 = 0u64
     for i in 0..q.items.len() {
         let p = q.items[i].priority
         if p is .Control { continue }
         let rank = event_priority_rank(p)
-        if found is .None || rank < best_rank {
+        if found is .None || rank > best_rank {
             found = .Some(i)
             best_rank = rank
         }
     }
     found
-}
-
-priv fn event_queue_oldest_non_control(q: BoundedEventQueue) -> Option<u64> {
-    for i in 0..q.items.len() {
-        if !(q.items[i].priority is .Control) { return .Some(i) }
-    }
-    .None
 }
 
 priv fn event_queue_remove(mut q: BoundedEventQueue, idx: u64) {
@@ -153,13 +162,16 @@ priv fn event_queue_append(mut q: BoundedEventQueue, item: QueuedEvent) {
 }
 
 priv fn BoundedEventQueue.evict_index(mut q: BoundedEventQueue, idx: u64, priority_evict: bool) {
+    let was_control = q.items[idx].priority is .Control
     event_queue_remove(mut q, idx)
     if priority_evict { q.evicted_priority += 1u64 } else { q.evicted_oldest += 1u64 }
+    if was_control { q.evicted_control += 1u64 }
 }
 
 /// Enqueues one event reference. Control events are protected: when full they evict the
-/// oldest lower-priority queued event if one exists. Non-control events follow the configured
-/// overflow policy and never evict control events.
+/// lowest-priority non-control queued event (Event before Interaction, oldest within class)
+/// if one exists. Non-control events follow the configured overflow policy and never evict
+/// control events; `DropOldest` likewise evicts the lowest-priority non-control class first.
 pub fn BoundedEventQueue.push(mut q: BoundedEventQueue, priority: EventPriority, kind: str, key: str, now_ms: u64) -> QueuePushOutcome {
     let item = QueuedEvent {
         priority: priority,
@@ -176,7 +188,7 @@ pub fn BoundedEventQueue.push(mut q: BoundedEventQueue, priority: EventPriority,
         return .Enqueued
     }
     if priority is .Control {
-        if event_queue_lower_index(q) is .Some(idx) {
+        if event_queue_lowest_index(q) is .Some(idx) {
             q.evict_index(idx, true)
             event_queue_append(mut q, item)
             return .EvictedLowerPriority
@@ -201,7 +213,7 @@ pub fn BoundedEventQueue.push(mut q: BoundedEventQueue, priority: EventPriority,
         q.dropped_newest += 1u64
         return .DroppedNewest
     }
-    if event_queue_oldest_non_control(q) is .Some(idx) {
+    if event_queue_lowest_index(q) is .Some(idx) {
         q.evict_index(idx, false)
         event_queue_append(mut q, item)
         return .EvictedOldest
@@ -264,7 +276,7 @@ pub fn BoundedEventQueue.diagnostics_json(q: BoundedEventQueue) -> str {
     let out: str = std.text.with_capacity(384u64)
     out.push("{\"capacity\":${cap},\"depth\":${q.items.len()},\"high_water\":${q.high_water},\"saturated\":${if q.items.len() >= cap && cap > 0u64 { "true" } else { "false" }}")
     out.push(",\"saturation_permille\":${ratio},\"overflow\":${json_string(overflow_policy_label(q.config.overflow))}")
-    out.push(",\"enqueued\":${q.enqueued},\"popped\":${q.popped},\"dropped_newest\":${q.dropped_newest},\"evicted_oldest\":${q.evicted_oldest},\"evicted_priority\":${q.evicted_priority},\"rejected\":${q.rejected}")
+    out.push(",\"enqueued\":${q.enqueued},\"popped\":${q.popped},\"dropped_newest\":${q.dropped_newest},\"evicted_oldest\":${q.evicted_oldest},\"evicted_priority\":${q.evicted_priority},\"evicted_control\":${q.evicted_control},\"rejected\":${q.rejected}")
     out.push(",\"depth_by_priority\":{\"control\":${ctl},\"interaction\":${inter},\"event\":${evs}}")
     out.push(",\"accepted_by_priority\":{\"control\":${q.pushes_control},\"interaction\":${q.pushes_interaction},\"event\":${q.pushes_event}}}")
     out

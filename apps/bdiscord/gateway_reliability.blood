@@ -156,12 +156,12 @@ pub fn GatewayReliabilityMetrics.merge(mut a: GatewayReliabilityMetrics, b: Gate
     a.heartbeat_rtt_samples += b.heartbeat_rtt_samples
     a.heartbeat_rtt_total_ns += b.heartbeat_rtt_total_ns
     if b.heartbeat_rtt_max_ns > a.heartbeat_rtt_max_ns { a.heartbeat_rtt_max_ns = b.heartbeat_rtt_max_ns }
-    a.last_heartbeat_rtt_ns = b.last_heartbeat_rtt_ns
+    if b.heartbeat_rtt_samples > 0u64 { a.last_heartbeat_rtt_ns = b.last_heartbeat_rtt_ns }
     a.duplicate_events += b.duplicate_events
     a.ready_latency_samples += b.ready_latency_samples
     a.ready_latency_total_ns += b.ready_latency_total_ns
     if b.ready_latency_max_ns > a.ready_latency_max_ns { a.ready_latency_max_ns = b.ready_latency_max_ns }
-    a.last_ready_latency_ns = b.last_ready_latency_ns
+    if b.ready_latency_samples > 0u64 { a.last_ready_latency_ns = b.last_ready_latency_ns }
     a.connect_failures += b.connect_failures
     a.reconnects += b.reconnects
     a.backoff_sleeps += b.backoff_sleeps
