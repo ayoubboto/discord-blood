@@ -89,6 +89,11 @@ priv fn sup_merge_presence(a: PresenceMetrics, b: PresenceMetrics) -> PresenceMe
         dropped: a.dropped + b.dropped,
         coalesced: a.coalesced + b.coalesced,
         critical: a.critical + b.critical,
+        application: a.application + b.application,
+        application_reserved: a.application_reserved + b.application_reserved,
+        application_attempts: a.application_attempts + b.application_attempts,
+        application_failed: a.application_failed + b.application_failed,
+        outbound_blocked: a.outbound_blocked + b.outbound_blocked,
     }
 }
 
