@@ -50,7 +50,9 @@ work unchanged when a provider is supplied.
   waits or expiry. No lock is held during caller HTTP or sleeps.
 - `shared_rate_limit_acquire(method, path, deadline_ms, max_attempts)` sleeps outside locks,
   bounds attempts to `1..=100`, clamps each sleep to `60_000 ms`, stops on grant, zero wait,
-  expiry, deadline or provider failure, and never retries a sent request.
+  expiry, deadline or provider failure, and never retries a sent request. Sleeps happen only
+  between permitted attempts: after the final attempt returns an unsuccessful wait the helper
+  returns immediately without sleeping, so `max_attempts=1` performs one attempt and no sleep.
 - Provider unavailability **fails closed**: `reserve` returns `provider_failed=true` and
   `expired=true` with no capacity mutation and no HTTP may be sent. `complete`,
   `complete_ambiguous`, `cancel`, `observe` and `adopt` return false without mutating state
@@ -70,7 +72,8 @@ keys, bucket hashes, tokens or payloads.
 
 `shared_rate_limits_tests.blood` covers route/category/global accounting, complete/ambiguous/
 cancel reconciliation and duplicate rejection, atomic concurrent reservations, provider fault
-fail-closed behavior and bounded retry/deadline/attempt behavior.
+fail-closed behavior, bounded retry/deadline/attempt behavior and deterministic attempt-count/
+sleep-count assertions (including no sleep after the final permitted attempt).
 
 ## Limits
 

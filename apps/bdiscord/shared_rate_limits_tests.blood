@@ -3,6 +3,12 @@ namespace bdiscord;
 // v0.20.0 third batch: shared rate-limit foundation, atomic provider reservations,
 // reconciliation, concurrency, bounded retry and fail-closed provider behavior.
 
+priv fn srl_test_counter(diag: str, name: str) -> u64 {
+    let .Ok(v) = decode_json(diag) else { return 0u64 }
+    let .Some(ops) = json_field(v, "ops") else { return 0u64 }
+    parse_u64(json_number(ops, name))
+}
+
 test "v020 shared rate limits preserve route category global and reconciliation rules" {
     let store = SharedRateLimitStore.new()
     provide { RateLimitProvider.Memory(move store) } {
@@ -141,14 +147,35 @@ test "v020 shared rate limit retry helper respects deadline attempts and fail-cl
         let seed = RateLimits.reserve("POST", "/channels/1/messages", 0u64, 0u64)
         assert seed.granted
         RateLimits.complete(seed, RestReply { status: 200u16, bucket: "B1", limit: 1i64, remaining: 0i64, reset_after_ms: 5_000u64 }, 0u64)
+        let base_diag = RateLimitProvider.diagnostics_json(0u64)
+        let base_reserved = srl_test_counter(base_diag, "reserved")
+        let base_denied = srl_test_counter(base_diag, "denied")
+        let sleeps0 = std.sim.ClockCtrl.sleeps()
+        let now0 = std.sim.ClockCtrl.now_ns()
+        // max_attempts=1 performs exactly one unsuccessful attempt and never sleeps.
         let limited = shared_rate_limit_acquire("POST", "/channels/1/messages", 0u64, 1u64)
-        assert !limited.granted && limited.wait_ms == 5_000u64
+        assert !limited.granted && limited.wait_ms == 5_000u64 && !limited.expired && !limited.provider_failed
+        assert std.sim.ClockCtrl.sleeps() == sleeps0
+        assert std.sim.ClockCtrl.now_ns() == now0
+        let after_one = RateLimitProvider.diagnostics_json(0u64)
+        assert srl_test_counter(after_one, "reserved") - base_reserved == 0u64
+        assert srl_test_counter(after_one, "denied") - base_denied == 1u64
+        // max_attempts=2 performs two attempts with one bounded sleep between them.
+        let sleeps1 = std.sim.ClockCtrl.sleeps()
+        let now1 = std.sim.ClockCtrl.now_ns()
         let acquired = shared_rate_limit_acquire("POST", "/channels/1/messages", 0u64, 2u64)
         assert acquired.granted
+        assert std.sim.ClockCtrl.sleeps() - sleeps1 == 1u64
+        assert std.sim.ClockCtrl.now_ns() - now1 == 5_000_000_000u64
+        let after_two = RateLimitProvider.diagnostics_json(std.sim.ClockCtrl.now_ns() / 1_000_000u64)
+        assert srl_test_counter(after_two, "reserved") - base_reserved == 1u64
+        assert srl_test_counter(after_two, "denied") - base_denied == 2u64
         RateLimits.complete(acquired, RestReply { status: 200u16, bucket: "B1", limit: 1i64, remaining: 1i64, reset_after_ms: 1_000u64 }, std.sim.ClockCtrl.now_ns() / 1_000_000u64)
         handle.set_fault("unavailable")
+        let sleeps2 = std.sim.ClockCtrl.sleeps()
         let failed = shared_rate_limit_acquire("POST", "/channels/1/messages", 0u64, 5u64)
         assert !failed.granted && failed.provider_failed && failed.expired
+        assert std.sim.ClockCtrl.sleeps() == sleeps2
     }
     SharedRateLimitStore.close(move handle)
 }

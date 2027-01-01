@@ -253,8 +253,10 @@ pub layer RateLimits.Provider: RateLimits needs { RateLimitProvider } {
 /// Bounded-retry provider-aware reservation helper. Sleeps outside provider locks, clamps each
 /// sleep to [[SHARED_RATE_LIMIT_MAX_SLEEP_MS]], stops on grant/provider failure/expired/zero
 /// wait, respects the deadline, and caps attempts at
-/// [[SHARED_RATE_LIMIT_MAX_ATTEMPTS]]. A provider failure returns `provider_failed=true` and
-/// `expired=true`; callers must not send HTTP.
+/// [[SHARED_RATE_LIMIT_MAX_ATTEMPTS]]. Sleeps occur only between permitted attempts: after the
+/// final attempt returns an unsuccessful wait, the helper returns immediately without sleeping.
+/// `max_attempts=1` therefore performs exactly one reservation attempt and no sleep. A provider
+/// failure returns `provider_failed=true` and `expired=true`; callers must not send HTTP.
 pub fn shared_rate_limit_acquire(method: str, path: str, deadline_ms: u64, max_attempts: u64) -> RateReservation needs { RateLimits, std.sys.Clock } {
     let attempts = if max_attempts == 0u64 { 1u64 } else if max_attempts > SHARED_RATE_LIMIT_MAX_ATTEMPTS { SHARED_RATE_LIMIT_MAX_ATTEMPTS } else { max_attempts }
     let tried: u64 = 0u64
@@ -263,14 +265,15 @@ pub fn shared_rate_limit_acquire(method: str, path: str, deadline_ms: u64, max_a
         let now = std.sys.Clock.now() / 1_000_000u64
         let r = RateLimits.reserve(method, path, now, deadline_ms)
         last = r.clone()
+        tried += 1u64
         if r.granted || r.provider_failed || r.expired || r.wait_ms == 0u64 { break }
         if deadline_ms != 0u64 && (now >= deadline_ms || r.wait_ms >= deadline_ms - now) {
             last = RateReservation { granted: false, wait_ms: r.wait_ms, global: r.global, expired: true, deadline_ms: deadline_ms, provider_failed: r.provider_failed }
             break
         }
+        if tried >= attempts { break }
         let sleep_ms = if r.wait_ms > SHARED_RATE_LIMIT_MAX_SLEEP_MS { SHARED_RATE_LIMIT_MAX_SLEEP_MS } else { r.wait_ms }
         std.time.sleep(std.time.millis(sleep_ms.to_i64()))
-        tried += 1u64
     }
     last
 }
