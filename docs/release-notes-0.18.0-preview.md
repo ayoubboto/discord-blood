@@ -1,6 +1,6 @@
-# Discord Blood v0.18.0-preview — Blood 0.0.30, Command Ergonomics and Safe CLI Workflows
+# Discord Blood v0.18.0-preview — Developer Experience, Typed Commands, Project Scaffolding and Safe Deployment
 
-> **Status:** release candidate prepared for publication as `v0.18.0-preview`. Builds with **Blood 0.0.30** on Windows x86-64. **This release candidate has not been published or tagged yet.** The current published pre-release remains **`v0.17.0-preview`** on Blood 0.0.29; its release notes, tag and historical live evidence remain unchanged. No live Discord verification has been performed under Blood 0.0.29 or Blood 0.0.30; historical live playback evidence was recorded under Blood 0.0.26 and Blood 0.0.28. Linux, macOS and hosted GitHub Actions remain unverified. See [Verification](#verification), [Test-count reconciliation](#test-count-reconciliation), [Historical live playback evidence](#historical-live-playback-evidence), [Release artifacts](#release-artifacts) and [Known limitations](#known-limitations).
+> **Status:** published as the `v0.18.0-preview` GitHub pre-release. Builds with **Blood 0.0.30** on Windows x86-64. The previous published `v0.17.0-preview` pre-release remains unchanged on Blood 0.0.29; its release notes, tag, assets and historical live evidence remain preserved. No live Discord verification has been performed under Blood 0.0.29 or Blood 0.0.30; historical live playback evidence was recorded under Blood 0.0.26 and Blood 0.0.28. Linux, macOS and hosted GitHub Actions remain unverified. See [Verification](#verification), [Test-count reconciliation](#test-count-reconciliation), [Historical live playback evidence](#historical-live-playback-evidence), [Release artifacts](#release-artifacts) and [Known limitations](#known-limitations).
 
 Discord Blood is a Discord SDK and bot CLI written entirely in Blood. Version 0.18.0-preview adds command-authoring ergonomics, generated help, typed derived autocomplete, fluent component policies, improved offline simulator diagnostics and safe CLI scaffolding/deployment while keeping the core SDK pure-Blood, dependency-light and source-compatible. **Blood 0.0.30 is required.**
 
@@ -13,7 +13,7 @@ Discord Blood is a Discord SDK and bot CLI written entirely in Blood. Version 0.
 - **Generated command help:** `Client.command_help(name)`, `Client.command_help_json(name)` and `Client.help_json()` generate human-readable and structured JSON help from registered schemas and route metadata, including usage, argument types, choices, bounds, channel/file types, subcommands/groups, permission names, cooldowns and command flags. See [COMMAND-HELP.md](COMMAND-HELP.md).
 - **Derived autocomplete:** `Client.command_decl_autocomplete<T>` / `command_decl_autocomplete_policy<T>` and the matching `CommandModule` methods register a derived command with a typed autocomplete callback after verifying the command declares an autocomplete option. Duplicate typed routes are rejected before mutation; manual routes remain supported. `CommandContext.focused_option()`/`focused_value()`/`focused_is(name)` and `CommandOptions.focused_key()` inspect the focused option.
 - **Fluent component policies:** `ComponentPolicy.new()` with `.owner_param(...)`, `.require_permission(...)`, `.check(...)`, `.guard(...)`, `.middleware(...)`, `.cooldown(...)`, `.ack(...)` and `.defer_ephemeral()` composes component-route policies; `ComponentPolicy.from_command(policy)` reuses command defaults and `ComponentRoute.with_policy(policy)` applies them with validation. Existing route builders and direct field assignments remain supported; privacy and authorization still run server-side.
-- **Offline project scaffolding (`bdiscord new`):** `bdiscord new <NAME> [--tag TAG] [--dry-run]` creates a minimal Blood 0.0.30 derived `/ping` project (`package.blood`, `main.blood`, `README.md`) pinned to `v0.18.0-preview` by default. It validates project names and Git tags, previews with `--dry-run`, stages files in a sibling directory, never overwrites an existing directory and cleans up after failures. No token, network request or Discord connection is used.
+- **Offline project scaffolding (`bdiscord new`):** `bdiscord new <NAME> [--tag TAG] [--dry-run]` creates a minimal Blood 0.0.30 derived `/ping` project (`package.blood`, `main.blood`, `README.md`) pinned to `v0.18.0-preview` by default. The generated README requires **Blood 0.0.30 or newer** for the default release, records accurate compiler requirements for known historical tags (for example `v0.17.0-preview`/Blood 0.0.29 and `v0.16.0-preview`/Blood 0.0.26) and defers to the selected tag's release notes for arbitrary custom tags rather than inventing a requirement. It validates project names and Git tags, previews with `--dry-run`, stages files in a sibling directory, never overwrites an existing directory and cleans up after failures. No token, network request or Discord connection is used.
 - **Improved simulator diagnostics:** `bdiscord try`, script steps and the simulator API now report `status`, `error_kind`, `error_field`, `retry_ms` and an actionable `suggestion` derived from registered schemas/routes. Structured rejection metadata is attached to failure replies and survives custom `on_failure` renderers; legacy default failure text still classifies conservatively. CLI exit statuses are `0` success/help, `1` failed interaction/script step and `2` usage/input errors. See [SIMULATOR.md](SIMULATOR.md).
 - **Consumer-defined command deployment:** `bdiscord deploy --commands JSON|--commands-file PATH` accepts your own command schema (the `Client.commands()` JSON array), exported directly with `deploy_export_commands_json(bot)` / `deploy_export_commands_file(bot, path)`. Consumer schemas are fully validated and bounded (1 MiB, 130 commands) before any HTTP write; invalid input never falls back to demonstration commands. The built-in registry is preview/demonstration-only unless `--allow-built-in` is passed explicitly.
 - **Safe deployment preview and diff:** `bdiscord deploy` previews by default through the read-only planner; writes require explicit `--apply` with `--mode create-only|update-only|replace`; `--prune NAMES` and `--bulk-replace` are separate explicit opt-ins; `--remote`/`--remote-file` fixtures are read-only and need no token. Human and `--json` reports include safe operation/collision/status counters and `commands_source`. See [DEPLOY-CLI.md](DEPLOY-CLI.md).
@@ -97,7 +97,7 @@ blood pkg lock
 
 1. Install the verified official Blood 0.0.30 toolchain for your platform and confirm `blood --version` reports `0.0.30`.
 2. Update your lockfile with `blood pkg update` and `blood pkg lock`; official `.Blood` packages move to `c28f09053cb2` (`v0.0.30`) with unchanged content hashes.
-3. Update your Discord Blood dependency to `v0.18.0-preview` once the tag is published, or to a local candidate snapshot while publication is pending. Use the same tag for `bdiscord` and any optional voice/audio/music packages.
+3. Update your Discord Blood dependency to `v0.18.0-preview`. Use the same tag for `bdiscord` and any optional voice/audio/music packages.
 4. Run `blood check`, `blood lint`, `blood test --engine native --skip-tag native` and `blood build --dev`.
 5. Re-check any code affected by Blood 0.0.30's stricter ownership/borrowing rules (`lent` local rebind while an inline borrow is live and `view_escapes`); the SDK itself required no source changes. On non-Windows AArch64, Blood 0.0.30 requires Clang 18+ / Apple Clang 17+.
 
@@ -107,11 +107,12 @@ The SDK API is additive and source-compatible. Existing `CommandPolicy`/`Compone
 
 | Component | Version / requirement |
 | --- | --- |
-| Core SDK (`bdiscord`), CLI, showcase, core benchmark | **0.18.0** |
-| Optional voice/audio/music packages and examples | **0.18.0** |
+| Release-facing SDK (`bdiscord`), CLI, showcase (`hello`), core/voice benchmark packages | **0.18.0** |
+| Optional voice/audio/music packages and applicable release-facing examples (`examples/music-bot*`, `examples/voice-*`) | **0.18.0** |
+| Independent helper/demo/benchmark manifests (`apps/bdiscord-bench-effect`, `apps/bdiscord-bench-scheduler`, `examples/commands-tour`, `examples/dx-tour`, `examples/feature-tour`, `examples/management-tour`, `examples/minimal-bot`, `examples/m52-*`) | **0.1.0** (preserved unchanged) |
 | Compiler | **Blood 0.0.30** (Windows x86-64 archive SHA-256 `cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec`; Linux x86-64 CI pin `634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab`) |
 | TLS provider | Explicit `tls.Tls` required; pure-Blood `tls.Unaudited` default in CLI/tests/examples; optional official `tls.awslc`/`crypto.awslc` opt-in |
-| Release status | `v0.18.0-preview` is prepared and not yet published; current published pre-release remains `v0.17.0-preview` on Blood 0.0.29; `v0.16.0-preview` remains on Blood 0.0.26 |
+| Release status | `v0.18.0-preview` is published as the current GitHub pre-release on Blood 0.0.30; previous `v0.17.0-preview` remains published on Blood 0.0.29; `v0.16.0-preview` remains on Blood 0.0.26 |
 
 - `source:` is required on root `Grant` entries; consumers naming `tls.Unaudited` need a direct `tls` dependency and must remove conflicting transitive TLS grants.
 - No custom cryptography is added to the SDK; Blood TLS/crypto remain upstream pre-alpha implementations and are unaudited.
@@ -119,7 +120,7 @@ The SDK API is additive and source-compatible. Existing `CommandPolicy`/`Compone
 
 ## Installation
 
-Once `v0.18.0-preview` is published, install it with Blood 0.0.30:
+Install the published `v0.18.0-preview` release with Blood 0.0.30:
 
 ```sh
 blood new mybot
@@ -129,7 +130,7 @@ blood pkg add github:ayoubboto/discord-blood@v0.18.0-preview --path apps/bdiscor
 blood pkg lock
 ```
 
-You can also run `bdiscord new mybot` (building the CLI from this workspace) to generate a ready-to-lock project pinned to `v0.18.0-preview`. While publication is pending, use a local snapshot of this candidate tree as documented in [INSTALL.md](INSTALL.md). Do not use `v0.17.0-preview` or older tags with Blood 0.0.30.
+You can also run `bdiscord new mybot` (building the CLI from this workspace) to generate a ready-to-lock project pinned to `v0.18.0-preview`. Do not use `v0.17.0-preview` or older tags with Blood 0.0.30.
 
 ### Optional native dependencies
 
@@ -144,7 +145,7 @@ Provider binaries are ignored local dependencies and are never committed. Strict
 
 ## Verification
 
-> All results below are Windows x86-64 offline verification of the `v0.18.0-preview` release candidate under Blood 0.0.30. No live Discord operation was performed.
+> All results below are Windows x86-64 offline verification of the final corrected `v0.18.0-preview` release source tree under Blood 0.0.30. No live Discord operation was performed.
 
 | Check | Result |
 | --- | --- |
@@ -154,7 +155,7 @@ Provider binaries are ignored local dependencies and are never committed. Strict
 | Package counts | `apps/bdiscord` **755/755**, `apps/bdiscord-voice` **115/115**, `apps/hello` **17/17**, production example **27 pure + 1 strict native**, `examples/music-bot` **7/7**, `examples/music-bot-core` **10/10**, plus `bdiscord-voice-interop` pure **1/1** and `examples/m52-help` **1/1** |
 | Benchmarks | **87/87 available** (`ok=true`; 57 core + 30 voice/DAVE/audio/music; single-sample availability run, not a performance campaign) |
 | CLI / showcase / simulator | `bdiscord --version` = `bdiscord 0.18.0`; `showcase --demo` exit 0; commands/dx/feature/management tours, music-bot simulator (all 20 flags true), `m52` `try`/`inspect`/`doctor` pass |
-| Scaffold / consumer / deploy fixtures | `bdiscord new` offline scaffold and dry-run pass; fresh isolated core consumer and scaffolded project lock/check/build/run pass (core exits 2 without token); `bdiscord deploy` read-only preview, consumer schema export, validation/negative and apply-stub fixtures pass |
+| Scaffold / consumer / deploy fixtures | `bdiscord new` offline scaffold and dry-run pass; generated README requires Blood 0.0.30 for the default release with historical-tag mappings and generic custom-tag guidance; default generated project resolves the public `v0.18.0-preview` tag, locks/checks/builds and passes offline `try`/`inspect`/`doctor`; fresh isolated core consumer passes; consumer command export and `bdiscord deploy` read-only preview/negative fixtures pass |
 | Production preflight | **11/11 positive** under Blood 0.0.30 with `core/voice/production 0.18.0`, verified official libopus 1.6.1 and libdave 1.3.0; wrong-compiler and missing-env negatives fail closed |
 | Isolated standalone bot verification | **76/76** tests; check/lint/build pass in an isolated temp copy (private source not included in release archives) |
 | Strict native lane | **22/22 passed** (libdave 6, libopus 8, FFmpeg 1, interop 1, workload 5, production 1) in an isolated temporary copy using recovered, hash-verified official libdave 1.3.0 and libopus 1.6.1 plus FFmpeg 9.0.1; cleanup assertions passed |
@@ -191,9 +192,9 @@ Broader live controls, reconnect/RESUME, second-participant/authorization, moder
 
 ## Release artifacts
 
-Prepared privately outside the repository for the `v0.18.0-preview` release candidate; **not yet published**:
+Published as assets on the `v0.18.0-preview` GitHub pre-release:
 
-- `discord-blood-0.18.0-preview-source.zip` — public source tree from the candidate commit; no binaries, credentials or local stores.
+- `discord-blood-0.18.0-preview-source.zip` — public source tree from the final release commit; no binaries, credentials or local stores.
 - `discord-blood-0.18.0-preview-source.tar.gz` — public source tree in tar.gz form.
 - `discord-blood-0.18.0-preview-windows-x86_64.zip` — Windows x86-64 `bdiscord.exe`, `showcase.exe`, source workspace, docs, examples, licenses and `PACKAGE-README.txt`.
 - `SHA256SUMS` and `SHA256SUMS.txt` — SHA-256 checksums for the three archives.
@@ -211,6 +212,7 @@ Discord Blood is released under the MIT License. The source and Windows archives
 
 - **No live Discord verification under Blood 0.0.29 or Blood 0.0.30.** Historical live evidence comes from Blood 0.0.26 and Blood 0.0.28 only. Broader live voice/controls, reconnect/RESUME, second-participant/authorization, moderator/DJ roles, multi-guild live operation, extended live playback and audio receive/recording remain unverified.
 - **Native providers are not bundled:** the 22 strict native tests and Opus/DAVE/FFmpeg consumer checks passed using separately installed, hash-verified official libdave/libopus libraries in an isolated environment; provider binaries are not committed or included in release archives. Core `bdiscord` and pure `bdiscord_voice` require no native library.
+- **Scaffold tag compatibility:** `bdiscord new` defaults to `v0.18.0-preview`/Blood 0.0.30. The generated manifest and starter use the current package layout; when selecting a historical tag, follow that release's installation guide for any tag-specific manifest or provider differences.
 - **Linux/macOS and GitHub Actions:** Linux and macOS are unverified; hosted GitHub Actions remains blocked by the existing billing restriction (workflow jobs fail before running steps). Only Windows x86-64 offline verification is claimed.
 - **TLS/crypto:** Blood `pkg/tls` and crypto remain pre-alpha and unaudited; no independent security audit is claimed. No custom cryptography was added.
 - **Audio/media limits:** streaming Ogg partial-boundary volume conversion fails closed (`UnsupportedFormat`/`TrackFailed`); exact in-memory conversion is supported. No audio receive/recording exists.
@@ -225,11 +227,11 @@ Discord Blood is released under the MIT License. The source and Windows archives
 - [ ] Linux x86-64 and macOS offline verification.
 - [ ] Hosted GitHub Actions once the billing restriction is resolved.
 - [ ] Independent review/audit of optional provider runtime behavior and upstream TLS/crypto.
-- [ ] Tag, publish GitHub pre-release and attach checksum-verified archives after separate publication authorization.
+- [x] Tag and publish the `v0.18.0-preview` GitHub pre-release and attach checksum-verified archives (authorized publication).
 
 ## Reviewer and publication guidance
 
 - **Core compatibility and new features:** `package.lock`, `.github/workflows/ci.yml`, `apps/bdiscord/` (command declarations, autocomplete, component policy, help, simulator, scaffold, deploy CLI and `v018_*` tests), `examples/music-bot-production/preflight*.blood`.
 - **Release preparation:** package manifests and `apps/bdiscord/main.blood` version `0.18.0`, `tools/package-public.ps1`, `README.md`, `CHANGELOG.md`, `docs/release-notes-0.18.0-preview.md`, `docs/assets/badges/version-v0.18.0-preview.svg`, `docs/assets/badges/offline-tests-933.svg`, and updated installation/migration/API/compatibility/testing/platform/index/roadmap/backlog documents.
 - **Feature guides:** `docs/COMMAND-HELP.md`, `docs/DEPLOY-CLI.md`, `docs/SIMULATOR.md`, `docs/M5.2-COMMAND-DECLARATIONS.md`, `docs/QUICKSTART.md`, `docs/MIGRATION-0.0.30.md`.
-- **Publication boundary:** this candidate is ready for preview publication review. Publication (tag creation, GitHub release, asset upload) requires separate explicit authorization; do not merge the release-preparation pull request or publish tags/releases as part of review.
+- **Publication status:** published as the `v0.18.0-preview` GitHub pre-release from the verified release commit, with all five release assets attached. Prior releases and tags, including `v0.17.0-preview`, remain unchanged.

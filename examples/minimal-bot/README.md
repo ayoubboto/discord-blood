@@ -1,18 +1,16 @@
 # Minimal Discord Blood bot
 
 This folder is a **Blood 0.0.30** template for an independent Blood project. It is a
-workspace member on the prepared `v0.18.0-preview` release-candidate tree (not yet published or
-tagged), so its `package.blood` uses a local `.Path`
+workspace member on the published `v0.18.0-preview` pre-release tree, so its `package.blood` uses a local `.Path`
 dependency and relies on `workspace.blood` grants; that workspace shape is why it can be checked
-in this repository. The current published `v0.17.0-preview` release remains on Blood 0.0.29, and
+in this repository. The previous published `v0.17.0-preview` release remains on Blood 0.0.29, and
 the earlier `v0.16.0-preview` release remains on Blood 0.0.26; both are documented in
 [docs/INSTALL.md](../../docs/INSTALL.md).
 
 ## Independent project (Blood 0.0.30)
 
-The Blood 0.0.30-compatible SDK package is prepared as `v0.18.0-preview` (publication pending).
-Once published, create a project and use the release tag; until then use a local candidate
-snapshot tag:
+The Blood 0.0.30-compatible SDK package is published as `v0.18.0-preview`. Create a project and
+use the published release tag:
 
 ```sh
 blood new mybot

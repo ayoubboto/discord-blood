@@ -1,13 +1,12 @@
 # Blood 0.0.30 compiler compatibility and migration assessment
 
-> **Status:** Blood 0.0.30 compatibility is included in the prepared **`v0.18.0-preview` release
-> candidate** (not yet published or tagged), based on final integrated `main` at
+> **Status:** Blood 0.0.30 compatibility is included in the published **`v0.18.0-preview`
+> pre-release**, based on final integrated `main` at
 > `0630f6469d676a46366587f09b7a3202d166cae3` (2027-01-01) following the original migration pass on
 > `e02ec7fcd4c935296b53878762d1a69f5c0d4540`.
-> **Published `v0.17.0-preview` remains unchanged on Blood 0.0.29**; no release or tag was created
-> by this work. Historical Blood 0.0.29 release documentation and live evidence remain accurate
+> **Previous `v0.17.0-preview` remains unchanged on Blood 0.0.29.** Historical Blood 0.0.29 release documentation and live evidence remain accurate
 > and are not rewritten. See [release-notes-0.18.0-preview.md](release-notes-0.18.0-preview.md)
-> and [TESTING.md](TESTING.md) for the consolidated release-candidate verification.
+> and [TESTING.md](TESTING.md) for the consolidated release verification.
 
 ## 1. Official release and toolchain verification
 
@@ -67,13 +66,13 @@ Blood 0.0.30 is a focused point release on top of 0.0.29. The official API diff 
   and the responsive layout are unchanged; `node scripts/blood-badge.mjs --check` passes.
 - **Documentation:** added this migration report and updated README, INSTALL, TESTING,
   COMPATIBILITY, PERFORMANCE, PLATFORM-SUPPORT, index, MIGRATION, CONTRIBUTING, production
-  example README and CHANGELOG to distinguish the prepared `v0.18.0-preview` release candidate
-  from the unchanged published `v0.17.0-preview` release on Blood 0.0.29. Release preparation
+  example README and CHANGELOG to distinguish the published `v0.18.0-preview` pre-release
+  from the previous published `v0.17.0-preview` release on Blood 0.0.29. Release preparation
   added `docs/release-notes-0.18.0-preview.md` and refreshed all current-facing guides.
 
 ## 4. Verification (Windows x86-64, Blood 0.0.30, offline)
 
-The table below records the consolidated `v0.18.0-preview` release-candidate verification; the
+The table below records the consolidated `v0.18.0-preview` release verification; the
 original migration-pass counts were superseded by the corrected unique-test accounting.
 
 | Check | Result |
@@ -88,15 +87,15 @@ original migration-pass counts were superseded by the corrected unique-test acco
 | Benchmarks (87) | **87/87 availability** (`ok=true`, single-sample availability run, 57 core + 30 voice/DAVE/audio/music); no performance comparison claim. Historical full baselines remain in [PERFORMANCE.md](PERFORMANCE.md). |
 | Soak / live Discord | No new soak (playback/audio/scheduling code unchanged; corrected 1800 s synthetic soak remains historical Blood 0.0.28 evidence). **No live Discord operation was performed under Blood 0.0.29 or Blood 0.0.30**; historical M7-B (Blood 0.0.26) and M7-C Phase C (Blood 0.0.28) records remain the only live evidence. |
 
-All 955/955 unique tests, strict native tests, provider consumers and production preflight passed for the candidate. Linux and
+All 955/955 unique tests, strict native tests, provider consumers and production preflight passed for the release. Linux and
 macOS were not executed; hosted GitHub Actions remains blocked by the existing repository billing
 restriction.
 
 ## 5. Rollback and release status
 
-- Original migration based on `origin/main` `e02ec7f`; consolidated release candidate based on final
-  integrated `main` `0630f6469d676a46366587f09b7a3202d166cae3`. `v0.18.0-preview` has **not** been
-  tagged or published; publication requires separate authorization.
+- Original migration based on `origin/main` `e02ec7f`; consolidated release based on final
+  integrated `main` `0630f6469d676a46366587f09b7a3202d166cae3`. `v0.18.0-preview` is published as the
+  current GitHub pre-release; `v0.17.0-preview` artifacts, tags and release notes are untouched.
 - Rollback: restore `package.lock` to `e81cbcb1b714` (`v0.0.29`) and use the preserved local
   Blood 0.0.29 toolchain; revert the migration changes. Published `v0.17.0-preview` artifacts,
   tags and release notes are untouched.

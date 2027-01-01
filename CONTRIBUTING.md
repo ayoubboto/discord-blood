@@ -25,7 +25,7 @@ Thanks for helping improve Discord Blood. The SDK, examples and tests are Blood-
 
 Requirements:
 
-- [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) for the prepared `v0.18.0-preview` release candidate (not yet published or tagged). The current published `v0.17.0-preview` pre-release remains built with Blood 0.0.29; see [docs/MIGRATION-0.0.30.md](docs/MIGRATION-0.0.30.md) and [docs/release-notes-0.18.0-preview.md](docs/release-notes-0.18.0-preview.md).
+- [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) for the published `v0.18.0-preview` pre-release. The previous published `v0.17.0-preview` pre-release remains built with Blood 0.0.29; see [docs/MIGRATION-0.0.30.md](docs/MIGRATION-0.0.30.md) and [docs/release-notes-0.18.0-preview.md](docs/release-notes-0.18.0-preview.md).
 - A native linker toolchain (Clang/lld on Linux, MSVC on Windows)
 - Git
 

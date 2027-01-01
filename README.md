@@ -29,10 +29,10 @@
 </p>
 
 > [!IMPORTANT]
-> **v0.18.0-preview release candidate:** this release-preparation branch prepares `v0.18.0-preview` for publication on **Blood 0.0.30**. It has not been published or tagged yet. The current published pre-release remains **`v0.17.0-preview`**, built with Blood 0.0.29; its published-tag instructions, release notes and historical live evidence remain accurate and are preserved. Until `v0.18.0-preview` is published, use the local-snapshot instructions in [docs/INSTALL.md](docs/INSTALL.md) or stay on the published `v0.17.0-preview` tag. See [docs/MIGRATION-0.0.30.md](docs/MIGRATION-0.0.30.md).
+> **v0.18.0-preview published pre-release:** `v0.18.0-preview` is published as the current GitHub pre-release on **Blood 0.0.30**. The previous published `v0.17.0-preview` remains on Blood 0.0.29; its published-tag instructions, release notes and historical live evidence remain accurate and are preserved. See [docs/MIGRATION-0.0.30.md](docs/MIGRATION-0.0.30.md).
 
 > [!NOTE]
-> **Preview release:** the `v0.18.0-preview` candidate requires **Blood 0.0.30** and is verified offline on Windows x86-64: **955/955 unique tests passing** (**933/933 pure/offline** + **22/22 strict native**). Strict native tests used verified official libdave 1.3.0 and libopus 1.6.1 in an isolated environment (not committed or bundled) with FFmpeg 9.0.1. No live Discord operation has been performed under Blood 0.0.29 or Blood 0.0.30. See [Performance and verification](#performance-and-verification) and the [release notes](docs/release-notes-0.18.0-preview.md).
+> **Preview release:** `v0.18.0-preview` requires **Blood 0.0.30** and is verified offline on Windows x86-64: **955/955 unique tests passing** (**933/933 pure/offline** + **22/22 strict native**). Strict native tests used verified official libdave 1.3.0 and libopus 1.6.1 in an isolated environment (not committed or bundled) with FFmpeg 9.0.1. No live Discord operation has been performed under Blood 0.0.29 or Blood 0.0.30. See [Performance and verification](#performance-and-verification) and the [release notes](docs/release-notes-0.18.0-preview.md).
 
 Discord Blood is a Blood-native SDK and CLI for building Discord bots and tools. It is designed for Blood developers who want typed APIs, deterministic offline testing and an offline-first workflow, with optional native-backed voice and audio when needed. The core SDK provides REST and Gateway clients, typed slash commands, Components V2, modals, interaction collectors, permission checks, bounded state, scheduled tasks, structured logging, diagnostics and moderation helpers. Ordinary bots need no voice stack: encrypted voice, Opus audio, FFmpeg conversion and music controls live in optional packages that isolate native providers.
 
@@ -49,9 +49,9 @@ blood new mybot
 cd mybot
 ```
 
-### 3. Add Discord Blood from the release tag
+### 3. Add Discord Blood from the published tag
 
-Replace `package.blood` with this complete manifest. It pins the `v0.18.0-preview` release tag and declares the `source:` and explicit `tls` grants required for Blood 0.0.30. The tag is created when the release is approved for publication; before then, follow the local-snapshot path in [docs/INSTALL.md](docs/INSTALL.md).
+Replace `package.blood` with this complete manifest. It pins the published `v0.18.0-preview` tag and declares the `source:` and explicit `tls` grants required for Blood 0.0.30.
 
 ```blood
 Package {
@@ -168,9 +168,9 @@ With a valid token, the process stays connected until stopped; the default log l
 
 ## Installation
 
-The manifest above is a complete core-only install: `blood pkg lock` resolves 6 verified dependencies, and `blood check`/`blood build` require no native voice library or FFI. The `v0.18.0-preview` release candidate targets Blood 0.0.30; do not use `v0.17.0-preview` or older tags with Blood 0.0.30. Until `v0.18.0-preview` is published, use a local snapshot of this candidate tree as described in [docs/INSTALL.md](docs/INSTALL.md).
+The manifest above is a complete core-only install: `blood pkg lock` resolves 6 verified dependencies, and `blood check`/`blood build` require no native voice library or FFI. The published `v0.18.0-preview` release targets Blood 0.0.30; do not use `v0.17.0-preview` or older tags with Blood 0.0.30.
 
-Voice and audio packages (`bdiscord_voice`, `bdiscord_voice_opus`, `bdiscord_voice_dave`, `bdiscord_voice_ffmpeg`) are optional additions pinned to the same `v0.18.0-preview` tag. See [docs/INSTALL.md](docs/INSTALL.md) for optional manifests, provider setup, upgrades, CLI build instructions and historical release paths.
+Voice and audio packages (`bdiscord_voice`, `bdiscord_voice_opus`, `bdiscord_voice_dave`, `bdiscord_voice_ffmpeg`) are optional additions pinned to the same `v0.18.0-preview` tag. Release-facing SDK packages, CLI, showcase, core/voice benchmark packages, optional voice/audio/music packages and applicable release-facing examples (`examples/music-bot*`, `examples/voice-*`) use version `0.18.0`; independent helper/demo/benchmark manifests (`apps/bdiscord-bench-effect`, `apps/bdiscord-bench-scheduler`, `examples/commands-tour`, `examples/dx-tour`, `examples/feature-tour`, `examples/management-tour`, `examples/minimal-bot`, `examples/m52-*`) retain their existing `0.1.0` versions. See [docs/INSTALL.md](docs/INSTALL.md) for optional manifests, provider setup, upgrades, CLI build instructions and historical release paths.
 
 ## What's new in v0.18.0-preview
 
@@ -229,7 +229,7 @@ let _ = bot.component_route(route)
 ./bdiscord deploy --commands-file commands.json --apply --mode create-only --json
 ```
 
-**Migrating from `v0.17.0-preview`:** install Blood 0.0.30, update `package.lock` with `blood pkg update` and `blood pkg lock`, update the Discord Blood dependency tag to `v0.18.0-preview` once published (or use a local candidate snapshot), then run `blood check`, `blood lint` and `blood test --engine native --skip-tag native`. The SDK API is additive and source-compatible; the `bdiscord new` default tag changes to `v0.18.0-preview`, and Blood 0.0.30's stricter ownership/borrowing checks may require fixes in your own code. See [docs/MIGRATION.md](docs/MIGRATION.md) and [docs/release-notes-0.18.0-preview.md](docs/release-notes-0.18.0-preview.md).
+**Migrating from `v0.17.0-preview`:** install Blood 0.0.30, update `package.lock` with `blood pkg update` and `blood pkg lock`, update the Discord Blood dependency tag to `v0.18.0-preview`, then run `blood check`, `blood lint` and `blood test --engine native --skip-tag native`. The SDK API is additive and source-compatible; the `bdiscord new` default tag changes to `v0.18.0-preview`, and Blood 0.0.30's stricter ownership/borrowing checks may require fixes in your own code. See [docs/MIGRATION.md](docs/MIGRATION.md) and [docs/release-notes-0.18.0-preview.md](docs/release-notes-0.18.0-preview.md).
 
 ## Examples
 
@@ -423,7 +423,7 @@ On Windows, run `.\bdiscord.exe`. The CLI reports `bdiscord 0.18.0` and provides
 
 ## Performance and verification
 
-Verified offline on Windows x86-64 with Blood 0.0.30 for the `v0.18.0-preview` release candidate:
+Verified offline on Windows x86-64 with Blood 0.0.30 for the published `v0.18.0-preview` pre-release:
 
 | Check | Result |
 | --- | --- |
@@ -438,7 +438,7 @@ Verified offline on Windows x86-64 with Blood 0.0.30 for the `v0.18.0-preview` r
 <details>
 <summary>Verification methodology and test-count reconciliation</summary>
 
-- **Current inventory:** **955/955 unique workspace tests passed** = **933/933 pure/offline** + **22/22 strict native** (`apps/bdiscord` **755/755**, `apps/bdiscord-voice` **115/115**, `apps/hello` **17/17**, production example **27 pure + 1 strict native**, `examples/music-bot` **7/7**, `examples/music-bot-core` **10/10**, plus `apps/bdiscord-voice-interop` pure **1/1** and `examples/m52-help` **1/1**). Strict native tests ran in an isolated temporary copy of candidate `a263f7b` using recovered, hash-verified official libdave 1.3.0 and libopus 1.6.1 with FFmpeg 9.0.1; provider binaries remain ignored local dependencies and are not committed or bundled.
+- **Current inventory:** **955/955 unique workspace tests passed** = **933/933 pure/offline** + **22/22 strict native** (`apps/bdiscord` **755/755**, `apps/bdiscord-voice` **115/115**, `apps/hello` **17/17**, production example **27 pure + 1 strict native**, `examples/music-bot` **7/7**, `examples/music-bot-core` **10/10**, plus `apps/bdiscord-voice-interop` pure **1/1** and `examples/m52-help` **1/1**). The final corrected release passed all 955 unique tests offline under Blood 0.0.30, including strict native tests with recovered, hash-verified official libdave 1.3.0 and libopus 1.6.1 plus FFmpeg 9.0.1 in an isolated temporary environment; provider binaries remain ignored local dependencies and are not committed or bundled.
 - **Historical correction:** `v0.17.0-preview` contained **932 unique tests** (**910 pure/offline** + **22 strict native**). Historical reporting counted **942 executions** because CI ran the 10 `examples/music-bot-core` tests a second time through a redundant explicit step; those tests were already part of the 910-test main pure/offline lane. The published release record is preserved, but subsequent current-facing documentation reports unique tests and CI now runs each test once without removing coverage.
 - **Benchmarks:** the 87 benchmark cases were verified for availability with `--samples 1 --min-ms 1 --json` (`ok=true`). This is not a comparative performance measurement; historical full benchmark baselines remain in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 - **Fresh isolated consumers:** a core consumer and scaffolded project install/check/build/run path passed against a local snapshot; fresh optional Opus, DAVE and FFmpeg consumers passed lock/check/lint/test (1/1 each)/build/run with verified providers and active resources 0. The private 76-test standalone bot passed in an isolated temp copy; its source is not part of the public release.
@@ -459,9 +459,9 @@ Verified offline on Windows x86-64 with Blood 0.0.30 for the `v0.18.0-preview` r
 | **Other architectures** | Not verified; not claimed. Non-Windows AArch64 requires Clang 18+ / Apple Clang 17+ with Blood 0.0.30. |
 | **Optional native dependencies** | Official `discord/libdave` v1.3.0, Xiph.Org libopus 1.6.1 and a user-installed FFmpeg CLI are needed only by the optional provider packages. Core `bdiscord` and pure `bdiscord_voice` require no native library or FFI. |
 | **TLS provider** | Blood 0.0.30 requires an explicit `tls.Tls` provider: pure-Blood `tls.Unaudited` is used in examples/CLI, with optional `tls.awslc`/`crypto.awslc`. Blood TLS/crypto remain unaudited. |
-| **Known limitations** | No audio receive/recording; no streaming-service or external URL playback; broader live voice/panel controls, live reconnect/RESUME, multi-guild live playback and Linux/macOS remain unverified; shard coordination is single-process; shutdown is cooperative; `v0.18.0-preview` remains an unpublished release candidate pending publication approval. |
+| **Known limitations** | No audio receive/recording; no streaming-service or external URL playback; broader live voice/panel controls, live reconnect/RESUME, multi-guild live playback and Linux/macOS remain unverified; shard coordination is single-process; shutdown is cooperative; `v0.18.0-preview` remains a pre-release. |
 
-`v0.18.0-preview` is prepared as a release candidate and has not been published or tagged; `v0.17.0-preview` remains the current published pre-release on Blood 0.0.29, and `v0.16.0-preview` remains an earlier pre-release on Blood 0.0.26. Future work is tracked in [docs/ROADMAP.md](docs/ROADMAP.md); roadmap items do not imply release dates or commitments. The next validation steps are broader authorized live voice/control coverage and Linux/macOS verification.
+`v0.18.0-preview` is published as the current GitHub pre-release; `v0.17.0-preview` remains the previous published pre-release on Blood 0.0.29, and `v0.16.0-preview` remains an earlier pre-release on Blood 0.0.26. Future work is tracked in [docs/ROADMAP.md](docs/ROADMAP.md); roadmap items do not imply release dates or commitments. The next validation steps are broader authorized live voice/control coverage and Linux/macOS verification.
 
 ## Contributing and community
 

@@ -1,9 +1,9 @@
 # Migration guide
 
-## Migrating to v0.18.0-preview (Blood 0.0.30 release candidate)
+## Migrating to v0.18.0-preview (Blood 0.0.30)
 
-The prepared **`v0.18.0-preview`** release candidate (not yet published or tagged) requires
-**Blood 0.0.30** and preserves the published **`v0.17.0-preview`** pre-release on Blood 0.0.29
+The published **`v0.18.0-preview`** pre-release requires
+**Blood 0.0.30** and preserves the previous published **`v0.17.0-preview`** pre-release on Blood 0.0.29
 unchanged. Full compiler assessment: [MIGRATION-0.0.30.md](MIGRATION-0.0.30.md); release features,
 examples and verification: [release-notes-0.18.0-preview.md](release-notes-0.18.0-preview.md).
 
@@ -11,7 +11,7 @@ examples and verification: [release-notes-0.18.0-preview.md](release-notes-0.18.
 - **Lockfile:** `BLOOD_TOOLCHAIN=local blood pkg update` / `blood pkg lock` moves the six official `.Blood` packages (`html`, `http`, `schedule`, `tls`, `tls.io`, `verify`) from `e81cbcb1b714` (`v0.0.29`) to `c28f09053cb2` (`v0.0.30`) with unchanged content hashes.
 - **Consumer upgrade steps:**
   1. Install Blood 0.0.30 and update the lockfile.
-  2. Change your Discord Blood dependency to `v0.18.0-preview` once published (or a local candidate snapshot while publication is pending); keep all optional `bdiscord_*` packages on the same tag.
+  2. Change your Discord Blood dependency to `v0.18.0-preview`; keep all optional `bdiscord_*` packages on the same tag.
   3. Run `blood check`, `blood lint`, `blood test --engine native --skip-tag native` and `blood build --dev`.
   4. If your own code hits Blood 0.0.30's stricter ownership/borrowing rules (`lent` local rebind while an inline borrow is live, `view_escapes`), fix those local sites; the SDK itself required no source changes.
 - **Source compatibility (additive):** all existing REST, Gateway, command, deployment, voice/DAVE/audio/music, CLI and simulator public APIs remain source-compatible. New APIs are optional: typed `Mentionable` derived options, named `permissions` attributes, fluent `CommandPolicy`/`ComponentPolicy` helpers, `command_decl_autocomplete*`, generated command help, structured simulator diagnostics, `bdiscord new` scaffolding and safe `bdiscord deploy` preview/apply with consumer-defined schemas. Existing `CommandPolicy`/`ComponentRoute` literals and manual autocomplete/manual `sync_*`/`plan_*` calls remain supported.

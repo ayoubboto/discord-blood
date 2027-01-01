@@ -1,24 +1,14 @@
 # Discord Blood v1.0 implementation backlog
 
 > **Planning snapshot:** 2027-01-01, based on final integrated `main` at
-> `0630f6469d676a46366587f09b7a3202d166cae3` and the prepared **`v0.18.0-preview` release
-> candidate** (Blood 0.0.30, not yet published or tagged; Windows x86-64 offline baseline:
-> **955/955 unique tests passed** = **933/933 pure/offline** + **22/22 strict native** (native
-> tests and Opus/DAVE/FFmpeg consumers ran in an isolated temporary environment with recovered,
-> hash-verified official libdave 1.3.0 and libopus 1.6.1 plus FFmpeg 9.0.1; providers not
-> bundled); **23** new regression tests, **0** baseline tests removed; **87** benchmark
-> availability; 76 standalone bot tests in an isolated copy; production preflight **11/11**). Historical `v0.17.0-preview` baseline: **932 unique tests** (910
-> pure/offline + 22 strict native; historical reports of 942 executions included 10 repeated
-> `music-bot-core` tests), 87 benchmarks, 76 standalone bot tests. This is an implementation
-> backlog, not a release commitment or date promise. Deferred verification is tracked separately
-> below.
+> `0630f6469d676a46366587f09b7a3202d166cae3` and the published **`v0.18.0-preview` pre-release**
+> (Blood 0.0.30; Windows x86-64 offline baseline: **955/955 unique tests passed** = **933/933 pure/offline** + **22/22 strict native** (native tests and Opus/DAVE/FFmpeg consumers ran in an isolated temporary environment with recovered, hash-verified official libdave 1.3.0 and libopus 1.6.1 plus FFmpeg 9.0.1; providers not bundled); **23** new regression tests, **0** baseline tests removed; **87** benchmark availability; 76 standalone bot tests in an isolated copy; production preflight **11/11**). Historical `v0.17.0-preview` baseline: **932 unique tests** (910 pure/offline + 22 strict native; historical reports of 942 executions included 10 repeated `music-bot-core` tests), 87 benchmarks, 76 standalone bot tests. This is an implementation backlog, not a release commitment or date promise. Deferred verification is tracked separately below.
 >
 > **Integrated feature batch (PRs #28–#36):** Blood 0.0.30 migration, command ergonomics, CLI
 > scaffolding and safe deploy preview/apply, this backlog, detailed command help, typed derived
 > autocomplete registration, fluent component-route policies and simulator diagnostics were merged
 > in the approved order (#28 → #32 → #35 → #29 → #33 → #34 → #30 → #36 → #31) and are included in
-> the `v0.18.0-preview` release candidate. Publication requires separate authorization; v0.19
-> work has not started.
+> the published `v0.18.0-preview` pre-release. v0.19 work has not started.
 
 ## Current assessment
 
@@ -38,14 +28,14 @@
 | Voice and audio | Optional and offline-tested, with historical live evidence | `bdiscord_voice` lifecycle/transport/DAVE/Opus/FFmpeg/media/music stack, bounded players/queues/panels, official providers isolated | No audio receive/recording, no external URL/streaming-service playback; broader live controls, reconnect/RESUME, multi-user, moderator/DJ and multi-guild playback remain unverified; M7-C Phase D and M7-D stay deferred and unauthorized |
 | CLI and scaffolding | Good | Built `bdiscord` REST/Gateway commands, `try`/`inspect`/`doctor`, `bdiscord new` offline scaffold (PR #30, integrated) with dry-run and safe staging/recovery, and safe `bdiscord deploy` read-only preview/apply (PR #36, integrated) | Richer scaffold templates (component/modal starter, Git init) and cross-platform CLI verification remain |
 | Error handling | Strong | Bounded `ApiError`/`FieldError`, `CommandError` kinds, redacted `Show`/diagnostics, simulator outcomes and default failure messages; structured simulator diagnostics/suggestions are in PR #35, integrated | More localized user-facing help/errors and broader structured error scenarios remain |
-| Documentation | Broad | GitHub-native Markdown documentation: README redesign, install/quickstart, endpoint/Gateway coverage, security/threat model, testing/performance, voice/music guides, migration records, examples and new feature guides | Current-facing version/test-accounting cleanup and Markdown link/UTF-8 validation are complete for the `v0.18.0-preview` candidate; ongoing navigation/index maintenance continues, with GitHub-native Markdown as the single documentation source of truth |
+| Documentation | Broad | GitHub-native Markdown documentation: README redesign, install/quickstart, endpoint/Gateway coverage, security/threat model, testing/performance, voice/music guides, migration records, examples and new feature guides | Current-facing version/test-accounting cleanup and Markdown link/UTF-8 validation are complete for the published `v0.18.0-preview` release; ongoing navigation/index maintenance continues, with GitHub-native Markdown as the single documentation source of truth |
 | Cross-platform compatibility | Windows x86-64 only verified | Windows x86-64 offline verification; Linux procedure documented | Linux x86-64 and macOS remain unverified; hosted GitHub Actions is currently unavailable because of the existing repository billing restriction; non-Windows AArch64 requires Clang 18+/Apple Clang 17+ as of Blood 0.0.30 |
 
 ## Prioritized backlog toward v1.0.0
 
 ### P0 — release blockers and foundation
 
-1. **Complete Blood 0.0.30 migration verification** (integrated in `v0.18.0-preview` candidate): lockfile/CI/preflight/badge/docs changes are landed and the candidate passed 36-package check/lint, **955/955 unique tests** (933 pure/offline + 22 strict native), 87 benchmark availability, CLI/showcase/scaffold/consumer/deploy fixtures, Opus/DAVE/FFmpeg consumers, production preflight 11/11, isolated 76-test bot copy and archive/hygiene checks. Keep the published `v0.17.0-preview` release untouched. Publication of `v0.18.0-preview` requires separate authorization.
+1. **Complete Blood 0.0.30 migration verification** (published in `v0.18.0-preview`): lockfile/CI/preflight/badge/docs changes are landed and the final corrected release passed 36-package check/lint, **955/955 unique tests** (933 pure/offline + 22 strict native), 87 benchmark availability, CLI/showcase/scaffold/consumer/deploy fixtures, Opus/DAVE/FFmpeg consumers, production preflight 11/11, isolated 76-test bot copy and archive/hygiene checks. The previous `v0.17.0-preview` release remains untouched.
 2. **Finish independent contributor review** for PR #21 (rate-limit scope/webhook routing) and PR #22 (strict role colour parsing) without modifying their branches or executing contributor-controlled code on the host.
 3. **Public API freeze audit:** inventory exported `bdiscord` symbols, document stability tiers and deprecation policy, and remove accidental duplication only through additive changes.
 4. **Cross-platform verification execution:** run the documented Linux x86-64 procedure on a real host and arrange macOS verification; record actual results rather than claiming support from source review. Resolve hosted CI availability separately without changing billing settings here.
@@ -71,19 +61,19 @@
 
 ## Deferred verification checklist (v1.0 stabilization)
 
-- [x] Full 36-package `blood check` and `blood lint` (0 findings) on the `v0.18.0-preview` release candidate.
-- [x] Workspace test inventory reconciled and verified: **955/955 unique tests passed** = **933/933 pure/offline** + **22/22 strict native** (native run in isolated temp environment with verified official libdave 1.3.0/libopus 1.6.1 plus FFmpeg 9.0.1); historical 932 unique/942 executions clarified; CI duplicate step removed without losing coverage.
+- [x] Full 36-package `blood check` and `blood lint` (0 findings) on the final corrected `v0.18.0-preview` release.
+- [x] Workspace test inventory reconciled and verified: **955/955 unique tests passed** = **933/933 pure/offline** + **22/22 strict native** on the final corrected release (native run in isolated temp environment with verified official libdave 1.3.0/libopus 1.6.1 plus FFmpeg 9.0.1); historical 932 unique/942 executions clarified; CI duplicate step removed without losing coverage.
 - [x] Fresh isolated core and Opus/DAVE/FFmpeg consumers (lock/check/lint/test/build/run; core no-token exit 2); provider consumers passed 1/1 each with verified providers and active resources 0.
-- [x] Isolated 76-test standalone bot check/lint/test/build against the candidate snapshot.
+- [x] Isolated 76-test standalone bot check/lint/test/build against the release snapshot.
 - [x] Production preflight 11/11 positive with verified official providers and SDK/version/commit alignment.
 - [ ] 87 benchmarks and workload/poll-budget run: 87/87 benchmark availability verified (`ok=true`, single-sample); comparative benchmark campaign and workload/poll-budget remain deferred, with no performance claim without evidence.
 - [ ] 1800-second production-config soak (synthetic in-process) and longer wall-clock reliability checks when scheduling/runtime code changes.
 - [ ] Linux x86-64 and macOS offline verification, including POSIX private file permissions.
 - [ ] Separately authorized live Discord verification: M7-C Phase D, M7-D polling follow-up, broader voice controls, reconnect/RESUME, multi-user/moderator/DJ, multi-guild and extended playback. Until then these remain **deferred/unverified**; the existing 17 temporary commands and private manifest are untouched.
 - [ ] Hosted GitHub Actions restoration when the existing billing restriction is resolved; do not change billing or security settings as part of development.
-- [x] Release archive build, checksums, fresh-extraction smoke tests and release notes prepared privately for the `v0.18.0-preview` release candidate; publication/tagging remains a separate authorization.
-- [x] Final README/release-note version alignment, badges and Markdown link/UTF-8 validation completed for the candidate.
+- [x] Release archive build, checksums, fresh-extraction smoke tests and release notes published with the `v0.18.0-preview` GitHub pre-release.
+- [x] Final README/release-note version alignment, badges and Markdown link/UTF-8 validation completed for the release.
 
 ## Explicit non-goals for normal development
 
-No authenticated Discord operations, live sessions, temporary command deletion/redeployment, billing/account changes, release tags, package publication, upstream Blood modifications, private bot publication or execution of external contributor code outside approved isolation.
+No authenticated Discord operations, live sessions, temporary command deletion/redeployment, billing/account changes, unrelated release tags, package publication outside authorized release flow, upstream Blood modifications, private bot publication or execution of external contributor code outside approved isolation.

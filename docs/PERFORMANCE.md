@@ -2,11 +2,11 @@
 
 This document records reproducible native Blood measurements for the SDK hot paths. It is a baseline, not a cross-machine comparison. Re-run on the same machine and compiler before comparing changes.
 
-## v0.18.0-preview release-candidate note (Blood 0.0.30; not yet published)
+## v0.18.0-preview verification note (Blood 0.0.30)
 
 The Blood 0.0.30 migration and 0.18 command/CLI features change compiler/toolchain pins, lockfile
 refs, preflight, command/CLI/scaffold/simulator code and documentation; no runtime, audio, voice or
-playback scheduling hot path changed. The release-candidate verification checked **87/87 benchmark
+playback scheduling hot path changed. Release verification checked **87/87 benchmark
 availability** on Windows x86-64 with a single-sample availability run (`--samples 1 --min-ms 1
 --json`, `ok=true`; 57 core + 30 voice/DAVE/audio/music), **not** a comparative performance
 campaign. No broad performance claim is made. The published **87-benchmark** Blood 0.0.29 full

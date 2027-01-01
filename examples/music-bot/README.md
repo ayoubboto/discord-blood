@@ -103,8 +103,8 @@ working encoder.
 
 ## Platform limits
 
-Verified offline on Windows x86-64 with Blood 0.0.30 for the prepared v0.18.0-preview release
-candidate (not yet published; music-bot example **7/7** tests; production **27 pure + 1 strict
+Verified offline on Windows x86-64 with Blood 0.0.30 for the published v0.18.0-preview
+pre-release (music-bot example **7/7** tests; production **27 pure + 1 strict
 native**; **955/955 unique tests passed** = **933/933 pure/offline** + **22/22 strict native**;
 **23** new regression tests and **87/87** benchmark availability; 0 lint findings; isolated
 76-test bot copy passes; Opus/DAVE/FFmpeg consumers and production preflight **11/11** pass with

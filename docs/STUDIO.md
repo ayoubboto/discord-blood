@@ -1,6 +1,6 @@
 # Night Shift · build a session guide
 
-The [Studio example](../apps/hello/studio.blood) turns a slash command into three pages and a feedback form. It runs offline with Blood 0.0.30 on the prepared `v0.18.0-preview` release-candidate tree (not yet published; the current published `v0.17.0-preview` remains on Blood 0.0.29 and `v0.16.0-preview` remains on Blood 0.0.26). Start at the workspace root.
+The [Studio example](../apps/hello/studio.blood) turns a slash command into three pages and a feedback form. It runs offline with Blood 0.0.30 on the published `v0.18.0-preview` release tree (the previous published `v0.17.0-preview` remains on Blood 0.0.29 and `v0.16.0-preview` remains on Blood 0.0.26). Start at the workspace root.
 
 ```sh
 blood build --dev apps/hello -o showcase
