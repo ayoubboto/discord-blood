@@ -93,14 +93,16 @@ pub fn InteractionEndpointConfig.new(public_key_hex: str) -> Result<InteractionE
     }
 }
 
-pub fn InteractionEndpointConfig.with_max_timestamp_skew_ms(mut c: InteractionEndpointConfig, ms: u64) -> InteractionEndpointConfig {
-    c.max_timestamp_skew_ms = ms
-    c.clone()
+pub fn InteractionEndpointConfig.with_max_timestamp_skew_ms(c: InteractionEndpointConfig, ms: u64) -> InteractionEndpointConfig {
+    let out = c.clone()
+    out.max_timestamp_skew_ms = ms
+    out
 }
 
-pub fn InteractionEndpointConfig.with_max_body_bytes(mut c: InteractionEndpointConfig, bytes: u64) -> InteractionEndpointConfig {
-    c.max_body_bytes = bytes
-    c.clone()
+pub fn InteractionEndpointConfig.with_max_body_bytes(c: InteractionEndpointConfig, bytes: u64) -> InteractionEndpointConfig {
+    let out = c.clone()
+    out.max_body_bytes = bytes
+    out
 }
 
 /// Validate the configured public key and bounds. Called before verification and dispatch.
