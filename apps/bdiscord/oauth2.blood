@@ -1,0 +1,879 @@
+/// OAuth2 authorization-code, PKCE, client-credentials, refresh and revocation framework.
+///
+/// This module is intentionally separate from `Client`/`Rest` bot-token configuration:
+/// `OAuth2Client` holds application credentials and exchanges tokens over form-encoded token
+/// endpoints; `Rest.new_bearer` (or `OAuth2Token.rest`) constructs a bearer REST client from an
+/// obtained access token. No bot token is read or used here.
+namespace bdiscord;
+
+pub const OAUTH2_AUTHORIZE_URL: str = "https://discord.com/oauth2/authorize";
+pub const OAUTH2_TOKEN_URL: str = "https://discord.com/api/oauth2/token";
+pub const OAUTH2_REVOKE_URL: str = "https://discord.com/api/oauth2/token/revoke";
+pub const OAUTH2_ISSUER: str = "https://discord.com";
+pub const OAUTH2_DEFAULT_REFRESH_SKEW_MS: u64 = 60_000u64;
+pub const OAUTH2_MAX_RESPONSE_BYTES: u64 = 262_144u64;
+pub const OAUTH2_MAX_SECRET_BYTES: u64 = 512u64;
+
+pub const OAUTH2_TOKEN_HINT_ACCESS_TOKEN: str = "access_token";
+pub const OAUTH2_TOKEN_HINT_REFRESH_TOKEN: str = "refresh_token";
+
+/// One documented Discord OAuth2 scope.
+@derive(Copy, std.Eq, std.Show)
+pub enum OAuth2Scope {
+    ActivitiesRead,
+    ActivitiesWrite,
+    ApplicationsBuildsRead,
+    ApplicationsBuildsUpload,
+    ApplicationsCommands,
+    ApplicationsCommandsUpdate,
+    ApplicationsCommandsPermissionsUpdate,
+    ApplicationsEntitlements,
+    ApplicationsStoreUpdate,
+    Bot,
+    Connections,
+    DmChannelsRead,
+    Email,
+    GdmJoin,
+    Guilds,
+    GuildsJoin,
+    GuildsMembersRead,
+    Identify,
+    IdentifyPremium,
+    MessagesRead,
+    RelationshipsRead,
+    RoleConnectionsWrite,
+    Rpc,
+    RpcActivitiesWrite,
+    RpcNotificationsRead,
+    RpcVoiceRead,
+    RpcVoiceWrite,
+    Voice,
+    WebhookIncoming,
+}
+
+pub fn OAuth2Scope.as_str(s: OAuth2Scope) -> str {
+    match s {
+        OAuth2Scope.ActivitiesRead => "activities.read",
+        OAuth2Scope.ActivitiesWrite => "activities.write",
+        OAuth2Scope.ApplicationsBuildsRead => "applications.builds.read",
+        OAuth2Scope.ApplicationsBuildsUpload => "applications.builds.upload",
+        OAuth2Scope.ApplicationsCommands => "applications.commands",
+        OAuth2Scope.ApplicationsCommandsUpdate => "applications.commands.update",
+        OAuth2Scope.ApplicationsCommandsPermissionsUpdate => "applications.commands.permissions.update",
+        OAuth2Scope.ApplicationsEntitlements => "applications.entitlements",
+        OAuth2Scope.ApplicationsStoreUpdate => "applications.store.update",
+        OAuth2Scope.Bot => "bot",
+        OAuth2Scope.Connections => "connections",
+        OAuth2Scope.DmChannelsRead => "dm_channels.read",
+        OAuth2Scope.Email => "email",
+        OAuth2Scope.GdmJoin => "gdm.join",
+        OAuth2Scope.Guilds => "guilds",
+        OAuth2Scope.GuildsJoin => "guilds.join",
+        OAuth2Scope.GuildsMembersRead => "guilds.members.read",
+        OAuth2Scope.Identify => "identify",
+        OAuth2Scope.IdentifyPremium => "identify.premium",
+        OAuth2Scope.MessagesRead => "messages.read",
+        OAuth2Scope.RelationshipsRead => "relationships.read",
+        OAuth2Scope.RoleConnectionsWrite => "role_connections.write",
+        OAuth2Scope.Rpc => "rpc",
+        OAuth2Scope.RpcActivitiesWrite => "rpc.activities.write",
+        OAuth2Scope.RpcNotificationsRead => "rpc.notifications.read",
+        OAuth2Scope.RpcVoiceRead => "rpc.voice.read",
+        OAuth2Scope.RpcVoiceWrite => "rpc.voice.write",
+        OAuth2Scope.Voice => "voice",
+        OAuth2Scope.WebhookIncoming => "webhook.incoming",
+    }
+}
+
+pub fn OAuth2Scope.parse(text: str) -> Option<OAuth2Scope> {
+    if text == "activities.read" { return .Some(OAuth2Scope.ActivitiesRead) }
+    if text == "activities.write" { return .Some(OAuth2Scope.ActivitiesWrite) }
+    if text == "applications.builds.read" { return .Some(OAuth2Scope.ApplicationsBuildsRead) }
+    if text == "applications.builds.upload" { return .Some(OAuth2Scope.ApplicationsBuildsUpload) }
+    if text == "applications.commands" { return .Some(OAuth2Scope.ApplicationsCommands) }
+    if text == "applications.commands.update" { return .Some(OAuth2Scope.ApplicationsCommandsUpdate) }
+    if text == "applications.commands.permissions.update" { return .Some(OAuth2Scope.ApplicationsCommandsPermissionsUpdate) }
+    if text == "applications.entitlements" { return .Some(OAuth2Scope.ApplicationsEntitlements) }
+    if text == "applications.store.update" { return .Some(OAuth2Scope.ApplicationsStoreUpdate) }
+    if text == "bot" { return .Some(OAuth2Scope.Bot) }
+    if text == "connections" { return .Some(OAuth2Scope.Connections) }
+    if text == "dm_channels.read" { return .Some(OAuth2Scope.DmChannelsRead) }
+    if text == "email" { return .Some(OAuth2Scope.Email) }
+    if text == "gdm.join" { return .Some(OAuth2Scope.GdmJoin) }
+    if text == "guilds" { return .Some(OAuth2Scope.Guilds) }
+    if text == "guilds.join" { return .Some(OAuth2Scope.GuildsJoin) }
+    if text == "guilds.members.read" { return .Some(OAuth2Scope.GuildsMembersRead) }
+    if text == "identify" { return .Some(OAuth2Scope.Identify) }
+    if text == "identify.premium" { return .Some(OAuth2Scope.IdentifyPremium) }
+    if text == "messages.read" { return .Some(OAuth2Scope.MessagesRead) }
+    if text == "relationships.read" { return .Some(OAuth2Scope.RelationshipsRead) }
+    if text == "role_connections.write" { return .Some(OAuth2Scope.RoleConnectionsWrite) }
+    if text == "rpc" { return .Some(OAuth2Scope.Rpc) }
+    if text == "rpc.activities.write" { return .Some(OAuth2Scope.RpcActivitiesWrite) }
+    if text == "rpc.notifications.read" { return .Some(OAuth2Scope.RpcNotificationsRead) }
+    if text == "rpc.voice.read" { return .Some(OAuth2Scope.RpcVoiceRead) }
+    if text == "rpc.voice.write" { return .Some(OAuth2Scope.RpcVoiceWrite) }
+    if text == "voice" { return .Some(OAuth2Scope.Voice) }
+    if text == "webhook.incoming" { return .Some(OAuth2Scope.WebhookIncoming) }
+    .None
+}
+
+/// Join typed scopes with single spaces; rejects duplicates, empty lists and unknown values
+/// are impossible because every element is an `OAuth2Scope`.
+pub fn oauth2_scope_string(scopes: Vec<OAuth2Scope>) -> Result<str, OAuth2Error> {
+    if scopes.len() == 0u64 { return .Err(OAuth2Error.validation("at least one OAuth2 scope is required")) }
+    for i in 0..scopes.len() {
+        for j in 0..i {
+            if scopes[i].as_str() == scopes[j].as_str() {
+                return .Err(OAuth2Error.validation("duplicate OAuth2 scope"))
+            }
+        }
+    }
+    let out = std.text.with_capacity(scopes.len() * 24u64)
+    for i in 0..scopes.len() {
+        if i > 0u64 { out.push(" ") }
+        out.push(scopes[i].as_str())
+    }
+    .Ok(out)
+}
+
+/// Parse a space-delimited OAuth2 scope string into typed scopes. Empty input is allowed when
+/// `allow_empty` is true (for token responses without a scope); unknown or duplicate scopes fail.
+pub fn oauth2_parse_scopes(text: str, allow_empty: bool) -> Result<Vec<OAuth2Scope>, OAuth2Error> {
+    let trimmed = text.trim()
+    if trimmed.len() == 0u64 {
+        if allow_empty { return .Ok([]) }
+        return .Err(OAuth2Error.validation("at least one OAuth2 scope is required"))
+    }
+    let out: Vec<OAuth2Scope> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= trimmed.len() {
+        if i == trimmed.len() || trimmed.byte(i) <= 32u8 {
+            if i > start {
+                let token = trimmed[start..i].clone()
+                let .Some(scope) = OAuth2Scope.parse(token) else {
+                    return .Err(OAuth2Error.validation("unknown OAuth2 scope"))
+                }
+                for j in 0..out.len() {
+                    if out[j].as_str() == scope.as_str() {
+                        return .Err(OAuth2Error.validation("duplicate OAuth2 scope"))
+                    }
+                }
+                out.push(scope)
+            } else if i < trimmed.len() {
+                // Collapse repeated whitespace; reject non-ASCII controls.
+                let c = trimmed.byte(i)
+                if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 {
+                    return .Err(OAuth2Error.validation("invalid whitespace in OAuth2 scopes"))
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if out.len() == 0u64 { return .Err(OAuth2Error.validation("at least one OAuth2 scope is required")) }
+    .Ok(out)
+}
+
+/// Validate a token-response scope string without exposing token values in errors.
+pub fn oauth2_validate_scope_text(text: str) -> Result<str, OAuth2Error> {
+    let trimmed = text.trim()
+    if trimmed.len() == 0u64 { return .Ok("") }
+    let out = std.text.with_capacity(trimmed.len())
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= trimmed.len() {
+        if i == trimmed.len() || trimmed.byte(i) <= 32u8 {
+            if i > start {
+                let token = trimmed[start..i].clone()
+                for k in 0..token.len() {
+                    let c = token.byte(k)
+                    if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+                        return .Err(OAuth2Error { kind: "parse", message: "invalid OAuth2 scope in token response" })
+                    }
+                }
+                if out.len() > 0u64 { out.push(" ") }
+                out.push(token)
+            } else if i < trimmed.len() {
+                let c = trimmed.byte(i)
+                if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 {
+                    return .Err(OAuth2Error { kind: "parse", message: "invalid whitespace in OAuth2 scope" })
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+/// Structured OAuth2 error. Never stores tokens, client secrets or raw response bodies.
+@derive(std.Eq)
+pub struct OAuth2Error {
+    /// `validation`, `parse`, `transport`, `http` or `oauth2`.
+    pub kind: str = "",
+    pub status: u16 = 0u16,
+    /// Discord JSON error code when present.
+    pub code: u64 = 0u64,
+    /// OAuth2 error code such as `invalid_grant` when present.
+    pub error: str = "",
+    pub message: str = "",
+    pub retry_ms: u64 = 0u64,
+}
+
+pub fn OAuth2Error.validation(message: str) -> OAuth2Error {
+    OAuth2Error { kind: "validation", message: message.clone() }
+}
+
+pub fn OAuth2Error.is_validation(e: OAuth2Error) -> bool { e.kind == "validation" }
+pub fn OAuth2Error.is_auth(e: OAuth2Error) -> bool { e.status == 401u16 || e.status == 403u16 || e.error == "invalid_client" || e.error == "unauthorized_client" }
+pub fn OAuth2Error.is_rate_limit(e: OAuth2Error) -> bool { e.status == 429u16 }
+pub fn OAuth2Error.is_transport(e: OAuth2Error) -> bool { e.kind == "transport" || e.status == 0u16 && e.kind != "validation" && e.kind != "parse" }
+
+impl std.Show for OAuth2Error {
+    fn show(x: OAuth2Error, mut s: str) {
+        s.push("OAuth2Error { kind: ")
+        s.push(redact_sensitive_text(x.kind))
+        s.push(", status: ${x.status}, code: ${x.code}, error: ")
+        s.push(redact_sensitive_text(x.error))
+        s.push(", message: ")
+        s.push(redact_sensitive_text(x.message))
+        s.push(", retry_ms: ${x.retry_ms} }")
+    }
+}
+
+priv fn oauth2_safe_small_text(s: str, max_chars: u64) -> str {
+    redact_sensitive_text(truncate_chars(sanitize_terminal(s), max_chars))
+}
+
+priv fn has_control_chars(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 32u8 || c == 127u8 { return true }
+    }
+    false
+}
+
+priv fn oauth2_error_from_response(status: u16, body: str, retry_ms: u64) -> OAuth2Error {
+    let err = OAuth2Error { kind: "http", status: status, retry_ms: retry_ms }
+    let .Ok(v) = decode_json(body) else { err.message = "OAuth2 request failed"; return err }
+    if !(v is .Object) { err.message = "OAuth2 request failed"; return err }
+    let code_text = json_number(v, "code")
+    let code = strict_decimal(code_text)
+    if "${code}" == code_text { err.code = code }
+    let error_code = oauth2_safe_small_text(json_str(v, "error"), 64u64)
+    if error_code.len() > 0u64 {
+        err.kind = "oauth2"
+        err.error = error_code
+    }
+    let desc = json_str(v, "error_description")
+    let msg = if desc.len() > 0u64 { desc } else { json_str(v, "message") }
+    if msg.len() > 0u64 { err.message = oauth2_safe_small_text(msg, 512u64) }
+    if err.message.len() == 0u64 { err.message = "OAuth2 request failed" }
+    if status == 429u16 && retry_ms == 0u64 {
+        let retry_text = json_number(v, "retry_after")
+        let retry_num = seconds_to_ms(retry_text)
+        if retry_num > 0u64 { err.retry_ms = retry_num }
+    }
+    err
+}
+
+/// PKCE verifier/challenge pair using official Blood SHA-256 and base64url. The verifier is a
+/// secret retained by the caller between authorization and token exchange; `Show` redacts it.
+@derive(std.Eq)
+pub struct OAuth2Pkce {
+    priv verifier: str = "",
+    pub challenge: str = "",
+    pub challenge_method: str = "S256",
+}
+
+impl std.Show for OAuth2Pkce {
+    fn show(x: OAuth2Pkce, mut s: str) {
+        s.push("OAuth2Pkce { challenge: ")
+        s.push(x.challenge)
+        s.push(", challenge_method: ")
+        s.push(x.challenge_method)
+        s.push(", verifier: <redacted> }")
+    }
+}
+
+pub fn oauth2_valid_code_verifier(verifier: str) -> bool {
+    if verifier.len() < 43u64 || verifier.len() > 128u64 { return false }
+    for i in 0..verifier.len() {
+        let c = verifier.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn oauth2_pkce_challenge(verifier: str) -> Result<str, OAuth2Error> {
+    if !oauth2_valid_code_verifier(verifier) { return .Err(OAuth2Error.validation("invalid PKCE code_verifier")) }
+    let raw: [u8] = verifier
+    let digest = std.crypto.sha256(raw)
+    .Ok(std.enc.base64_str(digest, std.enc.Base64.UrlNoPad))
+}
+
+pub fn OAuth2Pkce.from_verifier(verifier: str) -> Result<OAuth2Pkce, OAuth2Error> {
+    let challenge = match oauth2_pkce_challenge(verifier) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(OAuth2Pkce { verifier: verifier.clone(), challenge: challenge })
+}
+
+/// Generate a 32-byte random verifier encoded as 43 base64url characters (RFC 7636 / Discord
+/// S256) using the established `std.sys.Random` provider.
+pub fn OAuth2Pkce.generate() -> Result<OAuth2Pkce, OAuth2Error> needs { std.sys.Random } {
+    let bytes: Vec<u8> = match (try std.sys.Random.bytes(32u64)) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(OAuth2Error { kind: "transport", message: "random provider unavailable" }),
+    }
+    if bytes.len() != 32u64 { return .Err(OAuth2Error { kind: "transport", message: "random provider returned wrong length" }) }
+    let verifier = std.enc.base64_str(bytes.view_of(), std.enc.Base64.UrlNoPad)
+    OAuth2Pkce.from_verifier(verifier)
+}
+
+pub fn OAuth2Pkce.verifier(p: OAuth2Pkce) -> str { p.verifier.clone() }
+pub fn OAuth2Pkce.challenge_value(p: OAuth2Pkce) -> str { p.challenge.clone() }
+
+/// Generate a random OAuth2 `state` value (43 base64url characters) using `std.sys.Random`.
+pub fn oauth2_generate_state() -> Result<str, OAuth2Error> needs { std.sys.Random } {
+    let bytes: Vec<u8> = match (try std.sys.Random.bytes(32u64)) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(OAuth2Error { kind: "transport", message: "random provider unavailable" }),
+    }
+    if bytes.len() != 32u64 { return .Err(OAuth2Error { kind: "transport", message: "random provider returned wrong length" }) }
+    .Ok(std.enc.base64_str(bytes.view_of(), std.enc.Base64.UrlNoPad))
+}
+
+/// Options for building a Discord OAuth2 authorization URL.
+@derive(std.Eq, std.Show)
+pub struct OAuth2AuthorizeOptions {
+    pub scopes: Vec<OAuth2Scope> = [],
+    pub state: str = "",
+    pub code_challenge: str = "",
+    pub code_challenge_method: str = "",
+    pub prompt: str = "",
+    pub integration_type: Option<u64> = .None,
+    pub guild_id: str = "",
+    pub disable_guild_select: bool = false,
+    pub permissions: Option<u64> = .None,
+    pub redirect_uri: str = "",
+}
+
+pub fn OAuth2AuthorizeOptions.new() -> OAuth2AuthorizeOptions { OAuth2AuthorizeOptions {} }
+
+pub fn OAuth2AuthorizeOptions.with_scopes(o: OAuth2AuthorizeOptions, scopes: Vec<OAuth2Scope>) -> OAuth2AuthorizeOptions {
+    let out = o.clone()
+    out.scopes = scopes.clone()
+    out
+}
+
+pub fn OAuth2AuthorizeOptions.with_state(o: OAuth2AuthorizeOptions, state: str) -> OAuth2AuthorizeOptions {
+    let out = o.clone()
+    out.state = state.clone()
+    out
+}
+
+pub fn OAuth2AuthorizeOptions.with_pkce(o: OAuth2AuthorizeOptions, pkce: OAuth2Pkce) -> OAuth2AuthorizeOptions {
+    let out = o.clone()
+    out.code_challenge = pkce.challenge.clone()
+    out.code_challenge_method = "S256"
+    out
+}
+
+pub fn OAuth2AuthorizeOptions.with_code_challenge(o: OAuth2AuthorizeOptions, challenge: str) -> OAuth2AuthorizeOptions {
+    let out = o.clone()
+    out.code_challenge = challenge.clone()
+    out.code_challenge_method = "S256"
+    out
+}
+
+pub fn OAuth2AuthorizeOptions.with_prompt(o: OAuth2AuthorizeOptions, prompt: str) -> OAuth2AuthorizeOptions {
+    let out = o.clone()
+    out.prompt = prompt.clone()
+    out
+}
+
+pub fn OAuth2AuthorizeOptions.with_integration_type(o: OAuth2AuthorizeOptions, integration_type: u64) -> OAuth2AuthorizeOptions {
+    let out = o.clone()
+    out.integration_type = .Some(integration_type)
+    out
+}
+
+pub fn OAuth2AuthorizeOptions.with_guild(o: OAuth2AuthorizeOptions, guild_id: str, disable_select: bool) -> OAuth2AuthorizeOptions {
+    let out = o.clone()
+    out.guild_id = guild_id.clone()
+    out.disable_guild_select = disable_select
+    out
+}
+
+pub fn OAuth2AuthorizeOptions.with_permissions(o: OAuth2AuthorizeOptions, permissions: u64) -> OAuth2AuthorizeOptions {
+    let out = o.clone()
+    out.permissions = .Some(permissions)
+    out
+}
+
+pub fn OAuth2AuthorizeOptions.with_redirect_uri(o: OAuth2AuthorizeOptions, redirect_uri: str) -> OAuth2AuthorizeOptions {
+    let out = o.clone()
+    out.redirect_uri = redirect_uri.clone()
+    out
+}
+
+/// OAuth2 application client. Separate from bot-token `Rest` and `Client`; `Show` redacts the
+/// client secret.
+@derive(std.Eq)
+pub struct OAuth2Client {
+    pub client_id: str = "",
+    priv client_secret: str = "",
+    pub redirect_uri: str = "",
+    pub authorize_url: str = OAUTH2_AUTHORIZE_URL,
+    pub token_url: str = OAUTH2_TOKEN_URL,
+    pub revoke_url: str = OAUTH2_REVOKE_URL,
+    priv default_scopes: Vec<OAuth2Scope> = [],
+}
+
+impl std.Show for OAuth2Client {
+    fn show(x: OAuth2Client, mut s: str) {
+        s.push("OAuth2Client { client_id: ")
+        s.push(sanitize_terminal(x.client_id))
+        s.push(", client_secret: <redacted>, redirect_uri: ")
+        s.push(sanitize_terminal(x.redirect_uri))
+        s.push(", authorize_url: ")
+        s.push(sanitize_terminal(x.authorize_url))
+        s.push(", token_url: ")
+        s.push(sanitize_terminal(x.token_url))
+        s.push(", revoke_url: ")
+        s.push(sanitize_terminal(x.revoke_url))
+        s.push(" }")
+    }
+}
+
+priv fn oauth2_secret_valid(secret: str) -> bool {
+    if secret.len() == 0u64 || secret.len() > OAUTH2_MAX_SECRET_BYTES { return false }
+    for i in 0..secret.len() {
+        let c = secret.byte(i)
+        if c < 0x20u8 || c == 0x7Fu8 || c == ':' || c == '\r' || c == '\n' { return false }
+    }
+    true
+}
+
+priv fn oauth2_valid_endpoint(url: str) -> bool {
+    valid_url(url) && !url.contains("#")
+}
+
+pub fn OAuth2Client.new(client_id: str, client_secret: str, redirect_uri: str) -> Result<OAuth2Client, OAuth2Error> {
+    if !valid_id(client_id) { return .Err(OAuth2Error.validation("invalid OAuth2 client_id")) }
+    if !oauth2_secret_valid(client_secret) { return .Err(OAuth2Error.validation("invalid OAuth2 client_secret")) }
+    if redirect_uri.len() > 0u64 && !valid_url(redirect_uri) { return .Err(OAuth2Error.validation("invalid OAuth2 redirect_uri")) }
+    .Ok(OAuth2Client { client_id: client_id.clone(), client_secret: client_secret.clone(), redirect_uri: redirect_uri.clone() })
+}
+
+/// Construct a public-client OAuth2 configuration (no client secret; use PKCE for code exchange).
+pub fn OAuth2Client.new_public(client_id: str, redirect_uri: str) -> Result<OAuth2Client, OAuth2Error> {
+    if !valid_id(client_id) { return .Err(OAuth2Error.validation("invalid OAuth2 client_id")) }
+    if redirect_uri.len() > 0u64 && !valid_url(redirect_uri) { return .Err(OAuth2Error.validation("invalid OAuth2 redirect_uri")) }
+    .Ok(OAuth2Client { client_id: client_id.clone(), redirect_uri: redirect_uri.clone() })
+}
+
+pub fn OAuth2Client.is_public(c: OAuth2Client) -> bool { c.client_secret.len() == 0u64 }
+
+pub fn OAuth2Client.with_default_scopes(c: OAuth2Client, scopes: Vec<OAuth2Scope>) -> Result<OAuth2Client, OAuth2Error> {
+    if scopes.len() == 0u64 { return .Err(OAuth2Error.validation("default scopes must not be empty")) }
+    for i in 0..scopes.len() {
+        for j in 0..i {
+            if scopes[i].as_str() == scopes[j].as_str() { return .Err(OAuth2Error.validation("duplicate default OAuth2 scope")) }
+        }
+    }
+    let out = c.clone()
+    out.default_scopes = scopes.clone()
+    .Ok(out)
+}
+
+pub fn OAuth2Client.with_endpoints(c: OAuth2Client, authorize_url: str, token_url: str, revoke_url: str) -> Result<OAuth2Client, OAuth2Error> {
+    if !oauth2_valid_endpoint(authorize_url) || !oauth2_valid_endpoint(token_url) || !oauth2_valid_endpoint(revoke_url) {
+        return .Err(OAuth2Error.validation("invalid OAuth2 endpoint URL"))
+    }
+    let out = c.clone()
+    out.authorize_url = authorize_url.clone()
+    out.token_url = token_url.clone()
+    out.revoke_url = revoke_url.clone()
+    .Ok(out)
+}
+
+priv fn oauth2_query_append(mut out: str, first_holder: u64, key: str, value: str) {
+    if first_holder == 0u64 { out.push("?") } else { out.push("&") }
+    std.enc.push_percent(mut out, key, std.enc.PercentSet.Component)
+    out.push("=")
+    std.enc.push_percent(mut out, value, std.enc.PercentSet.Component)
+}
+
+/// Build a Discord OAuth2 authorization URL. PKCE, state, prompt, integration_type, guild_id,
+/// disable_guild_select and permissions are validated before URL construction.
+pub fn OAuth2Client.authorization_url(c: OAuth2Client, options: OAuth2AuthorizeOptions) -> Result<str, OAuth2Error> {
+    if !valid_id(c.client_id) { return .Err(OAuth2Error.validation("invalid OAuth2 client_id")) }
+    if !oauth2_valid_endpoint(c.authorize_url) { return .Err(OAuth2Error.validation("invalid OAuth2 authorize URL")) }
+    let scopes = if options.scopes.len() > 0u64 { options.scopes.clone() } else { c.default_scopes.clone() }
+    if scopes.len() == 0u64 { return .Err(OAuth2Error.validation("at least one OAuth2 scope is required")) }
+    let scope_text = match oauth2_scope_string(scopes) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    for i in 0..scopes.len() {
+        if scopes[i] is OAuth2Scope.ApplicationsCommandsUpdate {
+            return .Err(OAuth2Error.validation("applications.commands.update is only valid for the client credentials grant"))
+        }
+        if scopes[i] is OAuth2Scope.RoleConnectionsWrite && options.code_challenge.len() > 0u64 {
+            return .Err(OAuth2Error.validation("role_connections.write cannot be requested with PKCE"))
+        }
+    }
+    let redirect = if options.redirect_uri.len() > 0u64 { options.redirect_uri.clone() } else { c.redirect_uri.clone() }
+    if redirect.len() == 0u64 || !valid_url(redirect) { return .Err(OAuth2Error.validation("invalid OAuth2 redirect_uri")) }
+    if options.state.len() > 512u64 || has_control_chars(options.state) { return .Err(OAuth2Error.validation("invalid OAuth2 state")) }
+    if options.prompt.len() > 0u64 && options.prompt != "consent" && options.prompt != "none" {
+        return .Err(OAuth2Error.validation("invalid OAuth2 prompt"))
+    }
+    if options.integration_type is .Some(v) { if v > 1u64 { return .Err(OAuth2Error.validation("invalid integration_type")) } }
+    if options.guild_id.len() > 0u64 && !valid_id(options.guild_id) { return .Err(OAuth2Error.validation("invalid guild_id")) }
+    let has_pkce = options.code_challenge.len() > 0u64 || options.code_challenge_method.len() > 0u64
+    if has_pkce {
+        if options.code_challenge.len() != 43u64 { return .Err(OAuth2Error.validation("invalid PKCE code_challenge length")) }
+        if options.code_challenge_method.len() > 0u64 && options.code_challenge_method != "S256" {
+            return .Err(OAuth2Error.validation("only PKCE S256 is supported"))
+        }
+        for i in 0..options.code_challenge.len() {
+            let ch = options.code_challenge.byte(i)
+            let ok = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_'
+            if !ok { return .Err(OAuth2Error.validation("invalid PKCE code_challenge")) }
+        }
+    }
+    let out = std.text.with_capacity(c.authorize_url.len() + 512u64 + scope_text.len() + options.state.len())
+    out.push(c.authorize_url)
+    let first_placeholder: u64 = 0u64
+    oauth2_query_append(mut out, first_placeholder, "response_type", "code")
+    oauth2_query_append(mut out, 1u64, "client_id", c.client_id)
+    oauth2_query_append(mut out, 1u64, "scope", scope_text)
+    if options.state.len() > 0u64 { oauth2_query_append(mut out, 1u64, "state", options.state) }
+    oauth2_query_append(mut out, 1u64, "redirect_uri", redirect)
+    if options.prompt.len() > 0u64 { oauth2_query_append(mut out, 1u64, "prompt", options.prompt) }
+    if options.integration_type is .Some(v) { oauth2_query_append(mut out, 1u64, "integration_type", "${v}") }
+    if options.guild_id.len() > 0u64 { oauth2_query_append(mut out, 1u64, "guild_id", options.guild_id) }
+    if options.disable_guild_select { oauth2_query_append(mut out, 1u64, "disable_guild_select", "true") }
+    if options.permissions is .Some(v) { oauth2_query_append(mut out, 1u64, "permissions", "${v}") }
+    if has_pkce {
+        oauth2_query_append(mut out, 1u64, "code_challenge", options.code_challenge)
+        oauth2_query_append(mut out, 1u64, "code_challenge_method", "S256")
+    }
+    .Ok(out)
+}
+
+/// OAuth2 token response with redacted access/refresh representations and absolute expiry.
+@derive(std.Eq)
+pub struct OAuth2Token {
+    priv access_token: str = "",
+    priv refresh_token: str = "",
+    pub token_type: str = "Bearer",
+    pub scope: str = "",
+    pub expires_in: u64 = 0u64,
+    pub obtained_at_ms: u64 = 0u64,
+    pub expires_at_ms: u64 = 0u64,
+}
+
+impl std.Show for OAuth2Token {
+    fn show(x: OAuth2Token, mut s: str) {
+        s.push("OAuth2Token { token_type: ")
+        s.push(sanitize_terminal(x.token_type))
+        s.push(", scope: ")
+        s.push(sanitize_terminal(x.scope))
+        s.push(", expires_in: ${x.expires_in}, obtained_at_ms: ${x.obtained_at_ms}, expires_at_ms: ${x.expires_at_ms}, access_token: <redacted>, refresh_token: ")
+        if x.refresh_token.len() > 0u64 { s.push("<redacted>") } else { s.push("<none>") }
+        s.push(" }")
+    }
+}
+
+pub fn OAuth2Token.access_token(t: OAuth2Token) -> str { t.access_token.clone() }
+pub fn OAuth2Token.refresh_token(t: OAuth2Token) -> Option<str> {
+    if t.refresh_token.len() == 0u64 { return .None }
+    .Some(t.refresh_token.clone())
+}
+pub fn OAuth2Token.has_refresh_token(t: OAuth2Token) -> bool { t.refresh_token.len() > 0u64 }
+
+pub fn OAuth2Token.scope_list(t: OAuth2Token) -> Vec<OAuth2Scope> {
+    match oauth2_parse_scopes(t.scope, true) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+
+pub fn OAuth2Token.has_scope(t: OAuth2Token, scope: OAuth2Scope) -> bool {
+    match oauth2_parse_scopes(t.scope, true) {
+        .Ok(scopes) => {
+            for i in 0..scopes.len() {
+                if scopes[i].as_str() == scope.as_str() { return true }
+            }
+            false
+        },
+        .Err(_) => false,
+    }
+}
+
+pub fn OAuth2Token.is_expired(t: OAuth2Token, now_ms: u64) -> bool {
+    t.expires_at_ms > 0u64 && now_ms >= t.expires_at_ms
+}
+
+pub fn OAuth2Token.needs_refresh(t: OAuth2Token, now_ms: u64, skew_ms: u64) -> bool {
+    if t.expires_at_ms == 0u64 { return false }
+    if now_ms >= t.expires_at_ms { return true }
+    if skew_ms > std.u64.MAX - now_ms { return true }
+    now_ms + skew_ms >= t.expires_at_ms
+}
+
+/// Construct a bearer `Rest` client for this OAuth2 access token. Keeps bot-token clients separate.
+pub fn OAuth2Token.rest(t: OAuth2Token) -> Rest {
+    Rest.new_bearer(t.access_token)
+}
+
+pub fn oauth2_token_from_response(body: str, now_ms: u64, fallback_refresh: str) -> Result<OAuth2Token, OAuth2Error> {
+    let .Ok(v) = decode_json(body) else { return .Err(OAuth2Error { kind: "parse", message: "invalid OAuth2 token response" }) }
+    if !(v is .Object) { return .Err(OAuth2Error { kind: "parse", message: "invalid OAuth2 token response" }) }
+    let access = json_str(v, "access_token")
+    if access.len() == 0u64 || access.len() > 4096u64 || has_control_chars(access) {
+        return .Err(OAuth2Error { kind: "parse", message: "OAuth2 token response missing access_token" })
+    }
+    let token_type = json_str(v, "token_type")
+    if token_type.len() == 0u64 || token_type != "Bearer" {
+        return .Err(OAuth2Error { kind: "parse", message: "OAuth2 token response has unsupported token_type" })
+    }
+    let expires_text = json_number(v, "expires_in")
+    let expires_in = strict_decimal(expires_text)
+    if expires_text.len() == 0u64 || "${expires_in}" != expires_text {
+        return .Err(OAuth2Error { kind: "parse", message: "OAuth2 token response missing expires_in" })
+    }
+    let refresh = json_str(v, "refresh_token")
+    let refresh_final = if refresh.len() > 0u64 {
+        if refresh.len() > 4096u64 || has_control_chars(refresh) {
+            return .Err(OAuth2Error { kind: "parse", message: "invalid OAuth2 refresh_token" })
+        }
+        refresh
+    } else { fallback_refresh }
+    let scope_raw = json_str(v, "scope")
+    let scope = match oauth2_validate_scope_text(scope_raw) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let expires_at_ms = if expires_in > (std.u64.MAX - now_ms) / 1000u64 {
+        std.u64.MAX
+    } else {
+        now_ms + expires_in * 1000u64
+    }
+    .Ok(OAuth2Token {
+        access_token: access,
+        refresh_token: refresh_final,
+        token_type: token_type,
+        scope: scope,
+        expires_in: expires_in,
+        obtained_at_ms: now_ms,
+        expires_at_ms: expires_at_ms,
+    })
+}
+
+/// Parse a token JSON response without performing a request (useful for deterministic fixtures).
+pub fn OAuth2Token.parse_response(body: str, now_ms: u64) -> Result<OAuth2Token, OAuth2Error> {
+    oauth2_token_from_response(body, now_ms, "")
+}
+
+priv fn oauth2_form_encode(fields: Vec<(str, str)>) -> str {
+    let out = std.text.with_capacity(fields.len() * 48u64)
+    for i in 0..fields.len() {
+        if i > 0u64 { out.push("&") }
+        std.enc.push_percent(mut out, fields[i].0, std.enc.PercentSet.Form)
+        out.push("=")
+        std.enc.push_percent(mut out, fields[i].1, std.enc.PercentSet.Form)
+    }
+    out
+}
+
+priv fn oauth2_basic_auth(client_id: str, client_secret: str) -> Result<str, OAuth2Error> {
+    if !oauth2_secret_valid(client_secret) { return .Err(OAuth2Error.validation("invalid OAuth2 client_secret")) }
+    if client_id.contains(":") || has_control_chars(client_id) { return .Err(OAuth2Error.validation("invalid OAuth2 client_id")) }
+    let raw = std.text.with_capacity(client_id.len() + client_secret.len() + 1u64)
+    raw.push(client_id)
+    raw.push(":")
+    raw.push(client_secret)
+    let bytes: [u8] = raw
+    let encoded = std.enc.base64_str(bytes, std.enc.Base64.Standard)
+    let out = std.text.with_capacity(encoded.len() + 6u64)
+    out.push("Basic ")
+    out.push(encoded)
+    .Ok(out)
+}
+
+priv fn oauth2_post_form(url: str, form: str, authorization: str) -> Result<http.ClientResponse, OAuth2Error> needs { http.Client } {
+    let req = http.ClientRequest.post(url).with_timeout(rest_timeout()).with_max_response_bytes(OAUTH2_MAX_RESPONSE_BYTES)
+    let typed = try { req.with_header("Content-Type", "application/x-www-form-urlencoded")? } catch {
+        _ => return .Err(OAuth2Error.validation("invalid OAuth2 form header")),
+    }
+    let authed = if authorization.len() > 0u64 {
+        try { typed.with_header("Authorization", authorization)? } catch {
+            _ => return .Err(OAuth2Error.validation("invalid OAuth2 authorization header")),
+        }
+    } else { typed }
+    let bytes = std.bytes.of_str(form)
+    let sent: Result<http.ClientResponse, str> = try {
+        .Ok(http.Client.execute(authed.with_bytes_body(move bytes))?)
+    } catch {
+        err => .Err(transport_stage(err)),
+    }
+    match sent {
+        .Ok(r) => .Ok(r),
+        .Err(stage) => .Err(OAuth2Error { kind: "transport", message: stage }),
+    }
+}
+
+priv fn oauth2_token_request(c: OAuth2Client, form: str, authorization: str, now_ms: u64, fallback_refresh: str) -> Result<OAuth2Token, OAuth2Error> needs { http.Client } {
+    let resp = match oauth2_post_form(c.token_url, form, authorization) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let body = std.text.from_utf8_lossy(resp.body.view_of())
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let retry_ms = if resp.status == 429u16 {
+            match resp.header("Retry-After") {
+                .Some(v) => seconds_to_ms(v),
+                .None => 0u64,
+            }
+        } else { 0u64 }
+        return .Err(oauth2_error_from_response(resp.status, body, retry_ms))
+    }
+    oauth2_token_from_response(body, now_ms, fallback_refresh)
+}
+
+/// Exchange an authorization code for tokens. Confidential clients authenticate with HTTP Basic;
+/// public clients send `client_id` in the form body and must supply a PKCE `code_verifier`.
+pub fn OAuth2Client.exchange_code(c: OAuth2Client, code: str, redirect_uri: str, code_verifier: str) -> Result<OAuth2Token, OAuth2Error> needs { http.Client, std.sys.Clock } {
+    if !valid_id(c.client_id) { return .Err(OAuth2Error.validation("invalid OAuth2 client_id")) }
+    if code.len() == 0u64 || code.len() > 1024u64 || has_control_chars(code) { return .Err(OAuth2Error.validation("invalid OAuth2 authorization code")) }
+    let redirect = if redirect_uri.len() > 0u64 { redirect_uri.clone() } else { c.redirect_uri.clone() }
+    if redirect.len() == 0u64 || !valid_url(redirect) { return .Err(OAuth2Error.validation("invalid OAuth2 redirect_uri")) }
+    if code_verifier.len() > 0u64 && !oauth2_valid_code_verifier(code_verifier) {
+        return .Err(OAuth2Error.validation("invalid PKCE code_verifier"))
+    }
+    if c.is_public() && code_verifier.len() == 0u64 {
+        return .Err(OAuth2Error.validation("public client requires PKCE code_verifier"))
+    }
+    let form = std.text.with_capacity(256u64 + code.len() + redirect.len() + code_verifier.len())
+    form.push("grant_type=authorization_code&code=")
+    std.enc.push_percent(mut form, code, std.enc.PercentSet.Form)
+    form.push("&redirect_uri=")
+    std.enc.push_percent(mut form, redirect, std.enc.PercentSet.Form)
+    if code_verifier.len() > 0u64 {
+        form.push("&code_verifier=")
+        std.enc.push_percent(mut form, code_verifier, std.enc.PercentSet.Form)
+    }
+    let auth = if c.is_public() {
+        form.push("&client_id=")
+        std.enc.push_percent(mut form, c.client_id, std.enc.PercentSet.Form)
+        ""
+    } else {
+        match oauth2_basic_auth(c.client_id, c.client_secret) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+    }
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    oauth2_token_request(c, form, auth, now_ms, "")
+}
+
+/// Refresh using a supplied refresh token. Preserves the old refresh token if Discord omits a
+/// replacement in the response.
+pub fn OAuth2Client.refresh_token_text(c: OAuth2Client, refresh_token: str) -> Result<OAuth2Token, OAuth2Error> needs { http.Client, std.sys.Clock } {
+    if !valid_id(c.client_id) { return .Err(OAuth2Error.validation("invalid OAuth2 client_id")) }
+    if refresh_token.len() == 0u64 || refresh_token.len() > 4096u64 || has_control_chars(refresh_token) {
+        return .Err(OAuth2Error.validation("invalid OAuth2 refresh_token"))
+    }
+    let form = std.text.with_capacity(128u64 + refresh_token.len())
+    form.push("grant_type=refresh_token&refresh_token=")
+    std.enc.push_percent(mut form, refresh_token, std.enc.PercentSet.Form)
+    let auth = if c.is_public() {
+        form.push("&client_id=")
+        std.enc.push_percent(mut form, c.client_id, std.enc.PercentSet.Form)
+        ""
+    } else {
+        match oauth2_basic_auth(c.client_id, c.client_secret) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+    }
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    oauth2_token_request(c, form, auth, now_ms, refresh_token)
+}
+
+/// Refresh an existing token object using its refresh token.
+pub fn OAuth2Client.refresh_token(c: OAuth2Client, token: OAuth2Token) -> Result<OAuth2Token, OAuth2Error> needs { http.Client, std.sys.Clock } {
+    match token.refresh_token() {
+        .Some(refresh) => c.refresh_token_text(refresh),
+        .None => .Err(OAuth2Error.validation("token has no refresh_token")),
+    }
+}
+
+/// Client-credentials grant. Requires a confidential client (client secret); uses HTTP Basic
+/// authentication and form-encoded body.
+pub fn OAuth2Client.client_credentials(c: OAuth2Client, scopes: Vec<OAuth2Scope>) -> Result<OAuth2Token, OAuth2Error> needs { http.Client, std.sys.Clock } {
+    if !valid_id(c.client_id) { return .Err(OAuth2Error.validation("invalid OAuth2 client_id")) }
+    if c.is_public() { return .Err(OAuth2Error.validation("client credentials requires a confidential client")) }
+    let scopes_final = if scopes.len() > 0u64 { scopes.clone() } else { c.default_scopes.clone() }
+    let form = std.text.with_capacity(128u64)
+    form.push("grant_type=client_credentials")
+    if scopes_final.len() > 0u64 {
+        let scope_text = match oauth2_scope_string(scopes_final) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        form.push("&scope=")
+        std.enc.push_percent(mut form, scope_text, std.enc.PercentSet.Form)
+    }
+    let auth = match oauth2_basic_auth(c.client_id, c.client_secret) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    oauth2_token_request(c, form, auth, now_ms, "")
+}
+
+/// Revoke an access or refresh token (RFC 7009). `hint` may be empty or one of
+/// [[OAUTH2_TOKEN_HINT_ACCESS_TOKEN]] / [[OAUTH2_TOKEN_HINT_REFRESH_TOKEN]].
+pub fn OAuth2Client.revoke_token(c: OAuth2Client, token: str, hint: str) -> Result<(), OAuth2Error> needs { http.Client } {
+    if !valid_id(c.client_id) { return .Err(OAuth2Error.validation("invalid OAuth2 client_id")) }
+    if token.len() == 0u64 || token.len() > 4096u64 || has_control_chars(token) {
+        return .Err(OAuth2Error.validation("invalid OAuth2 token"))
+    }
+    if hint.len() > 0u64 && hint != OAUTH2_TOKEN_HINT_ACCESS_TOKEN && hint != OAUTH2_TOKEN_HINT_REFRESH_TOKEN {
+        return .Err(OAuth2Error.validation("invalid OAuth2 token_type_hint"))
+    }
+    let form = std.text.with_capacity(128u64 + token.len())
+    form.push("token=")
+    std.enc.push_percent(mut form, token, std.enc.PercentSet.Form)
+    if hint.len() > 0u64 {
+        form.push("&token_type_hint=")
+        std.enc.push_percent(mut form, hint, std.enc.PercentSet.Form)
+    }
+    let auth = if c.is_public() {
+        form.push("&client_id=")
+        std.enc.push_percent(mut form, c.client_id, std.enc.PercentSet.Form)
+        ""
+    } else {
+        match oauth2_basic_auth(c.client_id, c.client_secret) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+    }
+    let resp = match oauth2_post_form(c.revoke_url, form, auth) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    if resp.status >= 200u16 && resp.status < 300u16 { return .Ok(()) }
+    let body = std.text.from_utf8_lossy(resp.body.view_of())
+    .Err(oauth2_error_from_response(resp.status, body, 0u64))
+}
