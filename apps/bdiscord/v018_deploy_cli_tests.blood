@@ -1,0 +1,241 @@
+namespace bdiscord;
+
+// v0.18.0: safe CLI deploy/diff with preview default, explicit write/prune/bulk opt-ins and
+// deterministic offline remote fixtures.
+
+priv fn v018_deploy_local_json() -> str {
+    r#"[{"type":1,"name":"keep","description":"Keep"},{"type":1,"name":"new","description":"New"}]"#
+}
+
+priv fn v018_deploy_remote_keep_json() -> str {
+    r#"[{"id":"100","application_id":"1","name":"keep","description":"Keep","type":1}]"#
+}
+
+test "v018 deploy parse config and local client safety" {
+    let .Ok(defaults) = deploy_parse_args(["deploy"]) else { assert false; return }
+    assert !defaults.apply && !defaults.dry_run && !defaults.bulk_replace && !defaults.json
+    assert deploy_effective_mode(defaults) == "plan"
+    let .Ok(default_cfg) = deploy_config(defaults) else { assert false; return }
+    assert default_cfg.mode is .Plan && !default_cfg.apply && !default_cfg.prune && !default_cfg.bulk_replace
+
+    let .Ok(dry) = deploy_parse_args(["deploy", "--dry-run", "--json"]) else { assert false; return }
+    assert dry.dry_run && dry.json && !dry.apply
+    assert deploy_config(dry) is .Ok(_)
+
+    let .Ok(apply) = deploy_parse_args(["deploy", "--apply"]) else { assert false; return }
+    assert deploy_effective_mode(apply) == "replace"
+    let .Ok(apply_cfg) = deploy_config(apply) else { assert false; return }
+    assert apply_cfg.apply && apply_cfg.mode is .Replace && !apply_cfg.prune && !apply_cfg.bulk_replace
+
+    let .Ok(create) = deploy_parse_args(["deploy", "--apply", "--mode", "create_only"]) else { assert false; return }
+    let .Ok(create_cfg) = deploy_config(create) else { assert false; return }
+    assert create.mode == "create-only" && create_cfg.mode is .CreateOnly && create_cfg.apply
+
+    let .Ok(prune) = deploy_parse_args(["deploy", "--prune", "old,legacy", "--prune", "extra"]) else { assert false; return }
+    assert prune.prune_names.len() == 3u64 && prune.prune_names[0] == "old" && prune.prune_names[2] == "extra"
+    let .Ok(prune_cfg) = deploy_config(prune) else { assert false; return }
+    assert prune_cfg.prune && prune_cfg.prune_names.len() == 3u64 && !prune_cfg.apply
+
+    let .Ok(bulk) = deploy_parse_args(["deploy", "--bulk-replace", "--json"]) else { assert false; return }
+    assert deploy_effective_mode(bulk) == "replace"
+    let .Ok(bulk_cfg) = deploy_config(bulk) else { assert false; return }
+    assert bulk_cfg.bulk_replace && bulk_cfg.mode is .Replace && !bulk_cfg.apply
+
+    assert deploy_parse_args(["deploy", "--apply", "--dry-run"]).is_err()
+    assert deploy_parse_args(["deploy", "--apply", "--mode", "plan"]).is_err()
+    assert deploy_parse_args(["deploy", "--apply", "--remote", "[]"]).is_err()
+    assert deploy_parse_args(["deploy", "--apply", "--remote-file", "remote.json"]).is_err()
+    assert deploy_parse_args(["deploy", "--remote", "[]", "--remote-file", "remote.json"]).is_err()
+    assert deploy_parse_args(["deploy", "--bulk-replace", "--mode", "create-only"]).is_err()
+    assert deploy_parse_args(["deploy", "--bulk-replace", "--prune", "old"]).is_err()
+    assert deploy_parse_args(["deploy", "--mode", "wat"]).is_err()
+    assert deploy_parse_args(["deploy", "--app"]).is_err()
+    assert deploy_parse_args(["deploy", "--guild"]).is_err()
+    assert deploy_parse_args(["deploy", "--prune"]).is_err()
+    assert deploy_parse_args(["deploy", "--prune", "old,"]).is_err()
+    assert deploy_parse_args(["deploy", "--prune", "bad name"]).is_err()
+    assert deploy_parse_args(["deploy", "--option", "x"]).is_err()
+    assert deploy_parse_args(["deploy", "extra"]).is_err()
+    assert deploy_parse_args([]).is_err()
+
+    assert deploy_local_client().is_ok()
+    let .Ok(local) = deploy_local_client() else { assert false; return }
+    let .Ok(commands) = local.commands() else { assert false; return }
+    assert json_array_len(commands) == 14u64
+    assert commands.contains("\"name\":\"ping\"") && commands.contains("\"name\":\"purge\"")
+    let .Ok(custom) = deploy_client_from_commands_json(v018_deploy_local_json()) else { assert false; return }
+    let .Ok(custom_commands) = custom.commands() else { assert false; return }
+    assert json_array_len(custom_commands) == 2u64 && custom_commands.contains("\"name\":\"keep\"")
+    assert deploy_client_from_commands_json("not json").is_err()
+    assert deploy_client_from_commands_json("{}").is_err()
+    assert deploy_client_from_commands_json(r#"[{"name":"bad"}]"#).is_err()
+}
+
+test "v018 deploy CLI offline preview fixtures and validation" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("DISCORD_APPLICATION_ID", "1"), ("DISCORD_GUILD_ID", "10")])?
+    let cfg = http.ClientStubConfig.empty()
+    provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.Fs.Empty, http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        assert deploy_exec_words(["deploy", "--help"]) == 0u8
+        assert deploy_exec_words(["deploy", "--app", "1", "--guild", "10", "--apply", "--dry-run"]) == 2u8
+        assert deploy_exec_words(["deploy", "--app", "abc", "--guild", "10", "--remote", "[]"]) == 2u8
+        assert deploy_exec_words(["deploy", "--app", "1", "--guild", "10", "--remote-file"]) == 2u8
+        assert deploy_exec_words(["deploy", "--app", "1", "--guild", "10", "--remote-file", "missing.json"]) == 2u8
+        assert deploy_exec_words(["deploy", "--app", "1", "--guild", "10", "--remote", "not json"]) == 2u8
+        assert deploy_exec_words(["deploy", "--app", "1", "--guild", "10", "--apply", "--remote", "[]"]) == 2u8
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert deploy_exec_words(["deploy", "--remote", "[]"]) == 0u8
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("deploy preview:") && text.contains("application=1 guild=10 mode=plan fixture=true")
+        assert text.contains("planned=true") && text.contains("created=14") && text.contains("written=0")
+        assert text.contains("created:\n  ping [slash] create planned")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert deploy_exec_words(["deploy", "--remote", "[]", "--json"]) == 0u8
+        let json = std.sys.Stdio.Capture.stdout_text()?
+        assert json.contains("\"ok\":true") && json.contains("\"planned\":true") && json.contains("\"apply\":false")
+        assert json.contains("\"dry_run\":false") && json.contains("\"mode\":\"plan\"") && json.contains("\"scope\":\"guild\"")
+        assert json.contains("\"application_id\":\"1\"") && json.contains("\"guild_id\":\"10\"") && json.contains("\"fixture\":true")
+        assert json.contains("\"created_count\":14") && json.contains("\"written\":0") && json.contains("\"collisions\":[]")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let remote = r#"[{"id":"100","application_id":"1","name":"ping","description":"Old ping","type":1},{"id":"200","application_id":"1","name":"legacy","description":"Legacy","type":1}]"#
+        assert deploy_exec_words(["deploy", "--app", "1", "--guild", "10", "--remote", remote, "--prune", "legacy", "--json"]) == 0u8
+        let pruned = std.sys.Stdio.Capture.stdout_text()?
+        assert pruned.contains("\"created_count\":13") && pruned.contains("\"updated_count\":1")
+        assert pruned.contains("\"deleted_count\":1") && pruned.contains("\"deleted\":[{\"name\":\"legacy\"")
+        assert pruned.contains("\"action\":\"delete\"") && pruned.contains("\"status\":\"planned\"")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert deploy_exec_words(["deploy", "--app", "1", "--guild", "10", "--remote", "[]", "--bulk-replace", "--json"]) == 0u8
+        let bulk = std.sys.Stdio.Capture.stdout_text()?
+        assert bulk.contains("\"mode\":\"replace\"") && bulk.contains("\"bulk_replace\":true") && bulk.contains("\"bulk_replaced\":false")
+        assert bulk.contains("\"planned_operations\":14") && bulk.contains("\"created_count\":14") && bulk.contains("\"planned\":true")
+
+        let empty_env = std.sys.EnvMap.from_in(.Exact, [])?
+        std.sys.Stdio.Capture.clear_stdout()
+        provide { std.sys.Env.Fixed(move empty_env) } {
+            assert deploy_exec_words(["deploy", "--remote", "[]"]) == 2u8
+            assert deploy_exec_words(["deploy", "--app", "1", "--remote", "[]"]) == 2u8
+            assert deploy_exec_words(["deploy", "--app", "1", "--guild", "10", "--apply", "--json"]) == 2u8
+        }
+    }
+}
+
+test "v018 deploy reports and REST preview apply paths use safe planner" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        let .Ok(bot) = deploy_client_from_commands_json(v018_deploy_local_json()) else { assert false; return }
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/1/guilds/10/commands?with_localizations=true" }, 200, v018_deploy_remote_keep_json())
+        http.ClientStubCtrl.on_post("/api/v10/applications/1/guilds/10/commands", 201, r#"{"id":"101","application_id":"1","name":"new","description":"New","type":1}"#)
+        let api = Rest.new("fixture")
+        let .Ok(preview) = deploy_run_commands(bot, mut api, "1", "10", DeployCliOptions.new()) else { assert false; return }
+        assert preview.planned && preview.written == 0u64 && preview.created_count == 1u64 && preview.unchanged_count == 1u64
+        assert http.ClientStubCtrl.request_count() == 1u64
+        let preview_options = DeployCliOptions.new()
+        let preview_json = deploy_report_json(preview, "1", "10", preview_options)
+        assert preview_json.contains("\"ok\":true") && preview_json.contains("\"planned\":true") && preview_json.contains("\"fixture\":false")
+        let preview_text = deploy_report_text(preview, "1", "10", preview_options)
+        assert preview_text.contains("deploy preview:") && preview_text.contains("created:\n  new [slash] create planned")
+
+        // Explicit apply writes only the planned create and reports confirmed state.
+        http.ClientStubCtrl.clear_requests()
+        let apply_options = DeployCliOptions { app: "1", guild: "10", apply: true, mode: "create-only" }
+        let .Ok(applied) = deploy_run_commands(bot, mut api, "1", "10", apply_options) else { assert false; return }
+        assert !applied.planned && applied.written == 1u64 && applied.confirmed == 1u64 && applied.failed == 0u64
+        assert applied.created.len() == 1u64 && applied.created[0].name == "new" && applied.created[0].status == "confirmed"
+        assert applied.created[0].remote_id == "101" && applied.unchanged_count == 1u64
+        assert http.ClientStubCtrl.request_count() == 2u64
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[1].method is http.Method.Post
+        let apply_json = deploy_report_json(applied, "1", "10", apply_options)
+        assert apply_json.contains("\"apply\":true") && apply_json.contains("\"planned\":false") && apply_json.contains("\"confirmed\":1")
+        assert apply_json.contains("\"remote_id\":\"101\"") && apply_json.contains("\"status\":\"confirmed\"")
+
+        // Create-only collision report includes structured collision metadata.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/1/guilds/10/commands?with_localizations=true" }, 200, r#"[{"id":"100","application_id":"1","name":"keep","description":"Old keep","type":1}]"#)
+        let collision_options = DeployCliOptions { app: "1", guild: "10", mode: "create-only" }
+        let .Ok(collision) = deploy_run_commands(bot, mut api, "1", "10", collision_options) else { assert false; return }
+        assert collision.planned && collision.collisions.len() == 1u64 && collision.collisions[0].reason == "schema_diff"
+        let collision_json = deploy_report_json(collision, "1", "10", collision_options)
+        assert collision_json.contains("\"collisions\":[{\"name\":\"keep\",\"kind\":\"slash\",\"reason\":\"schema_diff\",\"remote_id\":\"100\"}]")
+        let collision_text = deploy_report_text(collision, "1", "10", collision_options)
+        assert collision_text.contains("collisions:\n  keep [slash] schema_diff remote_id=100")
+
+        // Prune apply deletes only explicitly named remote commands.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let prune_remote = r#"[{"id":"100","application_id":"1","name":"keep","description":"Keep","type":1},{"id":"101","application_id":"1","name":"new","description":"New","type":1},{"id":"200","application_id":"1","name":"legacy","description":"Legacy","type":1}]"#
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/1/guilds/10/commands?with_localizations=true" }, 200, prune_remote)
+        http.ClientStubCtrl.on_delete("/api/v10/applications/1/guilds/10/commands/200", 204, "")
+        let prune_options = DeployCliOptions { app: "1", guild: "10", apply: true, mode: "replace", prune_names: ["legacy"] }
+        let .Ok(deleted) = deploy_run_commands(bot, mut api, "1", "10", prune_options) else { assert false; return }
+        assert !deleted.planned
+        assert deleted.deleted.len() == 1u64
+        assert deleted.written == 1u64
+        assert deleted.confirmed == 1u64
+        assert deleted.deleted[0].name == "legacy" && deleted.deleted[0].status == "confirmed"
+        assert http.ClientStubCtrl.request_count() == 2u64
+        let prune_sent = http.ClientStubCtrl.requests()
+        assert prune_sent[1].method is http.Method.Delete
+
+        // Bulk replace is a single explicit PUT and reports bulk_replaced.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/1/guilds/10/commands?with_localizations=true" }, 200, "[]")
+        http.ClientStubCtrl.on_put("/api/v10/applications/1/guilds/10/commands", 200, r#"[{"id":"301","application_id":"1","name":"keep","description":"Keep","type":1},{"id":"302","application_id":"1","name":"new","description":"New","type":1}]"#)
+        let bulk_options = DeployCliOptions { app: "1", guild: "10", apply: true, mode: "replace", bulk_replace: true }
+        let .Ok(bulk) = deploy_run_commands(bot, mut api, "1", "10", bulk_options) else { assert false; return }
+        assert !bulk.planned && bulk.bulk_replace && bulk.bulk_replaced && bulk.written == 2u64 && bulk.confirmed == 2u64
+        assert bulk.replaced.len() == 2u64 && bulk.replaced[0].status == "confirmed"
+        assert http.ClientStubCtrl.request_count() == 2u64
+        let bulk_sent = http.ClientStubCtrl.requests()
+        assert bulk_sent[1].method is http.Method.Put
+
+        // A failed write returns a partial report and is not reported as success.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/1/guilds/10/commands?with_localizations=true" }, 200, "[]")
+        http.ClientStubCtrl.on_post("/api/v10/applications/1/guilds/10/commands", 500, r#"{"message":"boom"}"#)
+        let fail_options = DeployCliOptions { app: "1", guild: "10", apply: true, mode: "create-only" }
+        let .Ok(failed) = deploy_run_commands(bot, mut api, "1", "10", fail_options) else { assert false; return }
+        assert !failed.ok() && failed.failed == 1u64 && failed.ambiguous == 0u64 && failed.error == "http 500"
+        assert failed.created.len() == 2u64 && failed.created[0].status == "failed" && failed.created[1].status == "unattempted"
+        let fail_json = deploy_report_json(failed, "1", "10", fail_options)
+        assert fail_json.contains("\"ok\":false") && fail_json.contains("\"failed\":1") && fail_json.contains("\"error\":\"http 500\"")
+    }
+}
+
+test "v018 deploy CLI real path respects token apply and failure status" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("DISCORD_BOT_TOKEN", "synthetic-token"), ("DISCORD_APPLICATION_ID", "1"), ("DISCORD_GUILD_ID", "10")])?
+    let cfg = http.ClientStubConfig.empty()
+    provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.Fs.Empty, http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/1/guilds/10/commands?with_localizations=true" }, 200, "[]")
+        http.ClientStubCtrl.on_post("/api/v10/applications/1/guilds/10/commands", 201, r#"{"id":"500","application_id":"1","name":"ping","description":"Ping bdiscord (Blood)","type":1}"#)
+        std.sys.Stdio.Capture.clear_stdout()
+        assert deploy_exec_words(["deploy", "--apply", "--mode", "create-only", "--json"]) == 0u8
+        let applied = std.sys.Stdio.Capture.stdout_text()?
+        assert applied.contains("\"apply\":true") && applied.contains("\"planned\":false") && applied.contains("\"fixture\":false")
+        assert applied.contains("\"created_count\":14") && applied.contains("\"written\":14") && applied.contains("\"confirmed\":14")
+        assert !applied.contains("synthetic-token")
+        assert http.ClientStubCtrl.request_count() == 15u64
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].headers.get("authorization") == .Some("Bot synthetic-token")
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/1/guilds/10/commands?with_localizations=true" }, 200, "[]")
+        http.ClientStubCtrl.on_post("/api/v10/applications/1/guilds/10/commands", 500, r#"{"message":"boom"}"#)
+        std.sys.Stdio.Capture.clear_stdout()
+        assert deploy_exec_words(["deploy", "--apply", "--mode", "create-only", "--json"]) == 1u8
+        let failed = std.sys.Stdio.Capture.stdout_text()?
+        assert failed.contains("\"ok\":false") && failed.contains("\"failed\":1") && failed.contains("\"error\":\"http 500\"")
+    }
+}
