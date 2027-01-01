@@ -156,12 +156,45 @@ priv fn scaffold_main_source(ns: str) -> str {
     out
 }
 
+priv fn scaffold_compiler_requirement(tag: str) -> str {
+    if tag == SCAFFOLD_DEFAULT_TAG {
+        return "Blood 0.0.30 or newer"
+    }
+    if tag == "v0.17.0-preview" {
+        return "Blood 0.0.29"
+    }
+    if tag == "v0.16.0-preview" {
+        return "Blood 0.0.26"
+    }
+    if tag == "v0.15.0-preview" || tag == "v0.14.0-preview" || tag == "v0.13.2-preview" {
+        return "Blood 0.0.25"
+    }
+    if tag == "v0.13.1-preview" {
+        return "Blood 0.0.24"
+    }
+    ""
+}
+
+priv fn scaffold_uses_historical_manifest_layout(tag: str) -> bool {
+    tag == "v0.16.0-preview" || tag == "v0.15.0-preview" || tag == "v0.14.0-preview"
+        || tag == "v0.13.2-preview" || tag == "v0.13.1-preview"
+}
+
 priv fn scaffold_readme(ns: str, tag: str) -> str {
-    let out = std.text.with_capacity(1000u64)
+    let out = std.text.with_capacity(1200u64)
     out.push("# ${ns}\n\n")
     out.push("Minimal Discord Blood bot generated with `bdiscord new` and pinned to the `${tag}` tag.\n\n")
     out.push("## Requirements\n\n")
-    out.push("Blood 0.0.29 or newer, Git and a native linker toolchain (MSVC on Windows, Clang/lld on Linux).\n\n")
+    let compiler_requirement = scaffold_compiler_requirement(tag)
+    if compiler_requirement.len() > 0u64 {
+        out.push("${compiler_requirement}, Git and a native linker toolchain (MSVC on Windows, Clang/lld on Linux).\n\n")
+    } else {
+        out.push("Use the Blood compiler version documented in the release notes for the `${tag}` tag.\n\n")
+        out.push("Install Git and a native linker toolchain (MSVC on Windows, Clang/lld on Linux).\n\n")
+    }
+    if scaffold_uses_historical_manifest_layout(tag) {
+        out.push("The generated manifest and starter use the current Discord Blood package layout; for this historical tag, follow that release's installation guide for any tag-specific manifest or provider differences.\n\n")
+    }
     out.push("## Try it offline\n\n")
     out.push("```sh\n")
     out.push("blood pkg lock\n")
