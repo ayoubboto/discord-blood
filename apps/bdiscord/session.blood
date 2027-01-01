@@ -96,6 +96,8 @@ pub struct RunReport {
     pub ack_latency: AckLatencyMetrics = AckLatencyMetrics {},
     /// Presence update pacing counters for this run.
     pub presence: PresenceMetrics = PresenceMetrics {},
+    /// Heartbeat, reconnect, failure-classification and duplicate-event counters.
+    pub reliability: GatewayReliabilityMetrics = GatewayReliabilityMetrics {},
     pub transcript: str = "",
 }
 
@@ -125,7 +127,8 @@ pub fn RunReport.diagnostics_json(r: RunReport) -> str {
     out.push(",\"background\":{\"scheduled\":${r.background.scheduled},\"started\":${r.background.started},\"completed\":${r.background.completed},\"skipped\":${r.background.skipped},\"failed\":${r.background.failed},\"ambiguous\":${r.background.ambiguous},\"cancelled\":${r.background.cancelled},\"timed_out\":${r.background.timed_out},\"saturated\":${r.background.saturated},\"coalesced\":${r.background.coalesced},\"persist_failed\":${r.background.persist_failed},\"restored\":${r.background.restored}}")
     out.push(",\"unfinished_effect_jobs\":${r.unfinished_effect_jobs},\"unfinished_background_jobs\":${r.unfinished_background_jobs}")
     out.push(",\"presence\":${r.presence.json()}")
-    out.push(",\"ack_latency\":${r.ack_latency.json()}}")
+    out.push(",\"ack_latency\":${r.ack_latency.json()}")
+    out.push(",\"reliability\":${r.reliability.json()}}")
     out
 }
 
@@ -202,6 +205,7 @@ pub fn merge_worker_failure(move outcome: RunReport, workers: WorkerStatus) -> R
         unfinished_background_jobs: outcome.unfinished_background_jobs,
         ack_latency: outcome.ack_latency.clone(),
         presence: outcome.presence,
+        reliability: outcome.reliability,
         metrics: outcome.metrics,
         delivery: outcome.delivery,
         tasks: outcome.tasks,
@@ -237,6 +241,12 @@ pub struct GatewaySession {
     pub frame: str = "",
     /// Human-readable reason for the last decision.
     pub reason: str = "",
+    /// Monotonic send time of the outstanding heartbeat (0 when none is outstanding).
+    pub heartbeat_sent_ns: u64 = 0u64,
+    /// Monotonic start time of the current connection, used for READY/RESUMED latency.
+    pub connection_started_ns: u64 = 0u64,
+    /// Reliability counters accumulated across socket reconnects in this run.
+    pub reliability: GatewayReliabilityMetrics = GatewayReliabilityMetrics {},
 }
 
 pub fn GatewaySession.new(shard_id: u64, shard_count: u64, intents: u64) -> GatewaySession {
@@ -255,6 +265,47 @@ pub fn GatewaySession.begin(mut s: GatewaySession, now: u64) {
     s.frame = ""
     s.reason = ""
     s.close_reason = ""
+    s.heartbeat_sent_ns = 0u64
+    s.connection_started_ns = now
+}
+
+/// Records a fatal or transient disconnect classification for diagnostics.
+pub fn GatewaySession.note_disconnect(mut s: GatewaySession, reason: str) {
+    let class = classify_disconnect_reason(reason)
+    if class is .Fatal { s.reliability.failures_fatal += 1u64 }
+    else if class is .InvalidSession { s.reliability.failures_invalid_session += 1u64 }
+    else if class is .ServerReconnect { s.reliability.failures_server_reconnect += 1u64 }
+    else if class is .Heartbeat { s.reliability.failures_heartbeat += 1u64 }
+    else if class is .Protocol { s.reliability.failures_protocol += 1u64 }
+    else if class is .Graceful { s.reliability.failures_graceful += 1u64 }
+    else { s.reliability.failures_transport += 1u64 }
+}
+
+/// Records a failed dial/connect attempt (no socket was opened).
+pub fn GatewaySession.note_connect_failure(mut s: GatewaySession) {
+    s.reliability.connect_failures += 1u64
+    s.reliability.failures_transport += 1u64
+}
+
+/// Records that a heartbeat ACK was not observed before the next heartbeat was due.
+pub fn GatewaySession.note_missed_ack(mut s: GatewaySession) {
+    s.reliability.missed_acks += 1u64
+    s.heartbeat_sent_ns = 0u64
+}
+
+/// Records a scheduled reconnect wait (used for reconnection and backoff diagnostics).
+pub fn GatewaySession.note_reconnect(mut s: GatewaySession, wait_ms: u64) {
+    s.reliability.reconnects += 1u64
+    if wait_ms > 0u64 {
+        s.reliability.backoff_sleeps += 1u64
+        if s.reliability.backoff_total_ms <= std.u64.MAX - wait_ms { s.reliability.backoff_total_ms += wait_ms }
+        else { s.reliability.backoff_total_ms = std.u64.MAX }
+    }
+}
+
+/// Snapshot of the run's reliability counters.
+pub fn GatewaySession.reliability_metrics(s: GatewaySession) -> GatewayReliabilityMetrics {
+    s.reliability.clone()
 }
 
 /// Drops the resumable session state so the next HELLO identifies from scratch.
@@ -280,6 +331,8 @@ pub fn GatewaySession.due(s: GatewaySession, now: u64) -> str {
 pub fn GatewaySession.beat(mut s: GatewaySession, now: u64) -> str {
     s.awaiting_ack = true
     s.next_beat = now + s.interval_ns
+    s.heartbeat_sent_ns = now
+    s.reliability.heartbeats_sent += 1u64
     heartbeat_payload(if s.got_seq { s.seq } else { -1i64 })
 }
 
@@ -317,14 +370,27 @@ pub fn GatewaySession.on_frame(mut s: GatewaySession, root: std.json.Value, now:
     if op == 0u64 && s.identified {
         let s_text: str = json_number(root, "s")
         if s_text.len() == 0 || strict_decimal(s_text) > 9_223_372_036_854_775_807u64 || "${strict_decimal(s_text)}" != s_text { return "ignore" }
-        if s.got_seq && strict_decimal(s_text).to_i64() <= s.seq { return "ignore" }
+        if s.got_seq && strict_decimal(s_text).to_i64() <= s.seq {
+            s.reliability.duplicate_events += 1u64
+            return "ignore"
+        }
         let t: str = json_str(root, "t")
         let .Some(d) = json_field(root, "d") else { return "ignore" }
         if t.len() == 0 || !(d is .Object) { return "ignore" }
         if t == "READY" && json_str(d, "session_id").len() == 0 { return "ignore" }
         s.seq = strict_decimal(s_text).to_i64()
         s.got_seq = true
-        if t == "READY" || t == "RESUMED" { s.established = true }
+        if t == "READY" || t == "RESUMED" {
+            s.established = true
+            if s.connection_started_ns > 0u64 && now >= s.connection_started_ns {
+                let latency = now - s.connection_started_ns
+                s.reliability.ready_latency_samples += 1u64
+                s.reliability.ready_latency_total_ns += latency
+                if latency > s.reliability.ready_latency_max_ns { s.reliability.ready_latency_max_ns = latency }
+                s.reliability.last_ready_latency_ns = latency
+            }
+            s.connection_started_ns = 0u64
+        }
         if t == "READY" {
             s.session_id = json_str(d, "session_id")
             s.resume_base = trusted_resume(json_str(d, "resume_gateway_url"))
@@ -340,6 +406,8 @@ pub fn GatewaySession.on_frame(mut s: GatewaySession, root: std.json.Value, now:
     }
     if op == 1u64 {
         s.frame = heartbeat_payload(if s.got_seq { s.seq } else { -1i64 })
+        s.heartbeat_sent_ns = now
+        s.reliability.heartbeats_sent += 1u64
         if !s.awaiting_ack {
             s.awaiting_ack = true
             s.next_beat = now + s.interval_ns
@@ -348,6 +416,15 @@ pub fn GatewaySession.on_frame(mut s: GatewaySession, root: std.json.Value, now:
     }
     if op == 11u64 {
         s.awaiting_ack = false
+        s.reliability.heartbeat_acks += 1u64
+        if s.heartbeat_sent_ns > 0u64 && now >= s.heartbeat_sent_ns {
+            let rtt = now - s.heartbeat_sent_ns
+            s.reliability.heartbeat_rtt_samples += 1u64
+            s.reliability.heartbeat_rtt_total_ns += rtt
+            if rtt > s.reliability.heartbeat_rtt_max_ns { s.reliability.heartbeat_rtt_max_ns = rtt }
+            s.reliability.last_heartbeat_rtt_ns = rtt
+        }
+        s.heartbeat_sent_ns = 0u64
         s.reason = "heartbeat ack"
         return "ok"
     }
