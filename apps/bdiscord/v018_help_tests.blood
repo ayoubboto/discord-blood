@@ -1,0 +1,128 @@
+namespace bdiscord;
+
+// v0.18.0: detailed per-command help from schemas and route metadata.
+
+/// Search entries.
+@derive(Command)
+@Command(name: "help-search", permission: 8192)
+pub struct HelpSearch {
+    /// Query text.
+    @Command(choices: "a=All,b=Open", min_length: 1, max_length: 20)
+    pub query: str,
+    /// Maximum results.
+    @Command(min: 1, max: 10)
+    pub limit: Option<u64>,
+    /// Channel filter.
+    @Command(channel_types: "0,2")
+    pub channel: Option<ChannelRef>,
+    /// Include archived entries.
+    pub archived: Option<bool>,
+}
+
+/// Administrative commands.
+@derive(Command)
+@Command(name: "help-admin")
+pub enum HelpAdmin {
+    /// Role administration.
+    Role(HelpRoleAdmin),
+}
+
+/// Role administration commands.
+@derive(Command)
+@Command(name: "role")
+pub enum HelpRoleAdmin {
+    /// Add a role.
+    Add {
+        /// Member to update.
+        user: UserRef,
+        /// Role to add.
+        role: Role,
+    },
+}
+
+priv fn help_search_stub(ctx: CommandContext, state: StateStore) -> Result<Reply, CommandError> {
+    let _ = ctx
+    let _ = state.len()
+    .Ok(reply("search"))
+}
+
+priv fn help_admin_stub(ctx: CommandContext, state: StateStore) -> Result<Reply, CommandError> {
+    let _ = ctx
+    let _ = state.len()
+    .Ok(reply("admin"))
+}
+
+priv fn help_ctx_stub(e: Event) -> Reply {
+    let _ = e
+    reply("ctx")
+}
+
+test "v018 command help renders descriptions arguments constraints permissions and cooldowns" {
+    let bot = Client {}
+    let policy = CommandPolicy {
+        cooldown: Cooldown { ms: 1500u64, scope: "channel" },
+    }
+    assert bot.command_decl_policy<HelpSearch>(policy, help_search_stub).is_ok()
+    let .Some(help) = bot.command_help("/help-search") else { assert false; return }
+    assert help.contains("/help-search\n")
+    assert help.contains("Search entries.")
+    assert help.contains("Usage:\n  /help-search query=<string> [limit=<integer>] [channel=<channel>] [archived=<boolean>]")
+    assert help.contains("query (String, required) - Query text.")
+    assert help.contains("choices: All=a, Open=b")
+    assert help.contains("length: 1..20")
+    assert help.contains("limit (Integer, optional) - Maximum results.")
+    assert help.contains("range: 1.0..10.0")
+    assert help.contains("channel (Channel, optional) - Channel filter.")
+    assert help.contains("channel types: 0, 2")
+    assert help.contains("Permissions: 8192 (MANAGE_MESSAGES)")
+    assert help.contains("Cooldown: 1500 ms (channel)")
+    assert bot.command_help("missing").is_none()
+
+    let .Some(json) = bot.command_help_json("help-search") else { assert false; return }
+    assert json.contains("\"name\":\"help-search\"") && json.contains("\"kind\":\"slash\"")
+    assert json.contains("\"permission\":8192")
+    assert json.contains("\"permission_names\":[\"MANAGE_MESSAGES\"]")
+    assert json.contains("\"cooldown_ms\":1500") && json.contains("\"cooldown_scope\":\"channel\"")
+    assert json.contains("\"usage\":[\"/help-search")
+    assert json.contains("\"type\":3,\"type_name\":\"String\"")
+    assert json.contains("\"choices\":[{\"name\":\"All\",\"value\":\"a\"}")
+    assert json.contains("\"min_value\":1.0") && json.contains("\"max_value\":10.0")
+    let .Ok(parsed) = decode_json(json) else { assert false; return }
+    assert parsed is .Object
+    assert !json.contains("cooldown_ms\":0")
+}
+
+test "v018 command help renders subcommands groups usage and help_json" {
+    let bot = Client {}
+    assert bot.command_decl<HelpAdmin>(help_admin_stub).is_ok()
+    let .Some(help) = bot.command_help("help-admin") else { assert false; return }
+    assert help.contains("/help-admin\n")
+    assert help.contains("Administrative commands.")
+    assert help.contains("Usage:\n  /help-admin role add user=<user> role=<role>")
+    assert help.contains("Subcommands and groups:")
+    assert help.contains("role (group) - Role administration.")
+    assert help.contains("add - Add a role.")
+    assert help.contains("user (User, required) - Member to update.")
+    assert help.contains("role (Role, required) - Role to add.")
+    assert help.contains("Permissions: none")
+    assert help.contains("Cooldown: none")
+    let .Some(json) = bot.command_help_json("help-admin") else { assert false; return }
+    assert json.contains("\"name\":\"help-admin\"") && json.contains("\"type\":2,\"type_name\":\"Subcommand group\"")
+    assert json.contains("\"type\":1,\"type_name\":\"Subcommand\"")
+
+    let menu = ApplicationCommandSpec.new(COMMAND_TYPE_USER, "Inspect user", "")
+    assert bot.context_menu_spec(menu, help_ctx_stub).is_ok()
+    let .Some(menu_help) = bot.command_help("Inspect user") else { assert false; return }
+    assert menu_help.contains("User command: Inspect user")
+    assert menu_help.contains("Usage:\n  Apps > Inspect user (user command)")
+    let .Some(menu_json) = bot.command_help_json("Inspect user") else { assert false; return }
+    assert menu_json.contains("\"kind\":\"user_command\"")
+
+    let all = bot.help_json()
+    assert all.contains("\"commands\":[")
+    assert all.contains("\"name\":\"help-admin\"") && all.contains("\"name\":\"Inspect user\"")
+    assert command_option_type_name(COMMAND_OPTION_MENTIONABLE) == "Mentionable"
+    let names = command_permission_names(PERM_MANAGE_MESSAGES | PERM_KICK_MEMBERS)
+    assert names.contains("MANAGE_MESSAGES") && names.contains("KICK_MEMBERS")
+    assert names.len() == 2u64
+}
