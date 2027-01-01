@@ -56,12 +56,13 @@ pub fn SessionCheckpoint.validate(c: SessionCheckpoint) -> bool {
 }
 
 /// Captures resume metadata from a live `GatewaySession`. Returns `.None` when no resumable
-/// session exists or when the resume URL is not a trusted Discord Gateway authority.
+/// session exists, when `shard_id` does not match the session's shard identity, or when the
+/// resume URL is not a trusted Discord Gateway authority.
 pub fn session_checkpoint_from_session(shard_id: u64, s: GatewaySession, now_ms: u64) -> Option<SessionCheckpoint> {
-    if s.session_id.len() == 0u64 { return .None }
+    if s.session_id.len() == 0u64 || s.shard_id != shard_id { return .None }
     let resume_base = if s.resume_base.len() > 0u64 { trusted_resume(s.resume_base) } else { "" }
     let cp = SessionCheckpoint {
-        shard_id: shard_id,
+        shard_id: s.shard_id,
         session_id: s.session_id.clone(),
         resume_base: resume_base,
         app_id: s.app_id.clone(),
@@ -74,14 +75,29 @@ pub fn session_checkpoint_from_session(shard_id: u64, s: GatewaySession, now_ms:
 }
 
 /// Applies a validated checkpoint to a `GatewaySession` without touching tokens or network
-/// state. Returns false and leaves the session unchanged when the checkpoint is invalid.
+/// state. The checkpoint shard id must match the session shard id. Returns false and leaves the
+/// session completely unchanged when validation or the shard check fails. On success, stale
+/// connection lifecycle/timer state is reset so the checkpoint applies cleanly to a reused
+/// session while preserving resume identity and sequence.
 pub fn GatewaySession.apply_checkpoint(mut s: GatewaySession, cp: SessionCheckpoint) -> bool {
-    if !cp.validate() { return false }
+    if !cp.validate() || cp.shard_id != s.shard_id { return false }
     s.session_id = cp.session_id.clone()
     s.resume_base = cp.resume_base.clone()
     s.app_id = cp.app_id.clone()
     s.got_seq = cp.has_seq
     s.seq = cp.seq
+    s.identified = false
+    s.awaiting_ack = false
+    s.established = false
+    s.heartbeat_sent_ns = 0u64
+    s.connection_started_ns = 0u64
+    s.next_beat = 0u64
+    s.hello_deadline = 0u64
+    s.dispatch_t = ""
+    s.frame = ""
+    s.reason = ""
+    s.close_reason = ""
+    s.closed_code = 0u16
     true
 }
 
@@ -100,25 +116,67 @@ pub fn SessionCheckpoint.storage_json(c: SessionCheckpoint) -> str {
     out
 }
 
+/// Canonical unsigned decimal: non-empty, ASCII digits, no leading zero unless exactly "0",
+/// and no overflow. Rejects signs, fractions, exponents, whitespace and malformed values.
+priv fn sr_canonical_u64(text: str) -> Option<u64> {
+    if text.len() == 0u64 || text.len() > 20u64 { return .None }
+    if text.len() > 1u64 && text.byte(0u64) == '0' { return .None }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+    }
+    let n = strict_decimal(text)
+    if text == "0" { return .Some(0u64) }
+    if n == 0u64 { return .None }
+    .Some(n)
+}
+
+priv fn sr_field_u64(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(field) = json_field(v, key) else { return .None }
+    match field {
+        std.json.Value.Number { value } => sr_canonical_u64(value.text),
+        _ => .None,
+    }
+}
+
+priv fn sr_field_str(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(field) = json_field(v, key) else { return .None }
+    match field {
+        std.json.Value.Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn sr_field_bool(v: std.json.Value, key: str) -> Option<bool> {
+    let .Some(field) = json_field(v, key) else { return .None }
+    match field {
+        std.json.Value.Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
 pub fn SessionCheckpoint.from_storage_json(text: str) -> Option<SessionCheckpoint> {
     if text.len() == 0u64 || text.len() > 4_096u64 { return .None }
     let .Ok(v) = decode_json(text) else { return .None }
     if !(v is .Object) { return .None }
-    let version = json_number(v, "version")
-    if version != "1" { return .None }
-    let has_seq = match json_field(v, "has_seq") { .Some(x) => value_bool(x), .None => false }
-    let seq_raw = json_number(v, "seq")
-    let seq_u = strict_decimal(seq_raw)
-    if seq_raw != "${seq_u}" { return .None }
+    let .Some(version) = sr_field_u64(v, "version") else { return .None }
+    if version != 1u64 { return .None }
+    let .Some(shard_id) = sr_field_u64(v, "shard_id") else { return .None }
+    let .Some(session_id) = sr_field_str(v, "session_id") else { return .None }
+    let .Some(resume_base) = sr_field_str(v, "resume_base") else { return .None }
+    let .Some(app_id) = sr_field_str(v, "app_id") else { return .None }
+    let .Some(seq_u) = sr_field_u64(v, "seq") else { return .None }
     if seq_u > 9_223_372_036_854_775_807u64 { return .None }
+    let .Some(has_seq) = sr_field_bool(v, "has_seq") else { return .None }
+    let .Some(updated_ms) = sr_field_u64(v, "updated_ms") else { return .None }
     let cp = SessionCheckpoint {
-        shard_id: strict_decimal(json_number(v, "shard_id")),
-        session_id: json_str(v, "session_id"),
-        resume_base: json_str(v, "resume_base"),
-        app_id: json_str(v, "app_id"),
+        shard_id: shard_id,
+        session_id: session_id,
+        resume_base: resume_base,
+        app_id: app_id,
         seq: seq_u.to_i64(),
         has_seq: has_seq,
-        updated_ms: strict_decimal(json_number(v, "updated_ms")),
+        updated_ms: updated_ms,
     }
     if !cp.validate() { return .None }
     .Some(cp)
