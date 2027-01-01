@@ -442,40 +442,95 @@ test "v019 http duplicate failures stay explicit for oversized responses and cap
     assert !full.has("new-pending", HI_NOW_MS)
 }
 
-test "v019 http duplicate waiter is bounded and replays cached callback response" {
+test "v019 http duplicate waiter budget uses local receipt and replays within budget" {
     let shared = std.sync.Shared.new_mutex<InteractionSeen>(InteractionSeen { cap: 8u64, ttl_ms: INTERACTION_HTTP_MAX_SKEW_MS })
-    let _ = std.sync.Shared.with_mutex<InteractionSeen, bool>(shared, |mut seen: InteractionSeen| -> bool {
-        seen.add_with_value("215", HI_NOW_MS, "pending")
-        true
-    })
-    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        scope {
-            let writer = fork {
-                let _ = std.sync.Shared.with_mutex<InteractionSeen, bool>(shared, |mut seen: InteractionSeen| -> bool {
-                    seen.update_value("215", HI_NOW_MS, "r:{\"status\":200,\"content_type\":\"application/json\",\"body\":\"calls:1\"}")
-                })
-            }
-            let got = hi_acquire_seen_wait(shared, "215", HI_NOW_MS, HI_NOW_MS + 3_000u64)
-            let _ = std.tasks.Task.join(move writer)
-            match got {
-                HiReserveOutcome.Response(response) => {
-                    assert response.status == 200u16 && response.body == "calls:1"
-                },
-                _ => assert false,
-            }
-        }
-        // A pending reservation at the response deadline fails explicitly instead of waiting forever.
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.millis(1_000_000i64))
+        let receipt_ms = std.sys.Clock.now() / 1_000_000u64
+        assert receipt_ms == 1_000_000u64
+        assert http_response_deadline_ms(receipt_ms) == receipt_ms + INTERACTION_HTTP_RESPONSE_DEADLINE_MS
+        assert http_response_deadline_ms(std.u64.MAX - 1u64) == std.u64.MAX
+        let deadline = http_response_deadline_ms(receipt_ms)
         let _ = std.sync.Shared.with_mutex<InteractionSeen, bool>(shared, |mut seen: InteractionSeen| -> bool {
-            seen.add_with_value("216", HI_NOW_MS, "pending")
+            seen.add_with_value("done-budget", receipt_ms, "pending")
+            seen.update_value("done-budget", receipt_ms, "r:{\"status\":200,\"content_type\":\"application/json\",\"body\":\"calls:1\"}")
             true
         })
-        let expired = hi_acquire_seen_wait(shared, "216", HI_NOW_MS + 3_000u64, HI_NOW_MS + 3_000u64)
-        match expired {
-            HiReserveOutcome.Failure => (),
+        let got = hi_acquire_seen_wait(shared, "done-budget", deadline)
+        match got {
+            HiReserveOutcome.Response(response) => {
+                assert response.status == 200u16 && response.body == "calls:1"
+            },
             _ => assert false,
         }
+
+        // A pending reservation at an already-exhausted budget fails promptly without waiting.
+        let exhausted_now = std.sys.Clock.now() / 1_000_000u64
+        let _ = std.sync.Shared.with_mutex<InteractionSeen, bool>(shared, |mut seen: InteractionSeen| -> bool {
+            seen.add_with_value("exhausted", exhausted_now, "pending")
+            true
+        })
+        let before_exhausted = std.sys.Clock.now() / 1_000_000u64
+        let exhausted = hi_acquire_seen_wait(shared, "exhausted", before_exhausted)
+        assert exhausted is HiReserveOutcome.Failure
+        assert std.sys.Clock.now() / 1_000_000u64 == before_exhausted
+
+        // A pending reservation expires at the local response budget, not later.
+        let started = std.sys.Clock.now() / 1_000_000u64
+        let pending_deadline = http_response_deadline_ms(started)
+        let _ = std.sync.Shared.with_mutex<InteractionSeen, bool>(shared, |mut seen: InteractionSeen| -> bool {
+            seen.add_with_value("never", started, "pending")
+            true
+        })
+        let expired = hi_acquire_seen_wait(shared, "never", pending_deadline)
+        assert expired is HiReserveOutcome.Failure
+        let finished = std.sys.Clock.now() / 1_000_000u64
+        assert finished >= pending_deadline && finished <= pending_deadline + 5u64
     }
     std.sync.Shared.release_mutex<InteractionSeen>(move shared)
+}
+
+test "v019 http app layer deadline uses local receipt for past future and normal timestamps" {
+    let cfg = hi_config()
+    let bot = Client {}
+    bot.command_typed("count", "Count", hi_count_handler)
+    provide { InteractionHttpApp(bot, cfg), std.sys.Clock.Test } {
+        // Local monotonic receipt: 1,000,000 ms = 1000 Unix seconds.
+        std.sys.Clock.Test.advance(std.time.millis(1_000_000i64))
+        let normal = hi_slash_body_id("230", "count", "x", "0")
+        let normal_req = hi_request_at("1000", normal)
+        let normal_headers = "X-Signature-Ed25519: ${normal_req.signature}\r\nX-Signature-Timestamp: ${normal_req.timestamp}\r\n"
+        let normal_resp = http.call(http.Method.Post, "/interactions", normal_headers, normal)
+        assert normal_resp.status == 200u16 && std.text.from_utf8_lossy(normal_resp.body.as_bytes()).contains("calls:1")
+
+        // Accepted future (+300 s) and past (-300 s) timestamps still use local receipt budget.
+        let future_body = hi_slash_body_id("231", "count", "x", "0")
+        let future_req = hi_request_at("1300", future_body)
+        let future_headers = "X-Signature-Ed25519: ${future_req.signature}\r\nX-Signature-Timestamp: ${future_req.timestamp}\r\n"
+        let future_resp = http.call(http.Method.Post, "/interactions", future_headers, future_body)
+        assert future_resp.status == 200u16 && std.text.from_utf8_lossy(future_resp.body.as_bytes()).contains("calls:2")
+
+        let past_body = hi_slash_body_id("232", "count", "x", "0")
+        let past_req = hi_request_at("700", past_body)
+        let past_headers = "X-Signature-Ed25519: ${past_req.signature}\r\nX-Signature-Timestamp: ${past_req.timestamp}\r\n"
+        let past_resp = http.call(http.Method.Post, "/interactions", past_headers, past_body)
+        assert past_resp.status == 200u16 && std.text.from_utf8_lossy(past_resp.body.as_bytes()).contains("calls:3")
+
+        // Completed callback replay remains available on a duplicate.
+        let replay = http.call(http.Method.Post, "/interactions", future_headers, future_body)
+        assert replay.status == 200u16 && std.text.from_utf8_lossy(replay.body.as_bytes()).contains("calls:2")
+
+        // Simulate local processing elapsed time beyond the 3-second budget while the signed
+        // timestamp is in the future: the budget expires from receipt time and fails promptly,
+        // rather than being extended by timestamp skew.
+        std.sys.Clock.Test.set_step(std.time.millis(4_000i64))
+        let late_body = hi_slash_body_id("233", "count", "x", "0")
+        let late_req = hi_request_at("1300", late_body)
+        let late_headers = "X-Signature-Ed25519: ${late_req.signature}\r\nX-Signature-Timestamp: ${late_req.timestamp}\r\n"
+        let late_resp = http.call(http.Method.Post, "/interactions", late_headers, late_body)
+        assert late_resp.status == INTERACTION_HTTP_DUPLICATE_FAILURE_STATUS
+        assert std.text.from_utf8_lossy(late_resp.body.as_bytes()).len() == 0u64
+    }
 }
 
 test "v019 http app layer rejects oversized bodies before request copying" {
