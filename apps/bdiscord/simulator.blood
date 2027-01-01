@@ -95,38 +95,75 @@ priv fn sim_parse_u64_arg(text: str) -> Option<u64> {
     .Some(n)
 }
 
-priv fn sim_retry_from_data(data: str) -> u64 {
-    let marker = "Try again in "
-    if !data.contains(marker) { return 0u64 }
-    let at = data.find(marker) ?? data.len()
-    let start = at + marker.len()
-    let end = start
-    while end < data.len() {
-        let c = data.byte(end)
-        if c < '0' || c > '9' { break }
-        end += 1u64
-    }
-    if end == start { return 0u64 }
-    sim_parse_u64_arg(data[start..end].clone()) ?? 0u64
+priv struct SimLegacyFailure {
+    pub kind: str = "",
+    pub retry_ms: u64 = 0u64,
 }
 
-priv fn sim_status_from_reply(r: Reply) -> str {
-    let kind = r.error_kind.clone()
-    if kind.len() > 0u64 {
-        if kind == "permission" { return "denied" }
-        if kind == "validation" || kind == "user" { return "validation" }
-        if kind == "guard" { return "guard" }
-        if kind == "cooldown" { return "cooldown" }
-        if kind == "capacity" { return "capacity" }
-        return "error"
+priv struct SimFailureInfo {
+    pub status: str = "",
+    pub error_kind: str = "",
+    pub error_field: str = "",
+    pub retry_ms: u64 = 0u64,
+}
+
+priv fn sim_status_from_kind(kind: str) -> str {
+    if kind == "permission" { return "denied" }
+    if kind == "validation" || kind == "user" { return "validation" }
+    if kind == "guard" { return "guard" }
+    if kind == "cooldown" { return "cooldown" }
+    if kind == "capacity" { return "capacity" }
+    "error"
+}
+
+priv fn sim_legacy_retry_ms(content: str) -> Option<u64> {
+    let prefix = "Try again in "
+    let suffix = " ms."
+    if !content.starts_with(prefix) || !content.ends_with(suffix) { return .None }
+    if content.len() <= prefix.len() + suffix.len() { return .None }
+    sim_parse_u64_arg(content[prefix.len()..content.len() - suffix.len()].clone())
+}
+
+/// Conservative fallback for pre-metadata rejection replies. Only exact known ephemeral default
+/// failure messages are recognized; ordinary user-visible text containing similar phrases is not
+/// classified, and explicit `Reply.error_kind` metadata always takes precedence.
+priv fn sim_legacy_failure(r: Reply) -> SimLegacyFailure {
+    if r.kind != 4u64 { return SimLegacyFailure {} }
+    let .Ok(v) = decode_json(r.data) else { return SimLegacyFailure {} }
+    if !(v is .Object) { return SimLegacyFailure {} }
+    if (strict_decimal(json_number(v, "flags")) & 64u64) == 0u64 { return SimLegacyFailure {} }
+    let content = json_str(v, "content")
+    if content == "Missing permission." { return SimLegacyFailure { kind: "permission" } }
+    if content == "This command is unavailable here." || content == "This component is unavailable here." {
+        return SimLegacyFailure { kind: "guard" }
     }
-    let data = r.data.clone()
-    if data.contains("Missing permission.") { return "denied" }
-    if data.contains("Try again in") { return "cooldown" }
-    if data.contains("This command is unavailable here.") { return "guard" }
-    if data.contains("Busy. Try again shortly.") { return "capacity" }
-    if data.contains("Command unavailable.") { return "error" }
-    "ok"
+    if content == "Busy. Try again shortly." { return SimLegacyFailure { kind: "capacity" } }
+    if content == "Command unavailable." { return SimLegacyFailure { kind: "handler" } }
+    if sim_legacy_retry_ms(content.clone()) is .Some(ms) {
+        return SimLegacyFailure { kind: "cooldown", retry_ms: ms }
+    }
+    SimLegacyFailure {}
+}
+
+priv fn sim_failure_info(r: Reply) -> SimFailureInfo {
+    if r.error_kind.len() > 0u64 {
+        return SimFailureInfo {
+            status: sim_status_from_kind(r.error_kind)
+            error_kind: r.error_kind.clone(),
+            error_field: r.error_field.clone(),
+            retry_ms: r.error_retry_ms,
+        }
+    }
+    let legacy = sim_legacy_failure(r)
+    if legacy.kind.len() > 0u64 {
+        return SimFailureInfo {
+            status: sim_status_from_kind(legacy.kind)
+            error_kind: legacy.kind.clone(),
+            error_field: "",
+            retry_ms: legacy.retry_ms,
+        }
+    }
+    SimFailureInfo { status: "ok" }
 }
 
 priv fn sim_component_matches(pattern: str, custom_id: str) -> bool {
@@ -544,16 +581,11 @@ priv fn sim_dispatch(bot: Client, mut state: DispatchState, e: Event, opts: Simu
             out
         },
         .Some(r) => {
-            let status = sim_status_from_reply(r)
-            let error_kind = r.error_kind.clone()
-            let error_field = r.error_field.clone()
-            let retry_ms = if r.error_retry_ms > 0u64 {
-                r.error_retry_ms
-            } else if status == "cooldown" {
-                sim_retry_from_data(r.data)
-            } else {
-                0u64
-            }
+            let failure = sim_failure_info(r)
+            let status = failure.status.clone()
+            let error_kind = failure.error_kind.clone()
+            let error_field = failure.error_field.clone()
+            let retry_ms = failure.retry_ms
             let actions = sim_rest_actions(r.actions, opts.rest_status)
             let all_actions = actions
             if r.deferred_plan is .Some(plan) {

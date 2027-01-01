@@ -75,6 +75,14 @@ route rejection helpers on ephemeral fallback replies. They are internal metadat
 serialized to Discord. Failure classification therefore remains correct even when an application
 registers a custom `on_failure` message renderer.
 
+**Legacy fallback:** replies without explicit `Reply.error_kind` are classified only when they
+are ephemeral interaction replies whose content exactly matches a recognized default failure text
+(`Missing permission.`, `This command is unavailable here.`, `This component is unavailable here.`,
+`Try again in <N> ms.`, `Busy. Try again shortly.`, or `Command unavailable.`). The matching
+structured `error_kind` and cooldown `retry_ms` are then populated. Explicit metadata always wins,
+and ordinary user messages containing similar phrases or non-ephemeral replies remain `ok` with
+empty diagnostics.
+
 | Route or handler failure | `status` | `error_kind` |
 | --- | --- | --- |
 | No matching route/component | `missing` | `missing` |

@@ -108,6 +108,86 @@ priv fn v018_sim_app() -> Client {
     bot
 }
 
+priv fn v018_legacy_permission(e: Event) -> Reply {
+    let _ = e
+    ephemeral("Missing permission.")
+}
+
+priv fn v018_legacy_cooldown(e: Event) -> Reply {
+    let _ = e
+    ephemeral("Try again in 750 ms.")
+}
+
+priv fn v018_legacy_guard(e: Event) -> Reply {
+    let _ = e
+    ephemeral("This command is unavailable here.")
+}
+
+priv fn v018_legacy_component_guard(e: Event) -> Reply {
+    let _ = e
+    ephemeral("This component is unavailable here.")
+}
+
+priv fn v018_legacy_explicit_metadata(e: Event) -> Reply {
+    let _ = e
+    let r = ephemeral("Missing permission.")
+    r.error_kind = "cooldown"
+    r.error_retry_ms = 123u64
+    r
+}
+
+priv fn v018_legacy_user_message(e: Event) -> Reply {
+    let _ = e
+    ephemeral("Missing permission. Contact an administrator.")
+}
+
+priv fn v018_legacy_public_cooldown_text(e: Event) -> Reply {
+    let _ = e
+    reply("Try again in 500 ms.")
+}
+
+priv fn v018_legacy_ephemeral_text(e: Event) -> Reply {
+    let _ = e
+    ephemeral("Try again in a moment.")
+}
+
+test "v018 simulator legacy fallback classifies only recognized ephemeral rejections" {
+    let bot = Client {}
+    bot.on("slash", "legacy-denied", v018_legacy_permission)
+    bot.on("slash", "legacy-cooldown", v018_legacy_cooldown)
+    bot.on("slash", "legacy-guard", v018_legacy_guard)
+    bot.on("button", "legacy-component-guard", v018_legacy_component_guard)
+    bot.on("slash", "legacy-explicit", v018_legacy_explicit_metadata)
+    bot.on("slash", "legacy-message", v018_legacy_user_message)
+    bot.on("slash", "legacy-public", v018_legacy_public_cooldown_text)
+    bot.on("slash", "legacy-text", v018_legacy_ephemeral_text)
+    let opts = SimulatorOptions.new()
+
+    let denied = simulate_slash(bot, "legacy-denied", [], opts)
+    assert !denied.ok && denied.status == "denied" && denied.error_kind == "permission"
+    assert denied.suggestion.contains("Permission denied")
+    let cooled = simulate_slash(bot, "legacy-cooldown", [], opts)
+    assert !cooled.ok && cooled.status == "cooldown" && cooled.error_kind == "cooldown"
+    assert cooled.retry_ms == 750u64 && cooled.suggestion.contains("Retry in 750 ms")
+    let guarded = simulate_slash(bot, "legacy-guard", [], opts)
+    assert !guarded.ok && guarded.status == "guard" && guarded.error_kind == "guard"
+    assert guarded.suggestion.contains("guard")
+    let component_guarded = simulate_button(bot, "legacy-component-guard", "10", "20", opts)
+    assert !component_guarded.ok && component_guarded.status == "guard" && component_guarded.error_kind == "guard"
+
+    let explicit = simulate_slash(bot, "legacy-explicit", [], opts)
+    assert !explicit.ok && explicit.status == "cooldown" && explicit.error_kind == "cooldown"
+    assert explicit.retry_ms == 123u64 && explicit.suggestion.contains("Retry in 123 ms")
+
+    let user_message = simulate_slash(bot, "legacy-message", [], opts)
+    assert user_message.ok && user_message.status == "ok" && user_message.error_kind == ""
+    assert user_message.retry_ms == 0u64 && user_message.suggestion == ""
+    let public_text = simulate_slash(bot, "legacy-public", [], opts)
+    assert public_text.ok && public_text.status == "ok" && public_text.error_kind == "" && public_text.retry_ms == 0u64
+    let ephemeral_text = simulate_slash(bot, "legacy-text", [], opts)
+    assert ephemeral_text.ok && ephemeral_text.status == "ok" && ephemeral_text.error_kind == ""
+}
+
 test "v018 simulator reply metadata captures structured rejections" {
     let bot = Client {}
     let locked = ApplicationCommandSpec.new(COMMAND_TYPE_CHAT_INPUT, "meta-locked", "Locked")
