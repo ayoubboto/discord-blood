@@ -1,6 +1,6 @@
 # Role connections and linked-role metadata
 
-> **Status:** v0.19.0-preview release candidate (unpublished; publication pending). Requires **Blood 0.0.30**.
+> **Status:** v0.19.0-preview published pre-release. Requires **Blood 0.0.30**.
 > No live OAuth2 or Discord operation was performed for this work.
 
 Discord linked roles use two related APIs:
@@ -78,7 +78,7 @@ let .Ok(deleted) = oauth.delete_current_user_role_connection(application_id) els
 - `ApplicationRoleConnection.metadata_value(key)` reads a decoded metadata entry safely.
 - `OAUTH_SCOPE_ROLE_CONNECTIONS_WRITE` exposes the `"role_connections.write"` scope string.
 
-The v0.19.0-preview release candidate also adds a separate `OAuth2Client` framework for authorization-code/PKCE,
+The published v0.19.0-preview release also adds a separate `OAuth2Client` framework for authorization-code/PKCE,
 refresh, client credentials and revocation, with `OAuth2Token.rest()` producing the Bearer client
 used by these endpoints. Public clients must use PKCE and cannot request
 `role_connections.write`; authorization callback parsing/validation is available through

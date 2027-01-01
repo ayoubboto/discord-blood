@@ -1,6 +1,6 @@
 # Inbound Webhook Events (outgoing webhooks)
 
-> **Status:** v0.19.0-preview release candidate (unpublished; publication pending), built on the shared HTTP
+> **Status:** v0.19.0-preview published pre-release, built on the shared HTTP
 > interactions verification helpers. Requires **Blood 0.0.30**. No live Discord or webhook
 > registration operation was performed.
 

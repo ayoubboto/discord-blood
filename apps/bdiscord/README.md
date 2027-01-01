@@ -1,12 +1,12 @@
 <p align="center"><img src="assets/dblood.png" width="160" alt="Discord Blood"></p>
 
-# Discord Blood · v0.13.2-preview
+# Discord Blood · v0.19.0-preview
 
 [Install in an independent project](../../docs/INSTALL.md) · [Build a command module](../../docs/WORKSHOP.md) · [Example source](../hello/workshop.blood)
 
 Made with ♥ by Ayouboto
 
-Use this package from a second Blood app with `blood pkg add github:ayoubboto/discord-blood@v0.13.2-preview --path apps/bdiscord` (see the [installation guide](../../docs/INSTALL.md)), or build the CLI from the repository workspace with `blood build --dev apps/bdiscord-cli -o bdiscord`. The [example](../hello/main.blood) imports the library and defines a panel with a language menu, a private ID reply, and a feedback form. The feedback form previews input privately and stores nothing.
+Use this package from a second Blood app with `blood pkg add github:ayoubboto/discord-blood@v0.19.0-preview --path apps/bdiscord` under **Blood 0.0.30** (see the [installation guide](../../docs/INSTALL.md) and [v0.19.0-preview release notes](../../docs/release-notes-0.19.0-preview.md)), or build the CLI from the repository workspace with `blood build --dev apps/bdiscord-cli -o bdiscord`. The previous published `v0.18.0-preview` tag remains available on Blood 0.0.30. The [example](../hello/main.blood) imports the library and defines a panel with a language menu, a private ID reply, and a feedback form. The feedback form previews input privately and stores nothing.
 
 ## Preview a built-in locally
 
@@ -16,7 +16,14 @@ Use this package from a second Blood app with `blood pkg add github:ayoubboto/di
 DISCORD_BOT_TOKEN=offline-placeholder ./bdiscord slash echo --option hello
 ```
 
-For an interactive guide, see [Studio](../../docs/STUDIO.md) and the [0.13.1 changelog](../../CHANGELOG.md).
+For an interactive guide, see [Studio](../../docs/STUDIO.md), the [v0.19.0-preview release notes](../../docs/release-notes-0.19.0-preview.md) and the [changelog](../../CHANGELOG.md).
+
+## v0.19.0-preview highlights
+
+- Verified HTTP interactions (`POST /interactions` via `InteractionHttpApp`) and signed Webhook Events (`POST /webhook-events` via `WebhookEventHttpApp`) using official Blood Ed25519 verification, bounded replay/delivery dedupe and shared dispatch. See [HTTP interactions](../../docs/HTTP-INTERACTIONS.md) and [Webhook Events](../../docs/WEBHOOK-EVENTS.md).
+- Separate OAuth2 authorization-code/PKCE/refresh/client-credentials/revocation framework, callback validation and `/oauth2/@me` / `/oauth2/applications/@me` helpers. See [OAuth2](../../docs/OAUTH2.md) and [role connections](../../docs/ROLE-CONNECTIONS.md).
+- Role-connection endpoints, widget PNG `BinaryReply`, invite `target_users_file` multipart, derived context menus/resolved entities, scoped autocomplete reliability, Gateway cache consistency fixes, bounded pagination collectors and structured error diagnostics.
+- The SDK remains pure Blood with an optional voice/audio/music stack; ordinary bots need no native library or FFI. See the [top-level README](../../README.md) for the complete feature and verification overview.
 
 ## Add a command
 
@@ -60,7 +67,7 @@ Keep handlers fast. Blood functions here are synchronous and cannot capture loca
 
 ## CLI reference
 
-The bundled CLI uses its own built-in routes. Its `register-commands` command replaces the guild command set. The example instead creates or updates its own slash commands individually. Keep test applications separate to avoid accidentally replacing commands.
+The bundled CLI uses its own built-in routes. Its `register-commands` command replaces the guild command set. It also provides offline scaffolding (`new`), safe preview/apply command deployment (`deploy`), and offline simulator/inspection commands (`try`, `inspect`, `doctor`); see [docs/INSTALL.md](../../docs/INSTALL.md#cli) and [docs/DEPLOY-CLI.md](../../docs/DEPLOY-CLI.md). The example instead creates or updates its own slash commands individually. Keep test applications separate to avoid accidentally replacing commands.
 
 ## What it can do
 

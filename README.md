@@ -12,8 +12,8 @@
 <p align="center">
   <a href="LICENSE"><img src="docs/assets/badges/license-mit.svg" alt="License: MIT"></a>
   <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.30"><img src="docs/assets/badges/blood-0.0.30.svg" alt="Blood 0.0.30"></a>
-  <a href="docs/release-notes-0.19.0-preview.md"><img src="docs/assets/badges/version-v0.19.0-preview.svg" alt="Version v0.19.0-preview release candidate"></a>
-  <a href="docs/TESTING.md"><img src="docs/assets/badges/offline-tests-989.svg" alt="989 of 989 pure/offline tests passing; 1011/1011 unique tests passed including 22 strict native for the unpublished v0.19.0-preview release candidate"></a>
+  <a href="docs/release-notes-0.19.0-preview.md"><img src="docs/assets/badges/version-v0.19.0-preview.svg" alt="Version v0.19.0-preview"></a>
+  <a href="docs/TESTING.md"><img src="docs/assets/badges/offline-tests-989.svg" alt="989 of 989 pure/offline tests passing; 1011/1011 unique tests passed including 22 strict native for v0.19.0-preview"></a>
   <a href="docs/PLATFORM-SUPPORT.md"><img src="docs/assets/badges/verified-windows-x86-64.svg" alt="Verified on Windows x86-64"></a>
 </p>
 
@@ -29,13 +29,13 @@
 </p>
 
 > [!IMPORTANT]
-> **`v0.19.0-preview` release candidate (unpublished):** this release-preparation PR aligns versions, docs, verification records and artifacts for **`v0.19.0-preview`**, but it has **not been merged, tagged or published yet**. The current published GitHub pre-release remains **`v0.18.0-preview`** on **Blood 0.0.30**. The previous published `v0.17.0-preview` remains on Blood 0.0.29; its published-tag instructions, release notes and historical live evidence remain accurate and are preserved. See the [v0.19.0-preview release notes](docs/release-notes-0.19.0-preview.md) and [docs/MIGRATION-0.0.30.md](docs/MIGRATION-0.0.30.md).
+> **`v0.19.0-preview` published pre-release:** `v0.19.0-preview` is the current GitHub pre-release on **Blood 0.0.30**. The previous published `v0.18.0-preview` remains on Blood 0.0.30 (its release notes and published evidence are preserved); `v0.17.0-preview` remains on Blood 0.0.29 and `v0.16.0-preview` remains on Blood 0.0.26. See the [v0.19.0-preview release notes](docs/release-notes-0.19.0-preview.md) and [docs/MIGRATION-0.0.30.md](docs/MIGRATION-0.0.30.md).
 
 > [!NOTE]
-> **Release-candidate verification:** `v0.19.0-preview` requires **Blood 0.0.30** and is verified offline on Windows x86-64: **1011/1011 unique tests passing** (**989/989 pure/offline** + **22/22 strict native**) across **38 packages** with **0 lint findings**. Strict native tests used verified official libdave 1.3.0 and libopus 1.6.1 in an isolated environment (not committed or bundled) with FFmpeg 9.0.1. No live Discord, OAuth2 or endpoint-delivery operation has been performed under Blood 0.0.29 or Blood 0.0.30. See [Performance and verification](#performance-and-verification) and the [release notes](docs/release-notes-0.19.0-preview.md).
+> **Release verification:** `v0.19.0-preview` requires **Blood 0.0.30** and is verified offline on Windows x86-64: **1011/1011 unique tests passing** (**989/989 pure/offline** + **22/22 strict native**) across **38 packages** with **0 lint findings**. Strict native tests used verified official libdave 1.3.0 and libopus 1.6.1 in an isolated environment (not committed or bundled) with FFmpeg 9.0.1. No live Discord, OAuth2 or endpoint-delivery operation has been performed under Blood 0.0.29 or Blood 0.0.30. See [Performance and verification](#performance-and-verification) and the [release notes](docs/release-notes-0.19.0-preview.md).
 
 > [!NOTE]
-> **New in this release candidate:** verified HTTP interactions and signed Webhook Events endpoints, OAuth2 authorization/PKCE/token framework, role-connection endpoints, bounded pagination collectors, structured error diagnostics, derived context menus and resolved entities, scoped autocomplete reliability, Gateway cache consistency fixes and release-quality documentation. The published `v0.18.0-preview` release notes and evidence remain preserved in [docs/release-notes-0.18.0-preview.md](docs/release-notes-0.18.0-preview.md).
+> **New in v0.19.0-preview:** verified HTTP interactions and signed Webhook Events endpoints, OAuth2 authorization/PKCE/token framework, role-connection endpoints, bounded pagination collectors, structured error diagnostics, derived context menus and resolved entities, scoped autocomplete reliability, Gateway cache consistency fixes and release-quality documentation. The previous published `v0.18.0-preview` release notes and evidence remain preserved in [docs/release-notes-0.18.0-preview.md](docs/release-notes-0.18.0-preview.md).
 
 Discord Blood is a Blood-native SDK and CLI for building Discord bots and tools. It is designed for Blood developers who want typed APIs, deterministic offline testing and an offline-first workflow, with optional native-backed voice and audio when needed. The core SDK provides REST and Gateway clients, typed slash commands, Components V2, modals, interaction collectors, permission checks, bounded state, scheduled tasks, structured logging, diagnostics and moderation helpers. Ordinary bots need no voice stack: encrypted voice, Opus audio, FFmpeg conversion and music controls live in optional packages that isolate native providers.
 
@@ -54,7 +54,7 @@ cd mybot
 
 ### 3. Add Discord Blood from the published tag
 
-Replace `package.blood` with this complete manifest. It pins the prepared `v0.19.0-preview` release-candidate tag (publication pending; use the published `v0.18.0-preview` tag until it is published) and declares the `source:` and explicit `tls` grants required for Blood 0.0.30.
+Replace `package.blood` with this complete manifest. It pins the published `v0.19.0-preview` tag and declares the `source:` and explicit `tls` grants required for Blood 0.0.30.
 
 ```blood
 Package {
@@ -171,7 +171,7 @@ With a valid token, the process stays connected until stopped; the default log l
 
 ## Installation
 
-The manifest above is a complete core-only install: `blood pkg lock` resolves 6 verified dependencies, and `blood check`/`blood build` require no native voice library or FFI. The `v0.19.0-preview` release candidate targets Blood 0.0.30; do not use `v0.17.0-preview` or older tags with Blood 0.0.30. The current published `v0.18.0-preview` tag remains valid on Blood 0.0.30, and the candidate tag becomes installable when published.
+The manifest above is a complete core-only install: `blood pkg lock` resolves 6 verified dependencies, and `blood check`/`blood build` require no native voice library or FFI. The published `v0.19.0-preview` release targets Blood 0.0.30; do not use `v0.17.0-preview` or older tags with Blood 0.0.30. The previous published `v0.18.0-preview` tag also remains valid on Blood 0.0.30.
 
 Voice and audio packages (`bdiscord_voice`, `bdiscord_voice_opus`, `bdiscord_voice_dave`, `bdiscord_voice_ffmpeg`) are optional additions pinned to the same `v0.19.0-preview` tag. Release-facing SDK packages, CLI, showcase, core/voice benchmark packages, optional voice/audio/music packages and applicable release-facing examples (`examples/music-bot*`, `examples/voice-*`) use version `0.19.0`; independent helper/demo/benchmark manifests (`apps/bdiscord-bench-effect`, `apps/bdiscord-bench-scheduler`, `examples/commands-tour`, `examples/dx-tour`, `examples/feature-tour`, `examples/management-tour`, `examples/minimal-bot`, `examples/m52-*`, `examples/http-interactions`, `examples/oauth2-tour`) retain/new `0.1.0` versions. See [docs/INSTALL.md](docs/INSTALL.md) for optional manifests, provider setup, upgrades, CLI build instructions and historical release paths.
 
@@ -217,7 +217,7 @@ let .Ok(page) = api.collect_messages(channel_id, 100u64, "", "", bdiscord.Pagina
 }
 ```
 
-**Migrating from `v0.18.0-preview`:** Blood 0.0.30 remains required and no compiler migration or lockfile update is needed. Once `v0.19.0-preview` is published, update your Discord Blood dependency and optional `bdiscord_*` packages to the same tag, then run `blood pkg update`, `blood pkg lock`, `blood check`, `blood lint` and `blood test --engine native --skip-tag native`. The SDK API is additive and source-compatible; review HTTP interactions/Webhook Events synchronous-callback and process-local dedupe limits, OAuth2 scope/storage boundaries, and pagination timestamp-tie fail-closed behavior when adopting the new features. `bdiscord new` now defaults to `v0.19.0-preview` and maps historical `v0.18.0-preview` to Blood 0.0.30. See [docs/MIGRATION.md](docs/MIGRATION.md), [docs/INSTALL.md](docs/INSTALL.md) and [docs/release-notes-0.19.0-preview.md](docs/release-notes-0.19.0-preview.md).
+**Migrating from `v0.18.0-preview`:** Blood 0.0.30 remains required and no compiler migration or lockfile update is needed. Update your Discord Blood dependency and optional `bdiscord_*` packages to the `v0.19.0-preview` tag, then run `blood pkg update`, `blood pkg lock`, `blood check`, `blood lint` and `blood test --engine native --skip-tag native`. The SDK API is additive and source-compatible; review HTTP interactions/Webhook Events synchronous-callback and process-local dedupe limits, OAuth2 scope/storage boundaries, and pagination timestamp-tie fail-closed behavior when adopting the new features. `bdiscord new` now defaults to `v0.19.0-preview` and maps historical `v0.18.0-preview` to Blood 0.0.30. See [docs/MIGRATION.md](docs/MIGRATION.md), [docs/INSTALL.md](docs/INSTALL.md) and [docs/release-notes-0.19.0-preview.md](docs/release-notes-0.19.0-preview.md).
 
 ## Examples
 
@@ -334,7 +334,7 @@ The example also includes `/leave`, `/shuffle`, `/repeat`, `/remove`, `/move`, `
 | Status | Scope |
 | --- | --- |
 | **Implemented** | Voice lifecycle and transport, DAVE provider integration and frame encryption, Opus/FFmpeg provider packages, media transport, bounded audio playback, music queue/player/policy/runtime, 17-command example and Components V2 panel. |
-| **Offline-tested** | `v0.19.0-preview` release-candidate verification: Windows x86-64 under Blood 0.0.30 **1011/1011 unique tests passed** (989 pure/offline + 22 strict native), including voice 115/115, music-bot-core 10/10, music-bot 7/7, production 27 pure + 1 native; fresh Opus/DAVE/FFmpeg consumers passed with active resources 0; production preflight 11/11 positive with verified official libdave 1.3.0 and libopus 1.6.1 in an isolated environment; all 20 music simulator scenarios true; 87/87 benchmark availability verified. Published `v0.18.0-preview` evidence remains preserved in its release notes. |
+| **Offline-tested** | `v0.19.0-preview` verification: Windows x86-64 under Blood 0.0.30 **1011/1011 unique tests passed** (989 pure/offline + 22 strict native), including voice 115/115, music-bot 7/7, production 27 pure + 1 native and provider/voice example source tests; fresh Opus/DAVE/FFmpeg consumers passed with active resources 0; production preflight 11/11 positive with verified official libdave 1.3.0 and libopus 1.6.1 in an isolated environment; all 20 music simulator scenarios true; 87/87 benchmark availability verified. Per-package source reconciliation and previous published `v0.18.0-preview` evidence are in the release notes and [docs/TESTING.md](docs/TESTING.md). |
 | **Historical live evidence** | M7-B minimal live verification (Blood 0.0.26): DAVE protocol 1 handshake, encrypted generated-tone playback confirmed audible by the operator, clean bounded shutdown and guarded cleanup. M7-C Phase C short encrypted playback smoke (Blood 0.0.28): DAVE protocol 1, `aead_aes256_gcm_rtpsize`, audible synthetic Demo Tone, 938 equal frames played/encrypted/sent and clean bounded shutdown. **No live Discord, OAuth2 or endpoint-delivery operation was performed under Blood 0.0.29 or Blood 0.0.30.** |
 | **Unverified / not implemented** | Broader live slash/panel controls, live reconnect/RESUME, second-participant/authorization cases, moderator/DJ roles, multi-guild live playback and extended live playback; audio receive/recording; streaming-service or external URL playback; Linux and macOS. Blood TLS/crypto remain unaudited, and no independent security audit or production certification is claimed. |
 
@@ -415,7 +415,7 @@ On Windows, run `.\bdiscord.exe`. The CLI reports `bdiscord 0.19.0` and provides
 
 ## Performance and verification
 
-### `v0.19.0-preview` release candidate (unpublished)
+### `v0.19.0-preview` release verification
 
 | Check | Result |
 | --- | --- |
@@ -424,7 +424,7 @@ On Windows, run `.\bdiscord.exe`. The CLI reports `bdiscord 0.19.0` and provides
 | Native providers | **22/22 strict native tests passed** with verified official libdave 1.3.0 (`1764d01a...`) and libopus 1.6.1 (`00fdbcf1...`) in an isolated environment plus FFmpeg 9.0.1; fresh Opus/DAVE/FFmpeg consumers passed with active resources 0; production preflight **11/11** positive and wrong-compiler/missing-commit negatives fail closed |
 | Benchmarks | **87/87 available** (`ok=true`; 57 core + 30 voice/DAVE/audio/music; single-sample availability run, not a performance campaign) |
 | CLI / examples / simulator | `bdiscord --version` = `bdiscord 0.19.0`; `showcase --demo` exit 0; commands/dx/feature/management tours exit 0; music-bot simulator all 20 flags true; OAuth2 tour exit 0; HTTP interactions missing-key exit 2; scaffold/deploy fixtures and m52 simulator checks pass |
-| Fresh consumers / standalone bot | Isolated local-snapshot core, voice, Opus, DAVE, FFmpeg and legacy manual `Command` consumers passed lock/check/lint/test (**1/1** each)/build/run; isolated private standalone bot **67/67** bot-owned tests, check/lint/build/demo pass (private source not included in release archives) |
+| Fresh consumers / standalone bot | Isolated local-snapshot core, voice, Opus, DAVE, FFmpeg and legacy manual `Command` consumers passed lock/check/lint/test (**1/1** each)/build/run; the currently available older private standalone bot checkout passed **67/67** bot-owned tests with check/lint/build/demo pass (historical 76 = 67 preserved + 6 M7-A + 3 M7-B; the later branch with those nine extra bot-owned tests was unavailable for this verification and is not included in the SDK 1011-test count; private source not included in release archives) |
 | Compiler and platform | **Blood 0.0.30**, **Windows x86-64** |
 | Scope | HTTP interactions/Webhook Events endpoints, OAuth2 framework, role connections and REST additions, derived context menus/resolved entities, scoped autocomplete reliability/legacy `Command` compatibility, Gateway cache consistency, bounded pagination collectors, structured error diagnostics and release-quality documentation |
 
@@ -434,16 +434,16 @@ Details, artifact verification and limitations are recorded in [docs/release-not
 
 | Item | Status |
 | --- | --- |
-| **Blood compiler** | Blood **0.0.30** is required for `v0.19.0-preview`. The current published `v0.18.0-preview` remains on Blood 0.0.30; `v0.17.0-preview` remains on Blood 0.0.29; `v0.16.0-preview` remains on Blood 0.0.26. |
-| **Windows x86-64** | Offline verified under Blood 0.0.30 for the `v0.19.0-preview` release candidate (**1011/1011 unique tests passing**, including 22/22 strict native; 87 benchmark availability, 0 lint findings, 67/67 bot-owned standalone bot tests in an isolated copy). Historical live evidence is limited to the checks described above. |
+| **Blood compiler** | Blood **0.0.30** is required for `v0.19.0-preview`. The previous published `v0.18.0-preview` remains on Blood 0.0.30; `v0.17.0-preview` remains on Blood 0.0.29; `v0.16.0-preview` remains on Blood 0.0.26. |
+| **Windows x86-64** | Offline verified under Blood 0.0.30 for `v0.19.0-preview` (**1011/1011 unique tests passing**, including 22/22 strict native; 87 benchmark availability, 0 lint findings, 67/67 bot-owned standalone bot tests in an isolated copy of the currently available older checkout; later nine-test branch unavailable). Historical live evidence is limited to the checks described above. |
 | **Linux x86-64** | Not verified for `v0.19.0-preview`; the reproducible procedure is in [docs/PLATFORM-SUPPORT.md](docs/PLATFORM-SUPPORT.md). No support claim is made. |
 | **macOS x86-64 / arm64** | Not verified; no support claim is made. |
 | **Other architectures** | Not verified; not claimed. Non-Windows AArch64 requires Clang 18+ / Apple Clang 17+ with Blood 0.0.30. |
 | **Optional native dependencies** | Official `discord/libdave` v1.3.0, Xiph.Org libopus 1.6.1 and a user-installed FFmpeg CLI are needed only by the optional provider packages. Core `bdiscord` and pure `bdiscord_voice` require no native library or FFI. |
 | **TLS provider** | Blood 0.0.30 requires an explicit `tls.Tls` provider: pure-Blood `tls.Unaudited` is used in examples/CLI, with optional `tls.awslc`/`crypto.awslc`. Blood TLS/crypto remain unaudited. |
-| **Known limitations** | No audio receive/recording; no streaming-service or external URL playback; broader live voice/panel controls, live reconnect/RESUME, multi-guild live playback, live OAuth2/HTTP-interaction/webhook delivery and Linux/macOS remain unverified; HTTP interaction/Webhook Events handlers must be synchronous; bounded dedupe is process-local and not a distributed lock; OAuth2 has no per-request local scope verification and token storage is application-owned; pagination fails closed on timestamp ties; automatic command discovery is static and inline function-valued autocomplete callbacks remain unsupported by Blood 0.0.30 attrs; shard coordination is single-process; shutdown is cooperative; `v0.19.0-preview` remains a prepared pre-release candidate. |
+| **Known limitations** | No audio receive/recording; no streaming-service or external URL playback; broader live voice/panel controls, live reconnect/RESUME, multi-guild live playback, live OAuth2/HTTP-interaction/webhook delivery and Linux/macOS remain unverified; HTTP interaction/Webhook Events handlers must be synchronous; bounded dedupe is process-local and not a distributed lock; OAuth2 has no per-request local scope verification and token storage is application-owned; pagination fails closed on timestamp ties; automatic command discovery is static and inline function-valued autocomplete callbacks remain unsupported by Blood 0.0.30 attrs; shard coordination is single-process; shutdown is cooperative; `v0.19.0-preview` remains a pre-release. |
 
-`v0.19.0-preview` is prepared as an unpublished release candidate; it has not been merged, tagged or published. The current published GitHub pre-release remains `v0.18.0-preview` on Blood 0.0.30; `v0.17.0-preview` remains on Blood 0.0.29, and `v0.16.0-preview` remains an earlier pre-release on Blood 0.0.26. Future work is tracked in [docs/ROADMAP.md](docs/ROADMAP.md); roadmap items do not imply release dates or commitments. The next validation steps are broader authorized live voice/control, OAuth2 and endpoint coverage plus Linux/macOS verification.
+`v0.19.0-preview` is the current GitHub pre-release on Blood 0.0.30. The previous published `v0.18.0-preview` remains on Blood 0.0.30; `v0.17.0-preview` remains on Blood 0.0.29, and `v0.16.0-preview` remains an earlier pre-release on Blood 0.0.26. Future work is tracked in [docs/ROADMAP.md](docs/ROADMAP.md); roadmap items do not imply release dates or commitments. The next validation steps are broader authorized live voice/control, OAuth2 and endpoint coverage plus Linux/macOS verification.
 
 ## Contributing and community
 

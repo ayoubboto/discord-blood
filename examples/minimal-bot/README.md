@@ -1,15 +1,15 @@
 # Minimal Discord Blood bot
 
 This folder is a **Blood 0.0.30** template for an independent Blood project. It is a
-workspace member on the `v0.19.0-preview` release-candidate tree (unpublished; current published is `v0.18.0-preview`), so its `package.blood` uses a local `.Path`
+workspace member on the published `v0.19.0-preview` pre-release tree (previous published `v0.18.0-preview` remains on Blood 0.0.30), so its `package.blood` uses a local `.Path`
 dependency and relies on `workspace.blood` grants; that workspace shape is why it can be checked
-in this repository. The previous published `v0.17.0-preview` release remains on Blood 0.0.29, and
+in this repository. The earlier published `v0.17.0-preview` release remains on Blood 0.0.29, and
 the earlier `v0.16.0-preview` release remains on Blood 0.0.26; both are documented in
 [docs/INSTALL.md](../../docs/INSTALL.md).
 
 ## Independent project (Blood 0.0.30)
 
-The Blood 0.0.30-compatible SDK package is published as `v0.18.0-preview`. Create a project and
+The Blood 0.0.30-compatible SDK package is published as `v0.19.0-preview`. Create a project and
 use the published release tag:
 
 ```sh
@@ -42,7 +42,7 @@ Package {
 }
 ```
 
-For local development or while publication is pending, replace the `.Git` source with a local
+For local development, replace the `.Git` source with a local
 `file://` snapshot URL/tag; local transitive `file://` consumers need `BLOOD_PKG_ALLOW_LOCAL=1`
 for Blood package commands (local testing only).
 

@@ -2,24 +2,24 @@
 
 This document records reproducible native Blood measurements for the SDK hot paths. It is a baseline, not a cross-machine comparison. Re-run on the same machine and compiler before comparing changes.
 
-## v0.19.0-preview release-candidate verification note (Blood 0.0.30; unpublished)
+## v0.19.0-preview verification note (Blood 0.0.30)
 
-The v0.19.0-preview release candidate adds HTTP interaction/Webhook Events endpoints, OAuth2,
+The v0.19.0-preview release adds HTTP interaction/Webhook Events endpoints, OAuth2,
 role connections and REST additions, command-framework additions, Gateway cache consistency fixes,
 bounded pagination collectors, structured error diagnostics and release documentation. No
-playback scheduling, audio, voice or pump-cadence hot path changed. Release-candidate verification
-checked **87/87 benchmark availability** on Windows x86-64 with a single-sample availability run
+playback scheduling, audio, voice or pump-cadence hot path changed. Release verification checked
+**87/87 benchmark availability** on Windows x86-64 with a single-sample availability run
 (`--samples 1 --min-ms 1 --json`, `ok=true`; 43 `bdiscord-bench` + 11 `bdiscord-bench-effect` + 3
 `bdiscord-bench-scheduler` = 57 core + 30 voice/DAVE/audio/music), **not** a comparative
 performance campaign. No broad performance claim is made. The published **87-benchmark** Blood
 0.0.29 full baseline below remains the reference record; no new soak or workload campaign was run
-in this release preparation, and the corrected 1800 s soak remains historical Blood 0.0.28
+for this release, and the corrected 1800 s soak remains historical Blood 0.0.28
 evidence. The 22 strict native tests and fresh Opus/DAVE/FFmpeg consumers passed in an isolated
 environment (providers not bundled). See
 [release-notes-0.19.0-preview.md](release-notes-0.19.0-preview.md) and
 [TESTING.md](TESTING.md).
 
-## v0.18.0-preview verification note (Blood 0.0.30; current published)
+## v0.18.0-preview verification note (Blood 0.0.30; previous published)
 
 The Blood 0.0.30 migration and 0.18 command/CLI features change compiler/toolchain pins, lockfile
 refs, preflight, command/CLI/scaffold/simulator code and documentation; no runtime, audio, voice or
