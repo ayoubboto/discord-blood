@@ -431,6 +431,11 @@ pub fn Client.command_decl_autocomplete_policy<T: Command>(mut bot: Client, poli
     if !command_options_have_autocomplete(spec.options) {
         return .Err("command has no autocomplete options")
     }
+    for r in bot.routes.view_of() {
+        if r.kind == "autocomplete" && r.key == spec.name && r.typed_auto is .Some(_) {
+            return .Err("duplicate autocomplete route")
+        }
+    }
     let name = spec.name.clone()
     bot.command_spec_typed(spec, policy, handler)?
     bot.autocomplete_typed(name, autocomplete)

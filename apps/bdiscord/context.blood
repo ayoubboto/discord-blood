@@ -284,6 +284,11 @@ pub fn Client.autocomplete_typed(mut bot: Client, command: str, handler: fn(Comm
     if std.text.char_count(command) == 0u64 || std.text.char_count(command) > 100u64 {
         return .Err("invalid autocomplete route")
     }
+    for r in bot.routes.view_of() {
+        if r.kind == "autocomplete" && r.key == command && r.typed_auto is .Some(_) {
+            return .Err("duplicate autocomplete route")
+        }
+    }
     bot.routes.push(Route {
         kind: "autocomplete",
         key: command.clone(),
@@ -293,14 +298,18 @@ pub fn Client.autocomplete_typed(mut bot: Client, command: str, handler: fn(Comm
     .Ok(())
 }
 
-/// Register a typed autocomplete route on a module.
+/// Register a typed autocomplete route on a module. Duplicate autocomplete routes invalidate the
+/// module, matching duplicate command validation.
 pub fn CommandModule.autocomplete_typed(mut m: CommandModule, command: str, handler: fn(CommandContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
     if std.text.char_count(command) == 0u64 || std.text.char_count(command) > 100u64 {
         m.invalid = true
         return .Err("invalid autocomplete route")
     }
     for r in m.routes.view_of() {
-        if r.kind == "autocomplete" && r.key == command { return .Err("duplicate autocomplete route") }
+        if r.kind == "autocomplete" && r.key == command {
+            m.invalid = true
+            return .Err("duplicate autocomplete route")
+        }
     }
     m.routes.push(Route {
         kind: "autocomplete",

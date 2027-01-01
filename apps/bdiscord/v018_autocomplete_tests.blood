@@ -124,8 +124,24 @@ test "v018 derived autocomplete works through modules and preserves parent permi
     assert manual_bot.autocomplete_typed("direct", v018_auto_complete).is_ok()
     let .Some(direct) = manual_bot.dispatch(v018_auto_event("direct", "query", "al", 0u64)) else { assert false; return }
     assert direct.kind == 8u64 && direct.data.contains("\"value\":\"alpha\"")
+    assert manual_bot.autocomplete_typed("direct", v018_auto_complete).is_err()
+    assert manual_bot.routes.len() == 1u64
+
+    let duplicate_client = Client {}
+    assert duplicate_client.command_decl_autocomplete<AutoSearch>(v018_auto_slash, v018_auto_complete).is_ok()
+    let route_count = duplicate_client.routes.len()
+    assert duplicate_client.command_decl_autocomplete<AutoSearch>(v018_auto_slash, v018_auto_complete).is_err()
+    assert duplicate_client.routes.len() == route_count
+
+    let mixed = Client {}
+    mixed.on("autocomplete", "mixed", v018_manual_complete)
+    assert mixed.autocomplete_typed("mixed", v018_auto_complete).is_ok()
+    let .Some(mixed_manual) = mixed.dispatch(v018_auto_event("mixed", "query", "al", 0u64)) else { assert false; return }
+    assert mixed_manual.kind == 8u64 && mixed_manual.data.contains("\"value\":\"manual\"")
 
     let dup_module = CommandModule.new("auto2")
     assert dup_module.command_decl_autocomplete<AutoSearch>(v018_auto_slash, v018_auto_complete).is_ok()
     assert dup_module.autocomplete_typed("auto-search", v018_auto_complete).is_err()
+    let dup_mount = Client {}
+    assert dup_mount.mount(dup_module).is_err() && dup_mount.routes.len() == 0u64
 }
