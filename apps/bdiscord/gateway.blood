@@ -897,23 +897,23 @@ priv fn listen_loop_controlled_presence_bridge(bot: Client, token: str, seconds:
 
 
 
-priv fn listen_loop_effectful_controlled(bot: Client, token: str, seconds: u64, urgent: std.sync.Channel<Delivery>, jobs: std.sync.Channel<Delivery>, effect_jobs: std.sync.Channel<EffectJob>, autocomplete_jobs: std.sync.Channel<EffectJob>, effect_state: std.sync.Shared<std.sync.Mutex<DispatchState>>, config: RuntimeConfig, gate: std.sync.Channel<StartGate>, control: RunControl) -> RunReport needs {
+priv fn listen_loop_effectful_controlled(bot: Client, token: str, seconds: u64, urgent: std.sync.Channel<Delivery>, jobs: std.sync.Channel<Delivery>, effect_jobs: std.sync.Channel<EffectJob>, autocomplete_jobs: std.sync.Channel<EffectJob>, event_queue: std.sync.Shared<std.sync.Mutex<HandlerQueueState>>, effect_state: std.sync.Shared<std.sync.Mutex<DispatchState>>, config: RuntimeConfig, gate: std.sync.Channel<StartGate>, control: RunControl) -> RunReport needs {
     std.sys.Clock, std.sys.Env, RateLimits, DeliveryCount, EffectCount, EffectAckGate, std.sys.Stdio, http.Client, GatewayTransport
 } {
     provide { GatewayPresence.Noop } {
-        listen_loop_effectful_controlled_presence(bot, token, seconds, urgent, jobs, effect_jobs, autocomplete_jobs, effect_state, config, gate, control)
+        listen_loop_effectful_controlled_presence(bot, token, seconds, urgent, jobs, effect_jobs, autocomplete_jobs, event_queue, effect_state, config, gate, control)
     }
 }
 
-priv fn listen_loop_effectful_controlled_presence(bot: Client, token: str, seconds: u64, urgent: std.sync.Channel<Delivery>, jobs: std.sync.Channel<Delivery>, effect_jobs: std.sync.Channel<EffectJob>, autocomplete_jobs: std.sync.Channel<EffectJob>, effect_state: std.sync.Shared<std.sync.Mutex<DispatchState>>, config: RuntimeConfig, gate: std.sync.Channel<StartGate>, control: RunControl) -> RunReport needs {
+priv fn listen_loop_effectful_controlled_presence(bot: Client, token: str, seconds: u64, urgent: std.sync.Channel<Delivery>, jobs: std.sync.Channel<Delivery>, effect_jobs: std.sync.Channel<EffectJob>, autocomplete_jobs: std.sync.Channel<EffectJob>, event_queue: std.sync.Shared<std.sync.Mutex<HandlerQueueState>>, effect_state: std.sync.Shared<std.sync.Mutex<DispatchState>>, config: RuntimeConfig, gate: std.sync.Channel<StartGate>, control: RunControl) -> RunReport needs {
     std.sys.Clock, std.sys.Env, RateLimits, DeliveryCount, EffectCount, EffectAckGate, std.sys.Stdio, http.Client, GatewayTransport, GatewayPresence
 } {
     provide { GatewayBridgeService.None } {
-        listen_loop_effectful_controlled_presence_bridge(bot, token, seconds, urgent, jobs, effect_jobs, autocomplete_jobs, effect_state, config, gate, control)
+        listen_loop_effectful_controlled_presence_bridge(bot, token, seconds, urgent, jobs, effect_jobs, autocomplete_jobs, event_queue, effect_state, config, gate, control)
     }
 }
 
-priv fn listen_loop_effectful_controlled_presence_bridge(bot: Client, token: str, seconds: u64, urgent: std.sync.Channel<Delivery>, jobs: std.sync.Channel<Delivery>, effect_jobs: std.sync.Channel<EffectJob>, autocomplete_jobs: std.sync.Channel<EffectJob>, effect_state: std.sync.Shared<std.sync.Mutex<DispatchState>>, config: RuntimeConfig, gate: std.sync.Channel<StartGate>, control: RunControl) -> RunReport needs {
+priv fn listen_loop_effectful_controlled_presence_bridge(bot: Client, token: str, seconds: u64, urgent: std.sync.Channel<Delivery>, jobs: std.sync.Channel<Delivery>, effect_jobs: std.sync.Channel<EffectJob>, autocomplete_jobs: std.sync.Channel<EffectJob>, event_queue: std.sync.Shared<std.sync.Mutex<HandlerQueueState>>, effect_state: std.sync.Shared<std.sync.Mutex<DispatchState>>, config: RuntimeConfig, gate: std.sync.Channel<StartGate>, control: RunControl) -> RunReport needs {
     std.sys.Clock, std.sys.Env, RateLimits, DeliveryCount, EffectCount, EffectAckGate, std.sys.Stdio, http.Client, GatewayTransport, GatewayPresence, GatewayBridgeService
 } {
     let out: str = std.text.with_capacity(1024u64)
@@ -1150,7 +1150,7 @@ priv fn listen_loop_effectful_controlled_presence_bridge(bot: Client, token: str
                         if gateway_voice_event(machine.dispatch_t, d) is .Some(voice_event) {
                             GatewayBridgeService.on_voice_event(voice_event)
                         }
-                        enqueue_effectful(bot, token, machine.dispatch_t, d, machine.app_id, urgent, jobs, effect_jobs, autocomplete_jobs, effect_state, config, mut seen, mut stream)
+                        enqueue_effectful(bot, token, machine.dispatch_t, d, machine.app_id, urgent, jobs, effect_jobs, autocomplete_jobs, event_queue, effect_state, config, mut seen, mut stream)
                     } else if step == "send" {
                         let err: Option<str> = try {
                             GatewayTransport.send_text(conn, machine.frame, std.sys.Clock.now() + 5_000_000_000u64)?
