@@ -1,0 +1,35 @@
+/// Minimal HTTP interactions endpoint example. Set DISCORD_PUBLIC_KEY to the application's
+/// public key from the Discord Developer Portal, then forward POST /interactions from an HTTPS
+/// reverse proxy or platform load balancer to this server.
+namespace http_interactions_example;
+
+priv fn echo(e: bdiscord.Event) -> bdiscord.Reply {
+    bdiscord.reply("Echo: ${e.text}")
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
+    provide {
+        std.sys.Host,
+        tls.Unaudited,
+    } {
+        let .Some(public_key) = std.sys.Env.var_non_empty("DISCORD_PUBLIC_KEY") else {
+            std.sys.Stdio.eprintln("Set DISCORD_PUBLIC_KEY to the application public key")
+            return 2u8
+        }
+        let config = match bdiscord.InteractionEndpointConfig.new(public_key) {
+            .Ok(c) => c,
+            .Err(_) => {
+                std.sys.Stdio.eprintln("DISCORD_PUBLIC_KEY is not a valid Ed25519 public key")
+                return 2u8
+            },
+        }
+        let bot = bdiscord.Client {}
+        bot.on("slash", "echo", echo)
+
+        provide { bdiscord.InteractionHttpApp(bot, config) } {
+            std.sys.Stdio.eprintln("Listening on http://127.0.0.1:8080/interactions")
+            http.serve(8080u16)?
+            0u8
+        }
+    }
+}

@@ -2,6 +2,20 @@
 
 > **Packaging note:** the SDK is the `bdiscord` library package in `apps/bdiscord`; the `bdiscord` executable is built from the separate `apps/bdiscord-cli` package. The published `v0.18.0-preview` library is installed with `blood pkg add github:ayoubboto/discord-blood@v0.18.0-preview --path apps/bdiscord` under Blood 0.0.30. The previous published `v0.17.0-preview` library is installed with `v0.17.0-preview` under Blood 0.0.29, and the earlier `v0.16.0-preview` release remains on Blood 0.0.26. The SDK requires `source:` root grants and explicit `tls.Tls` wiring; install it as documented in [Installation](INSTALL.md) (do not use older tags with Blood 0.0.30). The public `bdiscord` namespace and API are additive from 0.12.1. See [release-notes-0.18.0-preview.md](release-notes-0.18.0-preview.md), [release-notes-0.17.0-preview.md](release-notes-0.17.0-preview.md) and [QUICKSTART.md](QUICKSTART.md) for runnable examples. **Status:** `v0.18.0-preview` is published as the current GitHub pre-release on Blood 0.0.30 with **955/955 unique tests passing** (**933/933 pure/offline** + **22/22 strict native**) and **87/87 benchmark availability** on Windows x86-64. No live Discord operation was performed under Blood 0.0.29 or Blood 0.0.30. **Previous published `v0.17.0-preview`** (Blood 0.0.29) had **932 unique tests** (910 pure/offline + 22 strict native; historically reported as 942 executions because 10 `music-bot-core` tests were repeated). `v0.16.0-preview` remains on Blood 0.0.26 (**736** tests, **57** benchmarks), with focused live verification executed on 2026-12-29. Linux and macOS remain unverified and GitHub Actions remains blocked by the existing billing restriction.
 
+## HTTP interactions (v0.19 development, additive)
+
+`bdiscord` now includes `InteractionEndpointConfig`, `InteractionHttpRequest`,
+`HttpInteractionResponse`, `HttpInteractionError`, `verify_interaction_signature`,
+`verify_http_interaction_request`, `Client.handle_http_interaction`,
+`interaction_callback_json` and the `pkg/http` `InteractionHttpApp(bot, config)` layer mounting
+`POST /interactions`. Verification uses official Blood `std.crypto.ed25519_verify_bytes` over the
+timestamp and exact raw body, enforces timestamp skew and bounded bodies, handles PING/PONG and
+routes slash commands, context menus, components, autocomplete and modals through the same
+`event_from` + `Client.dispatch_at` path as Gateway interactions. Synchronous callback replies are
+supported; handlers that queue worker-managed follow-ups/deferred plans fail closed with `500`.
+See [HTTP-INTERACTIONS.md](HTTP-INTERACTIONS.md) for configuration, status codes, examples and
+security notes. This addition is unreleased and does not alter existing Gateway-only APIs.
+
 ## Command framework additions (v0.19 development, additive)
 
 - **Resolved entity option decoding:** derived commands accept `User`, `Member` and `Channel`

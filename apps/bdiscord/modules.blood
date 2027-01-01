@@ -496,6 +496,8 @@ pub struct DispatchState {
     pub state: StateStore = StateStore.new(64u64, 0u64),
     /// Interactions rejected by the configured interaction scope before any stateful dispatch.
     pub scope_filtered: u64 = 0u64,
+    /// Bounded HTTP interaction duplicate suppression and bounded cached callback responses.
+    pub http_seen: InteractionSeen = InteractionSeen { cap: 512u64, ttl_ms: 300_000u64 },
 }
 
 /// Bounded try-lock: contended dispatch returns a safe busy reply instead of spinning forever
