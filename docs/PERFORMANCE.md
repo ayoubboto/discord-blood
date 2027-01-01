@@ -11,8 +11,8 @@ availability** on Windows x86-64 with a single-sample availability run (`--sampl
 --json`, `ok=true`; 57 core + 30 voice/DAVE/audio/music), **not** a comparative performance
 campaign. No broad performance claim is made. The published **87-benchmark** Blood 0.0.29 full
 baseline below remains the reference record; workload/soak runners were not rerun in release
-preparation (the corrected 1800 s soak remains historical Blood 0.0.28 evidence). Strict native
-benchmarks/providers and workload execution remain deferred to the v1.0 stabilization checklist.
+preparation (the corrected 1800 s soak remains historical Blood 0.0.28 evidence). The 22 strict native tests and Opus/DAVE/FFmpeg consumers passed in an isolated
+environment, while comparative benchmark/profiling and workload/soak runs remain deferred to the v1.0 stabilization checklist.
 See [release-notes-0.18.0-preview.md](release-notes-0.18.0-preview.md), [TESTING.md](TESTING.md)
 and [MIGRATION-0.0.30.md](MIGRATION-0.0.30.md).
 

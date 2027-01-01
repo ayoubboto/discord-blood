@@ -149,15 +149,16 @@ Provider binaries are ignored local dependencies and are never committed. Strict
 | Check | Result |
 | --- | --- |
 | Full workspace `blood check` / `blood lint` | `ok: check` / **0 lint findings** across 36 packages |
-| Workspace tests | **955 unique tests**: **933/933 pure/offline passing** + **22 strict native** inventoried, not executed locally |
+| Workspace tests | **955/955 unique tests passing**: **933/933 pure/offline** + **22/22 strict native** |
 | New regression tests | **23** new pure/offline tests over the 932-test `v0.17.0-preview` baseline; **0** baseline tests removed |
 | Package counts | `apps/bdiscord` **755/755**, `apps/bdiscord-voice` **115/115**, `apps/hello` **17/17**, production example **27 pure + 1 strict native**, `examples/music-bot` **7/7**, `examples/music-bot-core` **10/10**, plus `bdiscord-voice-interop` pure **1/1** and `examples/m52-help` **1/1** |
 | Benchmarks | **87/87 available** (`ok=true`; 57 core + 30 voice/DAVE/audio/music; single-sample availability run, not a performance campaign) |
 | CLI / showcase / simulator | `bdiscord --version` = `bdiscord 0.18.0`; `showcase --demo` exit 0; commands/dx/feature/management tours, music-bot simulator (all 20 flags true), `m52` `try`/`inspect`/`doctor` pass |
 | Scaffold / consumer / deploy fixtures | `bdiscord new` offline scaffold and dry-run pass; fresh isolated core consumer and scaffolded project lock/check/build/run pass (core exits 2 without token); `bdiscord deploy` read-only preview, consumer schema export, validation/negative and apply-stub fixtures pass |
-| Production preflight | compiler/SDK/version/commit/build/config/audio/redaction/shutdown/manifest checks pass under Blood 0.0.30 with `core/voice/production 0.18.0`; libopus/libdave provider checks **fail closed** because official vendor libraries are absent locally; wrong-compiler and missing-env negatives fail closed |
+| Production preflight | **11/11 positive** under Blood 0.0.30 with `core/voice/production 0.18.0`, verified official libopus 1.6.1 and libdave 1.3.0; wrong-compiler and missing-env negatives fail closed |
 | Isolated standalone bot verification | **76/76** tests; check/lint/build pass in an isolated temp copy (private source not included in release archives) |
-| Strict native lane | **22** native test names preserved and inventoried (libdave 6, libopus 8, FFmpeg 1, interop 1, workload 5, production 1); **not executed locally** because official libdave/libopus vendor libraries are absent (FFmpeg 9.0.1 available) |
+| Strict native lane | **22/22 passed** (libdave 6, libopus 8, FFmpeg 1, interop 1, workload 5, production 1) in an isolated temporary copy using recovered, hash-verified official libdave 1.3.0 and libopus 1.6.1 plus FFmpeg 9.0.1; cleanup assertions passed |
+| Native provider consumers | Fresh Opus, DAVE and FFmpeg consumers passed lock/check/lint/test (**1/1** each)/build/run; Opus reported `integrity=true version=1.6.1 active=0`; DAVE reported `integrity=true protocol=1 active=0 logs_discarded=7`; FFmpeg reported `available=true missing_fail_closed=true` |
 | Source archive | Built with `tools/package-public.ps1 -Version 0.18.0-preview` outside the repository; private metadata/tooling excluded; fresh extraction check/lint/build/smoke passed |
 | Windows release archive | Windows x86-64 `bdiscord.exe` reports `bdiscord 0.18.0`; `showcase.exe --demo` exits 0; source workspace, docs, examples, licenses and `PACKAGE-README.txt` included; SHA-256 verified on fresh extraction |
 | Documentation / hygiene | Markdown UTF-8 and relative link/asset validation pass; badge SVG/JSON parse; no tracked credentials, private identifiers, personal paths or binaries; public archives contain no private tooling or credentials |
@@ -168,7 +169,7 @@ Details are recorded in [TESTING.md](TESTING.md).
 
 - **Historical `v0.17.0-preview` baseline:** **932 unique tests** = **910 pure/offline** + **22 strict native**. The published release reported **942 executions** because CI had an explicit `examples/music-bot-core` step in addition to the main pure lane: those 10 tests were already included in the 910-test main pure/offline lane and were executed a second time. The historical evidence is preserved; the repeated count is not a distinct-test count.
 - **Current `v0.18.0-preview` inventory:** **955 unique tests** = **933 pure/offline** + **22 strict native**. The 23 new regression tests (Mentionable/named permissions/CommandPolicy, derived autocomplete, component policy, generated help, simulator diagnostics, scaffold, deploy CLI) are pure/offline and add to the 932-test baseline with zero baseline tests removed. **87** benchmarks are preserved.
-- **Execution result:** the pure/offline lane passed **933/933** under Blood 0.0.30 on Windows x86-64. The 22 strict native tests are present but were not executed locally because the official vendor libraries are absent. The candidate is therefore **not** described as "955 passing"; the accurate statement is **933/933 pure/offline passing with 955 unique tests inventoried**.
+- **Execution result:** all **955/955 unique tests passed** on the candidate under Blood 0.0.30 on Windows x86-64: **933/933 pure/offline** plus **22/22 strict native**. Strict native execution used recovered, hash-verified official libdave 1.3.0 and libopus 1.6.1 in an isolated temporary copy (providers remain ignored local dependencies and are not committed or bundled) with FFmpeg 9.0.1. Opus/DAVE/FFmpeg consumers and production preflight also passed with native resources cleaned up.
 - **CI accounting:** the redundant explicit `music-bot-core` step was removed from both Linux and Windows CI jobs while keeping `examples/music-bot-core` in the main pure/offline lane, so coverage is unchanged and future CI runs do not double-count executions.
 
 ## Historical live playback evidence
@@ -209,7 +210,7 @@ Discord Blood is released under the MIT License. The source and Windows archives
 ## Known limitations
 
 - **No live Discord verification under Blood 0.0.29 or Blood 0.0.30.** Historical live evidence comes from Blood 0.0.26 and Blood 0.0.28 only. Broader live voice/controls, reconnect/RESUME, second-participant/authorization, moderator/DJ roles, multi-guild live operation, extended live playback and audio receive/recording remain unverified.
-- **Strict native tests not executed locally:** 22 strict native tests and provider consumers require separately installed, verified official libdave/libopus vendor libraries; they were inventoried and preserved but not run in this environment. Core `bdiscord` and pure `bdiscord_voice` require no native library.
+- **Native providers are not bundled:** the 22 strict native tests and Opus/DAVE/FFmpeg consumer checks passed using separately installed, hash-verified official libdave/libopus libraries in an isolated environment; provider binaries are not committed or included in release archives. Core `bdiscord` and pure `bdiscord_voice` require no native library.
 - **Linux/macOS and GitHub Actions:** Linux and macOS are unverified; hosted GitHub Actions remains blocked by the existing billing restriction (workflow jobs fail before running steps). Only Windows x86-64 offline verification is claimed.
 - **TLS/crypto:** Blood `pkg/tls` and crypto remain pre-alpha and unaudited; no independent security audit is claimed. No custom cryptography was added.
 - **Audio/media limits:** streaming Ogg partial-boundary volume conversion fails closed (`UnsupportedFormat`/`TrackFailed`); exact in-memory conversion is supported. No audio receive/recording exists.
@@ -218,7 +219,7 @@ Discord Blood is released under the MIT License. The source and Windows archives
 
 ## Remaining verification checklist
 
-- [ ] Install verified official libdave/libopus libraries and execute the 22 strict native tests and provider consumers.
+- [x] Install verified official libdave/libopus libraries and execute the 22 strict native tests and provider consumers. Completed in an isolated temporary environment with hash-verified official libdave 1.3.0 and libopus 1.6.1 plus FFmpeg 9.0.1; 22/22 strict native and Opus/DAVE/FFmpeg consumers passed.
 - [ ] Live Discord verification under Blood 0.0.30: join, DAVE negotiation, encrypted audible playback, bounded shutdown/cleanup.
 - [ ] Broader interactive slash/panel controls live, including second-participant/authorization, moderator/DJ roles, multi-guild isolation and reconnect/RESUME.
 - [ ] Linux x86-64 and macOS offline verification.

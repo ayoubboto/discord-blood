@@ -81,14 +81,14 @@ original migration-pass counts were superseded by the corrected unique-test acco
 | Workspace check / lint | `ok: check` / **0 lint findings** across all 36 CI packages |
 | Pure/offline lane | **933/933** passed (`--engine native --skip-tag native`), including `examples/music-bot-core` once |
 | Unique test inventory | **955** = **933 pure/offline** + **22 strict native**; **23** new regression tests over the 932-test `v0.17.0-preview` baseline; **0** baseline tests removed |
-| Production example pure tests | **27/27** passed; preflight compiler/version checks accept `blood 0.0.30` and `core/voice/production 0.18.0` and reject `0.0.29`; libopus/libdave provider checks fail closed because official vendor libraries are absent locally |
+| Production example pure tests | **27/27** passed; preflight **11/11 positive** with `blood 0.0.30`, `core/voice/production 0.18.0`, verified official libopus 1.6.1 and libdave 1.3.0; compiler/version checks reject `0.0.29` |
 | Badge guard | `node scripts/blood-badge.mjs --check` passes for `BLOOD | 0.0.30` |
-| Strict native lane (22 tests) | **Not executed locally**: official libdave/libopus vendor libraries are absent (FFmpeg 9.0.1 available). All 22 test names are preserved/inventoried; source and provider boundaries are unchanged from the 0.0.29 baseline. |
-| Standalone 76-test bot / isolated consumers | Isolated temp copy of the private 76-test standalone bot passed check/lint/test/build (76/76). Fresh isolated core consumer and scaffolded project install/check/build/run paths passed; provider consumers were not run because official vendor libraries are absent. |
+| Strict native lane (22 tests) | **22/22 passed** in an isolated temporary copy using recovered, hash-verified official libdave 1.3.0 (`1764d01a...`) and libopus 1.6.1 (`00fdbcf1...`) plus FFmpeg 9.0.1; cleanup assertions passed. Providers remain ignored local dependencies, not committed or bundled. |
+| Standalone 76-test bot / isolated consumers | Isolated temp copy of the private 76-test standalone bot passed check/lint/test/build (76/76). Fresh isolated core consumer and scaffolded project install/check/build/run paths passed; fresh Opus, DAVE and FFmpeg consumers passed lock/check/lint/test (1/1 each)/build/run with verified providers and active resources 0. |
 | Benchmarks (87) | **87/87 availability** (`ok=true`, single-sample availability run, 57 core + 30 voice/DAVE/audio/music); no performance comparison claim. Historical full baselines remain in [PERFORMANCE.md](PERFORMANCE.md). |
 | Soak / live Discord | No new soak (playback/audio/scheduling code unchanged; corrected 1800 s synthetic soak remains historical Blood 0.0.28 evidence). **No live Discord operation was performed under Blood 0.0.29 or Blood 0.0.30**; historical M7-B (Blood 0.0.26) and M7-C Phase C (Blood 0.0.28) records remain the only live evidence. |
 
-Strict native execution and provider consumers remain open verification items. Linux and
+All 955/955 unique tests, strict native tests, provider consumers and production preflight passed for the candidate. Linux and
 macOS were not executed; hosted GitHub Actions remains blocked by the existing repository billing
 restriction.
 

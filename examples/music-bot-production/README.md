@@ -302,11 +302,12 @@ Verified offline on Windows x86-64 with Blood 0.0.30 for the prepared v0.18.0-pr
 release candidate (not yet published; see
 [`docs/release-notes-0.18.0-preview.md`](../../docs/release-notes-0.18.0-preview.md) and
 [`docs/MIGRATION-0.0.30.md`](../../docs/MIGRATION-0.0.30.md)): production **27 pure + 1 strict
-native** (the strict native test is inventoried but not executed locally because official
-libdave/libopus vendor libraries are absent), main pure/offline lane **933/933** passing across
-**955 unique tests** (23 new regression tests, 0 baseline tests removed), **87/87 benchmark
-availability**, CLI/showcase/scaffold/consumer/deploy fixtures, isolated 76-test bot copy,
-preflight compiler/SDK/config checks pass while libopus/libdave provider checks fail closed because vendor libraries are absent locally (wrong-compiler/missing-env negatives fail closed), and 0 lint findings.
+native**, **955/955 unique tests passed** = **933/933 pure/offline** + **22/22 strict native**
+(23 new regression tests, 0 baseline tests removed), **87/87 benchmark availability**,
+CLI/showcase/scaffold/consumer/deploy fixtures, Opus/DAVE/FFmpeg consumers, isolated 76-test bot
+copy, production preflight **11/11 positive** with recovered, hash-verified official libdave
+1.3.0 and libopus 1.6.1 in an isolated temporary environment plus FFmpeg 9.0.1 (providers not
+bundled; wrong-compiler/missing-env negatives fail closed), and 0 lint findings.
 Historical published v0.17.0-preview on Blood 0.0.29: **932 unique tests** (910 pure/offline + 22
 strict native; historical reports of **942** executions included 10 repeated `music-bot-core`
 tests), 87 benchmarks, workload/poll-budget `ok=true`, preflight 11/11 positive.

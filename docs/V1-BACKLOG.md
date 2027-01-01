@@ -3,10 +3,11 @@
 > **Planning snapshot:** 2027-01-01, based on final integrated `main` at
 > `0630f6469d676a46366587f09b7a3202d166cae3` and the prepared **`v0.18.0-preview` release
 > candidate** (Blood 0.0.30, not yet published or tagged; Windows x86-64 offline baseline:
-> **955 unique tests** = **933/933 pure/offline passing** + **22 strict native** inventoried but
-> not executed locally because official libdave/libopus vendor libraries are absent; **23** new
-> regression tests, **0** baseline tests removed; **87** benchmark availability; 76 standalone bot
-> tests in an isolated copy). Historical `v0.17.0-preview` baseline: **932 unique tests** (910
+> **955/955 unique tests passed** = **933/933 pure/offline** + **22/22 strict native** (native
+> tests and Opus/DAVE/FFmpeg consumers ran in an isolated temporary environment with recovered,
+> hash-verified official libdave 1.3.0 and libopus 1.6.1 plus FFmpeg 9.0.1; providers not
+> bundled); **23** new regression tests, **0** baseline tests removed; **87** benchmark
+> availability; 76 standalone bot tests in an isolated copy; production preflight **11/11**). Historical `v0.17.0-preview` baseline: **932 unique tests** (910
 > pure/offline + 22 strict native; historical reports of 942 executions included 10 repeated
 > `music-bot-core` tests), 87 benchmarks, 76 standalone bot tests. This is an implementation
 > backlog, not a release commitment or date promise. Deferred verification is tracked separately
@@ -44,7 +45,7 @@
 
 ### P0 — release blockers and foundation
 
-1. **Complete Blood 0.0.30 migration verification** (integrated in `v0.18.0-preview` candidate): lockfile/CI/preflight/badge/docs changes are landed and the candidate passed 36-package check/lint, 933/933 pure/offline tests, 87 benchmark availability, CLI/showcase/scaffold/consumer/deploy fixtures, isolated 76-test bot copy and archive/hygiene checks. Remaining deferred items: strict native 22-test execution/provider consumers where official libraries are installed, and keep the published `v0.17.0-preview` release untouched. Publication of `v0.18.0-preview` requires separate authorization.
+1. **Complete Blood 0.0.30 migration verification** (integrated in `v0.18.0-preview` candidate): lockfile/CI/preflight/badge/docs changes are landed and the candidate passed 36-package check/lint, **955/955 unique tests** (933 pure/offline + 22 strict native), 87 benchmark availability, CLI/showcase/scaffold/consumer/deploy fixtures, Opus/DAVE/FFmpeg consumers, production preflight 11/11, isolated 76-test bot copy and archive/hygiene checks. Keep the published `v0.17.0-preview` release untouched. Publication of `v0.18.0-preview` requires separate authorization.
 2. **Finish independent contributor review** for PR #21 (rate-limit scope/webhook routing) and PR #22 (strict role colour parsing) without modifying their branches or executing contributor-controlled code on the host.
 3. **Public API freeze audit:** inventory exported `bdiscord` symbols, document stability tiers and deprecation policy, and remove accidental duplication only through additive changes.
 4. **Cross-platform verification execution:** run the documented Linux x86-64 procedure on a real host and arrange macOS verification; record actual results rather than claiming support from source review. Resolve hosted CI availability separately without changing billing settings here.
@@ -71,9 +72,10 @@
 ## Deferred verification checklist (v1.0 stabilization)
 
 - [x] Full 36-package `blood check` and `blood lint` (0 findings) on the `v0.18.0-preview` release candidate.
-- [x] Workspace test inventory reconciled: 955 unique tests = 933 pure/offline passing + 22 strict native inventoried (not executed locally); historical 932 unique/942 executions clarified; CI duplicate step removed without losing coverage.
-- [ ] Fresh isolated core/voice/Opus/DAVE/FFmpeg consumers (lock/check/lint/test/build/run; core no-token exit 2). Core consumer and scaffolded project passed; provider consumers need installed official vendor libraries.
+- [x] Workspace test inventory reconciled and verified: **955/955 unique tests passed** = **933/933 pure/offline** + **22/22 strict native** (native run in isolated temp environment with verified official libdave 1.3.0/libopus 1.6.1 plus FFmpeg 9.0.1); historical 932 unique/942 executions clarified; CI duplicate step removed without losing coverage.
+- [x] Fresh isolated core and Opus/DAVE/FFmpeg consumers (lock/check/lint/test/build/run; core no-token exit 2); provider consumers passed 1/1 each with verified providers and active resources 0.
 - [x] Isolated 76-test standalone bot check/lint/test/build against the candidate snapshot.
+- [x] Production preflight 11/11 positive with verified official providers and SDK/version/commit alignment.
 - [ ] 87 benchmarks and workload/poll-budget run: 87/87 benchmark availability verified (`ok=true`, single-sample); comparative benchmark campaign and workload/poll-budget remain deferred, with no performance claim without evidence.
 - [ ] 1800-second production-config soak (synthetic in-process) and longer wall-clock reliability checks when scheduling/runtime code changes.
 - [ ] Linux x86-64 and macOS offline verification, including POSIX private file permissions.
