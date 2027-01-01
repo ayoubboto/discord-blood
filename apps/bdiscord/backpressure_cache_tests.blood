@@ -203,6 +203,107 @@ test "v020 stream state queue integration reports bounded queue metrics" {
     assert state.events.depth() <= state.events.config.cap
 }
 
+test "v020 cache configure ttl affects new writes only and existing expiry is fixed" {
+    let c = Cache.new(4u64, 100u64)
+    c.put("a", "1", 0u64)
+    assert c.entries[0].expires_ms == 100u64
+    c.configure(CachePolicy { cap: 4u64, ttl_ms: 1_000u64, eviction: CacheEviction.Lru })
+    assert c.ttl_ms == 1_000u64 && c.eviction is CacheEviction.Lru
+    assert c.entries[0].expires_ms == 100u64
+    c.put("b", "2", 50u64)
+    let b_exp = 0u64
+    for e in c.entries.view_of() { if e.key == "b" { b_exp = e.expires_ms } }
+    assert b_exp == 1_050u64
+    assert c.get("a", 99u64) == .Some("1") && c.get("a", 100u64) is .None
+    assert c.get("b", 100u64) == .Some("2")
+    c.configure(CachePolicy { cap: 4u64, ttl_ms: 0u64, eviction: CacheEviction.Oldest })
+    assert c.ttl_ms == 0u64 && c.eviction is CacheEviction.Oldest
+    c.put("c", "3", 200u64)
+    // b keeps the expiry written under the old TTL; c written under ttl=0 never expires.
+    assert c.get("b", 1_049u64) == .Some("2") && c.get("b", 1_050u64) is .None
+    assert c.get("c", 999_999u64) == .Some("3")
+    // Out-of-range policies are ignored, matching CachePolicy.validate bounds.
+    let before_cap = c.cap
+    c.configure(CachePolicy { cap: 65_537u64, ttl_ms: 0u64, eviction: CacheEviction.Oldest })
+    assert c.cap == before_cap
+}
+
+test "v020 gateway cache lru recency updates through cached accessors" {
+    let state = StreamState {}
+    assert state.configure_cache(GatewayCacheConfig { guilds: CachePolicy { cap: 2u64, ttl_ms: 0u64, eviction: CacheEviction.Lru } }).is_ok()
+    let .Ok(g1) = decode_json(r#"{"id":"1","name":"One","owner_id":"9","channels":[],"roles":[],"members":[]}"#) else { assert false; return }
+    let .Ok(g2) = decode_json(r#"{"id":"2","name":"Two","owner_id":"9","channels":[],"roles":[],"members":[]}"#) else { assert false; return }
+    let .Ok(g3) = decode_json(r#"{"id":"3","name":"Three","owner_id":"9","channels":[],"roles":[],"members":[]}"#) else { assert false; return }
+    let _ = state.ingest("GUILD_CREATE", g1, "!", 1u64)
+    let _ = state.ingest("GUILD_CREATE", g2, "!", 2u64)
+    // Read guild 1 through the normal public accessor; this must refresh LRU recency.
+    assert state.cached_guild("1") is .Some(_)
+    assert state.cache.guilds.stats().hits == 1u64
+    let _ = state.ingest("GUILD_CREATE", g3, "!", 3u64)
+    // Guild 2 is now least-recently used and is evicted even though guild 1 is older by insert.
+    assert state.cached_guild("2") is .None
+    assert state.cached_guild("1") is .Some(_) && state.cached_guild("3") is .Some(_)
+    let st = state.cache_stats()
+    assert st.guilds.hits >= 3u64 && st.guilds.misses == 1u64 && st.guilds.evictions == 1u64
+}
+
+test "v020 event queue configure protects control events and drop-oldest prefers lowest priority" {
+    let .Ok(q) = BoundedEventQueue.new(EventQueueConfig { cap: 4u64, overflow: .DropNewest }) else { assert false; return }
+    assert q.push(.Event, "E1", "k1", 1u64) is .Enqueued
+    assert q.push(.Interaction, "I1", "k2", 2u64) is .Enqueued
+    assert q.push(.Control, "C1", "k3", 3u64) is .Enqueued
+    assert q.push(.Event, "E2", "k4", 4u64) is .Enqueued
+    assert q.configure(EventQueueConfig { cap: 1u64, overflow: .DropNewest }).is_ok()
+    // Lowest-priority non-control entries are trimmed first: E1, E2, I1; Control C1 survives.
+    assert q.depth() == 1u64 && q.items[0].kind == "C1" && q.items[0].priority is .Control
+    assert q.evicted_priority == 3u64 && q.evicted_oldest == 0u64 && q.evicted_control == 0u64
+    assert q.diagnostics_json().contains("\"evicted_control\":0")
+    let .Ok(q2) = BoundedEventQueue.new(EventQueueConfig { cap: 2u64, overflow: .DropNewest }) else { assert false; return }
+    let _ = q2.push(.Control, "C", "c", 1u64)
+    let _ = q2.push(.Event, "E", "e", 2u64)
+    assert q2.configure(EventQueueConfig { cap: 1u64, overflow: .DropNewest }).is_ok()
+    assert q2.depth() == 1u64 && q2.items[0].kind == "C" && q2.evicted_control == 0u64
+
+    let .Ok(c) = BoundedEventQueue.new(EventQueueConfig { cap: 3u64, overflow: .DropNewest }) else { assert false; return }
+    let _ = c.push(.Control, "A", "a", 1u64)
+    let _ = c.push(.Control, "B", "b", 2u64)
+    let _ = c.push(.Event, "E", "e", 3u64)
+    assert c.configure(EventQueueConfig { cap: 2u64, overflow: .DropNewest }).is_ok()
+    assert c.depth() == 2u64 && c.items[0].kind == "A" && c.items[1].kind == "B" && c.evicted_control == 0u64
+    assert c.push(.Control, "C", "c", 4u64) is .DroppedNewest
+    assert c.configure(EventQueueConfig { cap: 1u64, overflow: .DropNewest }).is_ok()
+    // Protected control entries alone exceed cap 1: oldest control A is evicted explicitly.
+    assert c.depth() == 1u64 && c.items[0].kind == "B" && c.evicted_control == 1u64
+    assert c.evicted_oldest == 1u64 && c.diagnostics_json().contains("\"evicted_control\":1")
+
+    let .Ok(d) = BoundedEventQueue.new(EventQueueConfig { cap: 2u64, overflow: .DropOldest }) else { assert false; return }
+    let _ = d.push(.Interaction, "I1", "i1", 1u64)
+    let _ = d.push(.Event, "E1", "e1", 2u64)
+    // Queue is [older Interaction, newer Event]; DropOldest evicts the lower-priority Event.
+    assert d.push(.Event, "E2", "e2", 3u64) is .EvictedOldest
+    assert d.depth() == 2u64 && d.evicted_oldest == 1u64
+    let .Some(first) = d.pop_next() else { assert false; return }
+    let .Some(second) = d.pop_next() else { assert false; return }
+    assert first.kind == "I1" && first.priority is .Interaction
+    assert second.kind == "E2" && second.priority is .Event
+
+    let .Ok(p) = BoundedEventQueue.new(EventQueueConfig { cap: 2u64, overflow: .DropOldest }) else { assert false; return }
+    let _ = p.push(.Control, "C", "c", 1u64)
+    let _ = p.push(.Event, "E1", "e1", 2u64)
+    assert p.push(.Event, "E2", "e2", 3u64) is .EvictedOldest
+    assert p.items.len() == 2u64 && p.items[0].kind == "C" && p.items[1].kind == "E2"
+    let .Ok(allc) = BoundedEventQueue.new(EventQueueConfig { cap: 1u64, overflow: .DropOldest }) else { assert false; return }
+    let _ = allc.push(.Control, "C", "c", 1u64)
+    assert allc.push(.Event, "E", "e", 2u64) is .DroppedNewest
+    assert allc.items.len() == 1u64 && allc.items[0].kind == "C" && allc.dropped_newest == 1u64
+
+    let .Ok(k) = BoundedEventQueue.new(EventQueueConfig { cap: 2u64, overflow: .DropNewest }) else { assert false; return }
+    let _ = k.push(.Event, "E", "e", 1u64)
+    let _ = k.push(.Interaction, "I", "i", 2u64)
+    assert k.push(.Control, "C", "c", 3u64) is .EvictedLowerPriority
+    assert k.items.len() == 2u64 && k.items[0].kind == "I" && k.items[1].kind == "C"
+}
+
 test "v020 slow handler budget classifies durations without identifiers" {
     let budget = HandlerBudget.default()
     assert HandlerBudget.validate(budget).is_ok()
