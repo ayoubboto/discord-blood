@@ -2,21 +2,96 @@
 /// member, role, message metadata). No database, no background task: `cap` 0 disables caching.
 namespace bdiscord;
 
+/// Eviction strategy used when a cache is full.
+@derive(Copy, std.Eq, std.Show)
+pub enum CacheEviction {
+    /// Oldest inserted entry is evicted first (historical default).
+    Oldest,
+    /// Entry with the earliest expiry is evicted first; entries without expiry are last.
+    ExpiringFirst,
+    /// Least-recently used entry (tracked by [[Cache.lookup]]) is evicted first.
+    Lru,
+}
+
+pub fn cache_eviction_label(e: CacheEviction) -> str {
+    if e is .ExpiringFirst { return "expiring_first" }
+    if e is .Lru { return "lru" }
+    "oldest"
+}
+
+/// Validated cache configuration for one resource cache.
+@derive(Copy, std.Eq, std.Show)
+pub struct CachePolicy {
+    pub cap: u64 = 512u64,
+    pub ttl_ms: u64 = 300_000u64,
+    pub eviction: CacheEviction = CacheEviction.Oldest,
+}
+
+pub fn CachePolicy.default() -> CachePolicy { CachePolicy {} }
+
+pub fn CachePolicy.validate(p: CachePolicy) -> Result<(), str> {
+    if p.cap > 65_536u64 { return .Err("cache cap out of range") }
+    if p.ttl_ms > 86_400_000u64 { return .Err("cache ttl out of range") }
+    .Ok(())
+}
+
+/// Internal monotonic counters for one cache. Fixed size (8 x u64).
+@derive(Copy, std.Eq, std.Show)
+pub struct CacheCounters {
+    pub hits: u64 = 0u64,
+    pub misses: u64 = 0u64,
+    pub puts: u64 = 0u64,
+    pub evictions: u64 = 0u64,
+    pub expired_removals: u64 = 0u64,
+    pub removals: u64 = 0u64,
+    pub clears: u64 = 0u64,
+    pub invalidations: u64 = 0u64,
+}
+
 /// One cached value: its key, the snapshot and the expiry time (0 = never expires).
 @derive(std.Eq, std.Show)
 pub struct CacheEntry {
     pub key: str = "",
     pub value: str = "",
     pub expires_ms: u64 = 0u64,
+    /// Last tracked read/update time in milliseconds (used by [[CacheEviction.Lru]]).
+    pub last_access_ms: u64 = 0u64,
 }
 
-/// A bounded TTL cache: at most `cap` entries, oldest evicted first, entries expire after
-/// `ttl_ms` milliseconds (0 = never).
+/// Identifier-free snapshot of one cache's bounds, policy and counters.
+@derive(std.Eq, std.Show)
+pub struct CacheStats {
+    pub entries: u64 = 0u64,
+    pub cap: u64 = 0u64,
+    pub ttl_ms: u64 = 0u64,
+    pub eviction: str = "oldest",
+    pub hits: u64 = 0u64,
+    pub misses: u64 = 0u64,
+    pub puts: u64 = 0u64,
+    pub evictions: u64 = 0u64,
+    pub expired_removals: u64 = 0u64,
+    pub removals: u64 = 0u64,
+    pub clears: u64 = 0u64,
+    pub invalidations: u64 = 0u64,
+}
+
+pub fn CacheStats.json(s: CacheStats) -> str {
+    let out: str = std.text.with_capacity(320u64)
+    out.push("{\"entries\":${s.entries},\"cap\":${s.cap},\"ttl_ms\":${s.ttl_ms},\"eviction\":${json_string(s.eviction)}")
+    out.push(",\"hits\":${s.hits},\"misses\":${s.misses},\"puts\":${s.puts},\"evictions\":${s.evictions}")
+    out.push(",\"expired_removals\":${s.expired_removals},\"removals\":${s.removals},\"clears\":${s.clears},\"invalidations\":${s.invalidations}}")
+    out
+}
+
+/// A bounded TTL cache: at most `cap` entries. Eviction defaults to oldest inserted first;
+/// entries expire after `ttl_ms` milliseconds (0 = never). Cap 0 disables caching.
 @derive(std.Eq, std.Show)
 pub struct Cache {
     pub entries: Vec<CacheEntry> = [],
     pub cap: u64 = 512u64,
     pub ttl_ms: u64 = 300_000u64,
+    pub eviction: CacheEviction = CacheEviction.Oldest,
+    pub counters: CacheCounters = CacheCounters {},
 }
 
 /// A new cache with `cap` entries (0 disables it) and a `ttl_ms` lifetime (0 = no expiry).
@@ -24,8 +99,54 @@ pub fn Cache.new(cap: u64, ttl_ms: u64) -> Cache {
     Cache { cap: cap, ttl_ms: ttl_ms }
 }
 
+/// A new cache with an explicit eviction strategy.
+pub fn Cache.new_with_eviction(cap: u64, ttl_ms: u64, eviction: CacheEviction) -> Cache {
+    Cache { cap: cap, ttl_ms: ttl_ms, eviction: eviction }
+}
 
-/// The value of `key` at `now_ms`, or `.None` when it is absent or expired.
+pub fn Cache.policy(c: Cache) -> CachePolicy {
+    CachePolicy { cap: c.cap, ttl_ms: c.ttl_ms, eviction: c.eviction }
+}
+
+/// Applies a validated policy to an existing cache, trimming excess entries with the configured
+/// eviction strategy.
+pub fn Cache.configure(mut c: Cache, policy: CachePolicy) {
+    if policy.cap > 65_536u64 || policy.ttl_ms > 86_400_000u64 { return }
+    c.cap = policy.cap
+    c.ttl_ms = policy.ttl_ms
+    c.eviction = policy.eviction
+    while c.entries.len() > c.cap {
+        let idx = cache_evict_index(c.entries, c.eviction)
+        let trimmed: Vec<CacheEntry> = []
+        for i in 0..c.entries.len() {
+            if i != idx { trimmed.push(c.entries[i].clone()) }
+        }
+        c.entries = trimmed
+        c.counters.evictions += 1u64
+    }
+}
+
+priv fn cache_evict_index(entries: Vec<CacheEntry>, eviction: CacheEviction) -> u64 {
+    if entries.len() == 0u64 { return 0u64 }
+    let best: u64 = 0u64
+    if eviction is .ExpiringFirst {
+        let best_exp: u64 = if entries[0].expires_ms == 0u64 { std.u64.MAX } else { entries[0].expires_ms }
+        for i in 1..entries.len() {
+            let exp: u64 = if entries[i].expires_ms == 0u64 { std.u64.MAX } else { entries[i].expires_ms }
+            if exp < best_exp { best = i }
+        }
+    } else if eviction is .Lru {
+        let best_access = entries[0].last_access_ms
+        for i in 1..entries.len() {
+            if entries[i].last_access_ms < best_access { best = i }
+        }
+    }
+    best
+}
+
+/// The value of `key` at `now_ms`, or `.None` when it is absent or expired. This historical
+/// read path does not mutate counters or LRU recency; use [[Cache.lookup]] when statistics or
+/// LRU updates are wanted.
 pub fn Cache.get(c: Cache, key: str, now_ms: u64) -> Option<str> {
     for e in c.entries.view_of() {
         if e.key == key {
@@ -36,28 +157,54 @@ pub fn Cache.get(c: Cache, key: str, now_ms: u64) -> Option<str> {
     .None
 }
 
+/// Tracked read: updates hit/miss counters and the entry's last-access timestamp for LRU.
+pub fn Cache.lookup(mut c: Cache, key: str, now_ms: u64) -> Option<str> {
+    for i in 0..c.entries.len() {
+        if c.entries[i].key == key {
+            if c.entries[i].expires_ms != 0u64 && now_ms >= c.entries[i].expires_ms {
+                c.counters.misses += 1u64
+                return .None
+            }
+            let item = c.entries[i].clone()
+            c.counters.hits += 1u64
+            c.entries[i] = CacheEntry { key: item.key.clone(), value: item.value.clone(), expires_ms: item.expires_ms, last_access_ms: now_ms }
+            return .Some(item.value.clone())
+        }
+    }
+    c.counters.misses += 1u64
+    .None
+}
+
+/// Alias for [[Cache.lookup]] with an explicit name for recency-sensitive callers.
+pub fn Cache.get_touch(mut c: Cache, key: str, now_ms: u64) -> Option<str> {
+    c.lookup(key, now_ms)
+}
+
 /// Records `key` -> `value` at `now_ms`: replaces an existing key, drops expired entries and
-/// evicts the oldest entry when the cache is full. A disabled cache stores nothing.
+/// evicts entries according to the cache's [[CacheEviction]] strategy when full. A disabled
+/// cache stores nothing.
 pub fn Cache.put(mut c: Cache, key: str, value: str, now_ms: u64) {
     if c.cap == 0u64 || key.len() == 0u64 { return }
+    c.counters.puts += 1u64
     let expires: u64 = if c.ttl_ms == 0u64 { 0u64 } else if c.ttl_ms > std.u64.MAX - now_ms { std.u64.MAX } else { now_ms + c.ttl_ms }
     let next: Vec<CacheEntry> = Vec.with_capacity(c.entries.len() + 1u64)
     for e in c.entries.view_of() {
         if e.key == key { continue }
-        if e.expires_ms != 0u64 && now_ms >= e.expires_ms { continue }
-        next.push(CacheEntry { key: e.key.clone(), value: e.value.clone(), expires_ms: e.expires_ms })
+        if e.expires_ms != 0u64 && now_ms >= e.expires_ms {
+            c.counters.expired_removals += 1u64
+            continue
+        }
+        next.push(CacheEntry { key: e.key.clone(), value: e.value.clone(), expires_ms: e.expires_ms, last_access_ms: e.last_access_ms })
     }
-    next.push(CacheEntry { key: key.clone(), value: value.clone(), expires_ms: expires })
+    next.push(CacheEntry { key: key.clone(), value: value.clone(), expires_ms: expires, last_access_ms: now_ms })
     while next.len() > c.cap {
+        let idx = cache_evict_index(next, c.eviction)
         let trimmed: Vec<CacheEntry> = Vec.with_capacity(c.cap)
-        let idx: u64 = 0u64
-        for e in next.view_of() {
-            if idx > 0u64 {
-                trimmed.push(CacheEntry { key: e.key.clone(), value: e.value.clone(), expires_ms: e.expires_ms })
-            }
-            idx = idx + 1u64
+        for i in 0..next.len() {
+            if i != idx { trimmed.push(next[i].clone()) }
         }
         next = trimmed
+        c.counters.evictions += 1u64
     }
     c.entries = next
 }
@@ -70,16 +217,26 @@ pub fn Cache.remove(mut c: Cache, key: str) -> bool {
         if e.key != key { kept.push(e.clone()) }
     }
     c.entries = kept
-    c.entries.len() != before
+    let removed = c.entries.len() != before
+    if removed { c.counters.removals += 1u64 }
+    removed
 }
 
 /// Drops every cached entry.
 pub fn Cache.clear(mut c: Cache) {
+    let before = c.entries.len()
     c.entries = []
+    c.counters.clears += 1u64
+    if before > 0u64 { c.counters.invalidations += before }
+}
+
+/// Records an external scoped invalidation that removed `n` entries directly.
+pub fn Cache.note_invalidations(mut c: Cache, n: u64) {
+    if n > 0u64 { c.counters.invalidations += n }
 }
 
 /// Reclaim expired snapshots even while there are no new writes.
-pub fn Cache.prune(mut c: Cache,now_ms: u64) -> u64 {
+pub fn Cache.prune(mut c: Cache, now_ms: u64) -> u64 {
     let before = c.entries.len()
     let stale = for e in c.entries.view_of() { if e.expires_ms != 0 && now_ms >= e.expires_ms {break true} } else {false}
     if !stale {return 0}
@@ -88,9 +245,29 @@ pub fn Cache.prune(mut c: Cache,now_ms: u64) -> u64 {
         if item.expires_ms == 0 || now_ms < item.expires_ms {keep.push(item.clone())}
     }
     c.entries = keep
-    before-c.entries.len()
+    let removed = before - c.entries.len()
+    c.counters.expired_removals += removed
+    removed
 }
 
-pub fn Rest.prune_cache(mut api: Rest,now_ms: u64) -> u64 {
+/// Snapshot of policy bounds, current depth and lifetime counters.
+pub fn Cache.stats(c: Cache) -> CacheStats {
+    CacheStats {
+        entries: c.entries.len(),
+        cap: c.cap,
+        ttl_ms: c.ttl_ms,
+        eviction: cache_eviction_label(c.eviction).clone(),
+        hits: c.counters.hits,
+        misses: c.counters.misses,
+        puts: c.counters.puts,
+        evictions: c.counters.evictions,
+        expired_removals: c.counters.expired_removals,
+        removals: c.counters.removals,
+        clears: c.counters.clears,
+        invalidations: c.counters.invalidations,
+    }
+}
+
+pub fn Rest.prune_cache(mut api: Rest, now_ms: u64) -> u64 {
     api.cache.prune(now_ms)
 }

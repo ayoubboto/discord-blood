@@ -1,0 +1,222 @@
+namespace bdiscord;
+
+// v0.20.0: bounded cache policies/eviction/statistics/invalidation diagnostics and bounded
+// priority event queues with explicit overflow policies.
+
+test "v020 cache policies support caps ttl eviction strategies and stats" {
+    assert CachePolicy.validate(CachePolicy { cap: 65_537u64 }).is_err()
+    assert CachePolicy.validate(CachePolicy { ttl_ms: 86_400_001u64 }).is_err()
+    assert CachePolicy.validate(CachePolicy { cap: 2u64, ttl_ms: 100u64 }).is_ok()
+    let oldest = Cache.new_with_eviction(2u64, 0u64, CacheEviction.Oldest)
+    oldest.put("a", "1", 1u64)
+    oldest.put("b", "2", 2u64)
+    oldest.put("c", "3", 3u64)
+    assert oldest.get("a", 3u64) is .None && oldest.get("b", 3u64) == .Some("2")
+    assert oldest.get("c", 3u64) == .Some("3") && oldest.entries.len() == 2u64
+    let os = oldest.stats()
+    assert os.entries == 2u64 && os.cap == 2u64 && os.puts == 3u64 && os.evictions == 1u64
+    assert os.eviction == "oldest" && !os.json().contains("token")
+
+    let expiring = Cache.new_with_eviction(2u64, 100u64, CacheEviction.ExpiringFirst)
+    expiring.put("late", "a", 50u64)
+    expiring.put("early", "b", 0u64)
+    expiring.put("new", "c", 60u64)
+    // late expires at 150, early at 100: ExpiringFirst evicts early even though inserted second.
+    assert expiring.get("early", 60u64) is .None && expiring.get("late", 60u64) == .Some("a")
+    assert expiring.get("new", 60u64) == .Some("c")
+
+    let lru = Cache.new_with_eviction(2u64, 0u64, CacheEviction.Lru)
+    lru.put("a", "1", 1u64)
+    lru.put("b", "2", 2u64)
+    assert lru.lookup("a", 10u64) == .Some("1")
+    assert lru.lookup("missing", 11u64) is .None
+    lru.put("c", "3", 20u64)
+    assert lru.get("b", 20u64) is .None && lru.get("a", 20u64) == .Some("1") && lru.get("c", 20u64) == .Some("3")
+    let ls = lru.stats()
+    assert ls.hits == 1u64 && ls.misses == 1u64 && ls.evictions == 1u64 && ls.eviction == "lru"
+    assert lru.lookup("c", 21u64) == .Some("3") && lru.get_touch("a", 22u64) == .Some("1")
+
+    let timing = Cache.new(3u64, 100u64)
+    timing.put("x", "1", 0u64)
+    timing.put("y", "2", 150u64)
+    assert timing.get("x", 100u64) is .None && timing.get("y", 150u64) == .Some("2")
+    assert timing.prune(150u64) == 0u64
+    timing.put("z", "3", 300u64)
+    let ts = timing.stats()
+    assert ts.expired_removals == 2u64 && ts.removals == 0u64
+    assert !timing.remove("y") && timing.remove("z") && !timing.remove("z")
+    assert timing.stats().removals == 1u64
+    timing.put("w", "4", 350u64)
+    timing.clear()
+    assert timing.entries.len() == 0u64 && timing.stats().clears == 1u64 && timing.stats().invalidations == 1u64
+    let cfg = Cache.new(1u64, 0u64)
+    cfg.configure(CachePolicy { cap: 2u64, ttl_ms: 0u64, eviction: .Lru })
+    assert cfg.cap == 2u64 && cfg.policy().eviction is CacheEviction.Lru
+    let disabled = Cache.new(0u64, 0u64)
+    disabled.put("x", "y", 0u64)
+    assert disabled.entries.len() == 0u64
+}
+
+test "v020 gateway cache per-resource configuration tracks resets invalidation and reconnect consistency" {
+    let cfg = GatewayCacheConfig.default()
+    assert GatewayCacheConfig.validate(cfg).is_ok()
+    assert GatewayCacheConfig.validate(GatewayCacheConfig { guilds: CachePolicy { cap: 65_537u64 } }).is_err()
+    assert GatewayCacheConfig.validate(GatewayCacheConfig { messages: CachePolicy { ttl_ms: 86_400_001u64 } }).is_err()
+    let state = StreamState {}
+    assert state.cache.guilds.cap == 128u64 && state.cache.messages.cap == 512u64
+    let small = GatewayCacheConfig {
+        guilds: CachePolicy { cap: 2u64, ttl_ms: 0u64, eviction: CacheEviction.Lru },
+        channels: CachePolicy { cap: 2u64, ttl_ms: 0u64, eviction: CacheEviction.Oldest },
+        messages: CachePolicy { cap: 2u64, ttl_ms: 0u64, eviction: CacheEviction.ExpiringFirst },
+    }
+    assert state.configure_cache(small).is_ok()
+    assert state.cache.guilds.cap == 2u64 && state.cache.channels.cap == 2u64 && state.cache.messages.cap == 2u64
+    let .Ok(g1) = decode_json(r#"{"id":"1","name":"One","owner_id":"9","channels":[{"id":"10","guild_id":"1","name":"general","type":0}],"roles":[],"members":[]}"#) else { assert false; return }
+    let .Ok(g2) = decode_json(r#"{"id":"2","name":"Two","owner_id":"9","channels":[{"id":"20","guild_id":"2","name":"two","type":0}],"roles":[],"members":[]}"#) else { assert false; return }
+    let .Ok(g3) = decode_json(r#"{"id":"3","name":"Three","owner_id":"9","channels":[],"roles":[],"members":[]}"#) else { assert false; return }
+    let _ = state.ingest("GUILD_CREATE", g1, "!", 1u64)
+    let _ = state.ingest("GUILD_CREATE", g2, "!", 2u64)
+    let _ = state.ingest("GUILD_CREATE", g3, "!", 3u64)
+    assert state.cache.guilds.entries.len() == 2u64 && state.cached_guild("3") is .Some(_)
+    let .Ok(m1) = decode_json(r#"{"id":"100","channel_id":"10","guild_id":"1","author":{"id":"7"},"content":"secret-body","timestamp":"2026"}"#) else { assert false; return }
+    let .Ok(m2) = decode_json(r#"{"id":"101","channel_id":"10","guild_id":"1","author":{"id":"7"},"content":"second","timestamp":"2026"}"#) else { assert false; return }
+    let .Ok(m3) = decode_json(r#"{"id":"102","channel_id":"10","guild_id":"1","author":{"id":"7"},"content":"third","timestamp":"2026"}"#) else { assert false; return }
+    let _ = state.ingest("MESSAGE_CREATE", m1, "!", 10u64)
+    let _ = state.ingest("MESSAGE_CREATE", m2, "!", 11u64)
+    let _ = state.ingest("MESSAGE_CREATE", m3, "!", 12u64)
+    assert state.cache.messages.entries.len() == 2u64
+    let before_delete = state.cache.stats()
+    assert before_delete.total_evictions >= 2u64
+    let .Ok(del) = decode_json(r#"{"id":"10","guild_id":"1"}"#) else { assert false; return }
+    let _ = state.ingest("CHANNEL_DELETE", del, "!", 20u64)
+    let after_delete = state.cache.stats()
+    assert after_delete.total_invalidations > before_delete.total_invalidations
+    assert state.cached_message("10", "102") is .None
+    let json_before = state.cache_diagnostics_json()
+    assert json_before.contains("\"rest_epoch\"") && json_before.contains("\"cache_generation\"")
+    assert !json_before.contains("secret-body") && !json_before.contains("token")
+    let .Ok(ready) = decode_json(r#"{"user":{"id":"9","username":"bot"}}"#) else { assert false; return }
+    let _ = state.ingest("READY", ready, "!", 30u64)
+    assert state.cache_generation == 1u64 && state.cache.generation == 1u64 && state.cache.resets == 1u64
+    assert state.cache.messages.entries.len() == 0u64 && state.cache.guilds.entries.len() == 0u64
+    let after_ready = state.cache.stats()
+    assert after_ready.total_clears >= 12u64 && after_ready.total_invalidations >= 2u64
+    let diag = state.cache_diagnostics_json()
+    let .Ok(v) = decode_json(diag) else { assert false; return }
+    assert json_number(v, "cache_generation") == "1" && parse_u64(json_number(v, "rest_epoch")) > 2u64
+    let .Some(cache_v) = json_field(v, "cache") else { assert false; return }
+    assert json_number(cache_v, "resets") == "1"
+    let .Some(totals) = json_field(cache_v, "totals") else { assert false; return }
+    assert json_number(totals, "entries") == "0" && json_number(totals, "capacity") > "0"
+    // Reconnect consistency: a fresh READY clears, while later events repopulate bounded state.
+    let _ = state.ingest("GUILD_CREATE", g2, "!", 31u64)
+    assert state.cached_guild("2") is .Some(_)
+    assert state.cache.stats().total_entries <= 1_000u64
+}
+
+test "v020 bounded event queue enforces overflow policies caps and control priority" {
+    assert EventQueueConfig.validate(EventQueueConfig { cap: 0u64 }).is_err()
+    assert EventQueueConfig.validate(EventQueueConfig { cap: 4_097u64 }).is_err()
+    assert EventQueueConfig.validate(EventQueueConfig { cap: 2u64 }).is_ok()
+    let .Ok(drop_new) = BoundedEventQueue.new(EventQueueConfig { cap: 2u64, overflow: .DropNewest }) else { assert false; return }
+    assert drop_new.push(.Event, "MESSAGE_CREATE", "1", 1u64) is .Enqueued
+    assert drop_new.push(.Interaction, "INTERACTION_CREATE", "2", 2u64) is .Enqueued
+    assert drop_new.push(.Event, "MESSAGE_CREATE", "3", 3u64) is .DroppedNewest
+    assert drop_new.depth() == 2u64 && drop_new.saturated() && drop_new.dropped_newest == 1u64
+    let .Some(first) = drop_new.pop_next() else { assert false; return }
+    assert first.priority is .Interaction && first.key == "2"
+    let .Some(second) = drop_new.pop_next() else { assert false; return }
+    assert second.priority is .Event && second.key == "1" && drop_new.is_empty()
+
+    let .Ok(drop_old) = BoundedEventQueue.new(EventQueueConfig { cap: 2u64, overflow: .DropOldest }) else { assert false; return }
+    assert drop_old.push(.Event, "A", "1", 1u64) is .Enqueued
+    assert drop_old.push(.Event, "B", "2", 2u64) is .Enqueued
+    assert drop_old.push(.Interaction, "C", "3", 3u64) is .EvictedOldest
+    assert drop_old.evicted_oldest == 1u64 && drop_old.depth() == 2u64
+    let .Some(a) = drop_old.pop_next() else { assert false; return }
+    assert a.kind == "C" && a.priority is .Interaction
+    let .Some(b) = drop_old.pop_next() else { assert false; return }
+    assert b.kind == "B"
+
+    let .Ok(control) = BoundedEventQueue.new(EventQueueConfig { cap: 2u64, overflow: .DropNewest }) else { assert false; return }
+    let _ = control.push(.Event, "E1", "1", 1u64)
+    let _ = control.push(.Event, "E2", "2", 2u64)
+    assert control.push(.Control, "READY", "r", 3u64) is .EvictedLowerPriority
+    assert control.evicted_priority == 1u64 && control.depth() == 2u64
+    assert control.push(.Control, "RESUMED", "r2", 4u64) is .EvictedLowerPriority
+    assert control.depth() == 2u64 && control.items[0].priority is .Control && control.items[1].priority is .Control
+    assert control.push(.Control, "SHUTDOWN", "r3", 5u64) is .DroppedNewest
+    assert control.depth() == 2u64 && control.high_water == 2u64
+    let .Some(c1) = control.pop_next() else { assert false; return }
+    assert c1.kind == "READY" && c1.priority is .Control
+    let .Some(c2) = control.pop_next() else { assert false; return }
+    assert c2.kind == "RESUMED"
+
+    let .Ok(rej) = BoundedEventQueue.new(EventQueueConfig { cap: 1u64, overflow: .Reject }) else { assert false; return }
+    assert rej.push(.Event, "E", "1", 1u64) is .Enqueued
+    assert rej.push(.Event, "E2", "2", 2u64) is .Rejected
+    assert rej.rejected == 1u64 && rej.depth() == 1u64
+    assert rej.push(.Control, "READY", "r", 3u64) is .EvictedLowerPriority
+    assert rej.push(.Control, "RESUMED", "r2", 4u64) is .Rejected
+    assert rej.depth() == 1u64 && rej.rejected == 2u64
+    let long_key = std.text.repeat("k", 300u64)
+    let _ = rej.clear()
+    let _ = rej.push(.Event, "E", long_key, 5u64)
+    assert rej.items[0].key.len() == 131u64 && std.text.char_count(rej.items[0].key) <= 131u64
+    assert rej.push(.Event, "TMP", "tmp", 6u64) is .Rejected
+    let _ = rej.push(.Control, "READY", "keep", 7u64)
+    assert rej.remove_kind("TMP") >= 0u64
+    let diag = rej.diagnostics_json()
+    let .Ok(v) = decode_json(diag) else { assert false; return }
+    assert json_number(v, "capacity") == "1" && json_number(v, "depth") == "1" && json_bool(v, "saturated")
+    assert json_str(v, "overflow") == "reject" && !diag.contains("kkkkkkkkkk") && !diag.contains("token")
+}
+
+test "v020 stream state queue integration reports bounded queue metrics" {
+    let state = StreamState {}
+    assert state.configure_event_queue(EventQueueConfig { cap: 2u64, overflow: .DropNewest }).is_ok()
+    let .Ok(m1) = decode_json(r#"{"id":"10","channel_id":"20","guild_id":"30","author":{"id":"40"},"content":"hello","timestamp":"2026"}"#) else { assert false; return }
+    let .Ok(m2) = decode_json(r#"{"id":"11","channel_id":"20","guild_id":"30","author":{"id":"40"},"content":"second","timestamp":"2026"}"#) else { assert false; return }
+    let .Ok(m3) = decode_json(r#"{"id":"12","channel_id":"20","guild_id":"30","author":{"id":"40"},"content":"third","timestamp":"2026"}"#) else { assert false; return }
+    let intents = INTENT_GUILD_MESSAGES
+    let _ = state.ingest_queued("MESSAGE_CREATE", m1, "!", 1u64, intents, .Event)
+    let _ = state.ingest_queued("MESSAGE_CREATE", m2, "!", 2u64, intents, .Event)
+    let _ = state.ingest_queued("MESSAGE_CREATE", m3, "!", 3u64, intents, .Event)
+    assert state.events.depth() == 2u64 && state.events.dropped_newest == 1u64
+    let _ = state.ingest_queued("MESSAGE_CREATE", m1, "!", 4u64, 0u64, .Event)
+    assert state.events.depth() == 2u64
+    let .Ok(ready) = decode_json(r#"{"user":{"id":"9","username":"bot"}}"#) else { assert false; return }
+    let _ = state.ingest_queued("READY", ready, "!", 5u64, intents, .Control)
+    assert state.events.depth() == 2u64 && state.events.pushes_control == 1u64
+    assert state.events.evicted_priority == 1u64
+    let diag = state.queue_diagnostics_json()
+    let .Ok(v) = decode_json(diag) else { assert false; return }
+    assert json_number(v, "capacity") == "2" && json_number(v, "depth") == "2" && json_number(v, "high_water") == "2"
+    assert json_number(v, "dropped_newest") == "1" && json_number(v, "evicted_priority") == "1"
+    let .Some(by) = json_field(v, "depth_by_priority") else { assert false; return }
+    assert json_number(by, "control") == "1" && json_number(by, "event") == "1"
+    let .Some(popped) = state.events.pop_next() else { assert false; return }
+    assert popped.priority is .Control && popped.kind == "READY"
+    assert !diag.contains("hello") && !diag.contains("token")
+    // Queue memory never exceeds capacity even after repeated pressure.
+    for i in 0..50u64 { let _ = state.events.push(.Event, "SPAM", "k${i}", i) }
+    assert state.events.depth() <= state.events.config.cap
+}
+
+test "v020 slow handler budget classifies durations without identifiers" {
+    let budget = HandlerBudget.default()
+    assert HandlerBudget.validate(budget).is_ok()
+    assert HandlerBudget.validate(HandlerBudget { slow_ms: 0u64 }).is_err()
+    assert HandlerBudget.validate(HandlerBudget { slow_ms: 2_000u64, timeout_ms: 1_000u64 }).is_err()
+    assert HandlerBudget.validate(HandlerBudget { timeout_ms: 60_001u64 }).is_err()
+    let stats = SlowHandlerStats {}
+    assert stats.record(10u64, budget) == "ok"
+    assert stats.record(1_000u64, budget) == "slow"
+    assert stats.record(5_000u64, budget) == "timeout"
+    assert stats.samples == 3u64 && stats.slow == 1u64 && stats.timed_out == 1u64
+    assert stats.total_ms == 6_010u64 && stats.max_ms == 5_000u64
+    let j = stats.json()
+    let .Ok(v) = decode_json(j) else { assert false; return }
+    assert json_number(v, "samples") == "3" && json_number(v, "slow") == "1" && json_number(v, "timed_out") == "1"
+    assert !j.contains("token") && !j.contains("user")
+}

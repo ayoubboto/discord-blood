@@ -265,6 +265,50 @@ pub struct StreamState {
     pub rest_epoch: u64 = 0,
     /// Number of READY frames this process has seen (see [[StreamState.session_ready]]).
     pub ready_count: u64 = 0,
+    /// Full cache reset generation; incremented on every fresh READY.
+    pub cache_generation: u64 = 0,
+    /// Opt-in bounded event queue for custom dispatch pipelines (see [[StreamState.ingest_queued]]).
+    pub events: BoundedEventQueue = BoundedEventQueue {},
+}
+
+/// Applies per-resource Gateway cache policies to this stream state.
+pub fn StreamState.configure_cache(mut state: StreamState, config: GatewayCacheConfig) -> Result<(), str> {
+    state.cache.configure(config)
+}
+
+/// Applies queue bounds/overflow policy to this stream state's opt-in event queue.
+pub fn StreamState.configure_event_queue(mut state: StreamState, config: EventQueueConfig) -> Result<(), str> {
+    state.events.configure(config)
+}
+
+/// Snapshot of the Gateway cache's policy, depth and invalidation counters.
+pub fn StreamState.cache_stats(state: StreamState) -> GatewayCacheStats {
+    state.cache.stats()
+}
+
+/// Identifier-free cache and queue diagnostics for one stream/session, safe for logs.
+pub fn StreamState.cache_diagnostics_json(state: StreamState) -> str {
+    let out: str = std.text.with_capacity(2048u64)
+    out.push("{\"rest_epoch\":${state.rest_epoch},\"ready_count\":${state.ready_count},\"cache_generation\":${state.cache_generation}")
+    out.push(",\"cache\":${state.cache.diagnostics_json()}")
+    out.push(",\"names\":${state.names.stats().json()}}")
+    out
+}
+
+/// Identifier-free event queue saturation/depth diagnostics for this stream.
+pub fn StreamState.queue_diagnostics_json(state: StreamState) -> str {
+    state.events.diagnostics_json()
+}
+
+/// Ingests an event through the normal cache/collector path and, when allowed by `intents`,
+/// enqueues a bounded reference in the opt-in priority event queue. The event itself is
+/// returned to the caller; only kind/key metadata (truncated) is retained in the queue.
+pub fn StreamState.ingest_queued(mut state: StreamState, t: str, d: std.json.Value, prefix: str, now: u64, intents: u64, priority: EventPriority) -> Option<Event> {
+    if !gateway_event_allowed(intents, t) { return .None }
+    let .Some(e) = state.ingest(t, d, prefix, now) else { return .None }
+    let key = if e.id.len() > 0u64 { e.id.clone() } else if e.channel.len() > 0u64 { e.channel.clone() } else { e.guild.clone() }
+    let _ = state.events.push(priority, t, key, now)
+    .Some(e)
 }
 
 /// Ingest only when `intents` can deliver event `t`; events with no associated intent are always
@@ -276,6 +320,7 @@ pub fn StreamState.ingest_filtered(mut state: StreamState, t: str, d: std.json.V
 
 pub fn StreamState.ingest(mut state: StreamState,t: str,d: std.json.Value,prefix: str,now: u64) -> Option<Event> {
     if invalidates_rest_cache(t) { state.rest_epoch += 1u64 }
+    if t == "READY" { state.cache_generation += 1u64 }
     let .Some(e) = event_from(t,d,prefix) else { return .None }
     state.cache.apply(t,d,e,now)
     if t == "READY" || t == "GUILD_DELETE" { state.names.entries = [] }
