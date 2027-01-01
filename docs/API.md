@@ -114,6 +114,24 @@ form-encoded and tested offline with deterministic stubs. See [OAUTH2.md](OAUTH2
 - **Redaction:** OAuth2 client/token/error/PKCE/callback `Show` and error parsing redact
   credentials before truncation.
 
+## OAuth2 callback and current-authorization additions (v0.19 development, additive)
+
+- **Authorization URL and callback validation:** public clients must use PKCE and cannot request
+  `role_connections.write`; PKCE also rejects `role_connections.write`, and
+  `applications.commands.update` remains client-credentials-only. `OAuth2Callback.parse_query`,
+  `OAuth2Callback.validate(callback, expected_state)` and `oauth2_validate_callback_query`
+  reject duplicate/conflicting/oversized/malformed callback parameters, require exact issuer
+  `https://discord.com` and matching non-empty state, map authorization errors to bounded redacted
+  `OAuth2Error`s and redact callback `Show` output.
+- **Current authorization and application:** `OAuth2Authorization` (`application_id`,
+  `application_name`, `application_icon`, `application_description`, `scopes`, `expires`,
+  optional `user`, `has_scope`), `Rest.oauth2_authorization()` (`GET /oauth2/@me`, Bearer client
+  only), `OAuth2Token.authorization()` and `Rest.oauth2_application()`
+  (`GET /oauth2/applications/@me`, bot-token client only). Bot/Bearer mismatches fail locally;
+  all tests use deterministic HTTP stubs and no live Discord request was performed.
+- **Redaction:** OAuth2 client/token/error/PKCE/callback `Show` and error parsing redact
+  credentials before truncation.
+
 ## Blood 0.0.30 compiler migration (v0.18.0-preview published)
 
 Blood 0.0.30 (published `v0.18.0-preview` pre-release) preserves the public API and optional-provider boundaries. The migration moves the six official `.Blood` lockfile packages from `e81cbcb1b714` (`v0.0.29`) to `c28f09053cb2` (`v0.0.30`) with unchanged content hashes; aligns release-facing `bdiscord`, CLI, showcase, core/voice benchmark packages, optional voice/audio/music packages and applicable release-facing examples (`examples/music-bot*`, `examples/voice-*`) to `0.18.0` (`VERSION_TRIPLE = "0.18.0"`), while independent helper/demo/benchmark manifests retain `0.1.0`; and requires Blood 0.0.30 in production preflight, CI and docs. Stricter ownership/borrowing rules in 0.0.30 required no SDK source changes. The 0.18.0 additions are detailed below; `bdiscord new` defaults to `v0.18.0-preview` and generates a Blood 0.0.30 project. Offline verification on Windows x86-64: full 36-package check ok, `0 lint findings`, **955/955 unique tests passed** = **933/933 pure/offline** + **22/22 strict native** (23 new regression tests over the 932-test baseline, zero baseline tests removed; strict native run in an isolated temporary copy with verified official libdave 1.3.0 and libopus 1.6.1 plus FFmpeg 9.0.1), **87/87** benchmark availability, production **27 pure + 1 strict native**, voice **115/115**, music-bot **7/7**, CLI/showcase versions `0.18.0`, scaffold/consumer/deploy fixtures, Opus/DAVE/FFmpeg consumers, production preflight **11/11 positive**, isolated 76-test bot copy, archive extraction/smoke and documentation/hygiene checks pass. **No live Discord operation was performed under Blood 0.0.30**; historical M7-B (0.0.26) and M7-C Phase C (0.0.28) live evidence remains the only live record, M7-C Phase D is paused and broader live checks remain UNVERIFIED. See [MIGRATION-0.0.30.md](MIGRATION-0.0.30.md), [release-notes-0.18.0-preview.md](release-notes-0.18.0-preview.md) and [TESTING.md](TESTING.md).

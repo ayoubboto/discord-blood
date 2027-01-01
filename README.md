@@ -34,6 +34,9 @@
 > [!NOTE]
 > **Preview release:** `v0.18.0-preview` requires **Blood 0.0.30** and is verified offline on Windows x86-64: **955/955 unique tests passing** (**933/933 pure/offline** + **22/22 strict native**). Strict native tests used verified official libdave 1.3.0 and libopus 1.6.1 in an isolated environment (not committed or bundled) with FFmpeg 9.0.1. No live Discord operation has been performed under Blood 0.0.29 or Blood 0.0.30. See [Performance and verification](#performance-and-verification) and the [release notes](docs/release-notes-0.18.0-preview.md).
 
+> [!NOTE]
+> **Unreleased `v0.19.0-preview` development (PRs #38–#47, reviewed and reconciled):** no merge, tag or publication yet. Source inventory is **1011 unique tests = 989 pure/offline + 22 strict native**; the final local-receipt deadline correction passed focused `v019` regression **56/56** and the consolidated pure/offline lane executed **989/989 passed** with **38-package** `blood check` ok and `blood lint` 0 findings. The 22 strict native tests remain in source but were **not rerun** in this correction batch, so no "1011 passing" claim is made. This is separate from the published `v0.18.0-preview` evidence below; no live Discord operation was performed.
+
 Discord Blood is a Blood-native SDK and CLI for building Discord bots and tools. It is designed for Blood developers who want typed APIs, deterministic offline testing and an offline-first workflow, with optional native-backed voice and audio when needed. The core SDK provides REST and Gateway clients, typed slash commands, Components V2, modals, interaction collectors, permission checks, bounded state, scheduled tasks, structured logging, diagnostics and moderation helpers. Ordinary bots need no voice stack: encrypted voice, Opus audio, FFmpeg conversion and music controls live in optional packages that isolate native providers.
 
 ## Quick start
@@ -344,7 +347,7 @@ The example also includes `/leave`, `/shuffle`, `/repeat`, `/remove`, `/move`, `
 | Status | Scope |
 | --- | --- |
 | **Implemented** | Voice lifecycle and transport, DAVE provider integration and frame encryption, Opus/FFmpeg provider packages, media transport, bounded audio playback, music queue/player/policy/runtime, 17-command example and Components V2 panel. |
-| **Offline-tested** | Windows x86-64 under Blood 0.0.30: **955/955 unique tests passed** (933 pure/offline + 22 strict native), including voice 115/115, music-bot-core 10/10, music-bot 7/7, production 27 pure + 1 native; optional Opus/DAVE/FFmpeg consumers passed; production preflight 11/11 positive with verified official libdave 1.3.0 and libopus 1.6.1 in an isolated environment; all 20 music simulator scenarios true; 87/87 benchmark availability verified. |
+| **Offline-tested** | Published `v0.18.0-preview` evidence: Windows x86-64 under Blood 0.0.30 **955/955 unique tests passed** (933 pure/offline + 22 strict native), including voice 115/115, music-bot-core 10/10, music-bot 7/7, production 27 pure + 1 native; optional Opus/DAVE/FFmpeg consumers passed; production preflight 11/11 positive with verified official libdave 1.3.0 and libopus 1.6.1 in an isolated environment; all 20 music simulator scenarios true; 87/87 benchmark availability verified. The unreleased v0.19 correction batch did not rerun voice/native/consumer lanes. |
 | **Historical live evidence** | M7-B minimal live verification (Blood 0.0.26): DAVE protocol 1 handshake, encrypted generated-tone playback confirmed audible by the operator, clean bounded shutdown and guarded cleanup. M7-C Phase C short encrypted playback smoke (Blood 0.0.28): DAVE protocol 1, `aead_aes256_gcm_rtpsize`, audible synthetic Demo Tone, 938 equal frames played/encrypted/sent and clean bounded shutdown. **No live Discord operation was performed under Blood 0.0.29 or Blood 0.0.30.** |
 | **Unverified / not implemented** | Broader live slash/panel controls, live reconnect/RESUME, second-participant/authorization cases, moderator/DJ roles, multi-guild live playback and extended live playback; audio receive/recording; streaming-service or external URL playback; Linux and macOS. Blood TLS/crypto remain unaudited, and no independent security audit or production certification is claimed. |
 
@@ -423,7 +426,17 @@ On Windows, run `.\bdiscord.exe`. The CLI reports `bdiscord 0.18.0` and provides
 
 ## Performance and verification
 
-Verified offline on Windows x86-64 with Blood 0.0.30 for the published `v0.18.0-preview` pre-release:
+### Unreleased `v0.19.0-preview` development batch (PRs #38–#47)
+
+| Check | Result |
+| --- | --- |
+| Workspace checks | `blood check` ok and `blood lint` **0 findings** across **38 packages** on the local consolidated integration candidate |
+| Executed offline lane | Consolidated pure/offline **989/989 passed** (`picked=989 executed=989 passed=989 failed=0 skipped=0 refused=0`); focused `v019` regression **56/56 passed** |
+| Source inventory | **1011 unique tests = 989 pure/offline + 22 strict native** (recalculated from source selectors; includes review regressions for #38–#47, legacy manual `Command` trait compatibility, local-receipt deadline regressions and companion batch tests) |
+| Strict native / benchmarks / soak / live | 22 strict native tests preserved in source but **not rerun** for this correction batch; no benchmark campaign or soak; no live Discord/OAuth2/endpoint-registration operation; no claim of 1011 passing |
+| Scope | HTTP interactions and signed Webhook Events (bounded replay/delivery dedupe and retry semantics, local-receipt bounded pending waiting or explicit failure without 202 acknowledgements), OAuth2 framework with callback validation and `/oauth2/@me` endpoints, widget PNG/invite CSV/role connections, scoped autocomplete metadata/validation, bounded pagination collectors with hard limits and timestamp-tie handling, hardened structured error diagnostics, scoped Gateway cache corrections |
+
+Published `v0.18.0-preview` evidence below remains separate and unchanged. Verified offline on Windows x86-64 with Blood 0.0.30 for the published `v0.18.0-preview` pre-release:
 
 | Check | Result |
 | --- | --- |

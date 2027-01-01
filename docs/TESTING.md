@@ -1,5 +1,66 @@
 # Testing
 
+## v0.19.0-preview development verification snapshot (unreleased, PRs #38–#47)
+
+> **Status:** unreleased development candidate after independent review corrections for PRs
+> #38–#42 and companion batch PRs #43–#47; no merge, release tag or publication has occurred.
+> The section below the divider remains the preserved published `v0.18.0-preview` evidence.
+
+| Line | Source unique tests | Pure/offline source | Strict native source | Executed in this correction batch |
+| --- | --- | --- | --- | --- |
+| Unreleased `v0.19.0-preview` development (PRs #38–#47) | **1011** | **989** | **22** | Focused `v019` regression **56/56 passed**; consolidated pure/offline lane **989/989 passed** (`picked=989 executed=989 passed=989 failed=0 skipped=0 refused=0`); strict native **22 not rerun**; **no claim of 1011 passing** |
+
+- **Correction results:** 38-package `blood check` ok and `blood lint` 0 findings after the local
+  receipt response-budget correction. Source inventory recalculated by listing the same CI package
+  selectors: **989 pure/offline + 22 strict native = 1011 unique** (published `v0.18.0-preview`
+  was 955 unique = 933 pure/offline + 22 strict native; the unreleased batch adds 56 new
+  pure/offline tests, including review regressions for #38–#47, OAuth2 callback
+  validation/endpoints/redaction, scoped autocomplete metadata and effectful prechecks plus legacy
+  manual `Command` trait compatibility, direct pagination hard limits/member dedupe/timestamp ties,
+  structured-error hardening and HTTP-interaction/Webhook-Events local-receipt duplicate-wait
+  deadline regressions for accepted future/past/normal timestamps, exhausted budgets and
+  completion within budget). The final correction was verified with focused `v019` regression
+  **56/56 passed**, workspace check/lint, the earlier independent consumer compile using the
+  original v0.18.0 `Command` trait contract, and the final consolidated pure/offline suite
+  **989/989 passed** on the integrated candidate. No benchmark campaign, soak, native-provider
+  consumer run or live Discord operation was performed for this correction batch.
+- **Review corrections covered:** #38 MESSAGE-menu snapshot kind guard; #39 guild/parent message
+  scope cleanup after channel/thread cache eviction; #40 bounded HTTP interaction duplicate
+  suppression (cached replay, no empty 202 responses, bounded waiting during concurrent pending
+  handlers up to the remaining 3-second response budget measured from local monotonic receipt
+  time with clock readings refreshed after validation/locks/waiting and explicit 500 failure on
+  expiry, explicit failure for oversized cached responses/capacity exhaustion/completion-recording
+  failures, protected pending reservations, replay-window retention, body-limit precheck and
+  narrowed mutex scope, with deterministic regressions for accepted future/past/normal timestamps
+  and exhausted budgets); #42 official SDK DM (`channel.id` fallback without duplicate
+  `channel_id`) and lobby-delete payload shapes without weakening `Message.parse`, documented
+  ISO8601 timestamp validation, bounded delivery-state deduplication (204 confirmed success and
+  duplicate success, no 202 pending acknowledgement, local-monotonic-receipt bounded waiting or
+  explicit 500 failure for pending deliveries with expired budgets failing promptly, protected
+  pending reservations/capacity handling, completion-recording failure release, failure release
+  for legitimate retries, 660 s retention > 10-minute retry window, plus accepted future/past/
+  normal timestamp and exhausted-budget regressions) and explicit delivery limitations; #43
+  public-client PKCE enforcement, `role_connections.write` rejection for
+  public/PKCE flows, authorization callback query validation, redaction before truncation and
+  `/oauth2/@me` / `/oauth2/applications/@me` helpers; #44 restored the original v0.18.0 `Command`
+  trait contract (`command_spec()` and `from_context(ctx)` only, no required autocomplete method),
+  computes flat/scoped autocomplete metadata from `T.command_spec()` via
+  `command_autocomplete_option_names`/`command_autocomplete_scopes`, preserves focused-option
+  validation before middleware/cooldown in pure and effectful paths plus simulator
+  subcommand/options/`--value` semantics, and adds a legacy manual-Command compatibility
+  regression; #45 direct
+  `PageCollector` hard-limit enforcement, archived-thread member dedupe by `(thread id, user id)`
+  and fail-closed identical-timestamp cursor handling; #46 consistent field-code/kind redaction,
+  post-redaction truncation flags and bounded serialization of manually constructed errors; #47
+  documentation reconciliation separating published v0.18 evidence from unreleased v0.19
+  development.
+- **Published `v0.18.0-preview` evidence below remains unchanged:** 955/955 unique tests passed
+  (933/933 pure/offline + 22/22 strict native), 36 packages, 87 benchmark availability. Do not
+  combine the published v0.18 strict-native run with the unreleased v0.19 pure/offline run as a
+  single "all passed" claim.
+
+---
+
 ## v0.18.0-preview release verification (Windows x86-64, Blood 0.0.30, offline)
 
 > **Status:** `v0.18.0-preview` is published as the current GitHub pre-release on Blood 0.0.30 from integrated `main` `0630f6469d676a46366587f09b7a3202d166cae3`. The previous published pre-release remains `v0.17.0-preview` on Blood 0.0.29; historical records below are preserved and annotated where the earlier test-count accounting was corrected. See [release-notes-0.18.0-preview.md](release-notes-0.18.0-preview.md) and [MIGRATION-0.0.30.md](MIGRATION-0.0.30.md).

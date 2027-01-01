@@ -1,6 +1,6 @@
-# Gateway event coverage (v0.16.0-preview)
+# Gateway event coverage (v0.19.0-preview development)
 
-Coverage audited against the official Discord Gateway event list for the 0.16.0 M4 checkpoint (2026-12-29) and rechecked for the M6 release candidate. The SDK keeps the existing Gateway loop, heartbeat priority, RESUME, session-start budgets and rate limiting unchanged. M4 adds typed event models/accessors, intent metadata/filtering, bounded cache consistency and safe handling of unknown or optional fields. The Blood 0.0.26 migration fixed partial `MESSAGE_UPDATE`/`GUILD_UPDATE` cache merges, and M6 retains bounded cache/collector cleanup and malformed-event regressions. Gateway WebSocket compression remains unsupported because `http.WsConn` exposes no compression negotiation.
+Coverage rechecked against the official Discord Gateway event list on 2027-01-01; the original matrix was audited for the M4 checkpoint (2026-12-29). The current published baseline is `v0.18.0-preview` on Blood 0.0.30; `v0.19.0-preview` is in development. The SDK keeps the Gateway loop, heartbeat priority, RESUME, session-start budgets and rate limiting unchanged. Typed event models/accessors, intent metadata/filtering, bounded cache consistency and safe handling of unknown or optional fields are preserved from M4/M6; the Blood 0.0.30 baseline adds v0.18 gateway/cache fixes, and v0.19 development extends partial cache merges and scoped invalidation (see the cache consistency section). Optional voice/DAVE packages consume `VOICE_STATE_UPDATE`/`VOICE_SERVER_UPDATE` through the explicit Gateway bridge without moving native code into core `bdiscord`. Gateway WebSocket compression remains unsupported because `http.WsConn` exposes no compression negotiation.
 
 ## Event matrix
 
@@ -81,7 +81,8 @@ Coverage audited against the official Discord Gateway event list for the 0.16.0 
 
 The transport uses `http.WsConn`. Its documented API does not expose zlib/zstd WebSocket compression negotiation, and the SDK does not send the Gateway `compress` query parameter or claim compressed payload support. Compression remains unsupported and is not advertised; adding it would require a transport/compiler capability that is not present in this milestone. Gateway reliability, heartbeat priority, RESUME, session-start budgets and rate limiting are unchanged.
 
-## M4 verification
+## Verification
 
-- `apps/bdiscord/m4_v016_tests.blood` covers the new typed models/accessors, unknown-event capture, intent metadata/filtering, cache updates/invalidation and opcode 8 member-request validation/encoding.
-- `apps/bdiscord-bench/bench.blood` adds `bench_gateway_ingest_message` and `bench_gateway_event_parse_chunk`; the 51 existing benchmarks are preserved.
+- `apps/bdiscord/m4_v016_tests.blood` covers the M4 typed models/accessors, unknown-event capture, intent metadata/filtering, cache updates/invalidation and opcode 8 member-request validation/encoding.
+- v0.19 development adds `apps/bdiscord/gateway_cache_tests.blood` for bounded partial merges, scoped `GUILD_DELETE` invalidation, deletion consistency and eviction-before-delete coverage (cached message guild/parent scope metadata removes stale messages even after channel/thread cache eviction while preserving other guilds and bounded caps); the existing cache and event tests remain unchanged. No authenticated live Gateway session was run for v0.18 or v0.19 development.
+- `apps/bdiscord-bench/bench.blood` includes the M4 `bench_gateway_ingest_message` and `bench_gateway_event_parse_chunk` benchmarks; the current workspace benchmark inventory is recorded in `PERFORMANCE.md`.
