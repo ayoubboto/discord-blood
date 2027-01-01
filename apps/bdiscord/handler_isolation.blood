@@ -1,0 +1,204 @@
+/// Bounded user-event handler queue and timing helpers. Effectful non-interaction events are
+/// isolated from interaction/ack workers with an explicit capacity, overflow policy, priority
+/// and bounded concurrency; default single-worker event execution preserves FIFO ordering.
+namespace bdiscord;
+
+pub struct QueuedEffectJob {
+    pub priority: EventPriority = EventPriority.Event,
+    pub sequence: u64 = 0u64,
+    pub enqueued_ms: u64 = 0u64,
+    pub job: EffectJob = EffectJob {},
+}
+
+pub struct HandlerQueueState {
+    pub config: EventQueueConfig = EventQueueConfig {},
+    pub items: Vec<QueuedEffectJob> = [],
+    pub next_sequence: u64 = 1u64,
+    pub high_water: u64 = 0u64,
+    pub enqueued: u64 = 0u64,
+    pub popped: u64 = 0u64,
+    pub dropped_newest: u64 = 0u64,
+    pub evicted_oldest: u64 = 0u64,
+    pub evicted_priority: u64 = 0u64,
+    pub rejected: u64 = 0u64,
+    pub pushes_control: u64 = 0u64,
+    pub pushes_interaction: u64 = 0u64,
+    pub pushes_event: u64 = 0u64,
+}
+
+pub fn handler_queue_new(config: EventQueueConfig) -> std.sync.Shared<std.sync.Mutex<HandlerQueueState>> {
+    std.sync.Shared.new_mutex<HandlerQueueState>(HandlerQueueState { config: config })
+}
+
+pub fn handler_queue_release(move state: std.sync.Shared<std.sync.Mutex<HandlerQueueState>>) {
+    std.sync.Shared.release_mutex<HandlerQueueState>(move state)
+}
+
+priv fn hq_rank(p: EventPriority) -> u64 {
+    if p is .Control { return 0u64 }
+    if p is .Interaction { return 1u64 }
+    2u64
+}
+
+priv fn hq_lower_index(s: HandlerQueueState) -> Option<u64> {
+    let found: Option<u64> = .None
+    let best_rank: u64 = 3u64
+    for i in 0..s.items.len() {
+        let p = s.items[i].priority
+        if p is .Control { continue }
+        let rank = hq_rank(p)
+        if found is .None || rank < best_rank {
+            found = .Some(i)
+            best_rank = rank
+        }
+    }
+    found
+}
+
+priv fn hq_oldest_non_control(s: HandlerQueueState) -> Option<u64> {
+    for i in 0..s.items.len() {
+        if !(s.items[i].priority is .Control) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn hq_remove(mut s: HandlerQueueState, idx: u64) {
+    let kept: Vec<QueuedEffectJob> = []
+    for i in 0..s.items.len() {
+        if i != idx { kept.push(s.items[i].clone()) }
+    }
+    s.items = kept
+}
+
+priv fn hq_append(mut s: HandlerQueueState, item: QueuedEffectJob) {
+    if item.priority is .Control { s.pushes_control += 1u64 }
+    else if item.priority is .Interaction { s.pushes_interaction += 1u64 }
+    else { s.pushes_event += 1u64 }
+    s.items.push(item.clone())
+    s.enqueued += 1u64
+    if s.items.len() > s.high_water { s.high_water = s.items.len() }
+}
+
+/// Pushes one effect job through the bounded handler queue. Control priority is protected from
+/// lower-priority eviction; DropOldest evicts the oldest non-control entry; Reject fails closed.
+pub fn handler_queue_push(
+    state: std.sync.Shared<std.sync.Mutex<HandlerQueueState>>,
+    job: EffectJob,
+    priority: EventPriority,
+    now_ms: u64,
+) -> QueuePushOutcome {
+    std.sync.Shared.with_mutex<HandlerQueueState, QueuePushOutcome>(state, |mut s: HandlerQueueState| -> QueuePushOutcome {
+        let seq = s.next_sequence
+        s.next_sequence += 1u64
+        let item = QueuedEffectJob { priority: priority, sequence: seq, enqueued_ms: now_ms, job: job.clone() }
+        if s.config.cap == 0u64 {
+            s.rejected += 1u64
+            return .Rejected
+        }
+        if s.items.len() < s.config.cap {
+            hq_append(mut s, item)
+            return .Enqueued
+        }
+        if priority is .Control {
+            if hq_lower_index(s) is .Some(idx) {
+                hq_remove(mut s, idx)
+                s.evicted_priority += 1u64
+                hq_append(mut s, item)
+                return .EvictedLowerPriority
+            }
+            if s.config.overflow is .Reject {
+                s.rejected += 1u64
+                return .Rejected
+            }
+            if s.config.overflow is .DropNewest {
+                s.dropped_newest += 1u64
+                return .DroppedNewest
+            }
+            hq_remove(mut s, 0u64)
+            s.evicted_oldest += 1u64
+            hq_append(mut s, item)
+            return .EvictedOldest
+        }
+        if s.config.overflow is .Reject {
+            s.rejected += 1u64
+            return .Rejected
+        }
+        if s.config.overflow is .DropNewest {
+            s.dropped_newest += 1u64
+            return .DroppedNewest
+        }
+        if hq_oldest_non_control(s) is .Some(idx) {
+            hq_remove(mut s, idx)
+            s.evicted_oldest += 1u64
+            hq_append(mut s, item)
+            return .EvictedOldest
+        }
+        s.dropped_newest += 1u64
+        .DroppedNewest
+    })
+}
+
+/// Pops the highest-priority job (FIFO within priority); single worker preserves event order.
+pub fn handler_queue_pop(state: std.sync.Shared<std.sync.Mutex<HandlerQueueState>>) -> Option<EffectJob> {
+    std.sync.Shared.with_mutex<HandlerQueueState, Option<EffectJob>>(state, |mut s: HandlerQueueState| -> Option<EffectJob> {
+        if s.items.len() == 0u64 { return .None }
+        let best: u64 = 0u64
+        let best_rank: u64 = hq_rank(s.items[0].priority)
+        for i in 1..s.items.len() {
+            let rank = hq_rank(s.items[i].priority)
+            if rank < best_rank {
+                best = i
+                best_rank = rank
+            }
+        }
+        let job = s.items[best].job.clone()
+        hq_remove(mut s, best)
+        s.popped += 1u64
+        .Some(job)
+    })
+}
+
+pub fn handler_queue_len(state: std.sync.Shared<std.sync.Mutex<HandlerQueueState>>) -> u64 {
+    std.sync.Shared.with_mutex<HandlerQueueState, u64>(state, |mut s: HandlerQueueState| -> u64 { s.items.len() })
+}
+
+/// Clears queued event jobs during cooperative shutdown and returns the number discarded.
+pub fn handler_queue_clear(state: std.sync.Shared<std.sync.Mutex<HandlerQueueState>>) -> u64 {
+    std.sync.Shared.with_mutex<HandlerQueueState, u64>(state, |mut s: HandlerQueueState| -> u64 {
+        let n = s.items.len()
+        s.items = []
+        n
+    })
+}
+
+/// Identifier-free queue diagnostics (depth/capacity/saturation/overflow counters only).
+pub fn handler_queue_diagnostics_json(state: std.sync.Shared<std.sync.Mutex<HandlerQueueState>>) -> str {
+    std.sync.Shared.with_mutex<HandlerQueueState, str>(state, |mut s: HandlerQueueState| -> str {
+        let ctl: u64 = 0u64
+        let inter: u64 = 0u64
+        let evs: u64 = 0u64
+        for item in s.items.view_of() {
+            if item.priority is .Control { ctl += 1u64 }
+            else if item.priority is .Interaction { inter += 1u64 }
+            else { evs += 1u64 }
+        }
+        let cap = s.config.cap
+        let ratio: u64 = if cap == 0u64 { 1_000u64 } else { s.items.len() * 1_000u64 / cap }
+        let out: str = std.text.with_capacity(384u64)
+        out.push("{\"capacity\":${cap},\"depth\":${s.items.len()},\"high_water\":${s.high_water},\"saturated\":${if s.items.len() >= cap && cap > 0u64 { "true" } else { "false" }}")
+        out.push(",\"saturation_permille\":${ratio},\"overflow\":${json_string(overflow_policy_label(s.config.overflow))}")
+        out.push(",\"enqueued\":${s.enqueued},\"popped\":${s.popped},\"dropped_newest\":${s.dropped_newest},\"evicted_oldest\":${s.evicted_oldest},\"evicted_priority\":${s.evicted_priority},\"rejected\":${s.rejected}")
+        out.push(",\"depth_by_priority\":{\"control\":${ctl},\"interaction\":${inter},\"event\":${evs}}")
+        out.push(",\"accepted_by_priority\":{\"control\":${s.pushes_control},\"interaction\":${s.pushes_interaction},\"event\":${s.pushes_event}}}")
+        out
+    })
+}
+
+/// Cooperative short pause for event worker polling; blocks the worker thread for a bounded
+/// real interval without advancing a simulated clock and without spawning tasks.
+pub fn handler_queue_pause(ms: u64) {
+    let wait_ns = if ms == 0u64 { 1_000_000u64 } else { ms * 1_000_000u64 }
+    let flag = std.sync.WaitFlag.new()
+    let _ = flag.wait_timeout(wait_ns)
+    std.sync.WaitFlag.close(move flag)
+}

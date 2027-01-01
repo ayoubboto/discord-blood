@@ -19,6 +19,13 @@ pub struct RuntimeConfig {
     pub autocomplete_timeout_ms: u64 = 2_500u64,
     pub background_queue_capacity: u64 = 16u64,
     pub background_workers: u64 = 1u64,
+    /// Bounded queue for non-interaction user event handlers (isolated from interaction workers).
+    pub event_queue_capacity: u64 = 64u64,
+    /// Bounded event-handler concurrency. Default 1 preserves FIFO event ordering.
+    pub event_workers: u64 = 1u64,
+    pub event_overflow: OverflowPolicy = OverflowPolicy.DropNewest,
+    /// Handler duration threshold for slow-handler metrics.
+    pub handler_slow_ms: u64 = 1_000u64,
 }
 
 pub fn RuntimeConfig.default() -> RuntimeConfig { RuntimeConfig {} }
@@ -36,6 +43,9 @@ pub fn RuntimeConfig.validate(c: RuntimeConfig) -> Result<(), str> {
     if c.autocomplete_timeout_ms < 100u64 || c.autocomplete_timeout_ms > 3_000u64 { return .Err("autocomplete_timeout_ms out of range") }
     if c.background_queue_capacity == 0u64 || c.background_queue_capacity > 256u64 { return .Err("background_queue_capacity out of range") }
     if c.background_workers == 0u64 || c.background_workers > 4u64 { return .Err("background_workers out of range") }
+    if c.event_queue_capacity == 0u64 || c.event_queue_capacity > 1_024u64 { return .Err("event_queue_capacity out of range") }
+    if c.event_workers == 0u64 || c.event_workers > 4u64 { return .Err("event_workers out of range") }
+    if c.handler_slow_ms == 0u64 || c.handler_slow_ms > 60_000u64 { return .Err("handler_slow_ms out of range") }
     .Ok(())
 }
 
@@ -242,6 +252,13 @@ pub struct EffectMetrics {
     pub rest_confirmed_failure: u64 = 0u64,
     pub rest_ambiguous: u64 = 0u64,
     pub rest_not_sent: u64 = 0u64,
+    pub event_queue_dropped: u64 = 0u64,
+    pub event_queue_evicted: u64 = 0u64,
+    pub event_queue_rejected: u64 = 0u64,
+    pub handler_samples: u64 = 0u64,
+    pub handlers_slow: u64 = 0u64,
+    pub handler_total_ms: u64 = 0u64,
+    pub handler_max_ms: u64 = 0u64,
 }
 
 priv shareable service EffectCount {
@@ -259,6 +276,8 @@ priv shareable service EffectCount {
     fn ownership_denied();
     fn middleware_denied();
     fn unfinished_effect_jobs(n: u64);
+    fn event_overflow(outcome: QueuePushOutcome);
+    fn handler_timing(elapsed_ms: u64, slow_ms: u64);
     fn snapshot() -> EffectMetrics;
     fn unfinished_snapshot() -> u64;
 }
@@ -290,6 +309,21 @@ priv layer RunEffect: EffectCount, EffectAckGate {
     fn ownership_denied() { std.sync.Shared.with_mutex<EffectMetrics, ()>(state, |mut m: EffectMetrics| { m.ownership_denied += 1u64 }) }
     fn middleware_denied() { std.sync.Shared.with_mutex<EffectMetrics, ()>(state, |mut m: EffectMetrics| { m.middleware_denied += 1u64 }) }
     fn unfinished_effect_jobs(n: u64) { std.sync.Shared.with_mutex<u64, ()>(unfinished, |mut v: u64| { v = n }) }
+    fn event_overflow(outcome: QueuePushOutcome) {
+        std.sync.Shared.with_mutex<EffectMetrics, ()>(state, |mut m: EffectMetrics| {
+            if outcome is .DroppedNewest { m.event_queue_dropped += 1u64 }
+            else if outcome is .EvictedOldest || outcome is .EvictedLowerPriority { m.event_queue_evicted += 1u64 }
+            else if outcome is .Rejected { m.event_queue_rejected += 1u64 }
+        })
+    }
+    fn handler_timing(elapsed_ms: u64, slow_ms: u64) {
+        std.sync.Shared.with_mutex<EffectMetrics, ()>(state, |mut m: EffectMetrics| {
+            m.handler_samples += 1u64
+            m.handler_total_ms += elapsed_ms
+            if elapsed_ms > m.handler_max_ms { m.handler_max_ms = elapsed_ms }
+            if elapsed_ms >= slow_ms { m.handlers_slow += 1u64 }
+        })
+    }
     fn snapshot() -> EffectMetrics { std.sync.Shared.with_mutex<EffectMetrics, EffectMetrics>(state, |mut m: EffectMetrics| -> EffectMetrics { m }) }
     fn unfinished_snapshot() -> u64 { std.sync.Shared.with_mutex<u64, u64>(unfinished, |mut v: u64| -> u64 { v }) }
     fn reset(id: str) {
@@ -524,7 +558,7 @@ priv fn effect_denial_counter(reason: str) needs { EffectCount } {
     else if reason == "middleware" { EffectCount.middleware_denied() }
 }
 
-priv fn enqueue_effectful(bot: Client, token: str, t: str, d: std.json.Value, app: str, urgent: std.sync.Channel<Delivery>, jobs: std.sync.Channel<Delivery>, effect_jobs: std.sync.Channel<EffectJob>, autocomplete_jobs: std.sync.Channel<EffectJob>, effect_state: std.sync.Shared<std.sync.Mutex<DispatchState>>, config: RuntimeConfig, mut seen: InteractionSeen, mut stream: StreamState) needs { std.sys.Clock, std.sys.Env, RateLimits, DeliveryCount, EffectCount, EffectAckGate, http.Client, std.sys.Stdio } {
+priv fn enqueue_effectful(bot: Client, token: str, t: str, d: std.json.Value, app: str, urgent: std.sync.Channel<Delivery>, jobs: std.sync.Channel<Delivery>, effect_jobs: std.sync.Channel<EffectJob>, autocomplete_jobs: std.sync.Channel<EffectJob>, event_queue: std.sync.Shared<std.sync.Mutex<HandlerQueueState>>, effect_state: std.sync.Shared<std.sync.Mutex<DispatchState>>, config: RuntimeConfig, mut seen: InteractionSeen, mut stream: StreamState) needs { std.sys.Clock, std.sys.Env, RateLimits, DeliveryCount, EffectCount, EffectAckGate, http.Client, std.sys.Stdio } {
     if t != "INTERACTION_CREATE" {
         if !bot.effectful_events {
             enqueue(bot, token, t, d, app, urgent, jobs, mut seen, mut stream)
@@ -541,12 +575,14 @@ priv fn enqueue_effectful(bot: Client, token: str, t: str, d: std.json.Value, ap
             deadline_ms: now_ms + config.effect_timeout_ms,
             ack: AckStrategy.Immediate,
         }
-        if effect_jobs.try_send(job).is_err() {
+        let outcome = handler_queue_push(event_queue, job, EventPriority.Event, now_ms)
+        if outcome is .Enqueued {
+            EffectCount.job_enqueued()
+        } else {
             EffectCount.queue_saturated()
             DeliveryCount.queue_saturated()
-            return
+            EffectCount.event_overflow(outcome)
         }
-        EffectCount.job_enqueued()
         return
     }
     let now = std.sys.Clock.now()
@@ -870,7 +906,7 @@ priv fn effect_send_event_result(job: EffectJob, result: Result<Reply, CommandEr
     }
 }
 
-priv fn process_effect_job(job: EffectJob, jobs: std.sync.Channel<Delivery>, urgent: std.sync.Channel<Delivery>, effect_state: std.sync.Shared<std.sync.Mutex<DispatchState>>, control: RunControl) needs { AppHandlers, EffectCount, DeliveryCount, EffectAckGate, HandlerRuntime, std.tasks.Tasks, std.sys.Clock } {
+priv fn process_effect_job(job: EffectJob, jobs: std.sync.Channel<Delivery>, urgent: std.sync.Channel<Delivery>, effect_state: std.sync.Shared<std.sync.Mutex<DispatchState>>, control: RunControl, config: RuntimeConfig) needs { AppHandlers, EffectCount, DeliveryCount, EffectAckGate, HandlerRuntime, std.tasks.Tasks, std.sys.Clock } {
     if job.ack is .Defer || job.ack is .DeferUpdate {
         let ack_status = wait_effect_ack(job.event.id, control)
         if ack_status == 2u64 {
@@ -896,6 +932,7 @@ priv fn process_effect_job(job: EffectJob, jobs: std.sync.Channel<Delivery>, urg
     let immediate = job.ack is .Immediate && job.route_kind != "event"
     if immediate { HandlerRuntime.begin_immediate() }
     let before = HandlerRuntime.metrics()
+    let handler_started_ns = std.sys.Clock.now()
     let source = std.tasks.CancelSource.new()
     let shared = source.share()
     let result_ch = std.sync.Channel.new<Result<Reply, CommandError>>(1)
@@ -940,6 +977,9 @@ priv fn process_effect_job(job: EffectJob, jobs: std.sync.Channel<Delivery>, urg
     shared.close()
     source.close()
     if immediate { HandlerRuntime.end_immediate() }
+    let handler_finished_ns = std.sys.Clock.now()
+    let handler_elapsed_ms = if handler_finished_ns > handler_started_ns { (handler_finished_ns - handler_started_ns) / 1_000_000u64 } else { 0u64 }
+    EffectCount.handler_timing(handler_elapsed_ms, config.handler_slow_ms)
     let after = HandlerRuntime.metrics()
     let unsafe = after.rest_attempts > before.rest_attempts
     if job.ack is .Defer || job.ack is .DeferUpdate { EffectAckGate.clear(job.event.id) }
@@ -1014,10 +1054,41 @@ priv fn effect_worker_loop(effect_jobs: std.sync.Channel<EffectJob>, jobs: std.s
                     effect_release_cooldown(effect_state, job.cooldown_key)
                     continue
                 }
-                process_effect_job(job, jobs, urgent, effect_state, control)
+                process_effect_job(job, jobs, urgent, effect_state, control, config)
             },
             .Err(std.sync.RecvTimeoutError.Timeout) => continue,
             .Err(std.sync.RecvTimeoutError.Closed) => break,
+        }
+    }
+}
+
+/// Isolated worker loop for non-interaction user events. Default one worker preserves FIFO
+/// event ordering; config.event_workers provides bounded concurrency. Slow event handlers can
+/// occupy only this bounded pool and never the interaction/ack workers or Gateway heartbeat loop.
+priv fn event_worker_loop(
+    event_queue: std.sync.Shared<std.sync.Mutex<HandlerQueueState>>,
+    jobs: std.sync.Channel<Delivery>,
+    urgent: std.sync.Channel<Delivery>,
+    effect_state: std.sync.Shared<std.sync.Mutex<DispatchState>>,
+    control: RunControl,
+    event_stop: RunControl,
+    config: RuntimeConfig,
+) needs { AppHandlers, EffectCount, DeliveryCount, EffectAckGate, HandlerRuntime, std.tasks.Tasks, std.sys.Clock } {
+    while true {
+        if control.is_stopping_or_expired(std.sys.Clock.now()) { break }
+        match handler_queue_pop(event_queue) {
+            .Some(job) => {
+                if control.is_stopping_or_expired(std.sys.Clock.now()) {
+                    EffectCount.job_cancelled()
+                    effect_release_cooldown(effect_state, job.cooldown_key)
+                    continue
+                }
+                process_effect_job(job, jobs, urgent, effect_state, control, config)
+            },
+            .None => {
+                if event_stop.is_stopping() { break }
+                handler_queue_pause(5u64)
+            },
         }
     }
 }
