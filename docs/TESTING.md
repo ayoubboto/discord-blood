@@ -8,22 +8,33 @@
 
 | Line | Source unique tests | Pure/offline source | Strict native source | Executed in this correction batch |
 | --- | --- | --- | --- | --- |
-| Unreleased `v0.19.0-preview` development (PRs #38–#47) | **999** | **977** | **22** | Pure/offline **977/977 passed** (`picked=977 executed=977 passed=977 failed=0 skipped=0 refused=0`); strict native **22 not rerun**; **no claim of 999 passing** |
+| Unreleased `v0.19.0-preview` development (PRs #38–#47) | **1005** | **983** | **22** | Pure/offline **983/983 passed** (`picked=983 executed=983 passed=983 failed=0 skipped=0 refused=0`); strict native **22 not rerun**; **no claim of 1005 passing** |
 
 - **Correction results:** 38-package `blood check` ok and `blood lint` 0 findings; pure/offline lane
-  **977/977 passed** on the local consolidated integration candidate. Source inventory recalculated
-  by listing the same CI package selectors: 977 pure/offline + 22 strict native = **999 unique**
+  **983/983 passed** on the local consolidated integration candidate. Source inventory recalculated
+  by listing the same CI package selectors: 983 pure/offline + 22 strict native = **1005 unique**
   (published `v0.18.0-preview` was 955 unique = 933 pure/offline + 22 strict native; the unreleased
-  batch adds 22 new pure/offline tests, including review regressions for #38–#42, OAuth2,
-  autocomplete metadata, bounded pagination and structured errors). No benchmark campaign, soak,
-  native-provider consumer run or live Discord operation was performed for this correction batch.
+  batch adds 50 new pure/offline tests, including review regressions for #38–#47, OAuth2 callback
+  validation/endpoints/redaction, scoped autocomplete metadata and effectful prechecks, direct
+  pagination hard limits/member dedupe/timestamp ties and structured-error hardening). No benchmark
+  campaign, soak, native-provider consumer run or live Discord operation was performed for this
+  correction batch.
 - **Review corrections covered:** #38 MESSAGE-menu snapshot kind guard; #39 guild/parent message
   scope cleanup after channel/thread cache eviction; #40 bounded HTTP interaction duplicate
   suppression (cached replay, 202 in-flight/oversize duplicate, replay-window retention, concurrent
   reservation, body-limit precheck, narrowed mutex scope); #42 official SDK DM and lobby-delete
   payload shapes without weakening `Message.parse`, documented ISO8601 timestamp validation,
   bounded delivery-state deduplication (204 duplicate success, 202 in-flight, failure release for
-  legitimate retries, 660 s retention > 10-minute retry window) and explicit delivery limitations.
+  legitimate retries, 660 s retention > 10-minute retry window) and explicit delivery limitations;
+  #43 public-client PKCE enforcement, `role_connections.write` rejection for public/PKCE flows,
+  authorization callback query validation, redaction before truncation and `/oauth2/@me` /
+  `/oauth2/applications/@me` helpers; #44 scoped autocomplete metadata by subcommand/group path
+  with focused-option validation before middleware/cooldown in pure and effectful paths plus
+  simulator subcommand/options/`--value` semantics; #45 direct `PageCollector` hard-limit
+  enforcement, archived-thread member dedupe by `(thread id, user id)` and fail-closed
+  identical-timestamp cursor handling; #46 consistent field-code/kind redaction, post-redaction
+  truncation flags and bounded serialization of manually constructed errors; #47 documentation
+  reconciliation separating published v0.18 evidence from unreleased v0.19 development.
 - **Published `v0.18.0-preview` evidence below remains unchanged:** 955/955 unique tests passed
   (933/933 pure/offline + 22/22 strict native), 36 packages, 87 benchmark availability. Do not
   combine the published v0.18 strict-native run with the unreleased v0.19 pure/offline run as a
