@@ -104,6 +104,61 @@ pub fn InteractionSeen.add(mut s: InteractionSeen, id: str, now_ms: u64) {
     s.add_with_value(id, now_ms, "")
 }
 
+/// Records `id` with `value` while preserving live entries whose stored value equals
+/// `protected_value` (for example in-flight HTTP interaction/webhook reservations). Expired
+/// non-protected entries are dropped first; when the record is at capacity, the oldest
+/// non-protected entry is evicted. Returns false without changing the record when every live
+/// slot is protected (capacity exhausted) or when a live/protected entry for `id` already exists.
+pub fn InteractionSeen.add_preserving(mut s: InteractionSeen, id: str, now_ms: u64, value: str, protected_value: str) -> bool {
+    let keep_ids: Vec<str> = Vec.with_capacity(s.ids.len() + 1u64)
+    let keep_stamps: Vec<u64> = Vec.with_capacity(s.stamps_ms.len() + 1u64)
+    let keep_values: Vec<str> = Vec.with_capacity(s.ids.len() + 1u64)
+    for i in 0u64..s.ids.len() {
+        let prev: str = s.ids.get(i) ?? ""
+        let stamp: u64 = s.stamps_ms.get(i) ?? 0u64
+        let stored: str = s.values.get(i) ?? ""
+        let protected = stored == protected_value
+        if protected || interaction_seen_live(stamp, now_ms, s.ttl_ms) {
+            if prev == id { return false }
+            keep_ids.push(prev)
+            keep_stamps.push(stamp)
+            keep_values.push(stored)
+        }
+    }
+    if keep_ids.len() >= s.cap {
+        let evict: Option<u64> = .None
+        for i in 0u64..keep_ids.len() {
+            if (keep_values.get(i) ?? "") != protected_value {
+                evict = .Some(i)
+                break
+            }
+        }
+        if evict is .Some(index) {
+            let next_ids: Vec<str> = Vec.with_capacity(keep_ids.len() - 1u64)
+            let next_stamps: Vec<u64> = Vec.with_capacity(keep_stamps.len() - 1u64)
+            let next_values: Vec<str> = Vec.with_capacity(keep_values.len() - 1u64)
+            for i in 0u64..keep_ids.len() {
+                if i == index { continue }
+                next_ids.push(keep_ids.get(i) ?? "")
+                next_stamps.push(keep_stamps.get(i) ?? 0u64)
+                next_values.push(keep_values.get(i) ?? "")
+            }
+            keep_ids = next_ids
+            keep_stamps = next_stamps
+            keep_values = next_values
+        } else {
+            return false
+        }
+    }
+    keep_ids.push(id.clone())
+    keep_stamps.push(now_ms)
+    keep_values.push(value.clone())
+    s.ids = keep_ids
+    s.stamps_ms = keep_stamps
+    s.values = keep_values
+    true
+}
+
 /// Removes every entry for `id` (for example to release an in-flight reservation after a handler
 /// failure so a legitimate retry can proceed). Returns true when at least one entry was removed.
 pub fn InteractionSeen.remove(mut s: InteractionSeen, id: str) -> bool {
