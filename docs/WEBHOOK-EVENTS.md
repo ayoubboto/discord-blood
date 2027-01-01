@@ -33,10 +33,18 @@ provides verification, envelope decoding and a `pkg/http` adapter for this endpo
   1–2048 via `max_seen_events`) keyed by `WebhookEvent.idempotency_key()` / `delivery_key`
   (`application_id`, event type, event timestamp and SHA-256 data hash). A successful delivery is
   remembered for `WEBHOOK_EVENTS_DEDUPE_TTL_MS` (660,000 ms, longer than the documented retry
-  window): duplicates return `204 No Content` without invoking the handler. An in-flight duplicate
-  returns `202` with an empty body and does not invoke the handler. Handler failures return a
-  detail-free `500`, release the reservation and do **not** record success, so Discord's
-  legitimate retries invoke the handler again. Handlers that perform external side effects before
+  window): duplicates return `204 No Content` without invoking the handler. An in-flight
+  duplicate through `WebhookEventHttpApp` waits (bounded by the remaining Discord response
+  deadline: signed request timestamp plus 3 seconds) for the owning handler to complete or
+  release its reservation, then returns `204` on confirmed success or retries ownership if the
+  reservation was released; if no completion is available before the deadline it fails explicitly
+  with `500`. Empty HTTP `202` acknowledgements are not returned. Pending reservations are
+  protected from eviction while handlers execute; capacity exhaustion fails explicitly with
+  `500`, and completion-recording failures release the reservation and fail explicitly. The
+  single-state `handle_webhook_event_with_state` entry point has no shared waiter and returns an
+  explicit `500` for a pending reservation. Handler failures return a detail-free `500`, release
+  the reservation and do **not** record success, so Discord's legitimate retries invoke the
+  handler again. Handlers that perform external side effects before
   returning should use `event.idempotency_key()` as an application-level idempotency key because a
   handler can still fail after a partial side effect and be retried. The single-call
   `handle_webhook_event` helper deliberately has no cross-call memory; use
@@ -58,7 +66,7 @@ provides verification, envelope decoding and a `pkg/http` adapter for this endpo
 | `WebhookEventResponse` | Response status/content type/body (`no_content()` = 204). |
 | `parse_webhook_event_request(config, request, now_ms)` | Verify, validate envelope/timestamp and decode one request. |
 | `handle_webhook_event(config, request, now_ms, handler)` | Stateless single-call helper: verify, acknowledge PING with 204, invoke the handler for events and map failures safely. |
-| `WebhookEventDeliveryState` / `handle_webhook_event_with_state(config, request, now_ms, state, handler)` | Persistent bounded delivery-key deduplication: duplicate success → 204 without handler, in-flight duplicate → 202, failure released → 500/retry allowed. |
+| `WebhookEventDeliveryState` / `handle_webhook_event_with_state(config, request, now_ms, state, handler)` | Persistent bounded delivery-key deduplication: duplicate success → 204 without handler, pending reservation → explicit 500 failure (shared `WebhookEventHttpApp` waits within the response deadline), failure released → 500/retry allowed. |
 | `webhook_event_timestamp_valid(ts)` | Documented ISO8601 timestamp-format validator. |
 | `WebhookLobbyMessageDelete` / `WebhookEvent.lobby_message_delete()` | Official `LOBBY_MESSAGE_DELETE` payload (`id`, `lobby_id`) without requiring `channel_id`. |
 | `WebhookEvent.lobby_id()` / `.message_metadata()` | Lobby id and raw `metadata` object for lobby/linked-channel message events. |
@@ -66,10 +74,10 @@ provides verification, envelope decoding and a `pkg/http` adapter for this endpo
 | `WebhookEvent.application_authorized()` / `.authorized_guild()` | Decode `APPLICATION_AUTHORIZED` data (`WebhookApplicationAuthorized`, `user`, `scopes`, `guild_id`, optional `Guild`). |
 | `WebhookEvent.application_deauthorized()` | Decode `APPLICATION_DEAUTHORIZED` user. |
 | `WebhookEvent.entitlement()` | Decode `ENTITLEMENT_CREATE/UPDATE/DELETE` data as `Entitlement`. |
-| `WebhookEvent.message()` | Decode lobby/game direct-message event data as `Message` when present, including official SDK DM message objects that carry `channel.id` instead of `channel_id` via a webhook-local fallback; the general `Message.parse` contract is unchanged. Returns `.None` for delete-only payloads such as `LOBBY_MESSAGE_DELETE`. |
+| `WebhookEvent.message()` | Decode lobby/game direct-message event data as `Message` when present, including official SDK DM message objects that carry `channel.id` instead of `channel_id` via a webhook-local fallback that never appends a duplicate `channel_id` field (payloads already carrying `channel_id` are not patched); the general `Message.parse` contract is unchanged. Returns `.None` for delete-only payloads such as `LOBBY_MESSAGE_DELETE`. |
 | `WebhookEventHandler` | Service providing `fn handle(WebhookEvent) -> Result<(), str>`. |
-| `WebhookEventHttpApp(config)` | `pkg/http` `App` layer mounting `POST /webhook-events` and requiring `WebhookEventHandler` + `std.sys.Clock`. |
-| `WEBHOOK_EVENTS_PATH`, `WEBHOOK_EVENTS_MAX_BODY_BYTES`, `WEBHOOK_EVENTS_TYPE_PING`, `WEBHOOK_EVENTS_TYPE_EVENT`, `WEBHOOK_EVENTS_SEEN_CAP`, `WEBHOOK_EVENTS_MAX_SEEN_CAP`, `WEBHOOK_EVENTS_DEDUPE_TTL_MS`, `WEBHOOK_EVENTS_DUPLICATE_PENDING_STATUS` | Defaults and constants (path, body bound, envelope types, dedupe cap/TTL and 202 duplicate-in-flight status). |
+| `WebhookEventHttpApp(config)` | `pkg/http` `App` layer mounting `POST /webhook-events` and requiring `WebhookEventHandler` + `std.sys.Clock`; waits for in-flight duplicates within the remaining response deadline or fails explicitly. |
+| `WEBHOOK_EVENTS_PATH`, `WEBHOOK_EVENTS_MAX_BODY_BYTES`, `WEBHOOK_EVENTS_TYPE_PING`, `WEBHOOK_EVENTS_TYPE_EVENT`, `WEBHOOK_EVENTS_SEEN_CAP`, `WEBHOOK_EVENTS_MAX_SEEN_CAP`, `WEBHOOK_EVENTS_DEDUPE_TTL_MS`, `WEBHOOK_EVENTS_DUPLICATE_FAILURE_STATUS` | Defaults and constants (path, body bound, envelope types, dedupe cap/TTL and explicit `500` duplicate-failure status; no 202 pending status). |
 
 ## Minimal server
 
@@ -120,6 +128,7 @@ tampering/signature/timestamp/body-bound rejection, malformed envelopes and time
 SDK DM / lobby / lobby-delete payload examples (including the unchanged general `Message.parse`
 guard), all typed accessors (`APPLICATION_AUTHORIZED`, `APPLICATION_DEAUTHORIZED`, entitlement,
 lobby message, lobby delete), unknown event preservation, bounded delivery deduplication/retry
-semantics (204 duplicate, 202 in-flight, failure release/retry, retention expiry, bounded cap),
-and the `pkg/http` adapter through `http.call` with a fixed clock. All tests are deterministic
-and require no network, token or webhook registration.
+semantics (204 duplicate and confirmed success, explicit 500 pending/capacity/deadline failure,
+bounded wait completion, failure release/retry, retention expiry, bounded cap), SDK DM fallback
+without duplicate `channel_id`, and the `pkg/http` adapter through `http.call` with a fixed clock.
+All tests are deterministic and require no network, token or webhook registration.

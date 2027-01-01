@@ -18,8 +18,9 @@ pub const WEBHOOK_EVENTS_MAX_SEEN_CAP: u64 = 2_048u64;
 /// Retention for completed event delivery keys: Discord retries webhook events with exponential
 /// backoff for up to 10 minutes; 11 minutes keeps the record beyond that documented retry window.
 pub const WEBHOOK_EVENTS_DEDUPE_TTL_MS: u64 = 660_000u64;
-/// Response returned for a duplicate delivery that is still in flight.
-pub const WEBHOOK_EVENTS_DUPLICATE_PENDING_STATUS: u16 = 202u16;
+/// Explicit failure status when a duplicate delivery cannot be safely waited for, completed or
+/// recorded (never an empty HTTP 202 acknowledgement).
+pub const WEBHOOK_EVENTS_DUPLICATE_FAILURE_STATUS: u16 = 500u16;
 
 /// Configuration for an inbound Webhook Events endpoint. Same verification policy as
 /// [[InteractionEndpointConfig]]: public key subgroup validation, timestamp skew window and
@@ -293,24 +294,79 @@ pub fn WebhookEventDeliveryState.new(config: WebhookEventEndpointConfig) -> Webh
     }
 }
 
-priv fn we_reserve_state(mut state: WebhookEventDeliveryState, config: WebhookEventEndpointConfig, key: str, now_ms: u64) -> Option<u16> {
-    state.seen.cap = config.max_seen_events
-    state.seen.ttl_ms = WEBHOOK_EVENTS_DEDUPE_TTL_MS
-    if state.seen.has(key, now_ms) {
-        let value = state.seen.value(key, now_ms) ?? ""
-        if value == "done" { return .Some(204u16) }
-        return .Some(WEBHOOK_EVENTS_DUPLICATE_PENDING_STATUS)
-    }
-    state.seen.add_with_value(key, now_ms, "pending")
-    .None
+@derive(Copy)
+priv enum WeReserveOutcome {
+    Reserved,
+    Completed,
+    Pending,
+    Failure,
 }
 
-priv fn we_complete_state(mut state: WebhookEventDeliveryState, config: WebhookEventEndpointConfig, key: str, now_ms: u64) {
+priv fn we_reserve_state(mut state: WebhookEventDeliveryState, config: WebhookEventEndpointConfig, key: str, now_ms: u64) -> WeReserveOutcome {
     state.seen.cap = config.max_seen_events
     state.seen.ttl_ms = WEBHOOK_EVENTS_DEDUPE_TTL_MS
-    if !state.seen.update_value(key, now_ms, "done") {
-        state.seen.add_with_value(key, now_ms, "done")
+    let completed = false
+    for i in 0u64..state.seen.ids.len() {
+        if (state.seen.ids.get(i) ?? "") != key { continue }
+        let stored: str = state.seen.values.get(i) ?? ""
+        let stamp: u64 = state.seen.stamps_ms.get(i) ?? 0u64
+        // Pending reservations are preserved until completed or released even across TTL
+        // boundaries and capacity pressure.
+        if stored == "pending" { return WeReserveOutcome.Pending }
+        let live = if now_ms < stamp { true } else { now_ms - stamp <= state.seen.ttl_ms }
+        if stored == "done" && live { completed = true }
     }
+    if completed { return WeReserveOutcome.Completed }
+    if state.seen.add_preserving(key, now_ms, "pending", "pending") {
+        WeReserveOutcome.Reserved
+    } else {
+        WeReserveOutcome.Failure
+    }
+}
+
+/// Bounded wait for an in-flight duplicate delivery to complete or be released; capacity
+/// exhaustion and response-deadline expiry return explicit failure.
+priv fn we_acquire_delivery_wait(delivery_store: std.sync.Shared<std.sync.Mutex<WebhookEventDeliveryState>>, config: WebhookEventEndpointConfig, key: str, now_ms: u64, deadline_ms: u64) -> WeReserveOutcome needs { std.sys.Clock } {
+    let remaining_ms = if deadline_ms > now_ms { deadline_ms - now_ms } else { 0u64 }
+    let outcome: WeReserveOutcome = WeReserveOutcome.Failure
+    let done = false
+    while !done {
+        let next = std.sync.Shared.with_mutex<WebhookEventDeliveryState, WeReserveOutcome>(delivery_store, |mut state: WebhookEventDeliveryState| -> WeReserveOutcome {
+            we_reserve_state(mut state, config, key.clone(), now_ms)
+        })
+        match next {
+            WeReserveOutcome.Reserved => {
+                outcome = WeReserveOutcome.Reserved
+                done = true
+            },
+            WeReserveOutcome.Completed => {
+                outcome = WeReserveOutcome.Completed
+                done = true
+            },
+            WeReserveOutcome.Failure => {
+                outcome = WeReserveOutcome.Failure
+                done = true
+            },
+            WeReserveOutcome.Pending => {
+                if remaining_ms == 0u64 {
+                    outcome = WeReserveOutcome.Failure
+                    done = true
+                } else {
+                    let slice = if remaining_ms > 5u64 { 5u64 } else { remaining_ms }
+                    std.time.sleep(std.time.millis(slice.to_i64()))
+                    remaining_ms -= slice
+                }
+            },
+        }
+    }
+    outcome
+}
+
+priv fn we_complete_state(mut state: WebhookEventDeliveryState, config: WebhookEventEndpointConfig, key: str, now_ms: u64) -> bool {
+    state.seen.cap = config.max_seen_events
+    state.seen.ttl_ms = WEBHOOK_EVENTS_DEDUPE_TTL_MS
+    if state.seen.update_value(key, now_ms, "done") { return true }
+    state.seen.add_preserving(key, now_ms, "done", "pending")
 }
 
 priv fn we_release_state(mut state: WebhookEventDeliveryState, key: str) -> bool {
@@ -319,8 +375,10 @@ priv fn we_release_state(mut state: WebhookEventDeliveryState, key: str) -> bool
 
 /// Handle one verified Webhook Events request with persistent bounded delivery deduplication:
 /// PING returns `204` without handler; a duplicate completed event returns `204` without invoking
-/// the handler; an in-flight duplicate returns `202`; a handler failure releases the reservation
-/// and returns a detail-free `500` so Discord's documented retries can proceed.
+/// the handler; a handler failure releases the reservation and returns a detail-free `500` so
+/// Discord's documented retries can proceed. A pending duplicate in this single-state entry point
+/// fails explicitly with `500` (the HTTP layer waits within the remaining response deadline or
+/// fails explicitly). Completion recording failures release the reservation and fail explicitly.
 pub fn handle_webhook_event_with_state(config: WebhookEventEndpointConfig, request: WebhookEventRequest, now_ms: u64, mut state: WebhookEventDeliveryState, handler: fn(WebhookEvent) -> Result<(), str>) -> WebhookEventResponse {
     let event = match parse_webhook_event_request(config, request, now_ms) {
         .Ok(e) => e,
@@ -328,11 +386,18 @@ pub fn handle_webhook_event_with_state(config: WebhookEventEndpointConfig, reque
     }
     if event.ping { return WebhookEventResponse.no_content() }
     let key = event.delivery_key.clone()
-    let duplicate = we_reserve_state(mut state, config, key, now_ms)
-    if duplicate is .Some(status) { return WebhookEventResponse.status(status) }
+    match we_reserve_state(mut state, config, key, now_ms) {
+        WeReserveOutcome.Completed => return WebhookEventResponse.no_content(),
+        WeReserveOutcome.Reserved => (),
+        WeReserveOutcome.Pending => return WebhookEventResponse.status(WEBHOOK_EVENTS_DUPLICATE_FAILURE_STATUS),
+        WeReserveOutcome.Failure => return WebhookEventResponse.status(WEBHOOK_EVENTS_DUPLICATE_FAILURE_STATUS),
+    }
     match handler(event) {
         .Ok(_) => {
-            we_complete_state(mut state, config, key, now_ms)
+            if !we_complete_state(mut state, config, key, now_ms) {
+                let _ = we_release_state(mut state, key)
+                return WebhookEventResponse.status(WEBHOOK_EVENTS_DUPLICATE_FAILURE_STATUS)
+            }
             WebhookEventResponse.no_content()
         },
         .Err(_) => {
@@ -481,6 +546,9 @@ pub fn WebhookEvent.lobby_message_delete(e: WebhookEvent) -> Option<WebhookLobby
 /// `Message.parse` behavior is not weakened for ordinary callers.
 priv fn we_parse_message(v: std.json.Value) -> Option<Message> {
     if Message.parse(v) is .Some(m) { return .Some(m) }
+    // Never append a second channel_id field: the SDK DM fallback applies only when the
+    // payload has no channel_id field at all and carries channel.id instead.
+    if json_field(v, "channel_id") is .Some(_) { return .None }
     let .Some(ch) = json_field(v, "channel") else { return .None }
     if !(ch is .Object) { return .None }
     let channel_id = json_str(ch, "id")
@@ -512,9 +580,11 @@ priv fn we_new_delivery_store(config: WebhookEventEndpointConfig) -> std.sync.Sh
 
 /// `pkg/http` application layer exposing `POST /webhook-events` with signature verification,
 /// bounded delivery deduplication and `204` acknowledgements. Duplicate successful deliveries
-/// return `204` without invoking the handler; an in-flight duplicate returns `202`; handler
-/// failures release the reservation and return `500` so Discord's documented retries can proceed.
-/// Provide it alongside `std.sys.Host` and a [[WebhookEventHandler]]:
+/// return `204` without invoking the handler; an in-flight duplicate waits (bounded by the
+/// remaining response deadline) for completion or release and otherwise fails explicitly with
+/// `500` (never an empty `202`); handler failures release the reservation and return `500` so
+/// Discord's documented retries can proceed. Provide it alongside `std.sys.Host` and a
+/// [[WebhookEventHandler]]:
 ///
 /// ```
 /// priv layer MyWebhookHandler: WebhookEventHandler {
@@ -557,20 +627,30 @@ pub layer WebhookEventHttpApp(config: WebhookEventEndpointConfig): http.App need
         }
         if event.ping { return http.Response.empty(204u16) }
         let key = event.delivery_key.clone()
-        let duplicate = std.sync.Shared.with_mutex<WebhookEventDeliveryState, Option<u16>>(delivery_store, |mut state: WebhookEventDeliveryState| -> Option<u16> {
-            we_reserve_state(mut state, config, key.clone(), now_ms)
-        })
-        if duplicate is .Some(status) { return http.Response.empty(status) }
+        let deadline_ms = http_interaction_response_deadline_ms(timestamp) ?? (now_ms + INTERACTION_HTTP_RESPONSE_DEADLINE_MS)
+        let outcome = we_acquire_delivery_wait(delivery_store, config, key, now_ms, deadline_ms)
+        match outcome {
+            WeReserveOutcome.Completed => return http.Response.empty(204u16),
+            WeReserveOutcome.Reserved => (),
+            WeReserveOutcome.Pending => return http.Response.empty(WEBHOOK_EVENTS_DUPLICATE_FAILURE_STATUS),
+            WeReserveOutcome.Failure => return http.Response.empty(WEBHOOK_EVENTS_DUPLICATE_FAILURE_STATUS),
+        }
         match WebhookEventHandler.handle(event) {
             .Ok(_) => {
-                std.sync.Shared.with_mutex<WebhookEventDeliveryState, ()>(delivery_store, |mut state: WebhookEventDeliveryState| {
-                    we_complete_state(mut state, config, key.clone(), now_ms)
+                let recorded = std.sync.Shared.with_mutex<WebhookEventDeliveryState, bool>(delivery_store, |mut state: WebhookEventDeliveryState| -> bool {
+                    we_complete_state(mut state, config, key, now_ms)
                 })
+                if !recorded {
+                    let _ = std.sync.Shared.with_mutex<WebhookEventDeliveryState, bool>(delivery_store, |mut state: WebhookEventDeliveryState| -> bool {
+                        we_release_state(mut state, key)
+                    })
+                    return http.Response.empty(WEBHOOK_EVENTS_DUPLICATE_FAILURE_STATUS)
+                }
                 http.Response.empty(204u16)
             },
             .Err(_) => {
-                std.sync.Shared.with_mutex<WebhookEventDeliveryState, ()>(delivery_store, |mut state: WebhookEventDeliveryState| {
-                    let _ = we_release_state(mut state, key.clone())
+                let _ = std.sync.Shared.with_mutex<WebhookEventDeliveryState, bool>(delivery_store, |mut state: WebhookEventDeliveryState| -> bool {
+                    we_release_state(mut state, key)
                 })
                 http.Response.empty(500u16)
             },
