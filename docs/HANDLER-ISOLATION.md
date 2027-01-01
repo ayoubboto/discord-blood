@@ -12,9 +12,13 @@ workers and defaults remain compatible.
   - `EventQueueConfig` capacity (1-1024 for runtime events) and explicit `OverflowPolicy`
     (`DropNewest`, `DropOldest`, `Reject`).
   - `EventPriority` ordering (FIFO within priority); control priority is protected from
-    lower-priority eviction.
-  - Counters for enqueued, popped, dropped-newest, evicted-oldest, priority evictions and
-    rejections with identifier-free JSON diagnostics.
+    lower-priority eviction. `DropOldest` evicts the lowest-priority non-control entry (Event
+    before Interaction, oldest within a class) rather than merely the oldest entry; control
+    events are evicted only when control entries alone exceed capacity and are counted by
+    `evicted_control`.
+  - Counters for enqueued, popped, dropped-newest, evicted-oldest, priority evictions,
+    forced control evictions (`evicted_control`) and rejections with identifier-free JSON
+    diagnostics.
 - `RuntimeConfig` adds:
   - `event_queue_capacity` (default 64; 1-1024).
   - `event_workers` (default 1; 1-4). The default single worker preserves FIFO ordering for
