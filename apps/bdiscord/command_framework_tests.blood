@@ -210,3 +210,38 @@ test "v019 subcommand helpers normalize groups leaves and direct subcommands" {
     assert none.subcommand_group() is .None && none.subcommand_leaf() == ""
     assert none.subcommand_is("")
 }
+
+test "v019 context menu snapshots ignore incompatible message targets" {
+    let .Ok(raw) = decode_json(r#"{"id":"202","type":2,"guild_id":"7","channel_id":"9","member":{"user":{"id":"6"}},"data":{"name":"Quote Message","type":3,"target_id":"77","resolved":{"users":{"77":{"id":"77","username":"wrong-user"}},"members":{"77":{"nick":"Wrong Member","roles":[],"joined_at":"2026-01-01T00:00:00Z"}},"messages":{"77":{"id":"77","channel_id":"20","author":{"id":"30"},"content":"hello","timestamp":"2026"}}}}}"#) else { assert false; return }
+    let .Some(message_event) = event_from("INTERACTION_CREATE", raw, "!") else { assert false; return }
+    assert message_event.kind == "message_command" && message_event.target_id == "77"
+    // Resolved users/members from mentions or reactions may share the target id, but MESSAGE
+    // menus must not leak them through USER-menu snapshot accessors.
+    assert message_event.resolved_user("77") is .Some(_)
+    assert message_event.resolved_member("77") is .Some(_)
+    let message_ctx = ContextMenuContext {
+        event: message_event.clone(),
+        command: "Quote Message",
+        options: CommandOptions { event: message_event.clone() },
+        target_user: message_event.target_user(),
+        target_message: message_event.target_message(),
+    }
+    assert message_ctx.target_user_snapshot() is .None
+    assert message_ctx.target_member() is .None
+    assert message_ctx.target_message() is .Some(_)
+    assert message_ctx.target_id() == "77"
+
+    let non_user = ContextMenuContext { event: Event { kind: "slash", target_id: "77", resolved_data: r#"{"users":{"77":{"id":"77","username":"wrong"}}}"# } }
+    assert non_user.target_user_snapshot() is .None && non_user.target_member() is .None
+
+    let user_event = Event { kind: "user_command", target_id: "42", resolved_data: r#"{"users":{"42":{"id":"42","username":"bob"}},"members":{"42":{"nick":"Bobby","roles":[],"joined_at":"2026-01-01T00:00:00Z"}}}"# }
+    let user_ctx = ContextMenuContext {
+        event: user_event.clone(),
+        command: "Inspect Member",
+        options: CommandOptions { event: user_event.clone() },
+        target_user: user_event.target_user(),
+        target_message: user_event.target_message(),
+    }
+    assert user_ctx.target_user_snapshot() is .Some(_)
+    assert user_ctx.target_member() is .Some(_)
+}

@@ -370,14 +370,14 @@ pub fn ContextMenuContext.target_message(c: ContextMenuContext) -> Option<Messag
 /// Typed resolved `User` snapshot for a USER context-menu target when Discord sent
 /// `data.resolved.users`; `.None` for MESSAGE menus or when the snapshot is absent.
 pub fn ContextMenuContext.target_user_snapshot(c: ContextMenuContext) -> Option<User> {
-    if !valid_id(c.event.target_id) { return .None }
+    if c.event.kind != "user_command" || !valid_id(c.event.target_id) { return .None }
     c.event.resolved_user(c.event.target_id)
 }
 
 /// Typed resolved `Member` snapshot for a USER context-menu target when Discord sent
 /// `data.resolved.members`; `.None` when absent or for MESSAGE menus.
 pub fn ContextMenuContext.target_member(c: ContextMenuContext) -> Option<Member> {
-    if !valid_id(c.event.target_id) { return .None }
+    if c.event.kind != "user_command" || !valid_id(c.event.target_id) { return .None }
     c.event.resolved_member(c.event.target_id)
 }
 
