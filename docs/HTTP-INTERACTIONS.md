@@ -140,5 +140,9 @@ budgets and completion within budget, replay-window boundary and bounded seen ca
 reservation), app-layer body-size prechecks and the `pkg/http` adapter through `http.call`
 without opening a socket.
 
+For the related inbound Webhook Events endpoint (PING `type: 0` → 204 and event envelope
+`type: 1`), see [WEBHOOK-EVENTS.md](WEBHOOK-EVENTS.md), which reuses this module's signature,
+timestamp and raw-body verification.
+
 Live endpoint registration in the Discord Developer Portal and live HTTPS delivery remain
 deferred and were not performed during v0.19 offline development.

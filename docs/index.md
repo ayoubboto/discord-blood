@@ -21,6 +21,7 @@
 | Read the implementation | [Workshop source](../apps/hello/workshop.blood) |
 | Add commands and handlers | [Client package](../apps/bdiscord/README.md) |
 | Serve verified HTTP interactions | [HTTP interactions endpoint](HTTP-INTERACTIONS.md) |
+| Receive verified inbound Webhook Events | [Webhook Events endpoint](WEBHOOK-EVENTS.md) |
 | Optional voice lifecycle/transport/DAVE provider (v0.17.0-preview published) | [Voice guide](VOICE.md) |
 | Understand the module layout | [Architecture](ARCHITECTURE.md) |
 | Upgrade an existing application | [Migration](MIGRATION.md) |

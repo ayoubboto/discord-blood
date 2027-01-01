@@ -16,6 +16,17 @@ supported; handlers that queue worker-managed follow-ups/deferred plans fail clo
 See [HTTP-INTERACTIONS.md](HTTP-INTERACTIONS.md) for configuration, status codes, examples and
 security notes. This addition is unreleased and does not alter existing Gateway-only APIs.
 
+## Inbound Webhook Events (v0.19 development, additive)
+
+`WebhookEventEndpointConfig`, `WebhookEventRequest`, `WebhookEvent`, `WebhookEventResponse`,
+`parse_webhook_event_request`, `handle_webhook_event`, `WebhookApplicationAuthorized`,
+`webhook_event_known`, `WebhookEventHandler` and `WebhookEventHttpApp` add Discord's inbound
+Webhook Events endpoint (`POST /webhook-events`). Verification reuses the HTTP interactions
+Ed25519/timestamp/raw-body validation; PING (`type: 0`) and acknowledged events (`type: 1`)
+return `204 No Content`. Typed accessors decode `APPLICATION_AUTHORIZED`,
+`APPLICATION_DEAUTHORIZED`, entitlement and lobby/game direct-message data; unknown event types
+remain available with raw `data`. See [WEBHOOK-EVENTS.md](WEBHOOK-EVENTS.md).
+
 ## Command framework additions (v0.19 development, additive)
 
 - **Resolved entity option decoding:** derived commands accept `User`, `Member` and `Channel`
