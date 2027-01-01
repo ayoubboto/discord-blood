@@ -31,11 +31,11 @@ pub struct FieldError {
 impl std.Show for FieldError {
     fn show(x: FieldError, mut s: str) {
         s.push("FieldError { path: ")
-        s.push(redact_error_text(sanitize_terminal(x.path)))
+        s.push(safe_field_path(x.path))
         s.push(", code: ")
-        s.push(redact_error_text(sanitize_terminal(x.code)))
+        s.push(safe_field_code(x.code))
         s.push(", message: ")
-        s.push(redact_error_text(sanitize_terminal(x.message)))
+        s.push(safe_error_text(x.message))
         s.push(" }")
     }
 }
@@ -43,9 +43,9 @@ impl std.Show for FieldError {
 impl std.Show for ApiError {
     fn show(x: ApiError, mut s: str) {
         s.push("ApiError { kind: ")
-        s.push(sanitize_terminal(x.kind))
+        s.push(safe_error_kind(x.kind))
         s.push(", status: ${x.status}, code: ${x.code}, retry_ms: ${x.retry_ms}, message: ")
-        s.push(redact_error_text(sanitize_terminal(x.message)))
+        s.push(safe_error_text(x.message))
         s.push(", errors: ${x.errors.len()}, truncated: ${if x.truncated { "true" } else { "false" }} }")
     }
 }
@@ -66,6 +66,103 @@ pub fn ApiError.field_error(e: ApiError, path: str) -> Option<FieldError> {
         if e.errors[i].path == path { return .Some(e.errors[i].clone()) }
     }
     .None
+}
+
+priv fn safe_field_path(path: str) -> str {
+    truncate_error_chars(redact_sensitive_text(sanitize_terminal(path)), ERROR_PATH_MAX_CHARS)
+}
+
+priv fn safe_field_code(code: str) -> str {
+    truncate_error_chars(redact_sensitive_text(sanitize_terminal(code)), ERROR_CODE_MAX_CHARS)
+}
+
+priv fn safe_error_kind(kind: str) -> str {
+    truncate_error_chars(redact_sensitive_text(sanitize_terminal(kind)), ERROR_CODE_MAX_CHARS)
+}
+
+priv fn error_text_exceeds_limit(s: str, max: u64) -> bool {
+    std.text.char_count(redact_sensitive_text(sanitize_terminal(s))) > max
+}
+
+priv fn field_error_exceeds_limits(e: FieldError) -> bool {
+    error_text_exceeds_limit(e.path, ERROR_PATH_MAX_CHARS) || error_text_exceeds_limit(e.code, ERROR_CODE_MAX_CHARS) || error_text_exceeds_limit(e.message, ERROR_MESSAGE_MAX_CHARS)
+}
+
+/// Bounded, redacted JSON for one field error. Safe for logs and CLI diagnostics.
+pub fn FieldError.json(e: FieldError) -> str {
+    "{\"path\":${json_string(safe_field_path(e.path))},\"code\":${json_string(safe_field_code(e.code))},\"message\":${json_string(safe_error_text(e.message))}}"
+}
+
+/// Bounded, redacted JSON for a structured [[ApiError]]. Includes the stable code name for
+/// Discord codes and never emits a raw response body or credentials. Manually constructed
+/// errors are serialized through the same field-count and text bounds as parsed errors; the
+/// public `errors` vector itself is not modified.
+pub fn ApiError.json(e: ApiError) -> str {
+    let displayed_errors = if e.errors.len() > ERROR_MAX_FIELDS { ERROR_MAX_FIELDS } else { e.errors.len() }
+    let truncated = e.truncated || e.errors.len() > ERROR_MAX_FIELDS || error_text_exceeds_limit(e.kind, ERROR_CODE_MAX_CHARS) || error_text_exceeds_limit(e.message, ERROR_MESSAGE_MAX_CHARS)
+    for i in 0..displayed_errors {
+        if field_error_exceeds_limits(e.errors[i].clone()) { truncated = true }
+    }
+    let out = std.text.with_capacity(256u64 + displayed_errors * 768u64)
+    out.push("{\"kind\":${json_string(safe_error_kind(e.kind))},\"status\":${e.status},\"code\":${e.code},\"code_name\":${json_string(error_code_name(e.code))},\"retry_ms\":${e.retry_ms},\"message\":${json_string(safe_error_text(e.message))},\"truncated\":${if truncated { "true" } else { "false" }},\"errors\":[")
+    for i in 0..displayed_errors {
+        if i > 0u64 { out.push(",") }
+        out.push(FieldError.json(e.errors[i].clone()))
+    }
+    out.push("]}")
+    out
+}
+
+/// A short, safe user-facing message derived from the structured error category, status, code and
+/// first field error. It never includes raw response bodies and redacts credentials in any
+/// manually constructed message or field text.
+pub fn ApiError.user_message(e: ApiError) -> str {
+    if e.kind == "rate_limit" || e.status == 429u16 {
+        if e.retry_ms > 0u64 { return "Rate limited. Retry in ${e.retry_ms} ms." }
+        return "Rate limited. Try again shortly."
+    }
+    if e.kind == "validation" || e.is_validation() {
+        if e.errors.len() > 0u64 {
+            let f = e.errors[0].clone()
+            let where = if f.path.len() > 0u64 { safe_field_path(f.path) } else { "request" }
+            let detail = if f.message.len() > 0u64 {
+                safe_error_text(f.message)
+            } else if f.code.len() > 0u64 {
+                safe_field_code(f.code)
+            } else {
+                "invalid value"
+            }
+            return "Validation failed at `${where}`: ${detail}"
+        }
+        if e.message.len() > 0u64 { return "Validation failed: ${safe_error_text(e.message)}" }
+        return "Validation failed."
+    }
+    if e.kind == "permission" || e.is_forbidden() {
+        if e.code == 50013u64 { return "Missing permission (code 50013)." }
+        return "Missing permission."
+    }
+    if e.kind == "auth" || e.is_auth() { return "Authentication failed." }
+    if e.kind == "guard" { return "This action is unavailable here." }
+    if e.kind == "cooldown" {
+        if e.retry_ms > 0u64 { return "Try again in ${e.retry_ms} ms." }
+        return "Try again shortly."
+    }
+    if e.kind == "capacity" { return "Busy. Try again shortly." }
+    if e.kind == "cancelled" { return "Request cancelled." }
+    if e.kind == "state_required" { return "State is required for this action." }
+    if e.kind == "context" { return "Invalid context for this action." }
+    if e.kind == "parse" { return "Invalid response from Discord." }
+    if e.kind == "duplicate_item" { return "Duplicate item in paginated response." }
+    if e.kind == "stalled_cursor" { return "Pagination cursor did not advance." }
+    if e.kind == "transport" || e.kind == "connect" || e.kind == "tls" || e.kind == "read" || e.kind == "write" {
+        return "Network request failed."
+    }
+    if e.is_not_found() { return "Resource not found." }
+    if e.is_conflict() { return "Conflict: the resource changed." }
+    if e.is_server_error() { return "Discord server error. Try again later." }
+    if e.status >= 400u16 { return "Request failed with HTTP ${e.status}." }
+    if e.kind == "user" { return if e.message.len() > 0u64 { safe_error_text(e.message) } else { "Request rejected." } }
+    "Request failed."
 }
 
 /// The stable name for a Discord JSON error code, or `"unknown"` for an unrecognized code.
@@ -295,7 +392,7 @@ pub fn redact_sensitive_text(s: str) -> str {
 }
 
 priv fn safe_error_code(s: str) -> str {
-    truncate_error_chars(sanitize_terminal(s), ERROR_CODE_MAX_CHARS)
+    truncate_error_chars(redact_sensitive_text(sanitize_terminal(s)), ERROR_CODE_MAX_CHARS)
 }
 
 priv fn error_scalar_text(v: std.json.Value, key: str) -> str {
@@ -309,13 +406,13 @@ priv fn push_field_error(mut out: ErrorCollector, path: str, code: str, message:
         out.truncated = true
         return
     }
-    let clean_path = sanitize_terminal(path)
-    let clean_code = sanitize_terminal(code)
-    let clean_message = sanitize_terminal(message)
+    let clean_path = redact_sensitive_text(sanitize_terminal(path))
+    let clean_code = redact_sensitive_text(sanitize_terminal(code))
+    let clean_message = redact_sensitive_text(sanitize_terminal(message))
     let safe_path = truncate_error_chars(clean_path, ERROR_PATH_MAX_CHARS)
     let safe_code = truncate_error_chars(clean_code, ERROR_CODE_MAX_CHARS)
-    let safe_message = truncate_error_chars(redact_error_text(clean_message), ERROR_MESSAGE_MAX_CHARS)
-    if std.text.char_count(clean_path) > ERROR_PATH_MAX_CHARS || std.text.char_count(clean_code) > ERROR_CODE_MAX_CHARS || std.text.char_count(clean_message) > ERROR_MESSAGE_MAX_CHARS || std.text.char_count(safe_message) < std.text.char_count(clean_message) {
+    let safe_message = truncate_error_chars(clean_message, ERROR_MESSAGE_MAX_CHARS)
+    if std.text.char_count(clean_path) > ERROR_PATH_MAX_CHARS || std.text.char_count(clean_code) > ERROR_CODE_MAX_CHARS || std.text.char_count(clean_message) > ERROR_MESSAGE_MAX_CHARS {
         out.truncated = true
     }
     out.fields.push(FieldError { path: safe_path, code: safe_code, message: safe_message })
@@ -411,9 +508,8 @@ pub fn parse_api_error_body(status: u16, body: str, retry_ms: u64) -> ApiError {
         return err
     }
     let raw_message = json_str(root, "message")
-    let clean_message = sanitize_terminal(raw_message)
     let safe_message = safe_error_text(raw_message)
-    if std.text.char_count(raw_message) > ERROR_MESSAGE_MAX_CHARS || std.text.char_count(safe_message) < std.text.char_count(clean_message) {
+    if error_text_exceeds_limit(raw_message, ERROR_MESSAGE_MAX_CHARS) {
         err.truncated = true
     }
     err.message = safe_message

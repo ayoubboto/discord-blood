@@ -280,13 +280,9 @@ pub fn Rest.create_sticker(mut api: Rest, guild: str, spec: StickerCreate) -> Re
         .Ok(v) => v,
         .Err(_) => return .Err(ApiError { kind:"validation" }),
     }
-    let r = match api.request_multipart_reason("POST", "/guilds/${guild}/stickers", "", multipart, optional_reason(spec.reason)) {
+    let r = match api.checked_multipart_reason("POST", "/guilds/${guild}/stickers", "", multipart, optional_reason(spec.reason)) {
         .Ok(r) => r,
-        .Err(e) => return .Err(ApiError { kind:e }),
-    }
-    if r.status < 200 || r.status >= 300 {
-        let code = if decode_json(r.body) is .Ok(d) { strict_decimal(json_number(d,"code")) } else { 0u64 }
-        return .Err(ApiError { kind:if r.status == 429 { "rate_limit" } else { "http" }, status:r.status, code:code, retry_ms:if r.status == 429 { rate_limit_wait_ms(r) } else { r.retry_after_ms } })
+        .Err(e) => return .Err(e),
     }
     parse_sticker_reply(r)
 }

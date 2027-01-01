@@ -1,0 +1,123 @@
+namespace bdiscord;
+
+// v0.19.0: structured error JSON diagnostics, user-facing summaries and consistent parsing.
+
+test "v019 api errors serialize bounded redacted json diagnostics" {
+    let body = r#"{"message":"Invalid Form Body","code":50035,"errors":{"embeds":{"0":{"title":{"_errors":[{"code":"BASE_TYPE_MAX_LENGTH","message":"Must be 256 or fewer in length. Bearer secret-token"}]}}}}}"#
+    let e = parse_api_error_body(400u16, body, 0u64)
+    let j = e.json()
+    assert j.contains("\"kind\":\"http\"") && j.contains("\"status\":400")
+    assert j.contains("\"code\":50035") && j.contains("\"code_name\":\"invalid_form_body\"")
+    assert j.contains("\"path\":\"embeds.0.title\"") && j.contains("BASE_TYPE_MAX_LENGTH")
+    assert j.contains("\"truncated\":false") && j.contains("\"errors\":[")
+    assert !j.contains("secret-token") && j.contains("[redacted]")
+    let roundtrip = decode_json(j)
+    assert roundtrip.is_ok()
+
+    let manual_field = FieldError { path: "a\"b\nc", code: "CODE", message: "Bearer hidden" }
+    let fj = manual_field.json()
+    assert fj.contains("\"path\":\"a\\\"b?c\"") && !fj.contains("hidden") && fj.contains("[redacted]")
+    assert decode_json(fj).is_ok()
+
+    let manual = ApiError {
+        kind: "http",
+        status: 429u16,
+        code: 0u64,
+        retry_ms: 1500u64,
+        message: "Authorization: secret\n\"quoted\"",
+    }
+    let mj = manual.json()
+    assert mj.contains("\"retry_ms\":1500") && mj.contains("\"truncated\":false")
+    assert mj.contains("\"errors\":[]") && !mj.contains("secret") && mj.contains("[redacted]")
+    assert decode_json(mj).is_ok()
+}
+
+test "v019 structured error redaction bounds and truncation stay consistent" {
+    // Field paths, codes and kinds use the same credential redaction as messages.
+    let parsed = parse_api_error_body(400u16, r#"{"message":"Invalid Form Body","errors":{"token=path-secret":{"_errors":[{"code":"Bearer code-secret","message":"Bearer msg-secret"}]}}}"#, 0u64)
+    assert parsed.errors.len() == 1u64
+    let f = parsed.errors[0].clone()
+    assert !f.path.contains("path-secret") && f.path.contains("[redacted]")
+    assert !f.code.contains("code-secret") && f.code.contains("[redacted]")
+    assert !f.message.contains("msg-secret") && f.message.contains("[redacted]")
+    assert !parsed.json().contains("path-secret") && !parsed.json().contains("code-secret")
+
+    let manual_kind = ApiError { kind: "Bearer kind-secret", message: "ok", errors: [FieldError { path: "p", code: "token=field-code-secret", message: "m" }] }
+    let mk = manual_kind.json()
+    assert mk.contains("\"kind\":\"Bearer [redacted]\"") && !mk.contains("kind-secret") && !mk.contains("field-code-secret")
+    let mk_show = "${manual_kind}"
+    assert !mk_show.contains("kind-secret") && mk_show.contains("[redacted]")
+    let f_code_json = FieldError { code: "Bearer field-secret" }.json()
+    assert !f_code_json.contains("field-secret") && f_code_json.contains("[redacted]")
+
+    // Truncation is measured after redaction, both when redaction expands and shrinks text.
+    let expanded = parse_api_error_body(400u16, "{\"message\":\"${std.text.repeat("x", 500u64)} token=a\"}", 0u64)
+    assert expanded.truncated && std.text.char_count(expanded.message) == 512u64
+    let long_secret = std.text.repeat("s", 600u64)
+    let shrunk = parse_api_error_body(400u16, "{\"message\":\"Bearer ${long_secret}\"}", 0u64)
+    assert !shrunk.truncated && shrunk.message == "Bearer [redacted]"
+    let expanded_code = parse_api_error_body(400u16, "{\"message\":\"m\",\"errors\":{\"_errors\":[{\"code\":\"${std.text.repeat("c", 55u64)} token=a\",\"message\":\"m\"}]}}", 0u64)
+    assert expanded_code.truncated && std.text.char_count(expanded_code.errors[0].code) == 64u64
+    let shrunk_path = parse_api_error_body(400u16, "{\"message\":\"m\",\"errors\":{\"Bearer ${long_secret}\":{\"_errors\":[{\"code\":\"C\",\"message\":\"m\"}]}}}", 0u64)
+    assert !shrunk_path.truncated && shrunk_path.errors[0].path == "Bearer [redacted]"
+
+    // Manually constructed errors serialize within the same bounds without mutating fields.
+    let many: Vec<FieldError> = []
+    for i in 0..100u64 {
+        many.push(FieldError { path: "f${i}", code: "C", message: "m" })
+    }
+    let bounded = ApiError { kind: "http", status: 400u16, message: std.text.repeat("z", 600u64), errors: many }
+    assert bounded.errors.len() == 100u64
+    let bj = bounded.json()
+    assert bj.contains("\"truncated\":true") && bj.contains("\"path\":\"f63\"") && !bj.contains("\"path\":\"f64\"")
+    let zrun = std.text.repeat("z", 513u64)
+    assert !bj.contains(zrun) && decode_json(bj).is_ok()
+    let shown = "${bounded}"
+    assert !shown.contains(zrun)
+}
+
+test "v019 api error user messages classify structured categories safely" {
+    let validation = parse_api_error_body(400u16, r#"{"message":"Invalid Form Body","code":50035,"errors":{"name":{"_errors":[{"code":"BASE_TYPE_MAX_LENGTH","message":"Must be 100 or fewer in length. token=abcdef"}]}}}"#, 0u64)
+    let vm = validation.user_message()
+    assert vm.starts_with("Validation failed at `name`: Must be 100 or fewer in length.")
+    assert !vm.contains("abcdef") && vm.contains("[redacted]")
+
+    assert ApiError { kind: "rate_limit", status: 429u16, retry_ms: 1500u64 }.user_message() == "Rate limited. Retry in 1500 ms."
+    assert ApiError { kind: "rate_limit", status: 429u16 }.user_message() == "Rate limited. Try again shortly."
+    assert ApiError { kind: "http", status: 403u16, code: 50013u64 }.user_message() == "Missing permission (code 50013)."
+    assert ApiError { kind: "http", status: 401u16 }.user_message() == "Authentication failed."
+    assert ApiError { kind: "http", status: 404u16 }.user_message() == "Resource not found."
+    assert ApiError { kind: "http", status: 409u16 }.user_message() == "Conflict: the resource changed."
+    assert ApiError { kind: "http", status: 500u16 }.user_message() == "Discord server error. Try again later."
+    assert ApiError { kind: "parse", status: 200u16 }.user_message() == "Invalid response from Discord."
+    assert ApiError { kind: "duplicate_item" }.user_message() == "Duplicate item in paginated response."
+    assert ApiError { kind: "stalled_cursor" }.user_message() == "Pagination cursor did not advance."
+    assert ApiError { kind: "transport" }.user_message() == "Network request failed."
+    assert ApiError { kind: "cooldown", retry_ms: 250u64 }.user_message() == "Try again in 250 ms."
+    assert ApiError { kind: "http", status: 418u16 }.user_message() == "Request failed with HTTP 418."
+    assert ApiError { kind: "user", message: "Only you can use this." }.user_message() == "Only you can use this."
+
+    let manual = ApiError { kind: "validation", message: "Bad value Bearer secret-value" }
+    let mm = manual.user_message()
+    assert mm.starts_with("Validation failed: Bad value Bearer [redacted]") && !mm.contains("secret-value")
+    let fallback = ApiError { kind: "validation" }.user_message()
+    assert fallback == "Validation failed."
+}
+
+test "v019 sticker creation failures retain structured discord errors" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/api/v10/guilds/1/stickers", 400, r#"{"message":"Invalid Form Body","code":50035,"errors":{"description":{"_errors":[{"code":"BASE_TYPE_MAX_LENGTH","message":"Must be 100 or fewer in length."}]}}}"#)
+        let api = Rest.new("stub")
+        let file = FileUpload.new("wave.png", b"\x89PNG\r\n")
+        file.content_type("image/png")
+        let .Err(err) = api.create_sticker("1", StickerCreate { name: "Wave", description: "A wave", tags: "wave", file: file, reason: "Add sticker" }) else { assert false; return }
+        assert err.kind == "http" && err.status == 400u16 && err.code == 50035u64
+        assert err.message == "Invalid Form Body" && err.code_name() == "invalid_form_body"
+        assert err.errors.len() == 1u64
+        let f = err.field_error("description") ?? FieldError {}
+        assert f.code == "BASE_TYPE_MAX_LENGTH" && f.message == "Must be 100 or fewer in length."
+        assert err.user_message().contains("Validation failed at `description`")
+        assert !err.json().contains("Invalid Form Body\"") || err.json().contains("\"message\":\"Invalid Form Body\"")
+    }
+}
