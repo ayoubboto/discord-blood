@@ -575,7 +575,9 @@ priv fn run_report_with_limits_effectful_presence_bridge(bot: Client, token: str
     let background_jobs = std.sync.Channel.new<BackgroundJobInvocation>(config.background_queue_capacity)
     let scheduler_ready = std.sync.Channel.new<u64>(1)
     let scheduler_stop = RunControl.new()
+    let event_stop = RunControl.new()
     let effect_state = std.sync.Shared.new_mutex<DispatchState>(DispatchState.new())
+    let event_queue = handler_queue_new(EventQueueConfig { cap: config.event_queue_capacity, overflow: config.event_overflow })
     let report: RunReport = provide { RunDelivery, RunEffect, RunAckMetrics } {
         let merged = scope {
             let sender = fork { deliveries_controlled(token, jobs, control) }
@@ -648,6 +650,40 @@ priv fn run_report_with_limits_effectful_presence_bridge(bot: Client, token: str
                 effect_worker_loop(autocomplete_jobs, jobs, urgent, local, control, config)
                 std.sync.Shared.release_mutex<DispatchState>(move local)
             }
+            let ew1 = fork {
+                let state_local = effect_state.share()
+                let queue_local = event_queue.share()
+                event_worker_loop(queue_local, jobs, urgent, state_local, control, event_stop, config)
+                std.sync.Shared.release_mutex<HandlerQueueState>(move queue_local)
+                std.sync.Shared.release_mutex<DispatchState>(move state_local)
+            }
+            let ew2 = fork {
+                if config.event_workers >= 2u64 {
+                    let state_local = effect_state.share()
+                    let queue_local = event_queue.share()
+                    event_worker_loop(queue_local, jobs, urgent, state_local, control, event_stop, config)
+                    std.sync.Shared.release_mutex<HandlerQueueState>(move queue_local)
+                    std.sync.Shared.release_mutex<DispatchState>(move state_local)
+                }
+            }
+            let ew3 = fork {
+                if config.event_workers >= 3u64 {
+                    let state_local = effect_state.share()
+                    let queue_local = event_queue.share()
+                    event_worker_loop(queue_local, jobs, urgent, state_local, control, event_stop, config)
+                    std.sync.Shared.release_mutex<HandlerQueueState>(move queue_local)
+                    std.sync.Shared.release_mutex<DispatchState>(move state_local)
+                }
+            }
+            let ew4 = fork {
+                if config.event_workers >= 4u64 {
+                    let state_local = effect_state.share()
+                    let queue_local = event_queue.share()
+                    event_worker_loop(queue_local, jobs, urgent, state_local, control, event_stop, config)
+                    std.sync.Shared.release_mutex<HandlerQueueState>(move queue_local)
+                    std.sync.Shared.release_mutex<DispatchState>(move state_local)
+                }
+            }
             let scheduler_ok = true
             if run_scheduler {
                 match scheduler_ready.recv_timeout(5_000_000_000u64) {
@@ -658,13 +694,14 @@ priv fn run_report_with_limits_effectful_presence_bridge(bot: Client, token: str
             }
             scheduler_ready.close()
             let outcome = if scheduler_ok {
-                listen_loop_effectful_controlled_presence_bridge(bot, token, seconds, urgent, jobs, effect_jobs, autocomplete_jobs, effect_state, config, gate, control)
+                listen_loop_effectful_controlled_presence_bridge(bot, token, seconds, urgent, jobs, effect_jobs, autocomplete_jobs, event_queue, effect_state, config, gate, control)
             } else if control.is_stopping() {
                 RunReport.stopped()
             } else {
                 RunReport { invalid: true, transcript: "background scheduler failed to start\n" }
             }
             scheduler_stop.stop()
+            event_stop.stop()
             effect_jobs.close()
             autocomplete_jobs.close()
             let _ = std.tasks.Task.join(move w1)
@@ -672,13 +709,17 @@ priv fn run_report_with_limits_effectful_presence_bridge(bot: Client, token: str
             let _ = std.tasks.Task.join(move w3)
             let _ = std.tasks.Task.join(move w4)
             let _ = std.tasks.Task.join(move aw)
+            let _ = std.tasks.Task.join(move ew1)
+            let _ = std.tasks.Task.join(move ew2)
+            let _ = std.tasks.Task.join(move ew3)
+            let _ = std.tasks.Task.join(move ew4)
             let _ = std.tasks.Task.join(move scheduler_loop)
             background_jobs.close()
             let _ = std.tasks.Task.join(move bw1)
             let _ = std.tasks.Task.join(move bw2)
             let _ = std.tasks.Task.join(move bw3)
             let _ = std.tasks.Task.join(move bw4)
-            EffectCount.unfinished_effect_jobs(effect_jobs.len() + autocomplete_jobs.len())
+            EffectCount.unfinished_effect_jobs(effect_jobs.len() + autocomplete_jobs.len() + handler_queue_len(event_queue))
             urgent.close()
             let a1 = std.tasks.Task.join(move aw1)
             let a2 = std.tasks.Task.join(move aw2)
@@ -716,6 +757,7 @@ priv fn run_report_with_limits_effectful_presence_bridge(bot: Client, token: str
     let _ = std.sync.Channel.into_vec(move background_jobs)
     let _ = std.sync.Channel.into_vec(move scheduler_ready)
     std.sync.Shared.release_mutex<DispatchState>(move effect_state)
+    handler_queue_release(move event_queue)
     let hm = HandlerRuntime.metrics()
     report.effect.rest_confirmed_success = hm.rest_confirmed_success
     report.effect.rest_confirmed_failure = hm.rest_confirmed_failure

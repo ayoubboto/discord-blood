@@ -63,6 +63,13 @@ priv fn sup_merge_effect(a: EffectMetrics, b: EffectMetrics) -> EffectMetrics {
         rest_confirmed_failure: a.rest_confirmed_failure + b.rest_confirmed_failure,
         rest_ambiguous: a.rest_ambiguous + b.rest_ambiguous,
         rest_not_sent: a.rest_not_sent + b.rest_not_sent,
+        event_queue_dropped: a.event_queue_dropped + b.event_queue_dropped,
+        event_queue_evicted: a.event_queue_evicted + b.event_queue_evicted,
+        event_queue_rejected: a.event_queue_rejected + b.event_queue_rejected,
+        handler_samples: a.handler_samples + b.handler_samples,
+        handlers_slow: a.handlers_slow + b.handlers_slow,
+        handler_total_ms: a.handler_total_ms + b.handler_total_ms,
+        handler_max_ms: if a.handler_max_ms > b.handler_max_ms { a.handler_max_ms } else { b.handler_max_ms },
     }
 }
 
@@ -328,6 +335,10 @@ priv fn run_shards_controlled_effectful_with_transport_core(bot: Client, token: 
                     autocomplete_timeout_ms: base_config.autocomplete_timeout_ms,
                     background_queue_capacity: base_config.background_queue_capacity,
                     background_workers: base_config.background_workers,
+                    event_queue_capacity: base_config.event_queue_capacity,
+                    event_workers: base_config.event_workers,
+                    event_overflow: base_config.event_overflow,
+                    handler_slow_ms: base_config.handler_slow_ms,
                 }
                 provide { HandlerRuntime.Live(token.clone(), shard_config) } {
                     let attempts = 1u64

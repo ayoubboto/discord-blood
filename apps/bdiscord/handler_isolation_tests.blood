@@ -1,0 +1,117 @@
+namespace bdiscord;
+
+// v0.20.0 second batch: bounded handler queue policies, isolated event worker integration and
+// handler timing metrics.
+
+priv fn hi_job(id: str) -> EffectJob {
+    EffectJob { route_kind: "event", event: Event { kind: "MESSAGE_CREATE", id: id.clone(), channel: "4", guild: "7" } }
+}
+
+test "v020 handler queue supports bounded overflow priority and FIFO order" {
+    assert EventQueueConfig.validate(EventQueueConfig { cap: 0u64 }).is_err()
+    assert EventQueueConfig.validate(EventQueueConfig { cap: 4_097u64 }).is_err()
+    let drop_new = handler_queue_new(EventQueueConfig { cap: 2u64, overflow: .DropNewest })
+    assert handler_queue_push(drop_new, hi_job("a"), EventPriority.Event, 1u64) is .Enqueued
+    assert handler_queue_push(drop_new, hi_job("b"), EventPriority.Event, 2u64) is .Enqueued
+    assert handler_queue_push(drop_new, hi_job("c"), EventPriority.Event, 3u64) is .DroppedNewest
+    assert handler_queue_len(drop_new) == 2u64
+    let .Some(first) = handler_queue_pop(drop_new) else { assert false; return }
+    assert first.event.id == "a"
+    let .Some(second) = handler_queue_pop(drop_new) else { assert false; return }
+    assert second.event.id == "b" && handler_queue_pop(drop_new) is .None
+    let diag = handler_queue_diagnostics_json(drop_new)
+    let .Ok(v) = decode_json(diag) else { assert false; return }
+    assert json_number(v, "capacity") == "2" && json_number(v, "dropped_newest") == "1" && json_number(v, "popped") == "2"
+    assert !diag.contains("token")
+    handler_queue_release(move drop_new)
+
+    let drop_old = handler_queue_new(EventQueueConfig { cap: 2u64, overflow: .DropOldest })
+    let _ = handler_queue_push(drop_old, hi_job("1"), EventPriority.Event, 1u64)
+    let _ = handler_queue_push(drop_old, hi_job("2"), EventPriority.Event, 2u64)
+    assert handler_queue_push(drop_old, hi_job("3"), EventPriority.Event, 3u64) is .EvictedOldest
+    let .Some(a) = handler_queue_pop(drop_old) else { assert false; return }
+    let .Some(b) = handler_queue_pop(drop_old) else { assert false; return }
+    assert a.event.id == "2" && b.event.id == "3"
+    assert handler_queue_diagnostics_json(drop_old).contains("\"evicted_oldest\":1")
+    handler_queue_release(move drop_old)
+
+    let reject = handler_queue_new(EventQueueConfig { cap: 1u64, overflow: .Reject })
+    assert handler_queue_push(reject, hi_job("1"), EventPriority.Event, 1u64) is .Enqueued
+    assert handler_queue_push(reject, hi_job("2"), EventPriority.Event, 2u64) is .Rejected
+    assert handler_queue_push(reject, hi_job("control"), EventPriority.Control, 3u64) is .EvictedLowerPriority
+    assert handler_queue_push(reject, hi_job("control2"), EventPriority.Control, 4u64) is .Rejected
+    let .Some(c) = handler_queue_pop(reject) else { assert false; return }
+    assert c.event.id == "control"
+    assert handler_queue_clear(reject) == 0u64
+    handler_queue_release(move reject)
+}
+
+test "v020 runtime config validates handler isolation bounds while preserving defaults" {
+    let cfg = RuntimeConfig.default()
+    assert RuntimeConfig.validate(cfg).is_ok()
+    assert cfg.event_queue_capacity == 64u64 && cfg.event_workers == 1u64 && cfg.handler_slow_ms == 1_000u64
+    assert RuntimeConfig.validate(RuntimeConfig { event_queue_capacity: 0u64 }).is_err()
+    assert RuntimeConfig.validate(RuntimeConfig { event_queue_capacity: 1_025u64 }).is_err()
+    assert RuntimeConfig.validate(RuntimeConfig { event_workers: 0u64 }).is_err()
+    assert RuntimeConfig.validate(RuntimeConfig { event_workers: 5u64 }).is_err()
+    assert RuntimeConfig.validate(RuntimeConfig { handler_slow_ms: 0u64 }).is_err()
+    assert RuntimeConfig.validate(RuntimeConfig { handler_slow_ms: 60_001u64 }).is_err()
+    assert RuntimeConfig.validate(RuntimeConfig { event_queue_capacity: 2u64, event_workers: 2u64, event_overflow: .DropOldest, handler_slow_ms: 50u64 }).is_ok()
+    let a = EffectMetrics { event_queue_evicted: 1u64, handler_samples: 2u64, handlers_slow: 1u64, handler_total_ms: 15u64, handler_max_ms: 10u64 }
+    let b = EffectMetrics { event_queue_dropped: 2u64, event_queue_rejected: 1u64, handler_samples: 1u64, handler_total_ms: 9u64, handler_max_ms: 12u64 }
+    let merged = sup_merge_effect(a, b)
+    assert merged.event_queue_evicted == 1u64 && merged.event_queue_dropped == 2u64 && merged.event_queue_rejected == 1u64
+    assert merged.handler_samples == 3u64 && merged.handler_total_ms == 24u64 && merged.handler_max_ms == 12u64
+}
+
+priv layer IsolationApp: AppHandlers needs { StateBackend, std.Log, std.tasks.Tasks } {
+    fn slash(ctx: CommandContext) -> Result<Reply, CommandError> { let _ = ctx; .Ok(Reply {}) }
+    fn component(ctx: ComponentContext) -> Result<Reply, CommandError> { let _ = ctx; .Ok(Reply {}) }
+    fn context_menu(ctx: ContextMenuContext) -> Result<Reply, CommandError> { let _ = ctx; .Ok(Reply {}) }
+    fn modal(ctx: CommandContext) -> Result<Reply, CommandError> { let _ = ctx; .Ok(Reply {}) }
+    fn autocomplete(ctx: CommandContext) -> Result<Reply, CommandError> { let _ = ctx; .Ok(Reply {}) }
+    fn event(ctx: EventContext) -> Result<Reply, CommandError> {
+        let _ = StateBackend.increment("events_done", ctx.now_ms, 1u64, 0u64)
+        .Ok(Reply {})
+    }
+}
+
+test "v020 effectful events use isolated bounded handler queue and timing metrics" {
+    let steps: Vec<ScriptStep> = [
+        script_hello_interval(2000u64),
+        script_ready(),
+        ScriptStep.Text { text: "{\"op\":0,\"s\":2,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"100\",\"channel_id\":\"4\",\"guild_id\":\"7\",\"author\":{\"id\":\"5\"},\"content\":\"a\",\"timestamp\":\"2026\"}}" },
+        ScriptStep.Text { text: "{\"op\":0,\"s\":3,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"101\",\"channel_id\":\"4\",\"guild_id\":\"7\",\"author\":{\"id\":\"5\"},\"content\":\"b\",\"timestamp\":\"2026\"}}" },
+        ScriptStep.Text { text: "{\"op\":0,\"s\":4,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"102\",\"channel_id\":\"4\",\"guild_id\":\"7\",\"author\":{\"id\":\"5\"},\"content\":\"c\",\"timestamp\":\"2026\"}}" },
+    ]
+    for i in 0..30u64 { steps.push(ScriptStep.Timeout) }
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    let state_cfg = StateBackendConfig { max_entries: 32u64, max_key_bytes: 32u64, max_value_bytes: 256u64, max_total_bytes: 4096u64 }
+    let runtime = RuntimeConfig {
+        application_id: "9",
+        guild_id: "7",
+        effect_queue_capacity: 8u64,
+        effect_workers: 1u64,
+        event_queue_capacity: 4u64,
+        event_workers: 1u64,
+        event_overflow: .DropNewest,
+        handler_slow_ms: 1_000u64,
+    }
+    provide { std.sim.SimClockStore, std.sim.SimClock, ScriptedGateway(move steps, 100_000_000u64), RateLimits.Local, http.Client.Stub(move cfg), http.LiteralLookup, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, std.tasks.Tasks = std.tasks.PoolTasks, IsolationApp, HandlerRuntime.Live("fixture", runtime), StateBackend.Memory(state_cfg), std.Log.Null } {
+        let .Ok(_) = StateBackend.hydrate(0u64) else { assert false; return }
+        let bot = Client { effectful_events: true, intents: 1u64 }
+        let gate = std.sync.Channel.new<StartGate>(1)
+        let _ = gate.send(StartGate.new(SessionStartLimit { remaining: 1u64, max_concurrency: 1u64 }))
+        let control = RunControl.new()
+        let report = bot.run_report_controlled_effectful_with_transport("fixture", 1u64, gate, control)
+        let _ = std.sync.Channel.into_vec(move gate)
+        assert report.established
+        assert report.effect.jobs_enqueued == 3u64 && report.effect.jobs_completed == 3u64
+        assert report.effect.handler_samples >= 3u64 && report.effect.handlers_slow == 0u64
+        assert report.effect.event_queue_dropped == 0u64 && report.effect.event_queue_evicted == 0u64
+        assert StateBackend.get("events_done", 0u64) == .Ok(.Some("3"))
+        let diag = report.diagnostics_json()
+        assert diag.contains("\"handler_samples\":") && diag.contains("\"event_queue_dropped\":") && !diag.contains("token")
+    }
+}
