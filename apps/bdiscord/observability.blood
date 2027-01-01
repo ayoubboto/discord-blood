@@ -1,0 +1,214 @@
+/// Unified runtime observability: combines Gateway reliability/heartbeat stats, shard health
+/// and rolling-restart status, queue saturation, cache statistics, handler timing, shutdown and
+/// IDENTIFY budget into one bounded, identifier-free/secret-free diagnostics document.
+namespace bdiscord;
+
+/// Queue saturation and bounded-queue counters across runtime pools.
+@derive(std.Eq, std.Show)
+pub struct RuntimeQueueMetrics {
+    pub delivery_saturated: u64 = 0u64,
+    pub effect_saturated: u64 = 0u64,
+    pub task_saturated: u64 = 0u64,
+    pub background_saturated: u64 = 0u64,
+    pub handler_dropped: u64 = 0u64,
+    pub handler_evicted: u64 = 0u64,
+    pub handler_rejected: u64 = 0u64,
+    pub handler_cancelled: u64 = 0u64,
+    pub handler_discarded: u64 = 0u64,
+    pub stream_capacity: u64 = 0u64,
+    pub stream_depth: u64 = 0u64,
+    pub stream_high_water: u64 = 0u64,
+    pub stream_saturated: bool = false,
+    pub stream_dropped: u64 = 0u64,
+    pub stream_evicted: u64 = 0u64,
+    pub stream_evicted_control: u64 = 0u64,
+    pub stream_rejected: u64 = 0u64,
+}
+
+pub fn RuntimeQueueMetrics.json(q: RuntimeQueueMetrics) -> str {
+    let out: str = std.text.with_capacity(384u64)
+    out.push("{\"delivery_saturated\":${q.delivery_saturated},\"effect_saturated\":${q.effect_saturated},\"task_saturated\":${q.task_saturated},\"background_saturated\":${q.background_saturated}")
+    out.push(",\"handler_queue\":{\"dropped\":${q.handler_dropped},\"evicted\":${q.handler_evicted},\"rejected\":${q.handler_rejected},\"cancelled\":${q.handler_cancelled},\"discarded\":${q.handler_discarded}}")
+    out.push(",\"stream_queue\":{\"capacity\":${q.stream_capacity},\"depth\":${q.stream_depth},\"high_water\":${q.stream_high_water},\"saturated\":${if q.stream_saturated { "true" } else { "false" }},\"dropped\":${q.stream_dropped},\"evicted\":${q.stream_evicted},\"evicted_control\":${q.stream_evicted_control},\"rejected\":${q.stream_rejected}}")
+    out.push("}")
+    out
+}
+
+/// Identifier-free cache statistics JSON (counts/bounds only; no cached values or identifiers).
+pub fn GatewayCacheStats.json(s: GatewayCacheStats) -> str {
+    let out: str = std.text.with_capacity(1536u64)
+    out.push("{\"generation\":${s.generation},\"resets\":${s.resets}")
+    out.push(",\"totals\":{\"entries\":${s.total_entries},\"capacity\":${s.total_capacity},\"hits\":${s.total_hits},\"misses\":${s.total_misses},\"puts\":${s.total_puts},\"evictions\":${s.total_evictions},\"expired_removals\":${s.total_expired_removals},\"removals\":${s.total_removals},\"clears\":${s.total_clears},\"invalidations\":${s.total_invalidations}}")
+    out.push(",\"caches\":{\"guilds\":${s.guilds.json()},\"channels\":${s.channels.json()},\"threads\":${s.threads.json()},\"roles\":${s.roles.json()},\"members\":${s.members.json()},\"messages\":${s.messages.json()},\"presences\":${s.presences.json()},\"voice_states\":${s.voice_states.json()},\"scheduled_events\":${s.scheduled_events.json()},\"automod_rules\":${s.automod_rules.json()},\"invites\":${s.invites.json()},\"command_permissions\":${s.command_permissions.json()}}}")
+    out
+}
+
+/// Coherent runtime diagnostics snapshot. All fields are counters, stable labels or bounds;
+/// transcripts, event payloads, cached values, tokens, session identifiers and resume URLs are
+/// never part of this structure.
+pub struct RuntimeObservability {
+    pub gateway_metrics: GatewayMetrics = GatewayMetrics {},
+    pub gateway: GatewayReliabilityMetrics = GatewayReliabilityMetrics {},
+    pub delivery: DeliveryMetrics = DeliveryMetrics {},
+    pub tasks: TaskMetrics = TaskMetrics {},
+    pub effect: EffectMetrics = EffectMetrics {},
+    pub background: BackgroundJobMetrics = BackgroundJobMetrics {},
+    pub presence: PresenceMetrics = PresenceMetrics {},
+    pub health: Vec<ShardHealth> = [],
+    pub rolling: RollingRestartExecutionReport = RollingRestartExecutionReport {},
+    pub identify_budget: IdentifyBudgetSnapshot = IdentifyBudgetSnapshot {},
+    pub shutdown: ShutdownReport = ShutdownReport {},
+    pub cache: Option<GatewayCacheStats> = .None,
+    pub queues: RuntimeQueueMetrics = RuntimeQueueMetrics {},
+    pub rest_epoch: u64 = 0u64,
+    pub cache_generation: u64 = 0u64,
+    pub ready_count: u64 = 0u64,
+}
+
+pub fn RuntimeObservability.new() -> RuntimeObservability {
+    RuntimeObservability {}
+}
+
+priv fn obs_queue_from_metrics(d: DeliveryMetrics, e: EffectMetrics, t: TaskMetrics, b: BackgroundJobMetrics) -> RuntimeQueueMetrics {
+    RuntimeQueueMetrics {
+        delivery_saturated: d.queue_saturated,
+        effect_saturated: e.queue_saturated,
+        task_saturated: t.saturated,
+        background_saturated: b.saturated,
+        handler_dropped: e.event_queue_dropped,
+        handler_evicted: e.event_queue_evicted,
+        handler_rejected: e.event_queue_rejected,
+        handler_cancelled: e.event_queue_cancelled,
+        handler_discarded: e.event_queue_discarded,
+    }
+}
+
+/// Builds unified diagnostics from one Gateway run report and its cooperative control state.
+pub fn RuntimeObservability.from_run(report: RunReport, control: RunControl, now_ns: u64) -> RuntimeObservability {
+    let q = obs_queue_from_metrics(report.delivery, report.effect.clone(), report.tasks, report.background.clone())
+    let shutdown = shutdown_report_from_run(control, RunReport {
+        unfinished_jobs: report.unfinished_jobs,
+        unfinished_acks: report.unfinished_acks,
+        unfinished_effect_jobs: report.unfinished_effect_jobs,
+        unfinished_background_jobs: report.unfinished_background_jobs,
+        worker_failed: report.worker_failed,
+    }, now_ns)
+    RuntimeObservability {
+        gateway_metrics: report.metrics,
+        gateway: report.reliability.clone(),
+        delivery: report.delivery,
+        tasks: report.tasks,
+        effect: report.effect.clone(),
+        background: report.background.clone(),
+        presence: report.presence.clone(),
+        shutdown: shutdown,
+        queues: q,
+    }
+}
+
+/// Builds unified diagnostics from a shard supervisor report (aggregating reliability counters,
+/// summing unfinished work for shutdown state and carrying shard health/rolling/budget data).
+pub fn RuntimeObservability.from_supervisor(report: ShardSupervisorReport, control: RunControl, now_ns: u64) -> RuntimeObservability {
+    let reliability = GatewayReliabilityMetrics {}
+    let unfinished_jobs = 0u64
+    let unfinished_acks = 0u64
+    let unfinished_effect = 0u64
+    let unfinished_background = 0u64
+    let worker_failed = false
+    for i in 0..report.shards.len() {
+        let sr = report.shards[i].clone()
+        reliability = reliability.merge(sr.report.reliability.clone())
+        unfinished_jobs += sr.report.unfinished_jobs
+        unfinished_acks += sr.report.unfinished_acks
+        unfinished_effect += sr.report.unfinished_effect_jobs
+        unfinished_background += sr.report.unfinished_background_jobs
+        if sr.report.worker_failed { worker_failed = true }
+    }
+    let shutdown = shutdown_report_from_run(control, RunReport {
+        unfinished_jobs: unfinished_jobs,
+        unfinished_acks: unfinished_acks,
+        unfinished_effect_jobs: unfinished_effect,
+        unfinished_background_jobs: unfinished_background,
+        worker_failed: worker_failed,
+    }, now_ns)
+    let q = obs_queue_from_metrics(report.delivery, report.effect.clone(), report.tasks, report.background.clone())
+    RuntimeObservability {
+        gateway_metrics: report.metrics,
+        gateway: reliability,
+        delivery: report.delivery,
+        tasks: report.tasks,
+        effect: report.effect.clone(),
+        background: report.background.clone(),
+        presence: report.presence.clone(),
+        health: report.health.clone(),
+        rolling: report.rolling.clone(),
+        identify_budget: report.identify_budget,
+        shutdown: shutdown,
+        queues: q,
+    }
+}
+
+/// Attaches bounded event-queue state from a `BoundedEventQueue` (for example the opt-in
+/// StreamState event pipeline).
+pub fn RuntimeObservability.attach_event_queue(mut o: RuntimeObservability, q: BoundedEventQueue) -> RuntimeObservability {
+    o.queues.stream_capacity = q.config.cap
+    o.queues.stream_depth = q.items.len()
+    o.queues.stream_high_water = q.high_water
+    o.queues.stream_saturated = q.items.len() >= q.config.cap && q.config.cap > 0u64
+    o.queues.stream_dropped = q.dropped_newest
+    o.queues.stream_evicted = q.evicted_oldest + q.evicted_priority
+    o.queues.stream_evicted_control = q.evicted_control
+    o.queues.stream_rejected = q.rejected
+    o.clone()
+}
+
+/// Attaches cache policy/counters and stream reconnect/cache-generation metadata.
+pub fn RuntimeObservability.attach_stream(mut o: RuntimeObservability, state: StreamState) -> RuntimeObservability {
+    o.cache = .Some(state.cache.stats())
+    o.rest_epoch = state.rest_epoch
+    o.cache_generation = state.cache_generation
+    o.ready_count = state.ready_count
+    o.attach_event_queue(state.events)
+}
+
+pub fn RuntimeObservability.attach_cache_stats(mut o: RuntimeObservability, stats: GatewayCacheStats) -> RuntimeObservability {
+    o.cache = .Some(stats.clone())
+    o.clone()
+}
+
+/// Bounded, secret-free structured JSON. At most 64 shard health records are emitted (the SDK
+/// shard maximum); all other sections contain fixed labels/counters only.
+pub fn RuntimeObservability.json(o: RuntimeObservability) -> str {
+    let out: str = std.text.with_capacity(4096u64)
+    out.push("{\"schema\":\"discord-blood-runtime-diagnostics-v1\"")
+    out.push(",\"gateway\":{\"connections\":${o.gateway_metrics.connections},\"ready\":${o.gateway_metrics.ready},\"acks\":${o.gateway_metrics.acks},\"resume_sent\":${o.gateway_metrics.resume_sent},\"resumed\":${o.gateway_metrics.resumed},\"interrupted\":${if o.gateway_metrics.interrupted { "true" } else { "false" }},\"recovered\":${if o.gateway_metrics.recovered { "true" } else { "false" }},\"recovery_acks\":${o.gateway_metrics.recovery_acks}}")
+    out.push(",\"reliability\":${o.gateway.clone().json()}")
+    let hb_avg: u64 = if o.gateway.heartbeat_rtt_samples == 0u64 { 0u64 } else { o.gateway.heartbeat_rtt_total_ns / o.gateway.heartbeat_rtt_samples }
+    out.push(",\"heartbeat\":{\"sent\":${o.gateway.heartbeats_sent},\"acks\":${o.gateway.heartbeat_acks},\"missed\":${o.gateway.missed_acks},\"rtt_samples\":${o.gateway.heartbeat_rtt_samples},\"rtt_avg_ns\":${hb_avg},\"rtt_max_ns\":${o.gateway.heartbeat_rtt_max_ns},\"rtt_last_ns\":${o.gateway.last_heartbeat_rtt_ns}}")
+    out.push(",\"delivery\":{\"acknowledgements_succeeded\":${o.delivery.acknowledgements_succeeded},\"acknowledgements_failed\":${o.delivery.acknowledgements_failed},\"deliveries_succeeded\":${o.delivery.deliveries_succeeded},\"deliveries_failed\":${o.delivery.deliveries_failed},\"rate_limited\":${o.delivery.rate_limited},\"queue_saturated\":${o.delivery.queue_saturated},\"expired_jobs\":${o.delivery.expired_jobs},\"duplicate_interactions\":${o.delivery.duplicate_interactions}}")
+    out.push(",\"tasks\":{\"due\":${o.tasks.due},\"enqueued\":${o.tasks.enqueued},\"skipped\":${o.tasks.skipped},\"saturated\":${o.tasks.saturated},\"cancelled\":${o.tasks.cancelled},\"finished\":${o.tasks.finished},\"timed_out\":${o.tasks.timed_out}}")
+    out.push(",\"effect\":{\"jobs_enqueued\":${o.effect.jobs_enqueued},\"jobs_completed\":${o.effect.jobs_completed},\"jobs_failed\":${o.effect.jobs_failed},\"jobs_timed_out\":${o.effect.jobs_timed_out},\"jobs_cancelled\":${o.effect.jobs_cancelled},\"queue_saturated\":${o.effect.queue_saturated},\"ack_deferred\":${o.effect.ack_deferred},\"ack_immediate\":${o.effect.ack_immediate},\"ack_failed\":${o.effect.ack_failed},\"authorization_denied\":${o.effect.authorization_denied},\"cooldown_denied\":${o.effect.cooldown_denied},\"ownership_denied\":${o.effect.ownership_denied},\"middleware_denied\":${o.effect.middleware_denied},\"rest_confirmed_success\":${o.effect.rest_confirmed_success},\"rest_confirmed_failure\":${o.effect.rest_confirmed_failure},\"rest_ambiguous\":${o.effect.rest_ambiguous},\"rest_not_sent\":${o.effect.rest_not_sent},\"event_queue_dropped\":${o.effect.event_queue_dropped},\"event_queue_evicted\":${o.effect.event_queue_evicted},\"event_queue_rejected\":${o.effect.event_queue_rejected},\"event_queue_cancelled\":${o.effect.event_queue_cancelled},\"event_queue_discarded\":${o.effect.event_queue_discarded}}")
+    out.push(",\"handler\":{\"samples\":${o.effect.handler_samples},\"slow\":${o.effect.handlers_slow},\"total_ms\":${o.effect.handler_total_ms},\"max_ms\":${o.effect.handler_max_ms}}")
+    out.push(",\"background\":{\"scheduled\":${o.background.scheduled},\"started\":${o.background.started},\"completed\":${o.background.completed},\"skipped\":${o.background.skipped},\"failed\":${o.background.failed},\"ambiguous\":${o.background.ambiguous},\"cancelled\":${o.background.cancelled},\"timed_out\":${o.background.timed_out},\"saturated\":${o.background.saturated},\"coalesced\":${o.background.coalesced},\"persist_failed\":${o.background.persist_failed},\"restored\":${o.background.restored}}")
+    out.push(",\"presence\":${o.presence.json()}")
+    out.push(",\"queues\":${o.queues.json()}")
+    out.push(",\"shutdown\":${o.shutdown.clone().json()}")
+    out.push(",\"identify_budget\":${o.identify_budget.json()}")
+    out.push(",\"rolling\":${o.rolling.json()}")
+    out.push(",\"health\":[")
+    let limit = if o.health.len() > 64u64 { 64u64 } else { o.health.len() }
+    for i in 0..limit {
+        if i > 0u64 { out.push(",") }
+        out.push(o.health[i].clone().json())
+    }
+    out.push("],\"health_count\":${o.health.len()}")
+    out.push(",\"stream\":{\"rest_epoch\":${o.rest_epoch},\"cache_generation\":${o.cache_generation},\"ready_count\":${o.ready_count}}")
+    match o.cache {
+        .Some(stats) => {
+            out.push(",\"cache\":{\"available\":true,\"stats\":${stats.json()}}")
+        },
+        .None => out.push(",\"cache\":{\"available\":false}"),
+    }
+    out.push("}")
+    out
+}
