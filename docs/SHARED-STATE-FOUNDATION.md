@@ -9,7 +9,8 @@ single-process simulation used for contract tests and future adapter integration
 
 `shared_state.blood` defines `SharedStateProvider`, an optional service seam with:
 
-- **Leases:** `lease_acquire`, `lease_renew`, `lease_release`, `lease_view`.
+- **Leases:** generic `lease_acquire`, role-specific `lease_acquire_coordinator` and
+  `lease_acquire_shard`, plus `lease_renew`, `lease_release`, `lease_view`.
 - **Shared IDENTIFY budget:** `identify_configure`, `identify_refresh`,
   `identify_reserve`, `identify_view`.
 - **Scheduler leadership:** `scheduler_acquire`, `scheduler_renew`,
@@ -27,15 +28,23 @@ another owner (`reason: "held"`). Expired leases allow a new acquisition with a 
 the previous owner's renewal or release is then rejected as `stale_owner`. Renewals after
 expiry are rejected as `expired`. Allocation failures fail closed without mutating state.
 
+Leases carry an explicit role. Generic `lease_acquire` leases are untyped and cannot exercise
+IDENTIFY control or reservation operations. `lease_acquire_coordinator` records the
+`coordinator` role; `lease_acquire_shard(shard_id, shard_count, ...)` records the `shard`
+role and binds lease name `shard:<shard_id>` to the exact `(shard_id, shard_count)` assignment.
+`lease_view` exposes the role and assignment fields. Cross-role and cross-shard use is rejected
+by the provider before any budget state can change.
+
 ## Shared IDENTIFY budget
 
 `identify_configure(lease_name, owner, fence, expected_generation, shard_count,
 max_concurrency, remaining, reset_after_ms, now_ms)` and
 `identify_refresh(lease_name, owner, fence, remaining, reset_after_ms,
-expected_generation, now_ms)` are lease-gated coordinator operations. Both require a live
-lease whose owner and fence exactly match the presented token, exact expected
+expected_generation, now_ms)` are coordinator-role operations. Both require a live
+coordinator-role lease whose owner and fence exactly match the presented token, exact expected
 discovery/configuration generation matching, and fail closed on provider faults, invalid
-bounds, stale ownership or stale generations without mutating the budget, slots or generation.
+bounds, stale ownership, generic/shard-role leases or stale generations without mutating the
+budget, slots or generation.
 `identify_configure` stores shard count, normalized concurrency width (1-64), remaining
 session starts, reset timing and one next-slot timestamp per bucket. `identify_refresh`
 preserves per-bucket slots and successful refresh increments the discovery generation.
@@ -45,9 +54,12 @@ report `configured`, `refreshed`, `reserved`, `denied` and `control_denied`.
 `identify_reserve(lease_name, owner, fence, shard_index, expected_generation, now_ms)`
 atomically:
 
-- requires a live lease record whose owner and fence exactly match the presented
+- requires a live shard-role lease record whose owner and fence exactly match the presented
   `(lease_name, owner, fence)`; missing, stale-owner and expired leases are rejected without
   consuming permit budget;
+- requires the lease's recorded assignment to match `(shard_index, shard_count)`; coordinator
+  and generic leases are rejected as `wrong_role`, and another shard's lease or a lease for a
+  different shard count is rejected as `wrong_shard`;
 - requires `shard_index < shard_count` and an exact `expected_generation` match (0 is never a
   wildcard);
 - enforces the remaining session-start budget,
@@ -95,8 +107,9 @@ foundation" section for the required semantics.
 
 ## Deterministic contract tests
 
-`shared_state_tests.blood` covers lease ownership, expiry, stale fencing, the bounded lease
-record cap and expired-record reclamation, scheduler leadership, lease-gated IDENTIFY
-configure/refresh/reserve with stale-generation and fault rejection, generation/refresh/
+`shared_state_tests.blood` covers lease ownership, expiry, stale fencing, role and shard
+assignment binding, cross-role configure/refresh rejection, cross-shard reservation rejection,
+the bounded lease record cap and expired-record reclamation, scheduler leadership, lease-gated
+IDENTIFY configure/refresh/reserve with stale-generation and fault rejection, generation/refresh/
 exhaustion semantics, invalid shard rejection, bounded expiring CAS state with versioned
 deletes, fault injection, secret-free diagnostics and the in-memory service layer.
