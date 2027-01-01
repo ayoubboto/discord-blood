@@ -16,6 +16,46 @@ supported; handlers that queue worker-managed follow-ups/deferred plans fail clo
 See [HTTP-INTERACTIONS.md](HTTP-INTERACTIONS.md) for configuration, status codes, examples and
 security notes. This addition is unreleased and does not alter existing Gateway-only APIs.
 
+## Command framework additions (v0.19 development, additive)
+
+- **Resolved entity option decoding:** derived commands accept `User`, `Member` and `Channel`
+  fields that decode snapshots from interaction `resolved` data (`Role` prefers resolved data
+  and preserves the id-only fallback). Manual handlers can use `CommandOptions.resolved_user`,
+  `resolved_member`, `resolved_channel`, `resolved_role`, `resolved_message`,
+  `resolved_attachment` and their `optional_resolved_*` variants, plus matching
+  `command_option_resolved_*` helpers.
+- **Derived context menus:** `@derive(bdiscord.ContextMenu)` on an empty struct with
+  `@bdiscord.ContextMenu(kind: "user"|"message", name: ..., permissions: ..., ...)` generates
+  `context_menu_spec()`; register with `Client.context_menu_decl`/`_policy` or
+  `CommandModule.context_menu_decl`/`_policy`. New `context_menu_typed_policy`,
+  `context_menu_spec_typed` and `CommandModule.context_menu_spec_typed` provide slash-command
+  policy parity; `ContextMenuContext.target_user_snapshot()`, `target_member()` and `target_id()`
+  expose resolved targets.
+- **Subcommand ergonomics:** `CommandContext.subcommand_path()`, `subcommand_group()`,
+  `subcommand_leaf()`, `in_subcommand_group(group)` and `subcommand_is(path)` normalize and
+  inspect group/leaf paths.
+
+See [M5.2-COMMAND-DECLARATIONS.md](M5.2-COMMAND-DECLARATIONS.md) for examples and type mapping.
+These additions are unreleased and do not alter existing command, context-menu, autocomplete or
+policy APIs.
+
+## Gateway cache and event decoding reliability (v0.19 development, additive)
+
+- Gateway cache update events (`GUILD_UPDATE`, `CHANNEL_UPDATE`, `THREAD_UPDATE`,
+  `GUILD_ROLE_UPDATE`, `GUILD_MEMBER_UPDATE`, `MESSAGE_UPDATE`, `PRESENCE_UPDATE`, scheduled
+  events and AutoMod rules) merge partial payloads into cached snapshots instead of replacing
+  omitted fields.
+- Deletions keep scoped state consistent: `GUILD_MEMBER_REMOVE` clears the member plus that
+  guild's presence/voice state; `CHANNEL_DELETE` clears the channel, messages, child
+  threads/messages and channel voice states; `THREAD_DELETE` clears messages; `GUILD_ROLE_DELETE`
+  removes the role id from cached members; `GUILD_DELETE` clears only that guild's slice (or all
+  caches when no guild id is present); `GUILD_CREATE` refreshes that guild's slice before
+  reseeding. Existing cache caps and bounded memory behavior are unchanged.
+- Unknown Gateway events retain at most `MAX_UNKNOWN_EVENT_BYTES` (65,536 bytes). Oversized
+  payloads set `Event.unknown_truncated` / `Event.unknown_was_truncated()` and leave
+  `unknown_data` empty, so `unknown_payload()` returns `.None`. See
+  [GATEWAY-EVENT-COVERAGE.md](GATEWAY-EVENT-COVERAGE.md).
+
 ## Blood 0.0.30 compiler migration (v0.18.0-preview published)
 
 Blood 0.0.30 (published `v0.18.0-preview` pre-release) preserves the public API and optional-provider boundaries. The migration moves the six official `.Blood` lockfile packages from `e81cbcb1b714` (`v0.0.29`) to `c28f09053cb2` (`v0.0.30`) with unchanged content hashes; aligns release-facing `bdiscord`, CLI, showcase, core/voice benchmark packages, optional voice/audio/music packages and applicable release-facing examples (`examples/music-bot*`, `examples/voice-*`) to `0.18.0` (`VERSION_TRIPLE = "0.18.0"`), while independent helper/demo/benchmark manifests retain `0.1.0`; and requires Blood 0.0.30 in production preflight, CI and docs. Stricter ownership/borrowing rules in 0.0.30 required no SDK source changes. The 0.18.0 additions are detailed below; `bdiscord new` defaults to `v0.18.0-preview` and generates a Blood 0.0.30 project. Offline verification on Windows x86-64: full 36-package check ok, `0 lint findings`, **955/955 unique tests passed** = **933/933 pure/offline** + **22/22 strict native** (23 new regression tests over the 932-test baseline, zero baseline tests removed; strict native run in an isolated temporary copy with verified official libdave 1.3.0 and libopus 1.6.1 plus FFmpeg 9.0.1), **87/87** benchmark availability, production **27 pure + 1 strict native**, voice **115/115**, music-bot **7/7**, CLI/showcase versions `0.18.0`, scaffold/consumer/deploy fixtures, Opus/DAVE/FFmpeg consumers, production preflight **11/11 positive**, isolated 76-test bot copy, archive extraction/smoke and documentation/hygiene checks pass. **No live Discord operation was performed under Blood 0.0.30**; historical M7-B (0.0.26) and M7-C Phase C (0.0.28) live evidence remains the only live record, M7-C Phase D is paused and broader live checks remain UNVERIFIED. See [MIGRATION-0.0.30.md](MIGRATION-0.0.30.md), [release-notes-0.18.0-preview.md](release-notes-0.18.0-preview.md) and [TESTING.md](TESTING.md).
