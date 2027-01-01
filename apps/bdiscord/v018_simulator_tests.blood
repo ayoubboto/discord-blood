@@ -1,0 +1,327 @@
+﻿namespace bdiscord;
+
+// v0.18.0: simulator failure metadata, diagnostics, suggestions and CLI exit statuses.
+
+/// Search values.
+@derive(Command)
+@Command(name: "v018-search")
+pub struct V018SearchDecl {
+    /// Query text.
+    @Command(choices: "a=Alpha,b=Beta")
+    pub query: str,
+    /// Optional flag.
+    pub flag: Option<bool>,
+}
+
+/// Manage items.
+@derive(Command)
+@Command(name: "v018-manage")
+pub enum V018ManageDecl {
+    /// Add an item.
+    Add {
+        /// Item name.
+        name: str,
+    },
+    /// Remove an item.
+    Remove {
+        /// Item name.
+        name: str,
+    },
+}
+
+priv fn v018_search_handler(ctx: CommandContext, state: StateStore) -> Result<Reply, CommandError> {
+    let _ = state.len()
+    let args = V018SearchDecl.from_context(ctx)?
+    .Ok(reply("search ${args.query}"))
+}
+
+priv fn v018_manage_handler(ctx: CommandContext, state: StateStore) -> Result<Reply, CommandError> {
+    let _ = state.len()
+    let args = V018ManageDecl.from_context(ctx)?
+    match args {
+        V018ManageDecl.Add { name } => .Ok(reply("add ${name}")),
+        V018ManageDecl.Remove { name } => .Ok(reply("remove ${name}")),
+    }
+}
+
+priv fn v018_ok_handler(ctx: CommandContext, state: StateStore) -> Result<Reply, CommandError> {
+    let _ = ctx
+    let _ = state.len()
+    .Ok(reply("ok"))
+}
+
+priv fn v018_capacity_handler(ctx: CommandContext, state: StateStore) -> Result<Reply, CommandError> {
+    let _ = ctx
+    let _ = state.len()
+    .Err(CommandError.capacity())
+}
+
+priv fn v018_cooldown_handler(ctx: CommandContext, state: StateStore) -> Result<Reply, CommandError> {
+    let _ = ctx
+    let _ = state.len()
+    .Err(CommandError.cooldown(750u64))
+}
+
+priv fn v018_validation_handler(ctx: CommandContext, state: StateStore) -> Result<Reply, CommandError> {
+    let _ = ctx
+    let _ = state.len()
+    .Err(CommandError.validation("name", "Name is required."))
+}
+
+priv fn v018_event_ok(e: Event) -> Reply {
+    let _ = e
+    reply("ok")
+}
+
+priv fn v018_custom_failure(f: CommandFailure) -> str {
+    "custom ${f.kind} denial"
+}
+
+priv fn v018_sim_component_handler(c: ComponentContext, state: StateStore) -> Result<Reply, CommandError> {
+    let _ = state.len()
+    .Ok(ephemeral("component ${c.event.name}"))
+}
+
+priv fn v018_sim_app() -> Client {
+    let bot = Client {}
+    let locked = ApplicationCommandSpec.new(COMMAND_TYPE_CHAT_INPUT, "v018-locked", "Needs permission")
+    locked.permission(PERM_MANAGE_MESSAGES)
+    let _ = bot.command_spec(locked, v018_event_ok)
+    let guild_only = ApplicationCommandSpec.new(COMMAND_TYPE_CHAT_INPUT, "v018-guild", "Guild only")
+    let _ = bot.command_spec_typed(guild_only, CommandPolicy { checks: [Check.guild_only()] }, v018_ok_handler)
+    let slow = ApplicationCommandSpec.new(COMMAND_TYPE_CHAT_INPUT, "v018-slow", "Cooldown route")
+    let _ = bot.command_spec_typed(slow, CommandPolicy { cooldown: Cooldown { ms: 1000u64, scope: "user" } }, v018_ok_handler)
+    let capacity = ApplicationCommandSpec.new(COMMAND_TYPE_CHAT_INPUT, "v018-capacity", "Capacity error")
+    let _ = bot.command_spec_typed(capacity, CommandPolicy {}, v018_capacity_handler)
+    let cooldown = ApplicationCommandSpec.new(COMMAND_TYPE_CHAT_INPUT, "v018-cooldown-err", "Cooldown error")
+    let _ = bot.command_spec_typed(cooldown, CommandPolicy {}, v018_cooldown_handler)
+    let invalid = ApplicationCommandSpec.new(COMMAND_TYPE_CHAT_INPUT, "v018-invalid", "Validation error")
+    let _ = bot.command_spec_typed(invalid, CommandPolicy {}, v018_validation_handler)
+    let _ = bot.command_decl<V018SearchDecl>(v018_search_handler)
+    let _ = bot.command_decl<V018ManageDecl>(v018_manage_handler)
+    let perm_route = ComponentRoute.new("button", "v018-perm:{id}", v018_sim_component_handler)
+    perm_route.require_permission(PERM_MANAGE_CHANNELS)
+    let _ = bot.component_route(perm_route)
+    let own_route = ComponentRoute.new("button", "v018-own:{owner}:{id}", v018_sim_component_handler)
+    own_route.owner_param("owner")
+    let _ = bot.component_route(own_route)
+    bot
+}
+
+priv fn v018_legacy_permission(e: Event) -> Reply {
+    let _ = e
+    ephemeral("Missing permission.")
+}
+
+priv fn v018_legacy_cooldown(e: Event) -> Reply {
+    let _ = e
+    ephemeral("Try again in 750 ms.")
+}
+
+priv fn v018_legacy_guard(e: Event) -> Reply {
+    let _ = e
+    ephemeral("This command is unavailable here.")
+}
+
+priv fn v018_legacy_component_guard(e: Event) -> Reply {
+    let _ = e
+    ephemeral("This component is unavailable here.")
+}
+
+priv fn v018_legacy_explicit_metadata(e: Event) -> Reply {
+    let _ = e
+    let r = ephemeral("Missing permission.")
+    r.error_kind = "cooldown"
+    r.error_retry_ms = 123u64
+    r
+}
+
+priv fn v018_legacy_user_message(e: Event) -> Reply {
+    let _ = e
+    ephemeral("Missing permission. Contact an administrator.")
+}
+
+priv fn v018_legacy_public_cooldown_text(e: Event) -> Reply {
+    let _ = e
+    reply("Try again in 500 ms.")
+}
+
+priv fn v018_legacy_ephemeral_text(e: Event) -> Reply {
+    let _ = e
+    ephemeral("Try again in a moment.")
+}
+
+test "v018 simulator legacy fallback classifies only recognized ephemeral rejections" {
+    let bot = Client {}
+    bot.on("slash", "legacy-denied", v018_legacy_permission)
+    bot.on("slash", "legacy-cooldown", v018_legacy_cooldown)
+    bot.on("slash", "legacy-guard", v018_legacy_guard)
+    bot.on("button", "legacy-component-guard", v018_legacy_component_guard)
+    bot.on("slash", "legacy-explicit", v018_legacy_explicit_metadata)
+    bot.on("slash", "legacy-message", v018_legacy_user_message)
+    bot.on("slash", "legacy-public", v018_legacy_public_cooldown_text)
+    bot.on("slash", "legacy-text", v018_legacy_ephemeral_text)
+    let opts = SimulatorOptions.new()
+
+    let denied = simulate_slash(bot, "legacy-denied", [], opts)
+    assert !denied.ok && denied.status == "denied" && denied.error_kind == "permission"
+    assert denied.suggestion.contains("Permission denied")
+    let cooled = simulate_slash(bot, "legacy-cooldown", [], opts)
+    assert !cooled.ok && cooled.status == "cooldown" && cooled.error_kind == "cooldown"
+    assert cooled.retry_ms == 750u64 && cooled.suggestion.contains("Retry in 750 ms")
+    let guarded = simulate_slash(bot, "legacy-guard", [], opts)
+    assert !guarded.ok && guarded.status == "guard" && guarded.error_kind == "guard"
+    assert guarded.suggestion.contains("guard")
+    let component_guarded = simulate_button(bot, "legacy-component-guard", "10", "20", opts)
+    assert !component_guarded.ok && component_guarded.status == "guard" && component_guarded.error_kind == "guard"
+
+    let explicit = simulate_slash(bot, "legacy-explicit", [], opts)
+    assert !explicit.ok && explicit.status == "cooldown" && explicit.error_kind == "cooldown"
+    assert explicit.retry_ms == 123u64 && explicit.suggestion.contains("Retry in 123 ms")
+
+    let user_message = simulate_slash(bot, "legacy-message", [], opts)
+    assert user_message.ok && user_message.status == "ok" && user_message.error_kind == ""
+    assert user_message.retry_ms == 0u64 && user_message.suggestion == ""
+    let public_text = simulate_slash(bot, "legacy-public", [], opts)
+    assert public_text.ok && public_text.status == "ok" && public_text.error_kind == "" && public_text.retry_ms == 0u64
+    let ephemeral_text = simulate_slash(bot, "legacy-text", [], opts)
+    assert ephemeral_text.ok && ephemeral_text.status == "ok" && ephemeral_text.error_kind == ""
+}
+
+test "v018 simulator reply metadata captures structured rejections" {
+    let bot = Client {}
+    let locked = ApplicationCommandSpec.new(COMMAND_TYPE_CHAT_INPUT, "meta-locked", "Locked")
+    locked.permission(PERM_MANAGE_MESSAGES)
+    let _ = bot.command_spec(locked, v018_event_ok)
+    let .Some(denied) = bot.dispatch(Event { kind: "slash", name: "meta-locked", user_id: "100" }) else { assert false; return }
+    assert denied.error_kind == "permission" && denied.error_field == "" && denied.error_retry_ms == 0u64
+
+    let slow = ApplicationCommandSpec.new(COMMAND_TYPE_CHAT_INPUT, "meta-slow", "Slow")
+    let _ = bot.command_spec_typed(slow, CommandPolicy { cooldown: Cooldown { ms: 1000u64, scope: "user" } }, v018_ok_handler)
+    let state = DispatchState.new()
+    let event = Event { kind: "slash", name: "meta-slow", user_id: "100" }
+    let .Some(first) = bot.dispatch_at(mut state, event, 0u64) else { assert false; return }
+    assert first.error_kind == ""
+    let .Some(second) = bot.dispatch_at(mut state, event, 400u64) else { assert false; return }
+    assert second.error_kind == "cooldown" && second.error_retry_ms == 600u64
+
+    let invalid = ApplicationCommandSpec.new(COMMAND_TYPE_CHAT_INPUT, "meta-invalid", "Invalid")
+    let _ = bot.command_spec_typed(invalid, CommandPolicy {}, v018_validation_handler)
+    let .Some(bad) = bot.dispatch(Event { kind: "slash", name: "meta-invalid" }) else { assert false; return }
+    assert bad.error_kind == "validation" && bad.error_field == "name" && bad.error_retry_ms == 0u64
+
+    let custom = Client {}
+    let custom_locked = ApplicationCommandSpec.new(COMMAND_TYPE_CHAT_INPUT, "meta-custom", "Locked")
+    custom_locked.permission(PERM_MANAGE_MESSAGES)
+    custom.on_failure(v018_custom_failure)
+    let _ = custom.command_spec(custom_locked, v018_event_ok)
+    let .Some(custom_denied) = custom.dispatch(Event { kind: "slash", name: "meta-custom" }) else { assert false; return }
+    assert custom_denied.data.contains("custom permission denial") && custom_denied.error_kind == "permission"
+}
+
+test "v018 simulator diagnostics classify failures and suggest fixes" {
+    let bot = v018_sim_app()
+    let opts = SimulatorOptions.new()
+
+    let missing = simulate_slash(bot, "v018-serch", [], opts)
+    assert !missing.ok && missing.status == "missing" && missing.error_kind == "missing"
+    assert missing.suggestion.contains("Did you mean /v018-search?")
+    let missing_json = missing.json()
+    assert missing_json.contains("\"error_kind\":\"missing\"") && missing_json.contains("\"error_field\":\"\"")
+    assert missing_json.contains("\"retry_ms\":0") && missing_json.contains("\"suggestion\":\"Did you mean /v018-search?")
+
+    let missing_arg = simulate_slash(bot, "v018-search", [], opts)
+    assert !missing_arg.ok && missing_arg.status == "validation" && missing_arg.error_kind == "validation"
+    assert missing_arg.error_field == "query" && missing_arg.retry_ms == 0u64
+    assert missing_arg.suggestion.contains("required option `query`") && missing_arg.suggestion.contains("allowed values: a, b")
+
+    let bad_choice = simulate_slash(bot, "v018-search", [("query", "z")], opts)
+    assert !bad_choice.ok && bad_choice.status == "validation" && bad_choice.error_field == "query"
+    assert bad_choice.suggestion.contains("Allowed values for `query`: a, b.")
+
+    let bad_sub = simulate_slash_sub(bot, "v018-manage", "ad", [], opts)
+    assert !bad_sub.ok && bad_sub.status == "validation" && bad_sub.error_field == "subcommand"
+    assert bad_sub.suggestion.contains("Did you mean subcommand `add`?")
+    assert bad_sub.suggestion.contains("Available subcommands: add, remove")
+
+    let denied = simulate_slash(bot, "v018-locked", [], opts)
+    assert !denied.ok && denied.status == "denied" && denied.error_kind == "permission"
+    assert denied.suggestion == "Requires permission MANAGE_MESSAGES; pass --permissions 8192."
+
+    let guarded = simulate_slash(bot, "v018-guild", [], SimulatorOptions { guild: "" })
+    assert !guarded.ok && guarded.status == "guard" && guarded.error_kind == "guard"
+    assert guarded.suggestion.contains("--guild")
+
+    let capacity = simulate_slash(bot, "v018-capacity", [], opts)
+    assert !capacity.ok && capacity.status == "capacity" && capacity.error_kind == "capacity"
+    assert capacity.suggestion.contains("Retry shortly")
+
+    let cooldown = simulate_slash(bot, "v018-cooldown-err", [], opts)
+    assert !cooldown.ok && cooldown.status == "cooldown" && cooldown.error_kind == "cooldown"
+    assert cooldown.retry_ms == 750u64 && cooldown.suggestion.contains("Retry in 750 ms")
+
+    let script = r#"[{"kind":"slash","name":"v018-slow","now_ms":0},{"kind":"slash","name":"v018-slow","now_ms":500}]"#
+    let report = simulate_script(bot, script, SimulatorOptions.new())
+    assert !report.ok && report.results.len() == 2u64 && report.results[0].ok
+    let cooled = report.results[1].clone()
+    assert cooled.status == "cooldown" && cooled.error_kind == "cooldown" && cooled.retry_ms == 500u64
+    assert cooled.suggestion.contains("Retry in 500 ms") && cooled.suggestion.contains("--now to 1000")
+    let script_json = report.json()
+    assert script_json.contains("\"error_kind\":\"cooldown\"") && script_json.contains("\"retry_ms\":500")
+    assert script_json.contains("\"suggestion\":\"Retry in 500 ms")
+
+    let component_denied = simulate_button(bot, "v018-perm:1", "10", "20", opts)
+    assert !component_denied.ok && component_denied.status == "denied" && component_denied.error_kind == "permission"
+    assert component_denied.suggestion.contains("MANAGE_CHANNELS") && component_denied.suggestion.contains("--permissions 16")
+
+    let component_owner = simulate_button(bot, "v018-own:999:1", "10", "20", opts)
+    assert !component_owner.ok && component_owner.status == "denied" && component_owner.error_kind == "permission"
+    assert component_owner.suggestion.contains("--user")
+}
+
+test "v018 simulator CLI exit statuses and diagnostic output" {
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.Fs.Empty } {
+        assert simulator_exec_words(["--help"], v018_sim_app) == 0u8
+        assert simulator_exec_words(["try", "--help"], v018_sim_app) == 0u8
+        assert simulator_exec_words(["inspect", "--help"], v018_sim_app) == 0u8
+        assert simulator_exec_words(["doctor", "--help"], v018_sim_app) == 0u8
+
+        assert simulator_exec_words(["try", "v018-search", "--option"], v018_sim_app) == 2u8
+        assert simulator_exec_words(["try", "v018-search", "--permissions", "abc"], v018_sim_app) == 2u8
+        assert simulator_exec_words(["try", "v018-search", "--now", "-1"], v018_sim_app) == 2u8
+        assert simulator_exec_words(["try", "v018-search", "--rest-status", "70000"], v018_sim_app) == 2u8
+        assert simulator_exec_words(["try", "v018-search", "--wat"], v018_sim_app) == 2u8
+        assert simulator_exec_words(["try", "v018-search", "--script-file"], v018_sim_app) == 2u8
+        assert simulator_exec_words(["inspect", "--remote-file"], v018_sim_app) == 2u8
+        assert simulator_exec_words(["doctor", "--wat"], v018_sim_app) == 2u8
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert simulator_exec_words(["try", "v018-serch"], v018_sim_app) == 1u8
+        let human = std.sys.Stdio.Capture.stdout_text()?
+        assert human.contains("status=missing") && human.contains("error_kind=missing")
+        assert human.contains("suggestion=Did you mean /v018-search?")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert simulator_exec_words(["try", "v018-locked", "--json"], v018_sim_app) == 1u8
+        let denied = std.sys.Stdio.Capture.stdout_text()?
+        assert denied.contains("\"ok\":false") && denied.contains("\"status\":\"denied\"")
+        assert denied.contains("\"error_kind\":\"permission\"") && denied.contains("\"suggestion\":\"Requires permission MANAGE_MESSAGES; pass --permissions 8192.\"")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert simulator_exec_words(["try", "v018-search", "--option", "query=a", "--json"], v018_sim_app) == 0u8
+        let ok = std.sys.Stdio.Capture.stdout_text()?
+        assert ok.contains("\"ok\":true") && ok.contains("\"error_kind\":\"\"") && ok.contains("\"suggestion\":\"\"")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert simulator_exec_words(["try", "v018-cooldown-err"], v018_sim_app) == 1u8
+        let cool = std.sys.Stdio.Capture.stdout_text()?
+        assert cool.contains("status=cooldown") && cool.contains("error_kind=cooldown")
+        assert cool.contains("retry_ms=750") && cool.contains("suggestion=Retry in 750 ms")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert simulator_exec_words(["try", "--script", r#"[{"kind":"slash","name":"v018-serch"}]"#], v018_sim_app) == 1u8
+        let script = std.sys.Stdio.Capture.stdout_text()?
+        assert script.contains("error_kind=missing") && script.contains("suggestion=Did you mean /v018-search?")
+    }
+}

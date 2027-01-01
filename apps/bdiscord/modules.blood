@@ -59,8 +59,10 @@ priv fn rejected_with(bot: Client,handler: Option<fn(CommandFailure) -> str>,e: 
         default_failure(failure)
     }
     let safe = if message.len() == 0 { "Command unavailable." } else { message.clone() }
-    if e.kind == "slash" || e.kind == "user_command" || e.kind == "message_command" || e.kind == "button" || e.kind == "select" || e.kind == "modal" { return .Some(ephemeral(safe)) }
-    .Some(Reply {})
+    let out = if e.kind == "slash" || e.kind == "user_command" || e.kind == "message_command" || e.kind == "button" || e.kind == "select" || e.kind == "modal" { ephemeral(safe) } else { Reply {} }
+    out.error_kind = kind.clone()
+    out.error_retry_ms = wait
+    .Some(out)
 }
 
 priv fn rejected(bot: Client,e: Event,kind: str,detail: str,wait: u64) -> Option<Reply> {
@@ -79,8 +81,11 @@ priv fn rejected_error(bot: Client,handler: Option<fn(CommandFailure) -> str>,e:
         default_failure(failure)
     }
     let safe = if message.len() == 0 { "Command unavailable." } else { message }
-    if interaction_event(e.kind) { return .Some(ephemeral(safe)) }
-    .Some(Reply {})
+    let out = if interaction_event(e.kind) { ephemeral(safe) } else { Reply {} }
+    out.error_kind = failure.kind.clone()
+    out.error_field = err.field.clone()
+    out.error_retry_ms = err.retry_ms
+    .Some(out)
 }
 
 /// Lifecycle hooks and ownership for one mounted module.

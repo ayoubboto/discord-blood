@@ -337,6 +337,14 @@ pub struct Reply {
     /// Acknowledgement-first deferred plan. The worker sends the callback first and only then
     /// applies the plan; it never receives the interaction token.
     pub deferred_plan: Option<DeferredPlan> = .None,
+    /// Safe failure classification attached by dispatch rejection helpers (for example
+    /// `permission`, `validation`, `guard`, `cooldown`, `capacity` or `handler`). Never serialized
+    /// to Discord; empty for successful replies.
+    pub error_kind: str = "",
+    /// Safe validation field associated with a rejection, when known. Never serialized to Discord.
+    pub error_field: str = "",
+    /// Retry delay in milliseconds for cooldown rejections; 0 otherwise.
+    pub error_retry_ms: u64 = 0u64,
 }
 
 pub fn reply(text: str) -> Reply {
