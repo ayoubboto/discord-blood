@@ -327,14 +327,14 @@ priv fn callbacks_measured(token: str, urgent: std.sync.Channel<Delivery>, jobs:
 
 priv fn deliveries_controlled(token: str, jobs: std.sync.Channel<Delivery>, control: RunControl) needs { RateLimits, DeliveryCount, http.Client, std.sys.Clock, std.sys.Stdio } {
     while true {
-        if control.is_stopping() {
+        if control.is_stopping_or_expired(std.sys.Clock.now()) {
             DeliveryCount.unfinished_jobs(jobs.len())
             break
         }
         match jobs.recv_timeout(50_000_000u64) {
             .Ok(job) => work(token,job),
             .Err(std.sync.RecvTimeoutError.Timeout) => {
-                if control.is_stopping() {
+                if control.is_stopping_or_expired(std.sys.Clock.now()) {
                     DeliveryCount.unfinished_jobs(jobs.len())
                     break
                 }
@@ -398,6 +398,7 @@ priv fn run_report_with_limits_transport_presence_bridge(bot: Client, token: str
     if token.len() == 0 || seconds == 0 || seconds > 315_360_000 { return RunReport { invalid: true, transcript: "invalid token or duration" } }
     if bot.shutdown_grace_ms > 60_000u64 { return RunReport { invalid: true, transcript: "shutdown grace must be at most 60000 ms" } }
     if bot.commands() is .Err(reason) { return RunReport { invalid: true, transcript: reason.clone() } }
+    control.configure_shutdown_grace(bot.shutdown_grace_ms)
     let urgent = std.sync.Channel.new<Delivery>(64)
     let jobs = std.sync.Channel.new<Delivery>(64)
     let report: RunReport = provide { RunDelivery, RunAckMetrics } {
@@ -564,6 +565,7 @@ priv fn run_report_with_limits_effectful_presence_bridge(bot: Client, token: str
     if bot.shutdown_grace_ms > 60_000u64 { return RunReport { invalid: true, transcript: "shutdown grace must be at most 60000 ms" } }
     if bot.commands() is .Err(reason) { return RunReport { invalid: true, transcript: reason.clone() } }
     if !HandlerRuntime.config_valid() { return RunReport { invalid: true, transcript: "invalid runtime configuration" } }
+    control.configure_shutdown_grace(bot.shutdown_grace_ms)
     let config = HandlerRuntime.config()
     let run_scheduler = bot.shard_id == 0u64
     let urgent = std.sync.Channel.new<Delivery>(64)

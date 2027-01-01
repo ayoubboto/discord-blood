@@ -517,7 +517,7 @@ priv fn background_process(job: BackgroundJobInvocation, control: RunControl) ne
         }
         let done = false
         while !done {
-            if control.is_stopping() || BackgroundScheduler.is_cancelled(job.name) {
+            if control.is_stopping_or_expired(std.sys.Clock.now()) || BackgroundScheduler.is_cancelled(job.name) {
                 cancelled = true
                 shared.cancel()
                 done = true
@@ -561,10 +561,10 @@ priv fn background_process(job: BackgroundJobInvocation, control: RunControl) ne
 
 priv fn background_worker_loop(background_jobs: std.sync.Channel<BackgroundJobInvocation>, control: RunControl) needs { AppHandlers, BackgroundScheduler, std.tasks.Tasks, std.sys.Clock } {
     while true {
-        if control.is_stopping() { break }
+        if control.is_stopping_or_expired(std.sys.Clock.now()) { break }
         match background_jobs.recv_timeout(50_000_000u64) {
             .Ok(job) => {
-                if control.is_stopping() {
+                if control.is_stopping_or_expired(std.sys.Clock.now()) {
                     let now = std.sys.Clock.now() / 1_000_000u64
                     BackgroundScheduler.record(bg_result(job, "cancelled", "", now))
                     continue
@@ -584,7 +584,7 @@ priv fn background_scheduler_loop(background_jobs: std.sync.Channel<BackgroundJo
         return
     }
     let signaled = false
-    while !control.is_stopping() && !stop.is_stopping() {
+    while !control.is_stopping_or_expired(std.sys.Clock.now()) && !stop.is_stopping() {
         let now_ms = std.sys.Clock.now() / 1_000_000u64
         let due = BackgroundScheduler.tick(now_ms)
         for inv in due.view_of() {
