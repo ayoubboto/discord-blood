@@ -1,0 +1,658 @@
+/// Reusable bounded collectors for cursor-paginated Discord list endpoints.
+/// The collector is deliberately caller-driven: wrappers below loop over existing page
+/// helpers, while custom endpoints can reuse `PageCollector` directly without callbacks.
+namespace bdiscord;
+
+/// Default bounded collection limits: at most 1,000 items and 10 pages.
+pub const PAGINATION_DEFAULT_MAX_ITEMS: u64 = 1_000u64;
+pub const PAGINATION_DEFAULT_MAX_PAGES: u64 = 10u64;
+/// Hard caps for reusable bounded collection: a collector never runs unbounded.
+pub const PAGINATION_MAX_ITEMS_LIMIT: u64 = 10_000u64;
+pub const PAGINATION_MAX_PAGES_LIMIT: u64 = 1_000u64;
+
+/// Bounded collection limits for multi-page helpers. Limits are validated before any request:
+/// `max_items` must be 1..10000 and `max_pages` must be 1..1000.
+@derive(Copy, std.Eq, std.Show)
+pub struct PaginationLimits {
+    pub max_items: u64 = PAGINATION_DEFAULT_MAX_ITEMS,
+    pub max_pages: u64 = PAGINATION_DEFAULT_MAX_PAGES,
+}
+
+pub fn PaginationLimits.new(max_items: u64, max_pages: u64) -> PaginationLimits {
+    PaginationLimits { max_items: max_items, max_pages: max_pages }
+}
+
+pub fn PaginationLimits.validate(limits: PaginationLimits) -> Result<(), ApiError> {
+    if limits.max_items == 0u64 || limits.max_items > PAGINATION_MAX_ITEMS_LIMIT {
+        return .Err(ApiError { kind: "validation" })
+    }
+    if limits.max_pages == 0u64 || limits.max_pages > PAGINATION_MAX_PAGES_LIMIT {
+        return .Err(ApiError { kind: "validation" })
+    }
+    .Ok(())
+}
+
+/// Result of a bounded multi-page collection. `next_cursor` is a safe continuation cursor when
+/// `has_more` is true; it is empty when exhaustion, a predicate stop or a partial page left no
+/// usable cursor. `stop_reason` is `"exhausted"`, `"max_items"`, `"max_pages"` or `"predicate"`.
+pub struct CollectedPage<T: Discard> {
+    pub items: Vec<T> = [],
+    pub pages: u64 = 0u64,
+    pub next_cursor: str = "",
+    pub has_more: bool = false,
+    pub truncated: bool = false,
+    pub stop_reason: str = "",
+}
+
+pub fn CollectedPage.is_empty<T>(p: CollectedPage<T>) -> bool { p.items.len() == 0u64 }
+pub fn CollectedPage.has_continuation<T>(p: CollectedPage<T>) -> bool { p.has_more && p.next_cursor.len() > 0u64 }
+
+/// Stateful bounded page accumulator. `add_page` validates duplicates, stalls, limits and an
+/// optional stop predicate. Callers stop when `active` is false and continue from `next_cursor`.
+pub struct PageCollector<T: Discard> {
+    pub items: Vec<T> = [],
+    pub pages: u64 = 0u64,
+    pub next_cursor: str = "",
+    pub has_more: bool = false,
+    pub truncated: bool = false,
+    pub stop_reason: str = "",
+    pub active: bool = true,
+    priv max_items: u64 = PAGINATION_DEFAULT_MAX_ITEMS,
+    priv max_pages: u64 = PAGINATION_DEFAULT_MAX_PAGES,
+    priv seen: Vec<str> = [],
+}
+
+pub fn PageCollector.new<T>(limits: PaginationLimits) -> PageCollector<T> {
+    PageCollector<T> {
+        max_items: limits.max_items,
+        max_pages: limits.max_pages,
+        active: true,
+        stop_reason: "",
+    }
+}
+
+pub fn PageCollector.finish<T: std.Clone>(c: PageCollector<T>) -> CollectedPage<T> {
+    CollectedPage<T> {
+        items: c.items.clone(),
+        pages: c.pages,
+        next_cursor: c.next_cursor.clone(),
+        has_more: c.has_more,
+        truncated: c.truncated,
+        stop_reason: c.stop_reason.clone(),
+    }
+}
+
+priv fn pc_seen_contains(values: Vec<str>, key: str) -> bool {
+    for i in 0..values.len() {
+        if values[i] == key { return true }
+    }
+    false
+}
+
+/// Append one page to the collector. `requested` is the cursor used for this request and is used
+/// to reject a non-progressing continuation. `key_of` identifies an item for duplicate checks;
+/// `cursor_of` derives a continuation cursor when a page is stopped partway through.
+pub fn PageCollector.add_page<T: std.Clone>(mut c: PageCollector<T>, items: Vec<T>, next_cursor: str, has_more: bool, requested: str, key_of: fn(T) -> str, cursor_of: fn(T) -> str, stop_when: Option<fn(T) -> bool>) -> Result<(), ApiError> {
+    if !c.active { return .Err(ApiError { kind: "validation" }) }
+    if c.max_items == 0u64 || c.max_pages == 0u64 { return .Err(ApiError { kind: "validation" }) }
+    if c.pages >= c.max_pages {
+        c.active = false
+        c.truncated = true
+        c.stop_reason = "max_pages"
+        return .Ok(())
+    }
+    if items.len() == 0u64 {
+        if has_more { return .Err(ApiError { kind: "stalled_cursor" }) }
+        c.pages += 1u64
+        c.active = false
+        c.has_more = false
+        c.next_cursor = ""
+        c.stop_reason = "exhausted"
+        return .Ok(())
+    }
+    if has_more && (next_cursor.len() == 0u64 || (requested.len() > 0u64 && next_cursor == requested)) {
+        return .Err(ApiError { kind: "stalled_cursor" })
+    }
+    c.pages += 1u64
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        let key = key_of(item.clone())
+        if key.len() == 0u64 { return .Err(ApiError { kind: "parse" }) }
+        if pc_seen_contains(c.seen, key.clone()) { return .Err(ApiError { kind: "duplicate_item" }) }
+        if c.items.len() >= c.max_items {
+            let last = c.items[c.items.len() - 1u64].clone()
+            let continuation = cursor_of(last)
+            if continuation.len() == 0u64 { return .Err(ApiError { kind: "parse" }) }
+            c.next_cursor = continuation
+            c.has_more = true
+            c.truncated = true
+            c.stop_reason = "max_items"
+            c.active = false
+            return .Ok(())
+        }
+        c.items.push(item.clone())
+        c.seen.push(key)
+        let more_on_page = i + 1u64 < items.len()
+        if stop_when is .Some(stop) {
+            if stop(item.clone()) {
+                if has_more || more_on_page {
+                    let continuation = cursor_of(item.clone())
+                    if continuation.len() == 0u64 { return .Err(ApiError { kind: "parse" }) }
+                    c.next_cursor = continuation
+                    c.has_more = true
+                    c.truncated = true
+                    c.stop_reason = "predicate"
+                } else {
+                    c.next_cursor = ""
+                    c.has_more = false
+                    c.stop_reason = "exhausted"
+                }
+                c.active = false
+                return .Ok(())
+            }
+        }
+    }
+    if has_more {
+        if c.items.len() >= c.max_items {
+            c.next_cursor = next_cursor.clone()
+            c.has_more = true
+            c.truncated = true
+            c.stop_reason = "max_items"
+            c.active = false
+        } else if c.pages >= c.max_pages {
+            c.next_cursor = next_cursor.clone()
+            c.has_more = true
+            c.truncated = true
+            c.stop_reason = "max_pages"
+            c.active = false
+        } else {
+            c.next_cursor = next_cursor.clone()
+            c.has_more = true
+            c.stop_reason = ""
+            c.active = true
+        }
+    } else {
+        c.next_cursor = ""
+        c.has_more = false
+        c.stop_reason = "exhausted"
+        c.active = false
+    }
+    .Ok(())
+}
+
+priv fn pc_message_id(m: Message) -> str { m.id.clone() }
+priv fn pc_member_id(m: Member) -> str { m.id.clone() }
+priv fn pc_ban_id(b: Ban) -> str { b.user_id.clone() }
+priv fn pc_user_id(u: User) -> str { u.id.clone() }
+priv fn pc_event_user_id(u: ScheduledEventUser) -> str { u.user_id.clone() }
+priv fn pc_thread_member_id(m: ThreadMember) -> str { m.user_id.clone() }
+priv fn pc_entitlement_id(e: Entitlement) -> str { e.id.clone() }
+priv fn pc_subscription_id(s: Subscription) -> str { s.id.clone() }
+priv fn pc_audit_entry_id(e: AuditEntry) -> str { e.id.clone() }
+priv fn pc_partial_guild_id(g: PartialGuild) -> str { g.id.clone() }
+priv fn pc_thread_id(t: Thread) -> str { t.id.clone() }
+priv fn pc_thread_archive_cursor(t: Thread) -> str {
+    match t.thread_metadata {
+        .Some(meta) => meta.archive_timestamp.clone(),
+        .None => "",
+    }
+}
+priv fn pc_pin_key(p: MessagePin) -> str {
+    match p.message {
+        .Some(m) => m.id.clone(),
+        .None => "",
+    }
+}
+priv fn pc_pin_cursor(p: MessagePin) -> str { p.pinned_at.clone() }
+
+/// Collect channel messages across pages bounded by `limits`. With no `after` cursor, pages walk
+/// older messages from `before` (or newest when both are empty). A predicate can stop early.
+pub fn Rest.collect_messages(mut api: Rest, channel: str, limit: u64, before: str, after: str, limits: PaginationLimits, stop_when: Option<fn(Message) -> bool>) -> Result<CollectedPage<Message>, ApiError> needs { http.Client, std.sys.Clock } {
+    match limits.validate() {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    if before.len() > 0u64 && after.len() > 0u64 { return .Err(ApiError { kind: "validation" }) }
+    let older = after.len() == 0u64
+    let cursor = if older { before.clone() } else { after.clone() }
+    let collector = PageCollector.new<Message>(limits)
+    while collector.active {
+        let page = if older {
+            match api.messages_page(channel, limit, cursor, "") {
+                .Ok(p) => p,
+                .Err(e) => return .Err(e),
+            }
+        } else {
+            match api.messages_page(channel, limit, "", cursor) {
+                .Ok(p) => p,
+                .Err(e) => return .Err(e),
+            }
+        }
+        let page_items = page.items.clone()
+        let page_next = page.next_cursor.clone()
+        let page_has_more = page.has_more
+        match collector.add_page(page_items, page_next, page_has_more, cursor, pc_message_id, pc_message_id, stop_when) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+        if collector.active { cursor = collector.next_cursor.clone() }
+    }
+    .Ok(collector.finish())
+}
+
+/// Collect guild members across `after` snowflake pages.
+pub fn Guild.collect_members(mut g: Guild, mut api: Rest, limit: u64, after: str, limits: PaginationLimits, stop_when: Option<fn(Member) -> bool>) -> Result<CollectedPage<Member>, ApiError> needs { http.Client, std.sys.Clock } {
+    match limits.validate() {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let cursor = after.clone()
+    let collector = PageCollector.new<Member>(limits)
+    while collector.active {
+        let page = match g.members_page(mut api, limit, cursor) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        match collector.add_page(page.items.clone(), page.next_cursor.clone(), page.has_more, cursor.clone(), pc_member_id, pc_member_id, stop_when) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+        if collector.active { cursor = collector.next_cursor.clone() }
+    }
+    .Ok(collector.finish())
+}
+
+/// Collect guild bans across `before` snowflake pages.
+pub fn Guild.collect_bans(mut g: Guild, mut api: Rest, limit: u64, before: str, limits: PaginationLimits, stop_when: Option<fn(Ban) -> bool>) -> Result<CollectedPage<Ban>, ApiError> needs { http.Client, std.sys.Clock } {
+    match limits.validate() {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let cursor = before.clone()
+    let collector = PageCollector.new<Ban>(limits)
+    while collector.active {
+        let page = match g.bans_page(mut api, limit, cursor) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        match collector.add_page(page.items.clone(), page.next_cursor.clone(), page.has_more, cursor.clone(), pc_ban_id, pc_ban_id, stop_when) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+        if collector.active { cursor = collector.next_cursor.clone() }
+    }
+    .Ok(collector.finish())
+}
+
+/// Collect users who reacted with `target.emoji` across `after` snowflake pages.
+pub fn Rest.collect_reaction_users(mut api: Rest, target: ReactionTarget, after: str, limit: u64, limits: PaginationLimits, stop_when: Option<fn(User) -> bool>) -> Result<CollectedPage<User>, ApiError> needs { http.Client, std.sys.Clock } {
+    match limits.validate() {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let cursor = after.clone()
+    let collector = PageCollector.new<User>(limits)
+    while collector.active {
+        let page = match api.reaction_users_page(target, cursor, limit) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        match collector.add_page(page.items.clone(), page.next_cursor.clone(), page.has_more, cursor.clone(), pc_user_id, pc_user_id, stop_when) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+        if collector.active { cursor = collector.next_cursor.clone() }
+    }
+    .Ok(collector.finish())
+}
+
+/// Collect poll voters for `answer_id` across `after` snowflake pages.
+pub fn Rest.collect_poll_voters(mut api: Rest, channel: str, message: str, answer_id: u64, after: str, limit: u64, limits: PaginationLimits, stop_when: Option<fn(User) -> bool>) -> Result<CollectedPage<User>, ApiError> needs { http.Client, std.sys.Clock } {
+    match limits.validate() {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let cursor = after.clone()
+    let collector = PageCollector.new<User>(limits)
+    while collector.active {
+        let page = match api.poll_voters_page(channel, message, answer_id, cursor, limit) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        match collector.add_page(page.items.clone(), page.next_cursor.clone(), page.has_more, cursor.clone(), pc_user_id, pc_user_id, stop_when) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+        if collector.active { cursor = collector.next_cursor.clone() }
+    }
+    .Ok(collector.finish())
+}
+
+/// Collect scheduled-event subscribers across snowflake pages. Set `after` for ascending pages;
+/// otherwise pages walk older entries with `before`.
+pub fn ScheduledEvent.collect_users(mut e: ScheduledEvent, mut api: Rest, limit: u64, with_member: bool, before: str, after: str, limits: PaginationLimits, stop_when: Option<fn(ScheduledEventUser) -> bool>) -> Result<CollectedPage<ScheduledEventUser>, ApiError> needs { http.Client, std.sys.Clock } {
+    match limits.validate() {
+        .Ok(_) => (),
+        .Err(err) => return .Err(err),
+    }
+    if before.len() > 0u64 && after.len() > 0u64 { return .Err(ApiError { kind: "validation" }) }
+    let forward = after.len() > 0u64
+    let cursor = if forward { after.clone() } else { before.clone() }
+    let collector = PageCollector.new<ScheduledEventUser>(limits)
+    while collector.active {
+        let page = if forward {
+            match e.users_page(mut api, limit, with_member, "", cursor) {
+                .Ok(p) => p,
+                .Err(err) => return .Err(err),
+            }
+        } else {
+            match e.users_page(mut api, limit, with_member, cursor, "") {
+                .Ok(p) => p,
+                .Err(err) => return .Err(err),
+            }
+        }
+        match collector.add_page(page.items.clone(), page.next_cursor.clone(), page.has_more, cursor.clone(), pc_event_user_id, pc_event_user_id, stop_when) {
+            .Ok(_) => (),
+            .Err(err) => return .Err(err),
+        }
+        if collector.active { cursor = collector.next_cursor.clone() }
+    }
+    .Ok(collector.finish())
+}
+
+/// Collect thread members across `after` snowflake pages.
+pub fn Thread.collect_members(mut t: Thread, mut api: Rest, limit: u64, after: str, limits: PaginationLimits, stop_when: Option<fn(ThreadMember) -> bool>) -> Result<CollectedPage<ThreadMember>, ApiError> needs { http.Client, std.sys.Clock } {
+    match limits.validate() {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let cursor = after.clone()
+    let collector = PageCollector.new<ThreadMember>(limits)
+    while collector.active {
+        let page = match t.members_page(mut api, limit, cursor) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        match collector.add_page(page.items.clone(), page.next_cursor.clone(), page.has_more, cursor.clone(), pc_thread_member_id, pc_thread_member_id, stop_when) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+        if collector.active { cursor = collector.next_cursor.clone() }
+    }
+    .Ok(collector.finish())
+}
+
+/// Collect the current user's guilds across snowflake pages using `options.limit` as page size.
+pub fn Rest.collect_current_user_guilds(mut api: Rest, options: CurrentUserGuildsOptions, limits: PaginationLimits, stop_when: Option<fn(PartialGuild) -> bool>) -> Result<CollectedPage<PartialGuild>, ApiError> needs { http.Client, std.sys.Clock } {
+    match limits.validate() {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    if options.before.len() > 0u64 && options.after.len() > 0u64 { return .Err(ApiError { kind: "validation" }) }
+    let forward = options.after.len() > 0u64
+    let cursor = if forward { options.after.clone() } else { options.before.clone() }
+    let base = options.clone()
+    let collector = PageCollector.new<PartialGuild>(limits)
+    while collector.active {
+        let request = base.clone()
+        if forward { request.after = cursor.clone(); request.before = "" } else { request.before = cursor.clone(); request.after = "" }
+        let page = match api.current_user_guilds(request) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        match collector.add_page(page.items.clone(), page.next_cursor.clone(), page.has_more, cursor.clone(), pc_partial_guild_id, pc_partial_guild_id, stop_when) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+        if collector.active { cursor = collector.next_cursor.clone() }
+    }
+    .Ok(collector.finish())
+}
+
+/// Collect entitlements across snowflake pages using `options.limit` as page size and preserving
+/// filters on every request.
+pub fn Rest.collect_entitlements(mut api: Rest, app: str, options: EntitlementListOptions, limits: PaginationLimits, stop_when: Option<fn(Entitlement) -> bool>) -> Result<CollectedPage<Entitlement>, ApiError> needs { http.Client, std.sys.Clock } {
+    match limits.validate() {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    if options.before.len() > 0u64 && options.after.len() > 0u64 { return .Err(ApiError { kind: "validation" }) }
+    let forward = options.after.len() > 0u64
+    let cursor = if forward { options.after.clone() } else { options.before.clone() }
+    let base = options.clone()
+    let collector = PageCollector.new<Entitlement>(limits)
+    while collector.active {
+        let request = base.clone()
+        if forward { request.after = cursor.clone(); request.before = "" } else { request.before = cursor.clone(); request.after = "" }
+        let page = match api.entitlements_page(app, request) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        match collector.add_page(page.items.clone(), page.next_cursor.clone(), page.has_more, cursor.clone(), pc_entitlement_id, pc_entitlement_id, stop_when) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+        if collector.active { cursor = collector.next_cursor.clone() }
+    }
+    .Ok(collector.finish())
+}
+
+/// Collect SKU subscriptions across snowflake pages using `options.limit` as page size.
+pub fn Rest.collect_sku_subscriptions(mut api: Rest, sku: str, options: SubscriptionListOptions, limits: PaginationLimits, stop_when: Option<fn(Subscription) -> bool>) -> Result<CollectedPage<Subscription>, ApiError> needs { http.Client, std.sys.Clock } {
+    match limits.validate() {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    if options.before.len() > 0u64 && options.after.len() > 0u64 { return .Err(ApiError { kind: "validation" }) }
+    let forward = options.after.len() > 0u64
+    let cursor = if forward { options.after.clone() } else { options.before.clone() }
+    let base = options.clone()
+    let collector = PageCollector.new<Subscription>(limits)
+    while collector.active {
+        let request = base.clone()
+        if forward { request.after = cursor.clone(); request.before = "" } else { request.before = cursor.clone(); request.after = "" }
+        let page = match api.sku_subscriptions_page(sku, request) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        match collector.add_page(page.items.clone(), page.next_cursor.clone(), page.has_more, cursor.clone(), pc_subscription_id, pc_subscription_id, stop_when) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+        if collector.active { cursor = collector.next_cursor.clone() }
+    }
+    .Ok(collector.finish())
+}
+
+/// Bounded audit-log collection with related objects merged and deduplicated across pages.
+@derive(std.Eq, std.Show)
+pub struct CollectedAuditLog {
+    pub entries: Vec<AuditEntry> = [],
+    pub users: Vec<str> = [],
+    pub webhooks: Vec<str> = [],
+    pub integrations: Vec<str> = [],
+    pub threads: Vec<str> = [],
+    pub scheduled_events: Vec<str> = [],
+    pub application_commands: Vec<str> = [],
+    pub auto_moderation_rules: Vec<str> = [],
+    pub guild_scheduled_events: Vec<str> = [],
+    pub pages: u64 = 0u64,
+    pub next_cursor: str = "",
+    pub has_more: bool = false,
+    pub truncated: bool = false,
+    pub stop_reason: str = "",
+}
+
+priv fn pc_push_unique_str(mut values: Vec<str>, value: str) {
+    if value.len() == 0u64 { return }
+    for i in 0..values.len() {
+        if values[i] == value { return }
+    }
+    values.push(value.clone())
+}
+
+priv fn pc_merge_audit_page(mut out: CollectedAuditLog, page: AuditLogPage) {
+    for i in 0..page.users.len() { pc_push_unique_str(mut out.users, page.users[i].clone()) }
+    for i in 0..page.webhooks.len() { pc_push_unique_str(mut out.webhooks, page.webhooks[i].clone()) }
+    for i in 0..page.integrations.len() { pc_push_unique_str(mut out.integrations, page.integrations[i].clone()) }
+    for i in 0..page.threads.len() { pc_push_unique_str(mut out.threads, page.threads[i].clone()) }
+    for i in 0..page.scheduled_events.len() { pc_push_unique_str(mut out.scheduled_events, page.scheduled_events[i].clone()) }
+    for i in 0..page.application_commands.len() { pc_push_unique_str(mut out.application_commands, page.application_commands[i].clone()) }
+    for i in 0..page.auto_moderation_rules.len() { pc_push_unique_str(mut out.auto_moderation_rules, page.auto_moderation_rules[i].clone()) }
+    for i in 0..page.guild_scheduled_events.len() { pc_push_unique_str(mut out.guild_scheduled_events, page.guild_scheduled_events[i].clone()) }
+}
+
+/// Collect audit-log entries across snowflake pages using `options.limit` as page size and merging
+/// related objects for all fetched pages.
+pub fn Rest.collect_audit_log(mut api: Rest, guild: str, options: AuditOptions, limits: PaginationLimits, stop_when: Option<fn(AuditEntry) -> bool>) -> Result<CollectedAuditLog, ApiError> needs { http.Client, std.sys.Clock } {
+    match limits.validate() {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    if options.before.len() > 0u64 && options.after.len() > 0u64 { return .Err(ApiError { kind: "validation" }) }
+    let forward = options.after.len() > 0u64
+    let cursor = if forward { options.after.clone() } else { options.before.clone() }
+    let base = options.clone()
+    let collector = PageCollector.new<AuditEntry>(limits)
+    let merged = CollectedAuditLog {}
+    while collector.active {
+        let request = base.clone()
+        if forward { request.after = cursor.clone(); request.before = "" } else { request.before = cursor.clone(); request.after = "" }
+        let page = match api.audit_log_page(guild, request) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        pc_merge_audit_page(mut merged, page)
+        match collector.add_page(page.entries.clone(), page.next_cursor.clone(), page.has_more, cursor.clone(), pc_audit_entry_id, pc_audit_entry_id, stop_when) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+        if collector.active { cursor = collector.next_cursor.clone() }
+    }
+    .Ok(CollectedAuditLog {
+        entries: collector.items.clone(),
+        users: merged.users.clone(),
+        webhooks: merged.webhooks.clone(),
+        integrations: merged.integrations.clone(),
+        threads: merged.threads.clone(),
+        scheduled_events: merged.scheduled_events.clone(),
+        application_commands: merged.application_commands.clone(),
+        auto_moderation_rules: merged.auto_moderation_rules.clone(),
+        guild_scheduled_events: merged.guild_scheduled_events.clone(),
+        pages: collector.pages,
+        next_cursor: collector.next_cursor.clone(),
+        has_more: collector.has_more,
+        truncated: collector.truncated,
+        stop_reason: collector.stop_reason.clone(),
+    })
+}
+
+/// Bounded collection of archived threads with their members.
+@derive(std.Eq, std.Show)
+pub struct CollectedThreadsPage {
+    pub items: Vec<Thread> = [],
+    pub members: Vec<ThreadMember> = [],
+    pub pages: u64 = 0u64,
+    pub next_cursor: str = "",
+    pub has_more: bool = false,
+    pub truncated: bool = false,
+    pub stop_reason: str = "",
+}
+
+priv fn pc_push_unique_member(mut values: Vec<ThreadMember>, item: ThreadMember) {
+    if item.user_id.len() == 0u64 { return }
+    for i in 0..values.len() {
+        if values[i].user_id == item.user_id { return }
+    }
+    values.push(item.clone())
+}
+
+priv fn pc_merge_members(mut out: Vec<ThreadMember>, members: Vec<ThreadMember>) {
+    for i in 0..members.len() { pc_push_unique_member(mut out, members[i].clone()) }
+}
+
+/// Collect archived public or private threads across ISO8601 timestamp pages.
+pub fn Channel.collect_archived_threads(mut c: Channel, mut api: Rest, kind: str, before: str, limit: u64, limits: PaginationLimits, stop_when: Option<fn(Thread) -> bool>) -> Result<CollectedThreadsPage, ApiError> needs { http.Client, std.sys.Clock } {
+    match limits.validate() {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let cursor = before.clone()
+    let collector = PageCollector.new<Thread>(limits)
+    let members: Vec<ThreadMember> = []
+    while collector.active {
+        let page = match c.archived_threads_page(mut api, kind, cursor, limit) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        pc_merge_members(mut members, page.members)
+        match collector.add_page(page.items.clone(), page.next_cursor.clone(), page.has_more, cursor.clone(), pc_thread_id, pc_thread_archive_cursor, stop_when) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+        if collector.active { cursor = collector.next_cursor.clone() }
+    }
+    .Ok(CollectedThreadsPage {
+        items: collector.items.clone(),
+        members: members.clone(),
+        pages: collector.pages,
+        next_cursor: collector.next_cursor.clone(),
+        has_more: collector.has_more,
+        truncated: collector.truncated,
+        stop_reason: collector.stop_reason.clone(),
+    })
+}
+
+/// Collect the current user's joined private archived threads across snowflake thread-id pages.
+pub fn Channel.collect_joined_private_archived_threads(mut c: Channel, mut api: Rest, before: str, limit: u64, limits: PaginationLimits, stop_when: Option<fn(Thread) -> bool>) -> Result<CollectedThreadsPage, ApiError> needs { http.Client, std.sys.Clock } {
+    match limits.validate() {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let cursor = before.clone()
+    let collector = PageCollector.new<Thread>(limits)
+    let members: Vec<ThreadMember> = []
+    while collector.active {
+        let page = match c.joined_private_archived_threads_page(mut api, cursor, limit) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        pc_merge_members(mut members, page.members)
+        match collector.add_page(page.items.clone(), page.next_cursor.clone(), page.has_more, cursor.clone(), pc_thread_id, pc_thread_id, stop_when) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+        if collector.active { cursor = collector.next_cursor.clone() }
+    }
+    .Ok(CollectedThreadsPage {
+        items: collector.items.clone(),
+        members: members.clone(),
+        pages: collector.pages,
+        next_cursor: collector.next_cursor.clone(),
+        has_more: collector.has_more,
+        truncated: collector.truncated,
+        stop_reason: collector.stop_reason.clone(),
+    })
+}
+
+/// Collect pinned messages across ISO8601 timestamp pages from the modern pins endpoint.
+pub fn Rest.collect_channel_pins(mut api: Rest, channel: str, before: str, limit: u64, limits: PaginationLimits, stop_when: Option<fn(MessagePin) -> bool>) -> Result<CollectedPage<MessagePin>, ApiError> needs { http.Client, std.sys.Clock } {
+    match limits.validate() {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let cursor = before.clone()
+    let collector = PageCollector.new<MessagePin>(limits)
+    while collector.active {
+        let page = match api.channel_pins_page(channel, cursor, limit) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        match collector.add_page(page.items.clone(), page.next_cursor.clone(), page.has_more, cursor.clone(), pc_pin_key, pc_pin_cursor, stop_when) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+        if collector.active { cursor = collector.next_cursor.clone() }
+    }
+    .Ok(collector.finish())
+}

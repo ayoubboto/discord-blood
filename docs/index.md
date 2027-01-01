@@ -20,6 +20,7 @@
 | Simulate commands and diagnose failures offline | [Simulator guide](SIMULATOR.md) |
 | Read the implementation | [Workshop source](../apps/hello/workshop.blood) |
 | Add commands and handlers | [Client package](../apps/bdiscord/README.md) |
+| Collect paginated REST results safely | [Bounded pagination](PAGINATION.md) |
 | Optional voice lifecycle/transport/DAVE provider (v0.17.0-preview published) | [Voice guide](VOICE.md) |
 | Understand the module layout | [Architecture](ARCHITECTURE.md) |
 | Upgrade an existing application | [Migration](MIGRATION.md) |
