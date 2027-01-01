@@ -1,0 +1,183 @@
+namespace bdiscord;
+
+// v0.20.0 second batch: safe persistent Gateway session checkpointing via StateBackend.
+// Session identifiers, resume URLs and tokens never appear in Show/diagnostics.
+
+test "v020 session checkpoint captures restores and redacts resume metadata" {
+    let session = GatewaySession.new(2u64, 4u64, 33_281u64)
+    session.begin(100u64)
+    session.identified = true
+    session.session_id = "sess-secret-id"
+    session.resume_base = "wss://gateway.discord.gg"
+    session.app_id = "9"
+    session.got_seq = true
+    session.seq = 42i64
+    let cp_opt = session_checkpoint_from_session(2u64, session, 1_000u64)
+    let .Some(cp) = cp_opt else { assert false; return }
+    assert cp.validate() && cp.shard_id == 2u64 && cp.has_seq && cp.seq == 42i64
+    let shown = "${cp}"
+    assert shown.contains("<redacted>") && !shown.contains("sess-secret-id") && !shown.contains("gateway.discord.gg") && !shown.contains("app_id: 9")
+    let diag = cp.diagnostics_json()
+    let .Ok(v) = decode_json(diag) else { assert false; return }
+    assert json_bool(v, "has_session") && json_bool(v, "has_seq") && json_bool(v, "resume_trusted")
+    assert json_number(v, "shard_id") == "2" && !diag.contains("sess-secret-id") && !diag.contains("gateway.discord.gg")
+    let restored = GatewaySession.new(2u64, 4u64, 33_281u64)
+    restored.begin(200u64)
+    assert restored.apply_checkpoint(cp)
+    assert restored.session_id == "sess-secret-id" && restored.resume_base == "wss://gateway.discord.gg"
+    assert restored.app_id == "9" && restored.got_seq && restored.seq == 42i64
+    assert !restored.identified
+    let .Ok(hello) = decode_json(r#"{"op":10,"d":{"heartbeat_interval":41250}}"#) else { assert false; return }
+    assert restored.on_frame(hello, 300u64) == "resume"
+    let frame = restored.hello("bot-token-placeholder", 400u64)
+    assert frame.contains("\"op\":6") && frame.contains("\"session_id\":\"sess-secret-id\"") && frame.contains("\"seq\":42")
+    assert !cp.storage_json().contains("bot-token") && !cp.storage_json().contains("Authorization")
+}
+
+test "v020 session checkpoint persists loads clears and honours ttl on state backend" {
+    let state_cfg = StateBackendConfig { max_entries: 16u64, max_key_bytes: 128u64, max_value_bytes: 4096u64, max_total_bytes: 16384u64 }
+    provide { StateBackend.Memory(state_cfg) } {
+        let .Ok(_) = StateBackend.hydrate(0u64) else { assert false; return }
+        let session = GatewaySession.new(0u64, 1u64, 1u64)
+        session.begin(0u64)
+        session.identified = true
+        session.session_id = "sess-store-id"
+        session.resume_base = "wss://gateway.discord.gg"
+        session.app_id = "9"
+        session.got_seq = true
+        session.seq = 7i64
+        let .Some(cp) = session_checkpoint_from_session(0u64, session, 1_000u64) else { assert false; return }
+        assert save_session_checkpoint(cp, 1_000u64, 100u64).is_ok()
+        let loaded = load_session_checkpoint(0u64, 1_050u64)
+        let .Ok(.Some(back)) = loaded else { assert false; return }
+        assert back.session_id == "sess-store-id" && back.seq == 7i64 && back.has_seq && back.app_id == "9"
+        let expired = load_session_checkpoint(0u64, 1_101u64)
+        let .Ok(.None) = expired else { assert false; return }
+        let .Some(cp2) = session_checkpoint_from_session(0u64, session, 2_000u64) else { assert false; return }
+        assert save_session_checkpoint(cp2, 2_000u64, 0u64).is_ok()
+        let again = load_session_checkpoint(0u64, 9_000u64)
+        let .Ok(.Some(_)) = again else { assert false; return }
+        assert clear_session_checkpoint(0u64).is_ok()
+        assert load_session_checkpoint(0u64, 9_000u64) is .Ok(.None)
+        assert !clear_session_checkpoint(0u64).is_ok() || load_session_checkpoint(0u64, 9_000u64) is .Ok(.None)
+        assert StateBackend.get(session_checkpoint_key(0u64), 9_000u64).is_ok()
+    }
+}
+
+test "v020 session checkpoint rejects cross-shard capture and apply without mutating session" {
+    let session = GatewaySession.new(3u64, 4u64, 1u64)
+    session.begin(100u64)
+    session.identified = true
+    session.established = true
+    session.awaiting_ack = true
+    session.heartbeat_sent_ns = 500u64
+    session.connection_started_ns = 100u64
+    session.session_id = "sess-shard-3"
+    session.resume_base = "wss://gateway.discord.gg"
+    session.app_id = "9"
+    session.got_seq = true
+    session.seq = 21i64
+    assert session_checkpoint_from_session(2u64, session, 1_000u64) is .None
+    let .Some(cp) = session_checkpoint_from_session(3u64, session, 1_000u64) else { assert false; return }
+    assert cp.shard_id == 3u64
+    let target = GatewaySession.new(0u64, 4u64, 1u64)
+    target.begin(200u64)
+    target.identified = true
+    target.established = true
+    target.awaiting_ack = true
+    target.heartbeat_sent_ns = 777u64
+    target.connection_started_ns = 200u64
+    target.session_id = "keep-session"
+    target.resume_base = "wss://gateway.discord.gg"
+    target.app_id = "11"
+    target.got_seq = true
+    target.seq = 99i64
+    assert !target.apply_checkpoint(cp)
+    assert target.shard_id == 0u64 && target.session_id == "keep-session" && target.got_seq && target.seq == 99i64
+    assert target.identified && target.established && target.awaiting_ack
+    assert target.heartbeat_sent_ns == 777u64 && target.connection_started_ns == 200u64
+    let same = GatewaySession.new(3u64, 4u64, 1u64)
+    same.begin(300u64)
+    same.identified = true
+    same.established = true
+    same.awaiting_ack = true
+    same.heartbeat_sent_ns = 900u64
+    same.next_beat = 12_345u64
+    same.hello_deadline = 13_456u64
+    assert same.apply_checkpoint(cp)
+    assert same.session_id == "sess-shard-3" && same.seq == 21i64 && same.got_seq
+    assert !same.identified && !same.established && !same.awaiting_ack
+    assert same.heartbeat_sent_ns == 0u64 && same.connection_started_ns == 0u64
+    assert same.next_beat == 0u64 && same.hello_deadline == 0u64
+}
+
+test "v020 session checkpoint strict parser rejects malformed and missing fields" {
+    let valid = r#"{"version":1,"shard_id":2,"session_id":"sess","resume_base":"wss://gateway.discord.gg","app_id":"9","seq":7,"has_seq":true,"updated_ms":100}"#
+    let .Some(cp) = SessionCheckpoint.from_storage_json(valid) else { assert false; return }
+    assert cp.shard_id == 2u64 && cp.session_id == "sess" && cp.seq == 7i64 && cp.has_seq && cp.updated_ms == 100u64
+    let bad_cases: Vec<str> = [
+        r#"{"version":1,"session_id":"sess","resume_base":"","app_id":"","seq":7,"has_seq":true,"updated_ms":100}"#,
+        r#"{"version":1,"shard_id":"0","session_id":"sess","resume_base":"","app_id":"","seq":7,"has_seq":true,"updated_ms":100}"#,
+        r#"{"version":1,"shard_id":0.0,"session_id":"sess","resume_base":"","app_id":"","seq":7,"has_seq":true,"updated_ms":100}"#,
+        r#"{"version":1,"shard_id":-1,"session_id":"sess","resume_base":"","app_id":"","seq":7,"has_seq":true,"updated_ms":100}"#,
+        r#"{"version":1,"shard_id":0,"session_id":"sess","resume_base":"","app_id":"","seq":"7","has_seq":true,"updated_ms":100}"#,
+        r#"{"version":1,"shard_id":0,"session_id":"sess","resume_base":"","app_id":"","seq":7.0,"has_seq":true,"updated_ms":100}"#,
+        r#"{"version":1,"shard_id":0,"session_id":"sess","resume_base":"","app_id":"","seq":-1,"has_seq":true,"updated_ms":100}"#,
+        r#"{"version":1,"shard_id":0,"session_id":"sess","resume_base":"","app_id":"","seq":5,"has_seq":false,"updated_ms":100}"#,
+        r#"{"version":1,"shard_id":0,"session_id":"sess","resume_base":"","app_id":"","seq":5,"has_seq":"true","updated_ms":100}"#,
+        r#"{"version":1,"shard_id":0,"session_id":"sess","resume_base":"","app_id":"","seq":5,"has_seq":1,"updated_ms":100}"#,
+        r#"{"version":1,"shard_id":0,"session_id":"sess","resume_base":"","app_id":"","seq":5,"updated_ms":100}"#,
+        r#"{"version":1,"shard_id":0,"resume_base":"","app_id":"","seq":5,"has_seq":true,"updated_ms":100}"#,
+        r#"{"version":1,"shard_id":0,"session_id":5,"resume_base":"","app_id":"","seq":5,"has_seq":true,"updated_ms":100}"#,
+        r#"{"version":1,"shard_id":0,"session_id":"sess","app_id":"","seq":5,"has_seq":true,"updated_ms":100}"#,
+        r#"{"version":1,"shard_id":0,"session_id":"sess","resume_base":5,"app_id":"","seq":5,"has_seq":true,"updated_ms":100}"#,
+        r#"{"version":1,"shard_id":0,"session_id":"sess","resume_base":"","seq":5,"has_seq":true,"updated_ms":100}"#,
+        r#"{"version":1,"shard_id":0,"session_id":"sess","resume_base":"","app_id":5,"seq":5,"has_seq":true,"updated_ms":100}"#,
+        r#"{"version":1,"shard_id":0,"session_id":"sess","resume_base":"","app_id":"","seq":5,"has_seq":true}"#,
+        r#"{"version":1,"shard_id":0,"session_id":"sess","resume_base":"","app_id":"","seq":5,"has_seq":true,"updated_ms":"100"}"#,
+        r#"{"version":1,"shard_id":0,"session_id":"sess","resume_base":"","app_id":"","seq":5,"has_seq":true,"updated_ms":1.5}"#,
+        r#"{"version":"1","shard_id":0,"session_id":"sess","resume_base":"","app_id":"","seq":5,"has_seq":true,"updated_ms":100}"#,
+        r#"{"version":2,"shard_id":0,"session_id":"sess","resume_base":"","app_id":"","seq":5,"has_seq":true,"updated_ms":100}"#
+    ]
+    for raw in bad_cases.view_of() { assert SessionCheckpoint.from_storage_json(raw) is .None }
+    let state_cfg = StateBackendConfig { max_entries: 16u64, max_key_bytes: 128u64, max_value_bytes: 4096u64, max_total_bytes: 16384u64 }
+    provide { StateBackend.Memory(state_cfg) } {
+        let .Ok(_) = StateBackend.hydrate(0u64) else { assert false; return }
+        let missing_shard = r#"{"version":1,"session_id":"sess","resume_base":"","app_id":"","seq":7,"has_seq":true,"updated_ms":100}"#
+        assert StateBackend.put(session_checkpoint_key(0u64), missing_shard, 0u64, 0u64).is_ok()
+        let loaded = load_session_checkpoint(0u64, 10u64)
+        let .Err(err) = loaded else { assert false; return }
+        assert err.kind == "corrupt" && err.detail == "invalid session checkpoint"
+    }
+}
+
+test "v020 session checkpoint rejects untrusted resume urls malformed storage and shard mismatch" {
+    let bad = SessionCheckpoint { shard_id: 0u64, session_id: "sess-id", resume_base: "wss://evil.example", app_id: "", seq: 1i64, has_seq: true }
+    assert !bad.validate()
+    let target = GatewaySession.new(0u64, 1u64, 1u64)
+    target.begin(0u64)
+    assert !target.apply_checkpoint(bad)
+    assert target.session_id == "" && !target.got_seq
+    let bad_show = "${bad}"
+    assert bad_show.contains("<redacted>") && !bad_show.contains("evil.example")
+    let state_cfg = StateBackendConfig { max_entries: 16u64, max_key_bytes: 128u64, max_value_bytes: 4096u64, max_total_bytes: 16384u64 }
+    provide { StateBackend.Memory(state_cfg) } {
+        let .Ok(_) = StateBackend.hydrate(0u64) else { assert false; return }
+        assert save_session_checkpoint(bad, 0u64, 0u64).is_err()
+        assert SessionCheckpoint.from_storage_json("not json") is .None
+        assert SessionCheckpoint.from_storage_json("{\"version\":2}") is .None
+        assert SessionCheckpoint.from_storage_json("{\"version\":1,\"shard_id\":0,\"session_id\":\"sess\",\"resume_base\":\"wss://evil.example\",\"app_id\":\"\",\"seq\":1,\"has_seq\":true,\"updated_ms\":0}") is .None
+        let good = SessionCheckpoint { shard_id: 4u64, session_id: "sess-four", resume_base: "", app_id: "", seq: 5i64, has_seq: true, updated_ms: 10u64 }
+        assert save_session_checkpoint(good, 10u64, 0u64).is_ok()
+        assert load_session_checkpoint(5u64, 20u64) is .Ok(.None)
+        assert StateBackend.put(session_checkpoint_key(5u64), good.storage_json(), 20u64, 0u64).is_ok()
+        let mismatch = load_session_checkpoint(5u64, 20u64)
+        let .Err(err) = mismatch else { assert false; return }
+        assert err.kind == "corrupt"
+        // Replace with malformed stored JSON and ensure load fails closed without contents leaking.
+        assert StateBackend.put(session_checkpoint_key(4u64), "{\"version\":1,\"session_id\":\"x\"}", 30u64, 0u64).is_ok()
+        let corrupt = load_session_checkpoint(4u64, 40u64)
+        let .Err(err2) = corrupt else { assert false; return }
+        assert err2.kind == "corrupt" && !err2.detail.contains("session_id") && !err2.detail.contains("x")
+    }
+}
