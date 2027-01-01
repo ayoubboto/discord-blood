@@ -153,6 +153,7 @@ pub fn aggregate_shard_reports(mut shards: Vec<ShardReport>) -> ShardSupervisorR
         out.fatal = out.fatal || r.fatal
         if out.fatal_code == 0u16 && r.fatal_code != 0u16 { out.fatal_code = r.fatal_code }
         out.invalid = out.invalid || r.invalid
+        out.health.push(shard_health_from_report(s.shard_id, s.attempts, r))
         out.transcript.push("shard ${s.shard_id}: ${r.transcript}")
     }
     out.ok = out.shard_count > 0u64 && out.failed == 0u64 && !out.invalid
@@ -220,7 +221,8 @@ priv fn run_shards_controlled_with_transport_core(bot: Client, token: str, secon
                     if reply.status != 200u16 || !refresh_gate(gate, plan.count, reply.body, gen) { break }
                     if !gate_should_retry_bounded(gate, report, true, attempts, max_attempts) { break }
                     if config.restart_backoff_ms > 0u64 {
-                        if sup_sleep_or_stop(config.restart_backoff_ms, control) { break }
+                        let wait_ms = restart_backoff_wait_ms(config, attempts, std.sys.Clock.now())
+                        if sup_sleep_or_stop(wait_ms, control) { break }
                     }
                     attempts += 1u64
                     report = run_report_with_limits_transport(shard, token, seconds, gate, control)
@@ -241,8 +243,11 @@ priv fn run_shards_controlled_with_transport_core(bot: Client, token: str, secon
     }
     let shards: Vec<ShardReport> = std.sync.Shared.with_mutex<Vec<ShardReport>, Vec<ShardReport>>(collected, |mut v: Vec<ShardReport>| -> Vec<ShardReport> { v.clone() })
     std.sync.Shared.release_mutex<Vec<ShardReport>>(move collected)
+    let budget = gate_identify_snapshot(gate, 0u64, std.sys.Clock.now() / 1_000_000u64) ?? IdentifyBudgetSnapshot {}
     let _ = std.sync.Channel.into_vec(move gate)
-    aggregate_shard_reports(mut shards)
+    let summary = aggregate_shard_reports(mut shards)
+    summary.identify_budget = budget
+    summary
 }
 
 /// Pure single-process shard supervisor with a caller-provided [[GatewayTransport]] and local
@@ -335,7 +340,8 @@ priv fn run_shards_controlled_effectful_with_transport_core(bot: Client, token: 
                         if reply.status != 200u16 || !refresh_gate(gate, plan.count, reply.body, gen) { break }
                         if !gate_should_retry_bounded(gate, report, true, attempts, max_attempts) { break }
                         if config.restart_backoff_ms > 0u64 {
-                            if sup_sleep_or_stop(config.restart_backoff_ms, control) { break }
+                            let wait_ms = restart_backoff_wait_ms(config, attempts, std.sys.Clock.now())
+                            if sup_sleep_or_stop(wait_ms, control) { break }
                         }
                         attempts += 1u64
                         report = run_report_with_limits_effectful(shard, token, seconds, gate, control)
@@ -357,8 +363,11 @@ priv fn run_shards_controlled_effectful_with_transport_core(bot: Client, token: 
     }
     let shards: Vec<ShardReport> = std.sync.Shared.with_mutex<Vec<ShardReport>, Vec<ShardReport>>(collected, |mut v: Vec<ShardReport>| -> Vec<ShardReport> { v.clone() })
     std.sync.Shared.release_mutex<Vec<ShardReport>>(move collected)
+    let budget = gate_identify_snapshot(gate, 0u64, std.sys.Clock.now() / 1_000_000u64) ?? IdentifyBudgetSnapshot {}
     let _ = std.sync.Channel.into_vec(move gate)
-    aggregate_shard_reports(mut shards)
+    let summary = aggregate_shard_reports(mut shards)
+    summary.identify_budget = budget
+    summary
 }
 
 /// Effectful single-process shard supervisor with caller-provided [[RateLimits]],
