@@ -1,11 +1,12 @@
 # M7-C Owner Testing Checklist (single-owner live control session - broader controls prepared)
 
-> **Blood 0.0.29 migration note:** the current unreleased submission branch
-> (`feat/voice-audio-0.17.0`) requires **Blood 0.0.29**, and preflight now checks 0.0.29.
-> **No live Discord operation was performed under Blood 0.0.29**; M7-C Phase D is paused and
+> **Blood 0.0.30 release-candidate note:** the prepared `v0.18.0-preview` release candidate
+> requires **Blood 0.0.30**, and preflight now checks 0.0.30; the published `v0.17.0-preview`
+> remains on Blood 0.0.29 and the M7-C preparation record remains on Blood 0.0.28.
+> **No live Discord operation was performed under Blood 0.0.29 or Blood 0.0.30**; M7-C Phase D is paused and
 > broader controls remain NOT executed or authorized. This checklist was prepared against the
 > Blood 0.0.28 candidate; any future separately authorized live session must use the verified
-> 0.0.29 binary, updated preflight/expected commit and a fresh authorization without altering the
+> 0.0.30 binary, updated preflight/expected commit and a fresh authorization without altering the
 > preserved private manifest, 17 deployed commands, 14 pre-existing commands or prior evidence.
 >
 > **Status:** the short encrypted playback **Phase C smoke test passed under Blood 0.0.28** at

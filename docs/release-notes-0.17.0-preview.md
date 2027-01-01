@@ -1,5 +1,7 @@
 # Discord Blood v0.17.0-preview — Encrypted Voice, Audio Playback and Interactive Music Controls
 
+> **Historical test-count clarification (added during v0.18.0-preview release preparation):** the historical publishing record below is preserved. Its reported **942 executions** correspond to **932 unique tests** = **910 pure/offline** + **22 strict native**: the explicit `examples/music-bot-core` step passed 10 tests that were already included in the 910-test main pure/offline lane, so those 10 tests were executed twice. The 0.18 release candidate corrects current-facing accounting and removes the duplicate CI step without losing coverage. See [release-notes-0.18.0-preview.md](release-notes-0.18.0-preview.md) and [TESTING.md](TESTING.md).
+
 > **Status:** published as the `v0.17.0-preview` GitHub pre-release. Builds with **Blood 0.0.29** on Windows x86-64. The previous published `v0.16.0-preview` pre-release remains unchanged on Blood 0.0.26. No live Discord verification has been performed under Blood 0.0.29; historical live playback evidence was recorded under Blood 0.0.26 and Blood 0.0.28. Linux, macOS and hosted GitHub Actions remain unverified. See [Verification](#verification), [Historical live playback evidence](#historical-live-playback-evidence), [Release artifacts](#release-artifacts) and [Known limitations](#known-limitations).
 
 Discord Blood is a Discord SDK and bot CLI written entirely in Blood. Version 0.17.0-preview adds an optional voice, audio-playback and music-control stack while keeping the core SDK pure-Blood, dependency-light and source-compatible. Version 0.17.0-preview is additive for `v0.16.0-preview` applications except for the Blood 0.0.27+ requirement to wire an explicit `tls.Tls` provider. **Blood 0.0.29 is required.**
@@ -63,7 +65,7 @@ Provider binaries are ignored local dependencies and are never committed. Strict
 | Check | Result |
 | --- | --- |
 | Full workspace `blood check` / `blood lint` | `ok: check` / **0 lint findings** across 36 packages |
-| Workspace tests | **942 passing**: **920 pure/offline** + **22 strict native** |
+| Workspace tests (historical report; later reconciled) | **942 executions** = **932 unique tests** (**910 pure/offline** + **22 strict native**) + 10 repeated `examples/music-bot-core` tests |
 | Package counts | `apps/bdiscord` **732/732**, `apps/bdiscord-voice` **115/115**, `apps/hello` **17/17**, `examples/music-bot-production` **27 pure + 1 native**, `examples/music-bot` **7/7**, `examples/music-bot-core` **10/10** |
 | Benchmarks | **87/87** preserved and passing (57 core + 30 voice/DAVE/audio/music); raw 0.0.29 JSON recorded |
 | CLI / showcase / simulator | `bdiscord --version` = `bdiscord 0.17.0`; `showcase --demo` exit 0; commands/dx/feature/management tours, music-bot simulator (all 20 flags true), `m52` `try`/`inspect`/`doctor` pass |
@@ -78,7 +80,7 @@ Provider binaries are ignored local dependencies and are never committed. Strict
 <details>
 <summary>Test-count reconciliation and verification notes</summary>
 
-- **942 distinct workspace tests:** the combined pure lane reported **910/910** because its multi-target selector omits `examples/music-bot-core` dependency-package tests (10); the explicit run passed **10/10**, giving **920 pure/offline**. Adding **22 strict native** tests (libdave 6, libopus 8, FFmpeg 1, interop 1, workload 5, production composition 1) gives **942**.
+- **Historical 942-execution report (later reconciled to 932 unique tests):** the combined pure lane reported **910/910** and the explicit `examples/music-bot-core` run passed **10/10**; later audit established that those 10 tests were already included in the main pure/offline lane, so the **942 executions** = **932 unique tests** (**910 pure/offline** + **22 strict native**; libdave 6, libopus 8, FFmpeg 1, interop 1, workload 5, production composition 1) + 10 repeated executions. The published record is preserved with this clarification.
 - **749 extracted source-archive tests:** the fresh-extraction smoke command selected `apps/bdiscord` (732), `apps/bdiscord-cli` (0) and `apps/hello` (17) with `--skip-tag native`. The remaining 193 tests are optional voice/provider/example suites (171) and strict native tests (22), not selected in that smoke command; the archive contains all required public source, dependencies and examples.
 - One initial full-lane run hit a host-timing overrun in an existing wall-clock audio test; focused reruns passed 5/5 and the full-lane rerun passed 910/910 without weakening assertions.
 - Release verification: version alignment (`core/CLI/showcase/benchmark 0.17.0`, voice/production 0.17.0), explicit `bdiscord` package capabilities for documented `blood pkg add` dry-run install, preflight positive/negative, fresh consumer installs, source/Windows archive extraction and binary smoke tests, checksums, documentation links, and license/hygiene checks were verified for the release.

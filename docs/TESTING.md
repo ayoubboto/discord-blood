@@ -1,25 +1,54 @@
 # Testing
 
-## Blood 0.0.30 compiler compatibility verification (unreleased, Windows x86-64)
+## v0.18.0-preview release-candidate verification (Windows x86-64, Blood 0.0.30, offline)
 
-> **Status:** local verification on the Blood 0.0.30 compatibility tree based on `origin/main` at `e02ec7f` (unreleased; no tag or publication). Published `v0.17.0-preview` remains on Blood 0.0.29; historical 0.0.29 records below are preserved. See [MIGRATION-0.0.30.md](MIGRATION-0.0.30.md).
+> **Status:** release candidate prepared for publication on branch `release/0.18.0-preview` from final integrated `main` `0630f6469d676a46366587f09b7a3202d166cae3`. **Not yet published or tagged.** The current published pre-release remains `v0.17.0-preview` on Blood 0.0.29; historical records below are preserved and annotated where the earlier test-count accounting was corrected. See [release-notes-0.18.0-preview.md](release-notes-0.18.0-preview.md) and [MIGRATION-0.0.30.md](MIGRATION-0.0.30.md).
 
-- **Toolchain:** official Blood 0.0.30 Windows x86-64 archive verified against the release checksum; `blood --version` = `blood 0.0.30 (#29ac5249, store vintage #0a10e4f8)`. Local Blood 0.0.29 preserved for baseline/rollback.
-- **Workspace:** full 36-package `blood check` ok; `blood lint` **0 findings**; `package.lock` six official `.Blood` packages at `c28f09053cb2` (`v0.0.30`) with unchanged content hashes; no source changes required for stricter ownership/borrowing rules; no root toolchain pin/rewrite needed.
-- **Tests:** main pure/offline lane **910/910**, explicit `examples/music-bot-core` **10/10** (**920** pure/offline), production example pure **27/27** explicitly. Preflight unit tests verify `blood 0.0.30` is accepted and `0.0.29` rejected.
-- **Deferred in this migration pass:** strict native lane (22), standalone 76-test bot, isolated consumers, 87 benchmarks, workload/poll-budget, soak and live Discord. These are recorded in the consolidated v1.0 stabilization checklist; no unexecuted check is classified as passed.
-- **No live Discord operation** was performed under Blood 0.0.30; historical live evidence remains 0.0.26/0.0.28 only.
+### Test inventory and accounting
+
+| Line | Unique tests | Pure/offline | Strict native | Notes |
+| --- | --- | --- | --- | --- |
+| Published `v0.17.0-preview` (historical baseline) | **932** | **910** | **22** | Historical publications reported **942 executions** because CI ran an explicit `examples/music-bot-core` step (10 tests) in addition to the main pure/offline lane, which already included those 10 tests. No tests were missing; 10 executions were repeated. |
+| Prepared `v0.18.0-preview` candidate | **955** | **933** | **22** | **23** new pure/offline regression tests over the 932-test baseline; **0** baseline tests removed; **87** benchmarks preserved. Pure/offline lane passed **933/933**; strict native lane was inventoried but **not executed locally** because official libdave/libopus vendor libraries are absent (FFmpeg 9.0.1 available). |
+
+- **Accurate result statement:** the candidate is **933/933 pure/offline passing with 955 unique tests inventoried (22 strict native not executed locally)**. It is **not** described as "955 passing".
+- **CI accounting correction:** `.github/workflows/ci.yml` no longer runs the redundant explicit `examples/music-bot-core` step in the Linux or Windows jobs. The package remains in the main pure/offline selector, so genuine coverage is preserved and future runs do not double-count its 10 tests.
+- **Why the 10 tests were duplicated historically:** the explicit step was added as "explicit coverage", but the same `examples/music-bot-core` target was already present in the main pure/offline selector. Later review and test inventory confirmed that the 10 tests execute inside the main lane, so the two-step total was 910 + 10 repeats + 22 native = 942 executions for 932 unique tests.
+
+### Release-candidate verification (Windows x86-64, Blood 0.0.30)
+
+| Check | Result |
+| --- | --- |
+| Toolchain | Official Blood 0.0.30 Windows x86-64 archive SHA-256 `cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec` verified; `blood --version` = `blood 0.0.30 (#29ac5249, store vintage #0a10e4f8)`; local Blood 0.0.29 preserved for baseline/rollback |
+| Workspace check / lint | Full 36-package `blood check` ok; `blood lint` **0 findings**; `package.lock` six official `.Blood` packages at `c28f09053cb2` (`v0.0.30`) with unchanged content hashes; no source changes required for stricter ownership/borrowing rules |
+| Pure/offline lane (`--engine native --skip-tag native`) | **933/933 passing** (`picked=933 executed=933 passed=933 failed=0 skipped=0 refused=0`) including `examples/music-bot-core` once |
+| Package counts | `apps/bdiscord` **755/755** (+23 new regression tests), `apps/bdiscord-voice` **115/115**, `apps/hello` **17/17**, production example **27 pure + 1 strict native**, `examples/music-bot` **7/7**, `examples/music-bot-core` **10/10**, `apps/bdiscord-voice-interop` pure **1/1**, `examples/m52-help` **1/1** |
+| Strict native lane (`--tag native`) | **22** tests preserved/inventoried (libdave 6, libopus 8, FFmpeg 1, interop 1, workload 5, production 1); **not executed locally** — official libdave/libopus vendor libraries absent; FFmpeg 9.0.1 available |
+| Benchmarks | **87/87 available** (`ok=true`; 57 core + 30 voice/DAVE/audio/music; single-sample availability run `--samples 1 --min-ms 1 --json`, not a comparative performance campaign) |
+| CLI / showcase / simulator | `blood build --dev apps/bdiscord-cli` and `apps/hello` pass; `bdiscord --version` prints `bdiscord 0.18.0`; `showcase --demo` exit 0; commands/dx/feature/management tours exit 0; music-bot simulator all 20 flags true; `m52` simulator fixtures pass |
+| Scaffold / consumer / deploy fixtures | `bdiscord new` dry-run and file creation validate offline; fresh isolated core consumer locks/checks/builds/runs (exits 2 without token); scaffolded project install path passes; `bdiscord deploy` read-only preview/remote fixture, consumer command-schema export/validation, negative exit-2 cases and apply-stub fixtures pass |
+| Production example checks | Preflight compiler/SDK/version/commit/build/config/audio/redaction/shutdown/manifest checks pass with `blood 0.0.30` and `core/voice/production 0.18.0`; libopus/libdave provider checks fail closed because official vendor libraries are absent locally; wrong compiler and missing-environment negative paths fail closed |
+| Isolated standalone bot | **76/76** pure tests, check ok, lint 0 findings, build ok in an isolated temp copy (private source not included in public release); original private bot files untouched |
+| Documentation / hygiene | Markdown UTF-8 and relative link/asset validation pass; badge SVG/JSON parse; `scripts/blood-badge.mjs --check` passes for `BLOOD | 0.0.30`; no tracked credentials, private identifiers, personal paths or binaries; public archives exclude private tooling and credentials |
+| No live Discord operation | **No live Discord operation** was performed under Blood 0.0.29 or Blood 0.0.30; historical live evidence remains M7-B (0.0.26) and M7-C Phase C (0.0.28) only |
+
+### Release-preparation changes
+
+- **Version alignment:** core SDK/CLI/showcase/benchmark, optional voice/audio/music packages and examples are `0.18.0`; `apps/bdiscord/main.blood` `VERSION_TRIPLE = "0.18.0"`; production preflight expects `0.18.0`; `bdiscord new` defaults to `v0.18.0-preview`; `tools/package-public.ps1` defaults to `0.18.0-preview`; CI consumer tag is `v0.18.0-preview-ci`; README version badge is `version-v0.18.0-preview.svg` and test badge is `offline-tests-933.svg` with explicit 955 unique / 22 native alt text.
+- **Feature coverage:** 23 new regression tests cover typed Mentionable/derived registration, named permissions and `CommandPolicy`, derived autocomplete and focused options, fluent component policies, generated command help, simulator diagnostics/exit statuses, offline scaffolding and safe deploy CLI/consumer schemas. Existing tests are preserved.
+- **Documentation:** added [release-notes-0.18.0-preview.md](release-notes-0.18.0-preview.md), [COMMAND-HELP.md](COMMAND-HELP.md), [DEPLOY-CLI.md](DEPLOY-CLI.md), [SIMULATOR.md](SIMULATOR.md); updated README, INSTALL, MIGRATION, MIGRATION-0.0.30, API, COMPATIBILITY, PLATFORM-SUPPORT, PERFORMANCE, QUICKSTART, index, ROADMAP, V1-BACKLOG and release badges without redesigning the README.
+- **Artifacts (prepared privately, not published):** source `discord-blood-0.18.0-preview-source.tar.gz`/`.zip`, windows `discord-blood-0.18.0-preview-windows-x86_64.zip`, `SHA256SUMS` and `SHA256SUMS.txt` built outside the repository with `tools/package-public.ps1`; fresh extraction passed check/lint/build/smoke and checksum verification. See release notes and release-preparation PR for hashes.
 
 ## Reproducible public testing procedure
 
 ### Offline verification (no credentials)
 
-Run from the workspace root with Blood 0.0.29 (published `v0.17.0-preview`; unreleased development tree uses Blood 0.0.30) and a native linker toolchain:
+Run from the workspace root with Blood 0.0.30 (prepared `v0.18.0-preview` release candidate; the published `v0.17.0-preview` requires Blood 0.0.29) and a native linker toolchain:
 
 ```sh
 blood check apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-bench
 blood lint apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-bench
-blood test --engine native apps/bdiscord apps/bdiscord-cli apps/hello
+blood test --engine native --skip-tag native apps/bdiscord apps/bdiscord-cli apps/hello
 blood build --dev apps/bdiscord-cli -o bdiscord
 blood build --dev apps/hello -o showcase
 ./bdiscord --version
@@ -43,9 +72,11 @@ Live checks are optional and must use a dedicated test application, a dedicated 
 
 Internal live tooling and runbooks are kept outside the public repository; public source and platform archives contain only the public tree (`.releaseignore` is enforced by `tools/package-public.ps1`, and `.gitattributes export-ignore` omits non-distribution metadata from `git archive` packages).
 
-## Blood 0.0.29 compiler migration and v0.17.0-preview release verification (Windows x86-64, Blood 0.0.29, `feat/voice-audio-0.17.0`)
+## Blood 0.0.29 compiler migration and v0.17.0-preview release verification (historical published release; Windows x86-64, Blood 0.0.29, `feat/voice-audio-0.17.0`)
 
-This is the **current v0.17.0-preview release verification record** on release branch
+> **Historical test-count clarification (added during v0.18.0-preview release preparation):** the record below is preserved as published evidence. Its **942** reported executions correspond to **932 unique tests** = **910 pure/offline** + **22 strict native**; the explicit `examples/music-bot-core` step (10 tests) repeated 10 tests that were already included in the 910-test main pure/offline lane. Current-facing documentation and CI accounting are corrected.
+
+This is the **historical v0.17.0-preview release verification record** on release branch
 `feat/voice-audio-0.17.0`, based on `develop/0.17.0` at `8ce1147deb8089b308d81c9fe77462048d684e0b` and
 cleanly merged with `origin/main` (`b346894aba08133944fa62a6eaaf44ca5bde6a47`) at `4f0edd6`.
 Release preparation aligns core SDK/CLI/showcase/core-benchmark and optional voice/audio/music
@@ -95,7 +126,7 @@ Complete migration record: [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md).
 | Main pure/offline lane (`--engine native --skip-tag native`) | `picked=910 executed=910 passed=910 failed=0 skipped=0 refused=0` |
 | Explicit `examples/music-bot-core` pure step | `picked=10 executed=10 passed=10 failed=0 skipped=0 refused=0` |
 | Strict native lane (`--tag native`) | `picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0` (official libdave/libopus in ignored `vendor/` directories verified by pinned SHA-256; FFmpeg 9.0.1 on PATH) |
-| Distinct executions | **942** (**920** pure/offline + **22** strict native) |
+| Distinct executions (historical report; later reconciled) | **942** historical executions = **932 unique tests** (**910** pure/offline + **22** strict native) + 10 repeated `examples/music-bot-core` tests |
 | Package counts | `apps/bdiscord` **732/732** (was 730; +numeric-schema and `std.Log.Sim` regressions); `apps/bdiscord-voice` **115/115**; `apps/hello` **17/17**; `examples/music-bot-production` **27 pure + 1 native**; `examples/music-bot` **7/7**; `examples/music-bot-core` **10/10** |
 | CLI / showcase / simulator | `blood build --dev apps/bdiscord-cli` and `apps/hello` pass; release-candidate `bdiscord --version` prints `bdiscord 0.17.0`; `showcase --demo` ok; `commands-tour`, `dx-tour`, `feature-tour`, `management-tour` run exit 0; music-bot simulator all 20 flags true (`media_frames=8`, `udp_packets=9`, `active_udp=0`, `active_voice=0`); `m52-ping try` and `m52-help inspect/doctor` exit 0 |
 | Production example checks | Preflight positive **11/11** (`blood_compiler` = `blood 0.0.29`, official libopus 1.6.1 and libdave 1.3.0 verified); wrong-compiler preflight fails closed exit 1; `help` exit 0; missing-env `plan`, `deploy` without preview/apply, `cleanup-apply` without apply and demo `music-bot -- live` exit 2 |
@@ -114,8 +145,10 @@ Complete migration record: [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md).
   `tools/package-public.ps1` defaults to `0.17.0-preview`; CI consumer tag is `v0.17.0-preview-ci`;
   README version badge is `v0.17.0-preview` pointing to `docs/release-notes-0.17.0-preview.md`.
 - **Regression checks after release-prep edits:** full 36-package `blood check` ok, `blood lint`
-  0 findings; pure/offline lane 910/910, explicit `examples/music-bot-core` 10/10, strict native
-  22/22 (942 distinct); core 57 + voice 30 = **87/87 benchmarks pass**; CLI/showcase build pass,
+  0 findings; pure/offline lane 910/910, explicit `examples/music-bot-core` 10/10 (historical
+  report of 942 executions; later reconciled to 932 unique tests = 910 pure/offline + 22 strict
+  native because the 10 core tests were repeated), strict native
+  22/22; core 57 + voice 30 = **87/87 benchmarks pass**; CLI/showcase build pass,
   `bdiscord --version` = `bdiscord 0.17.0`, `showcase --demo` exit 0; production preflight
   **11/11** positive with `core/voice/production 0.17.0` and candidate `sdk_commit` ok, wrong
   compiler fails closed exit 1; fresh isolated core/voice/Opus/DAVE/FFmpeg consumers 1/1 each pass

@@ -2,14 +2,19 @@
 
 This document records reproducible native Blood measurements for the SDK hot paths. It is a baseline, not a cross-machine comparison. Re-run on the same machine and compiler before comparing changes.
 
-## Unreleased Blood 0.0.30 compatibility note
+## v0.18.0-preview release-candidate note (Blood 0.0.30; not yet published)
 
-The Blood 0.0.30 migration changes only compiler/toolchain pins, lockfile refs, preflight and
-documentation; no runtime, audio or playback scheduling code changed. Per the accelerated
-development testing policy, the 87-benchmark suite and workload/soak runners were **not rerun**
-in this migration pass. The published **87-benchmark** Blood 0.0.29 baseline below remains the
-reference record; strict native/benchmark/workload verification is deferred to the consolidated
-v1.0 stabilization checklist. See [MIGRATION-0.0.30.md](MIGRATION-0.0.30.md).
+The Blood 0.0.30 migration and 0.18 command/CLI features change compiler/toolchain pins, lockfile
+refs, preflight, command/CLI/scaffold/simulator code and documentation; no runtime, audio, voice or
+playback scheduling hot path changed. The release-candidate verification checked **87/87 benchmark
+availability** on Windows x86-64 with a single-sample availability run (`--samples 1 --min-ms 1
+--json`, `ok=true`; 57 core + 30 voice/DAVE/audio/music), **not** a comparative performance
+campaign. No broad performance claim is made. The published **87-benchmark** Blood 0.0.29 full
+baseline below remains the reference record; workload/soak runners were not rerun in release
+preparation (the corrected 1800 s soak remains historical Blood 0.0.28 evidence). Strict native
+benchmarks/providers and workload execution remain deferred to the v1.0 stabilization checklist.
+See [release-notes-0.18.0-preview.md](release-notes-0.18.0-preview.md), [TESTING.md](TESTING.md)
+and [MIGRATION-0.0.30.md](MIGRATION-0.0.30.md).
 
 ## 0.17.0 Blood 0.0.29 migration verification (published v0.17.0-preview)
 

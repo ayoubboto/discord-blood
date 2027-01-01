@@ -1,5 +1,7 @@
 # Blood 0.0.29 compiler migration
 
+> **Historical test-count clarification (added during v0.18.0-preview release preparation):** the record below is preserved. Its reported **942 executions** correspond to **932 unique tests** = **910 pure/offline** + **22 strict native**; the explicit `examples/music-bot-core` step (10 tests) repeated tests already included in the 910-test main pure/offline lane. Current-facing accounting is corrected in [TESTING.md](TESTING.md) and [release-notes-0.18.0-preview.md](release-notes-0.18.0-preview.md).
+
 > **Status:** **published as the `v0.17.0-preview` GitHub pre-release.** The migration was
 > implemented on release branch `feat/voice-audio-0.17.0`, based on `develop/0.17.0` at
 > `8ce1147deb8089b308d81c9fe77462048d684e0b` and cleanly merged with `origin/main`
@@ -111,7 +113,7 @@
 | Main pure/offline lane (`--engine native --skip-tag native`) | `picked=910 executed=910 passed=910 failed=0 skipped=0 refused=0` |
 | Explicit `examples/music-bot-core` pure step | `picked=10 executed=10 passed=10 failed=0 skipped=0 refused=0` |
 | Strict native provider lane (`--tag native`) | `picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0` (requires official libdave/libopus in ignored `vendor/` directories and FFmpeg; both verified hashes) |
-| Distinct offline executions | **942** (**920** pure/offline + **22** strict native) |
+| Distinct offline executions (historical report; later reconciled) | **942** historical executions = **932 unique tests** (**910** pure/offline + **22** strict native) + 10 repeated `examples/music-bot-core` tests |
 | Package counts | `apps/bdiscord` **732/732**; `apps/bdiscord-voice` **115/115**; `apps/hello` **17/17**; `examples/music-bot-production` **27 pure + 1 native**; `examples/music-bot` **7/7**; `examples/music-bot-core` **10/10** |
 | CLI / showcase / examples | `bdiscord --version` prints `bdiscord 0.16.0`; `showcase --demo` ok; `commands-tour`, `dx-tour`, `feature-tour`, `management-tour` run exit 0; music-bot simulator all 20 scenario flags true (`media_frames=8`, `active_udp=0`, `active_voice=0`); `m52-ping try` and `m52-help inspect/doctor` exit 0 |
 | Production example checks | Preflight positive **11/11** (`blood_compiler` = `blood 0.0.29`, official libopus 1.6.1 and libdave 1.3.0 verified); wrong-compiler preflight fails closed exit 1; `help` exit 0; missing-env `plan`, `deploy` without preview/apply, `cleanup-apply` without apply and demo `music-bot -- live` exit 2 |

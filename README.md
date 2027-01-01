@@ -12,8 +12,8 @@
 <p align="center">
   <a href="LICENSE"><img src="docs/assets/badges/license-mit.svg" alt="License: MIT"></a>
   <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.30"><img src="docs/assets/badges/blood-0.0.30.svg" alt="Blood 0.0.30"></a>
-  <a href="docs/release-notes-0.17.0-preview.md"><img src="docs/assets/badges/version-v0.17.0-preview.svg" alt="Version v0.17.0-preview"></a>
-  <a href="docs/TESTING.md"><img src="docs/assets/badges/native-tests-942.svg" alt="942 tests passing (v0.17.0-preview offline verification)"></a>
+  <a href="docs/release-notes-0.18.0-preview.md"><img src="docs/assets/badges/version-v0.18.0-preview.svg" alt="Version v0.18.0-preview"></a>
+  <a href="docs/TESTING.md"><img src="docs/assets/badges/offline-tests-933.svg" alt="933 of 933 pure/offline tests passing (955 unique tests; 22 strict native, not executed locally for v0.18.0-preview)"></a>
   <a href="docs/PLATFORM-SUPPORT.md"><img src="docs/assets/badges/verified-windows-x86-64.svg" alt="Verified on Windows x86-64"></a>
 </p>
 
@@ -29,18 +29,18 @@
 </p>
 
 > [!IMPORTANT]
-> **Unreleased compiler compatibility:** this development tree adds Blood 0.0.30 compatibility on top of `v0.17.0-preview`. It is not published and creates no release or tag. The published **`v0.17.0-preview` pre-release remains built with Blood 0.0.29**; the published-tag install instructions, release notes and historical live evidence remain accurate for that release. For this tree, use Blood 0.0.30 and see [docs/MIGRATION-0.0.30.md](docs/MIGRATION-0.0.30.md).
+> **v0.18.0-preview release candidate:** this release-preparation branch prepares `v0.18.0-preview` for publication on **Blood 0.0.30**. It has not been published or tagged yet. The current published pre-release remains **`v0.17.0-preview`**, built with Blood 0.0.29; its published-tag instructions, release notes and historical live evidence remain accurate and are preserved. Until `v0.18.0-preview` is published, use the local-snapshot instructions in [docs/INSTALL.md](docs/INSTALL.md) or stay on the published `v0.17.0-preview` tag. See [docs/MIGRATION-0.0.30.md](docs/MIGRATION-0.0.30.md).
 
 > [!NOTE]
-> **Preview release:** `v0.17.0-preview` is a published pre-release built with Blood 0.0.29. Core and voice features are verified offline on Windows x86-64; no live Discord operation has been performed under Blood 0.0.29. See [Performance and verification](#performance-and-verification) and the [release notes](docs/release-notes-0.17.0-preview.md).
+> **Preview release:** the `v0.18.0-preview` candidate requires **Blood 0.0.30** and is verified offline on Windows x86-64 (933/933 pure/offline tests passing; 955 unique tests; 22 strict native tests inventoried but not executed locally). No live Discord operation has been performed under Blood 0.0.29 or Blood 0.0.30. See [Performance and verification](#performance-and-verification) and the [release notes](docs/release-notes-0.18.0-preview.md).
 
 Discord Blood is a Blood-native SDK and CLI for building Discord bots and tools. It is designed for Blood developers who want typed APIs, deterministic offline testing and an offline-first workflow, with optional native-backed voice and audio when needed. The core SDK provides REST and Gateway clients, typed slash commands, Components V2, modals, interaction collectors, permission checks, bounded state, scheduled tasks, structured logging, diagnostics and moderation helpers. Ordinary bots need no voice stack: encrypted voice, Opus audio, FFmpeg conversion and music controls live in optional packages that isolate native providers.
 
 ## Quick start
 
-### 1. Install Blood 0.0.29
+### 1. Install Blood 0.0.30
 
-Install [Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29) for your platform and confirm `blood --version` reports `0.0.29`. You also need Git and a native linker toolchain (MSVC on Windows, Clang/lld on Linux). Windows builds may need the Microsoft Visual C++ Redistributable 2015–2022 (x64).
+Install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) for your platform and confirm `blood --version` reports `0.0.30`. You also need Git and a native linker toolchain (MSVC on Windows, Clang/lld on Linux). Windows builds may need the Microsoft Visual C++ Redistributable 2015–2022 (x64).
 
 ### 2. Create a project
 
@@ -49,9 +49,9 @@ blood new mybot
 cd mybot
 ```
 
-### 3. Add Discord Blood from the published tag
+### 3. Add Discord Blood from the release tag
 
-Replace `package.blood` with this complete manifest. It pins the published `v0.17.0-preview` tag and declares the `source:` grants required by Blood 0.0.29:
+Replace `package.blood` with this complete manifest. It pins the `v0.18.0-preview` release tag and declares the `source:` and explicit `tls` grants required for Blood 0.0.30. The tag is created when the release is approved for publication; before then, follow the local-snapshot path in [docs/INSTALL.md](docs/INSTALL.md).
 
 ```blood
 Package {
@@ -65,7 +65,7 @@ Package {
             name: "bdiscord"
             source: .Git {
                 url: "https://github.com/ayoubboto/discord-blood.git"
-                tag: "v0.17.0-preview"
+                tag: "v0.18.0-preview"
                 path: "apps/bdiscord"
             }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
@@ -162,15 +162,74 @@ With a valid token, the process stays connected until stopped; the default log l
 - On Windows, the output binary is `mybot.exe`; run `.\mybot.exe`. In PowerShell, set the environment variable with `$env:DISCORD_BOT_TOKEN = "..."` for the current session.
 - `blood build --dev mybot.main -o mybot` produces `mybot` on Linux/macOS and `mybot.exe` on Windows. `blood run -- try ping` works from the project directory; `blood run -- inspect` and `blood run -- doctor` are available the same way.
 - `DISCORD_APPLICATION_ID` and `DISCORD_GUILD_ID` are required only when `start(..., true)` registers guild commands. Blood's TLS/crypto implementation is unaudited; use an isolated development application and guild.
-- `docs/INSTALL.md` documents the optional voice/audio/music manifests, provider dependencies and the previous `v0.16.0-preview` (Blood 0.0.26) install path.
+- `docs/INSTALL.md` documents the optional voice/audio/music manifests, provider dependencies and the historical `v0.16.0-preview` (Blood 0.0.26) and `v0.17.0-preview` (Blood 0.0.29) install paths.
 
 </details>
 
 ## Installation
 
-The manifest above is a complete core-only install: `blood pkg lock` resolves 6 verified dependencies, and `blood check`/`blood build` require no native voice library or FFI. The published `v0.17.0-preview` pre-release targets Blood 0.0.29; do not use the previous `v0.16.0-preview` tag with Blood 0.0.29.
+The manifest above is a complete core-only install: `blood pkg lock` resolves 6 verified dependencies, and `blood check`/`blood build` require no native voice library or FFI. The `v0.18.0-preview` release candidate targets Blood 0.0.30; do not use `v0.17.0-preview` or older tags with Blood 0.0.30. Until `v0.18.0-preview` is published, use a local snapshot of this candidate tree as described in [docs/INSTALL.md](docs/INSTALL.md).
 
-Voice and audio packages (`bdiscord_voice`, `bdiscord_voice_opus`, `bdiscord_voice_dave`, `bdiscord_voice_ffmpeg`) are optional additions pinned to the same `v0.17.0-preview` tag. See [docs/INSTALL.md](docs/INSTALL.md) for optional manifests, provider setup, upgrades, CLI build instructions and the historical `v0.16.0-preview` path.
+Voice and audio packages (`bdiscord_voice`, `bdiscord_voice_opus`, `bdiscord_voice_dave`, `bdiscord_voice_ffmpeg`) are optional additions pinned to the same `v0.18.0-preview` tag. See [docs/INSTALL.md](docs/INSTALL.md) for optional manifests, provider setup, upgrades, CLI build instructions and historical release paths.
+
+## What's new in v0.18.0-preview
+
+- **Blood 0.0.30 compatibility:** official lockfile packages, CI pins, production preflight and docs require Blood 0.0.30; stricter ownership/borrowing rules required no SDK source changes. See [docs/MIGRATION-0.0.30.md](docs/MIGRATION-0.0.30.md).
+- **Typed `Mentionable` options:** `Mentionable` derives to Discord `MENTIONABLE`, decodes the id and optional resolved user/role snapshots, and works through registration and the offline simulator.
+- **Named permissions:** command attributes accept comma-separated names such as `@bdiscord.Command(permissions: "manage_messages, ban_members")`; `command_permission_mask` exposes the same validation at runtime.
+- **Fluent command policies:** `CommandPolicy.new().cooldown(...).check(...).middleware(...).ack(...).defer_ephemeral()` composes immutable policies while existing struct literals keep working.
+- **Generated command help:** `Client.command_help(name)`, `Client.command_help_json(name)` and `Client.help_json()` render descriptions, usage, constraints, permissions and cooldowns; see [docs/COMMAND-HELP.md](docs/COMMAND-HELP.md).
+- **Derived autocomplete:** `command_decl_autocomplete<T>` / `command_decl_autocomplete_policy<T>` pair a derived command with a typed autocomplete callback and focused-option helpers while preserving manual routes.
+- **Fluent component policies:** `ComponentPolicy` composes ownership, permissions, checks, guards, middleware, cooldown, acknowledgement and private deferred behavior; apply it with `ComponentRoute.with_policy`.
+- **`bdiscord new`:** scaffolds a minimal Blood 0.0.30 `/ping` project offline with dry-run, tag validation and staged atomic writes.
+- **Improved simulator diagnostics:** `try` and script reports now classify failures with `status`, `error_kind`, `error_field`, `retry_ms` and actionable `suggestion` hints; see [docs/SIMULATOR.md](docs/SIMULATOR.md).
+- **Consumer-defined command deployment and safe diff:** `bdiscord deploy` previews by default, accepts `--commands`/`--commands-file` exported from your own bot, and requires explicit `--apply`, `--mode`, `--prune` or `--bulk-replace` for writes; see [docs/DEPLOY-CLI.md](docs/DEPLOY-CLI.md).
+
+Practical examples:
+
+```blood
+/// Assign a role or member.
+@derive(bdiscord.Command)
+@bdiscord.Command(name: "assign", permissions: "manage_roles")
+pub struct Assign {
+    /// Member or role to assign.
+    pub target: bdiscord.Mentionable,
+}
+```
+
+```blood
+let policy = bdiscord.CommandPolicy.new()
+    .cooldown(1000u64, "user")
+    .check(bdiscord.Check.guild_only())
+    .defer_ephemeral()
+bot.command_decl_policy<Assign>(policy, assign)
+
+// Pair the derived command with typed autocomplete.
+bot.command_decl_autocomplete<Search>(search, search_autocomplete)
+
+// Generate help from the registered schema and policy.
+let help_text = bot.command_help("/assign")
+let all_help_json = bot.help_json()
+```
+
+```blood
+let route = bdiscord.ComponentRoute.new("button", "assign:{owner}:{id}", assign_button)
+let .Ok(route) = route.with_policy(
+    bdiscord.ComponentPolicy.new()
+        .owner_param("owner")
+        .require_permission(bdiscord.PERM_MANAGE_ROLES)
+        .defer_ephemeral(),
+) else { return }
+let _ = bot.component_route(route)
+```
+
+```sh
+./bdiscord new mybot --dry-run
+./bdiscord deploy --commands-file commands.json --json                  # read-only preview
+./bdiscord deploy --commands-file commands.json --apply --mode create-only --json
+```
+
+**Migrating from `v0.17.0-preview`:** install Blood 0.0.30, update `package.lock` with `blood pkg update` and `blood pkg lock`, update the Discord Blood dependency tag to `v0.18.0-preview` once published (or use a local candidate snapshot), then run `blood check`, `blood lint` and `blood test --engine native --skip-tag native`. The SDK API is additive and source-compatible; the `bdiscord new` default tag changes to `v0.18.0-preview`, and Blood 0.0.30's stricter ownership/borrowing checks may require fixes in your own code. See [docs/MIGRATION.md](docs/MIGRATION.md) and [docs/release-notes-0.18.0-preview.md](docs/release-notes-0.18.0-preview.md).
 
 ## Examples
 
@@ -182,7 +241,7 @@ Two offline previews from the repository, followed by example projects grouped b
   <a href="docs/assets/readme/offline-simulator.png"><img src="docs/assets/readme/offline-simulator.png" width="820" alt="Offline simulator terminal preview showing try ping returning Pong!, inspect listing /ping, and doctor reporting config ok with missing credentials."></a>
 </p>
 
-<p align="center"><sub>Real offline output from the Quick Start project with Blood 0.0.29 — no token, network request or Gateway connection.</sub></p>
+<p align="center"><sub>Real offline output from the Quick Start project — no token, network request or Gateway connection.</sub></p>
 
 ### Music control panel
 
@@ -285,8 +344,8 @@ The example also includes `/leave`, `/shuffle`, `/repeat`, `/remove`, `/move`, `
 | Status | Scope |
 | --- | --- |
 | **Implemented** | Voice lifecycle and transport, DAVE provider integration and frame encryption, Opus/FFmpeg provider packages, media transport, bounded audio playback, music queue/player/policy/runtime, 17-command example and Components V2 panel. |
-| **Offline-tested** | Windows x86-64 under Blood 0.0.29: voice 115/115 tests, music-bot-core 10/10, music-bot 7/7, production 27 pure + 1 native, all 20 music simulator scenarios true, fresh isolated voice/Opus/DAVE/FFmpeg consumers, and 87 benchmarks including 30 voice/DAVE/audio/music. |
-| **Historical live evidence** | M7-B minimal live verification (Blood 0.0.26): DAVE protocol 1 handshake, encrypted generated-tone playback confirmed audible by the operator, clean bounded shutdown and guarded cleanup. M7-C Phase C short encrypted playback smoke (Blood 0.0.28): DAVE protocol 1, `aead_aes256_gcm_rtpsize`, audible synthetic Demo Tone, 938 equal frames played/encrypted/sent and clean bounded shutdown. **No live Discord operation was performed under Blood 0.0.29.** |
+| **Offline-tested** | Windows x86-64 under Blood 0.0.30: voice 115/115 tests, music-bot-core 10/10, music-bot 7/7, production 27 pure (+1 strict native inventoried), all 20 music simulator scenarios true, and 87/87 benchmark availability verified (availability run only; 57 core + 30 voice/DAVE/audio/music). Strict native provider execution was not run locally because official libdave/libopus vendor libraries are absent. |
+| **Historical live evidence** | M7-B minimal live verification (Blood 0.0.26): DAVE protocol 1 handshake, encrypted generated-tone playback confirmed audible by the operator, clean bounded shutdown and guarded cleanup. M7-C Phase C short encrypted playback smoke (Blood 0.0.28): DAVE protocol 1, `aead_aes256_gcm_rtpsize`, audible synthetic Demo Tone, 938 equal frames played/encrypted/sent and clean bounded shutdown. **No live Discord operation was performed under Blood 0.0.29 or Blood 0.0.30.** |
 | **Unverified / not implemented** | Broader live slash/panel controls, live reconnect/RESUME, second-participant/authorization cases, moderator/DJ roles, multi-guild live playback and extended live playback; audio receive/recording; streaming-service or external URL playback; Linux and macOS. Blood TLS/crypto remain unaudited, and no independent security audit or production certification is claimed. |
 
 ## Offline development
@@ -332,9 +391,10 @@ Start with the [API Reference](docs/API.md) for the complete public API and [Qui
 | Area | Entry points | More |
 | --- | --- | --- |
 | Client and runtime | `bdiscord.Client`, `ClientConfig`, `Client.start`, `RunControl`, `StateStore`, `StateBackend`, `TaskSpec` | [API](docs/API.md) · [Architecture](docs/ARCHITECTURE.md) |
-| Commands and interactions | `@derive(bdiscord.Command)`, `command_decl`, `SlashBuilder`, `CommandModule`, `PanelBuilder`, `ModalBuilder`, `ComponentRoute` | [Command declarations](docs/M5.2-COMMAND-DECLARATIONS.md) · [Quickstart](docs/QUICKSTART.md) |
+| Commands and interactions | `@derive(bdiscord.Command)`, `Mentionable`, named `permissions`, `CommandPolicy`, `ComponentPolicy`, `command_decl_autocomplete`, `command_help`, `ComponentRoute` | [Command declarations](docs/M5.2-COMMAND-DECLARATIONS.md) · [Command help](docs/COMMAND-HELP.md) · [Quickstart](docs/QUICKSTART.md) |
 | REST, Gateway and models | `Rest`, `GatewayTransport`, intents/events/cache, `ApiError`, cursor pagination, guild and moderation helpers | [Endpoint coverage](docs/ENDPOINT-COVERAGE.md) · [Gateway coverage](docs/GATEWAY-EVENT-COVERAGE.md) |
 | Voice, audio and music | `bdiscord_voice.VoiceManager`, `AudioPlayer`, `MusicQueue`, `MusicPlayer`, `MusicPolicy`, `MusicRuntime` | [Voice](docs/VOICE.md) · [Music](docs/MUSIC.md) |
+| CLI and offline workflow | `bdiscord new`, `bdiscord deploy`, `bdiscord try`, `bdiscord inspect`, `bdiscord doctor` | [Simulator](docs/SIMULATOR.md) · [Deploy CLI](docs/DEPLOY-CLI.md) |
 
 ## CLI
 
@@ -346,42 +406,44 @@ blood build --dev apps/bdiscord-cli -o bdiscord
 ./bdiscord --help
 ```
 
-On Windows, run `.\bdiscord.exe`. The CLI reports `bdiscord 0.17.0` and provides REST management commands for bot identity, guilds, channels, messages, roles, members, moderation and generic `call`, plus `register-commands` and Gateway `listen`. It is not required to use the SDK. Build notes and historical CLI behavior are in [docs/INSTALL.md](docs/INSTALL.md#cli).
+On Windows, run `.\bdiscord.exe`. The CLI reports `bdiscord 0.18.0` and provides REST management commands for bot identity, guilds, channels, messages, roles, members, moderation and generic `call`, plus offline `new`, `deploy`, `try`, `inspect` and `doctor`, `register-commands` and Gateway `listen`. It is not required to use the SDK. Build notes and historical CLI behavior are in [docs/INSTALL.md](docs/INSTALL.md#cli).
 
 ## Documentation
 
 | Topic | Guides |
 | --- | --- |
-| **Getting started** | [Installation](docs/INSTALL.md) · [Quickstart](docs/QUICKSTART.md) · [v0.17.0-preview release notes](docs/release-notes-0.17.0-preview.md) · [Changelog](CHANGELOG.md) |
+| **Getting started** | [Installation](docs/INSTALL.md) · [Quickstart](docs/QUICKSTART.md) · [v0.18.0-preview release notes](docs/release-notes-0.18.0-preview.md) · [Changelog](CHANGELOG.md) |
 | **API and architecture** | [API Reference](docs/API.md) · [Architecture](docs/ARCHITECTURE.md) · [Endpoint coverage](docs/ENDPOINT-COVERAGE.md) · [Gateway event coverage](docs/GATEWAY-EVENT-COVERAGE.md) |
-| **Commands and interactions** | [Command declarations](docs/M5.2-COMMAND-DECLARATIONS.md) · [Studio guide](docs/STUDIO.md) · [Workshop guide](docs/WORKSHOP.md) · [Quickstart](docs/QUICKSTART.md) |
+| **Commands and interactions** | [Command declarations](docs/M5.2-COMMAND-DECLARATIONS.md) · [Command help](docs/COMMAND-HELP.md) · [Simulator diagnostics](docs/SIMULATOR.md) · [Studio guide](docs/STUDIO.md) · [Workshop guide](docs/WORKSHOP.md) · [Quickstart](docs/QUICKSTART.md) |
 | **Voice and audio** | [Voice guide](docs/VOICE.md) · [Music guide](docs/MUSIC.md) · [Offline music bot](examples/music-bot/README.md) · [Production composition](examples/music-bot-production/README.md) |
-| **CLI and tooling** | [CLI build and usage](docs/INSTALL.md#cli) · [Commands tour](examples/commands-tour/README.md) · [DX tour](examples/dx-tour/README.md) · [Feature tour](examples/feature-tour/README.md) · [Management tour](examples/management-tour/README.md) |
+| **CLI and tooling** | [CLI build and usage](docs/INSTALL.md#cli) · [Deploy CLI](docs/DEPLOY-CLI.md) · [Commands tour](examples/commands-tour/README.md) · [DX tour](examples/dx-tour/README.md) · [Feature tour](examples/feature-tour/README.md) · [Management tour](examples/management-tour/README.md) |
 | **Testing and performance** | [Testing record](docs/TESTING.md) · [Performance and benchmarks](docs/PERFORMANCE.md) · [Live verification](docs/LIVE-VERIFICATION.md) |
-| **Security and compatibility** | [Security policy](SECURITY.md) · [Threat model](docs/THREAT-MODEL.md) · [Compatibility](docs/COMPATIBILITY.md) · [Platform support](docs/PLATFORM-SUPPORT.md) · [Migration guide](docs/MIGRATION.md) · [Blood 0.0.29 migration](docs/MIGRATION-0.0.29.md) |
+| **Security and compatibility** | [Security policy](SECURITY.md) · [Threat model](docs/THREAT-MODEL.md) · [Compatibility](docs/COMPATIBILITY.md) · [Platform support](docs/PLATFORM-SUPPORT.md) · [Migration guide](docs/MIGRATION.md) · [Blood 0.0.30 migration](docs/MIGRATION-0.0.30.md) |
 | **Contribution and maintenance** | [Contributing](CONTRIBUTING.md) · [Support](SUPPORT.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [License](LICENSE) · [Roadmap](docs/ROADMAP.md) · [Historical records](docs/history/README.md) |
 
 ## Performance and verification
 
-Verified offline on Windows x86-64 with Blood 0.0.29 for `v0.17.0-preview`:
+Verified offline on Windows x86-64 with Blood 0.0.30 for the `v0.18.0-preview` release candidate:
 
 | Check | Result |
 | --- | --- |
-| Automated tests | **942 passing** (920 pure/offline + 22 strict native) |
-| Benchmarks | **87** preserved (57 core + 30 voice/DAVE/audio/music) |
-| Standalone bot tests | **76/76** standalone bot tests in an isolated copy (source not included in the public release) |
-| Compiler and platform | **Blood 0.0.29**, **Windows x86-64** |
+| Automated tests | **955 unique tests inventoried**: **933/933 pure/offline passing** + **22 strict native** inventoried, not executed locally |
+| New regression tests | **23** new pure/offline tests over the 932-test `v0.17.0-preview` baseline; **0** baseline tests removed |
+| Benchmarks | **87/87 available** (`ok=true`; 57 core + 30 voice/DAVE/audio/music; single-sample availability run, not a performance campaign) |
+| Standalone bot tests | **76/76** standalone bot tests in an isolated temp copy (private source not included in the public release) |
+| Compiler and platform | **Blood 0.0.30**, **Windows x86-64** |
 | Workspace checks | `blood check` ok, `blood lint` **0 findings** across 36 packages |
 
 <details>
-<summary>Verification methodology and evidence</summary>
+<summary>Verification methodology and test-count reconciliation</summary>
 
-- The 942 distinct executions are 910 main pure/offline tests plus 10 explicit `examples/music-bot-core` pure tests (920 pure/offline) and 22 strict native tests. The multi-target pure selector reports 910/910 because it omits the dependency-package tests, which were run explicitly.
-- Benchmarks are offline benchmarks run with `--samples 5 --min-ms 50 --json`; raw results are recorded in [docs/TESTING.md](docs/TESTING.md) and [docs/PERFORMANCE.md](docs/PERFORMANCE.md). They are synthetic/offline measurements, not live Discord network performance, and host variance applies. No broad speed improvement or 500 ms p95 target is claimed as achieved.
-- Fresh isolated consumers for core, voice, Opus, DAVE and FFmpeg passed lock/check/lint/test/build (1/1 each where applicable). The 76-test standalone bot passed in an isolated copy; its source is not part of the public release.
-- The 1800-second production-config soak is historical Blood 0.0.28 evidence (`ok=true`, 0 underruns; synthetic in-process codec/sink). No live Discord operation was performed under Blood 0.0.29; historical live evidence is the M7-B minimal check (Blood 0.0.26) and the M7-C Phase C short encrypted playback smoke (Blood 0.0.28).
-- Hosted GitHub Actions checks are currently unavailable for this repository because of an existing billing restriction. The verified results above are local Windows x86-64 results; Linux and macOS verification procedures are documented in [docs/PLATFORM-SUPPORT.md](docs/PLATFORM-SUPPORT.md).
-- Full scope, per-package counts, command outputs and known limitations are recorded in [docs/TESTING.md](docs/TESTING.md), [docs/PERFORMANCE.md](docs/PERFORMANCE.md), [docs/release-notes-0.17.0-preview.md](docs/release-notes-0.17.0-preview.md), [docs/VOICE.md](docs/VOICE.md) and [docs/MUSIC.md](docs/MUSIC.md).
+- **Current inventory:** **955 unique workspace tests** = **933 pure/offline** + **22 strict native** (`apps/bdiscord` **755/755**, `apps/bdiscord-voice` **115/115**, `apps/hello` **17/17**, production example **27 pure + 1 strict native**, `examples/music-bot` **7/7**, `examples/music-bot-core` **10/10**, plus `apps/bdiscord-voice-interop` pure **1/1** and `examples/m52-help` **1/1**). The pure/offline lane passed **933/933** under Blood 0.0.30. The 22 strict native tests are present in source but were not executed locally because the official libdave/libopus vendor libraries are absent (FFmpeg 9.0.1 is available). This is why the candidate is not described as "955 passing".
+- **Historical correction:** `v0.17.0-preview` contained **932 unique tests** (**910 pure/offline** + **22 strict native**). Historical reporting counted **942 executions** because CI ran the 10 `examples/music-bot-core` tests a second time through a redundant explicit step; those tests were already part of the 910-test main pure/offline lane. The published release record is preserved, but subsequent current-facing documentation reports unique tests and CI now runs each test once without removing coverage.
+- **Benchmarks:** the 87 benchmark cases were verified for availability with `--samples 1 --min-ms 1 --json` (`ok=true`). This is not a comparative performance measurement; historical full benchmark baselines remain in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+- **Fresh isolated consumers:** a core consumer and scaffolded project install/check/build/run path passed against a local snapshot; provider consumers and strict native execution remain unavailable locally because official vendor libraries are absent. The private 76-test standalone bot passed in an isolated temp copy; its source is not part of the public release.
+- **Historical live evidence:** the 1800-second production-config soak remains Blood 0.0.28 evidence (`ok=true`, 0 underruns; synthetic in-process codec/sink). No live Discord operation was performed under Blood 0.0.29 or Blood 0.0.30; historical live evidence is the M7-B minimal check (Blood 0.0.26) and the M7-C Phase C short encrypted playback smoke (Blood 0.0.28).
+- **Hosting:** hosted GitHub Actions remains unavailable for this repository because of an existing billing restriction. The results above are local Windows x86-64 results; Linux and macOS verification procedures are documented in [docs/PLATFORM-SUPPORT.md](docs/PLATFORM-SUPPORT.md).
+- Full scope, per-package counts, command outputs and known limitations are recorded in [docs/TESTING.md](docs/TESTING.md), [docs/PERFORMANCE.md](docs/PERFORMANCE.md), [docs/release-notes-0.18.0-preview.md](docs/release-notes-0.18.0-preview.md), [docs/VOICE.md](docs/VOICE.md) and [docs/MUSIC.md](docs/MUSIC.md).
 
 </details>
 
@@ -389,16 +451,16 @@ Verified offline on Windows x86-64 with Blood 0.0.29 for `v0.17.0-preview`:
 
 | Item | Status |
 | --- | --- |
-| **Blood compiler** | Blood **0.0.29** is required for `v0.17.0-preview`. The previous `v0.16.0-preview` release remains on Blood 0.0.26. |
-| **Windows x86-64** | Offline verified under Blood 0.0.29 (942 tests, 87 benchmarks, 0 lint findings, 76/76 standalone bot tests). Historical live evidence is limited to the checks described above. |
-| **Linux x86-64** | Not verified for `v0.17.0-preview`; the reproducible procedure is in [docs/PLATFORM-SUPPORT.md](docs/PLATFORM-SUPPORT.md). No support claim is made. |
+| **Blood compiler** | Blood **0.0.30** is required for `v0.18.0-preview`. The published `v0.17.0-preview` remains on Blood 0.0.29; `v0.16.0-preview` remains on Blood 0.0.26. |
+| **Windows x86-64** | Offline verified under Blood 0.0.30 (933/933 pure/offline passing, 955 unique tests inventoried, 87 benchmark availability, 0 lint findings, 76/76 standalone bot tests in an isolated copy). Historical live evidence is limited to the checks described above. |
+| **Linux x86-64** | Not verified for `v0.18.0-preview`; the reproducible procedure is in [docs/PLATFORM-SUPPORT.md](docs/PLATFORM-SUPPORT.md). No support claim is made. |
 | **macOS x86-64 / arm64** | Not verified; no support claim is made. |
-| **Other architectures** | Not verified; not claimed. |
+| **Other architectures** | Not verified; not claimed. Non-Windows AArch64 requires Clang 18+ / Apple Clang 17+ with Blood 0.0.30. |
 | **Optional native dependencies** | Official `discord/libdave` v1.3.0, Xiph.Org libopus 1.6.1 and a user-installed FFmpeg CLI are needed only by the optional provider packages. Core `bdiscord` and pure `bdiscord_voice` require no native library or FFI. |
-| **TLS provider** | Blood 0.0.29 requires an explicit `tls.Tls` provider: pure-Blood `tls.Unaudited` is used in examples/CLI, with optional `tls.awslc`/`crypto.awslc`. Blood TLS/crypto remain unaudited. |
-| **Known limitations** | No audio receive/recording; no streaming-service or external URL playback; broader live voice/panel controls, live reconnect/RESUME, multi-guild live playback and Linux/macOS remain unverified; shard coordination is single-process; shutdown is cooperative; `v0.17.0-preview` remains a pre-release. |
+| **TLS provider** | Blood 0.0.30 requires an explicit `tls.Tls` provider: pure-Blood `tls.Unaudited` is used in examples/CLI, with optional `tls.awslc`/`crypto.awslc`. Blood TLS/crypto remain unaudited. |
+| **Known limitations** | No audio receive/recording; no streaming-service or external URL playback; strict native provider execution and 22 native tests were not run locally; broader live voice/panel controls, live reconnect/RESUME, multi-guild live playback and Linux/macOS remain unverified; shard coordination is single-process; shutdown is cooperative; `v0.18.0-preview` remains an unpublished release candidate pending publication approval. |
 
-`v0.17.0-preview` is a published pre-release; `v0.16.0-preview` remains the previous pre-release on Blood 0.0.26. Future work is tracked in [docs/ROADMAP.md](docs/ROADMAP.md); roadmap items do not imply release dates or commitments. The next validation steps are broader authorized live voice/control coverage and Linux/macOS verification.
+`v0.18.0-preview` is prepared as a release candidate and has not been published or tagged; `v0.17.0-preview` remains the current published pre-release on Blood 0.0.29, and `v0.16.0-preview` remains an earlier pre-release on Blood 0.0.26. Future work is tracked in [docs/ROADMAP.md](docs/ROADMAP.md); roadmap items do not imply release dates or commitments. The next validation steps are broader authorized live voice/control coverage, strict native provider execution where libraries are installed, and Linux/macOS verification.
 
 ## Contributing and community
 
