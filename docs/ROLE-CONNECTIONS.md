@@ -78,6 +78,9 @@ let .Ok(deleted) = oauth.delete_current_user_role_connection(application_id) els
 - `ApplicationRoleConnection.metadata_value(key)` reads a decoded metadata entry safely.
 - `OAUTH_SCOPE_ROLE_CONNECTIONS_WRITE` exposes the `"role_connections.write"` scope string.
 
-The SDK does not implement OAuth2 authorization-code exchange, PKCE or token refresh; supply an
-authorized bearer token from your application's own secure OAuth2 flow. See
-[ENDPOINT-COVERAGE.md](ENDPOINT-COVERAGE.md) and [API.md](API.md) for the full endpoint list.
+v0.19 development also adds a separate `OAuth2Client` framework for authorization-code/PKCE,
+refresh, client credentials and revocation, with `OAuth2Token.rest()` producing the Bearer client
+used by these endpoints. The framework does not perform local per-request scope verification, and
+no live OAuth2 or Discord operation was performed in the test suite; keep token storage and scope
+choices in application code. See [ENDPOINT-COVERAGE.md](ENDPOINT-COVERAGE.md) and
+[API.md](API.md) for the full endpoint list.
