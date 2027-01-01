@@ -52,6 +52,28 @@ pub struct AutoNone {
     pub text: str,
 }
 
+/// Manual v0.18.0-compatible Command implementation using only the original required methods
+/// (`command_spec` and `from_context`), with no autocomplete-specific trait method.
+priv struct LegacyManualContract {
+    pub query: str = "",
+}
+
+impl Command for LegacyManualContract {
+    fn command_spec() -> Result<ApplicationCommandSpec, str> {
+        let spec = ApplicationCommandSpec.new(COMMAND_TYPE_CHAT_INPUT, "legacy-manual", "Legacy manual command.")
+        let query = ApplicationCommandOption.new(COMMAND_OPTION_STRING, "query", "Query text.")
+        query.autocomplete = true
+        query.required = true
+        spec.options.push(query)
+        .Ok(spec)
+    }
+
+    fn from_context(ctx: CommandContext) -> Result<LegacyManualContract, CommandError> {
+        let _ = ctx
+        .Ok(LegacyManualContract {})
+    }
+}
+
 priv fn ar_pick_slash(ctx: CommandContext, state: StateStore) -> Result<Reply, CommandError> {
     let _ = ctx
     let _ = state.len()
@@ -116,14 +138,12 @@ priv fn ar_event(name: str, focused: str, value: str) -> Event {
 
 test "v019 derived autocomplete exposes declared option metadata and validates focused options" {
     let .Ok(pick_spec) = AutoPick.command_spec() else { assert false; return }
-    assert AutoPick.autocomplete_option_names() == ["query", "tag"]
     assert command_autocomplete_option_names(pick_spec) == ["query", "tag"]
 
     let .Ok(group_spec) = AutoGroup.command_spec() else { assert false; return }
-    let group_names = AutoGroup.autocomplete_option_names()
+    let group_names = command_autocomplete_option_names(group_spec)
     assert group_names.len() == 2u64
     assert group_names.contains("query") && group_names.contains("tag")
-    assert command_autocomplete_option_names(group_spec) == group_names
     let group_scopes = command_autocomplete_scopes(group_spec)
     assert group_scopes.len() == 2u64
     assert group_scopes[0].path == "search" && group_scopes[0].options == ["query"]
@@ -165,6 +185,31 @@ test "v019 derived autocomplete exposes declared option metadata and validates f
     assert manual.autocomplete_typed("manual-auto", ar_manual_complete).is_ok()
     let .Some(manual_reply) = manual.dispatch(ar_event("manual-auto", "anything", "x")) else { assert false; return }
     assert manual_reply.kind == 8u64 && manual_reply.data.contains("\"value\":\"manual-anything\"")
+}
+
+test "v019 original Command trait contract supports legacy manual implementations" {
+    let .Ok(spec) = LegacyManualContract.command_spec() else { assert false; return }
+    assert command_autocomplete_option_names(spec) == ["query"]
+    let scopes = command_autocomplete_scopes(spec)
+    assert scopes.len() == 1u64 && scopes[0].path == "" && scopes[0].options == ["query"]
+    assert LegacyManualContract.from_context(ar_event("legacy-manual", "query", "al").context()).is_ok()
+
+    // Original v0.18 registration still works with only command_spec/from_context implemented.
+    let plain = Client {}
+    assert plain.command_decl<LegacyManualContract>(ar_pick_slash).is_ok()
+    assert plain.routes.len() == 1u64 && plain.routes.view_of()[0].key == "legacy-manual"
+
+    // Autocomplete metadata is derived from T.command_spec(), not a trait method.
+    let bot = Client {}
+    assert bot.command_decl_autocomplete<LegacyManualContract>(ar_pick_slash, ar_pick_complete).is_ok()
+    let auto_route = bot.routes.view_of()[1].clone()
+    assert auto_route.kind == "autocomplete" && auto_route.key == "legacy-manual"
+    assert auto_route.autocomplete_options == ["query"]
+    assert auto_route.autocomplete_scopes == [AutocompleteScope { path: "", options: ["query"] }]
+    let .Some(ok) = bot.dispatch(ar_event("legacy-manual", "query", "al")) else { assert false; return }
+    assert ok.kind == 8u64 && ok.data.contains("\"value\":\"query-al\"")
+    let .Some(wrong) = bot.dispatch(ar_event("legacy-manual", "other", "x")) else { assert false; return }
+    assert wrong.kind == 8u64 && wrong.data == "{\"choices\":[]}"
 }
 
 test "v019 autocomplete option registration validates lists and modules" {
