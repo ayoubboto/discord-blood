@@ -1,0 +1,330 @@
+/// Bounded event queues, explicit overflow policies, priority control-event handling and
+/// identifier-free queue/handler saturation diagnostics.
+namespace bdiscord;
+
+/// Event priority. Control events (READY/RESUMED/reconnect/shutdown signals) are always
+/// preferred by the pop order and are protected from eviction by lower-priority traffic.
+@derive(Copy, std.Eq, std.Show)
+pub enum EventPriority { Control, Interaction, Event }
+
+/// What to do when a bounded queue is full.
+@derive(Copy, std.Eq, std.Show)
+pub enum OverflowPolicy {
+    /// Drop the incoming event and keep queued events.
+    DropNewest,
+    /// Evict the lowest-priority non-control queued event (Event before Interaction, oldest
+    /// within that class) to make room. Control events are protected; if the queue holds only
+    /// control events the incoming non-control event is dropped.
+    DropOldest,
+    /// Refuse the incoming event with an explicit rejected outcome.
+    Reject,
+}
+
+/// Outcome of one queue enqueue attempt.
+@derive(Copy, std.Eq, std.Show)
+pub enum QueuePushOutcome {
+    Enqueued,
+    DroppedNewest,
+    EvictedOldest,
+    EvictedLowerPriority,
+    Rejected,
+}
+
+pub fn overflow_policy_label(p: OverflowPolicy) -> str {
+    if p is .DropOldest { return "drop_oldest" }
+    if p is .Reject { return "reject" }
+    "drop_newest"
+}
+
+pub fn event_priority_label(p: EventPriority) -> str {
+    if p is .Control { return "control" }
+    if p is .Interaction { return "interaction" }
+    "event"
+}
+
+priv fn event_priority_rank(p: EventPriority) -> u64 {
+    if p is .Control { return 0u64 }
+    if p is .Interaction { return 1u64 }
+    2u64
+}
+
+/// One bounded queued event reference. Payloads and tokens are not retained by the queue API;
+/// callers keep payload ownership outside the queue if needed.
+@derive(std.Eq, std.Show)
+pub struct QueuedEvent {
+    pub priority: EventPriority = EventPriority.Event,
+    pub kind: str = "",
+    pub key: str = "",
+    pub enqueued_ms: u64 = 0u64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct EventQueueConfig {
+    pub cap: u64 = 256u64,
+    pub overflow: OverflowPolicy = OverflowPolicy.DropNewest,
+}
+
+pub fn EventQueueConfig.default() -> EventQueueConfig { EventQueueConfig {} }
+
+pub fn EventQueueConfig.validate(c: EventQueueConfig) -> Result<(), str> {
+    if c.cap == 0u64 || c.cap > 4_096u64 { return .Err("event queue capacity out of range") }
+    .Ok(())
+}
+
+/// Bounded event queue with explicit overflow and priority semantics. Memory is bounded by
+/// `config.cap` and retained kind/key strings are truncated to fixed limits.
+pub struct BoundedEventQueue {
+    pub config: EventQueueConfig = EventQueueConfig {},
+    pub items: Vec<QueuedEvent> = [],
+    pub high_water: u64 = 0u64,
+    pub enqueued: u64 = 0u64,
+    pub popped: u64 = 0u64,
+    pub dropped_newest: u64 = 0u64,
+    pub evicted_oldest: u64 = 0u64,
+    pub evicted_priority: u64 = 0u64,
+    /// Subset of evictions that removed a control event. This only happens when the queue
+    /// contains control events alone and exceeds capacity (for example DropOldest on a
+    /// control-only queue or a capacity shrink forced below the protected control count).
+    pub evicted_control: u64 = 0u64,
+    pub rejected: u64 = 0u64,
+    pub pushes_control: u64 = 0u64,
+    pub pushes_interaction: u64 = 0u64,
+    pub pushes_event: u64 = 0u64,
+}
+
+pub fn BoundedEventQueue.new(config: EventQueueConfig) -> Result<BoundedEventQueue, str> {
+    if EventQueueConfig.validate(config) is .Err(reason) { return .Err(reason) }
+    .Ok(BoundedEventQueue { config: config })
+}
+
+/// Reconfigures queue bounds and overflow policy. When the new capacity is below the current
+/// depth, excess entries are trimmed lowest-priority non-control first (Event before
+/// Interaction, oldest within a class). Control events are protected while any non-control
+/// entry remains; only when control events alone exceed the requested capacity are the oldest
+/// control events evicted (`evicted_control` records that case).
+pub fn BoundedEventQueue.configure(mut q: BoundedEventQueue, config: EventQueueConfig) -> Result<(), str> {
+    if EventQueueConfig.validate(config) is .Err(reason) { return .Err(reason) }
+    q.config = config
+    while q.items.len() > q.config.cap {
+        if event_queue_lowest_index(q) is .Some(idx) {
+            q.evict_index(idx, true)
+        } else {
+            q.evict_index(0u64, false)
+        }
+    }
+    .Ok(())
+}
+
+pub fn BoundedEventQueue.depth(q: BoundedEventQueue) -> u64 { q.items.len() }
+
+pub fn BoundedEventQueue.saturated(q: BoundedEventQueue) -> bool {
+    q.items.len() >= q.config.cap
+}
+
+pub fn BoundedEventQueue.is_empty(q: BoundedEventQueue) -> bool { q.items.len() == 0u64 }
+
+priv fn event_queue_trim(text: str, max_chars: u64) -> str {
+    truncate_chars(text, max_chars)
+}
+
+/// Finds the lowest-priority queued non-control event (Event before Interaction), breaking
+/// ties by the oldest position within that class.
+priv fn event_queue_lowest_index(q: BoundedEventQueue) -> Option<u64> {
+    let found: Option<u64> = .None
+    let best_rank: u64 = 0u64
+    for i in 0..q.items.len() {
+        let p = q.items[i].priority
+        if p is .Control { continue }
+        let rank = event_priority_rank(p)
+        if found is .None || rank > best_rank {
+            found = .Some(i)
+            best_rank = rank
+        }
+    }
+    found
+}
+
+priv fn event_queue_remove(mut q: BoundedEventQueue, idx: u64) {
+    let kept: Vec<QueuedEvent> = []
+    for i in 0..q.items.len() {
+        if i != idx { kept.push(q.items[i].clone()) }
+    }
+    q.items = kept
+}
+
+priv fn event_queue_append(mut q: BoundedEventQueue, item: QueuedEvent) {
+    if item.priority is .Control { q.pushes_control += 1u64 }
+    else if item.priority is .Interaction { q.pushes_interaction += 1u64 }
+    else { q.pushes_event += 1u64 }
+    q.items.push(item.clone())
+    q.enqueued += 1u64
+    if q.items.len() > q.high_water { q.high_water = q.items.len() }
+}
+
+priv fn BoundedEventQueue.evict_index(mut q: BoundedEventQueue, idx: u64, priority_evict: bool) {
+    let was_control = q.items[idx].priority is .Control
+    event_queue_remove(mut q, idx)
+    if priority_evict { q.evicted_priority += 1u64 } else { q.evicted_oldest += 1u64 }
+    if was_control { q.evicted_control += 1u64 }
+}
+
+/// Enqueues one event reference. Control events are protected: when full they evict the
+/// lowest-priority non-control queued event (Event before Interaction, oldest within class)
+/// if one exists. Non-control events follow the configured overflow policy and never evict
+/// control events; `DropOldest` likewise evicts the lowest-priority non-control class first.
+pub fn BoundedEventQueue.push(mut q: BoundedEventQueue, priority: EventPriority, kind: str, key: str, now_ms: u64) -> QueuePushOutcome {
+    let item = QueuedEvent {
+        priority: priority,
+        kind: event_queue_trim(kind, 64u64),
+        key: event_queue_trim(key, 128u64),
+        enqueued_ms: now_ms,
+    }
+    if q.config.cap == 0u64 {
+        q.rejected += 1u64
+        return .Rejected
+    }
+    if q.items.len() < q.config.cap {
+        event_queue_append(mut q, item)
+        return .Enqueued
+    }
+    if priority is .Control {
+        if event_queue_lowest_index(q) is .Some(idx) {
+            q.evict_index(idx, true)
+            event_queue_append(mut q, item)
+            return .EvictedLowerPriority
+        }
+        if q.config.overflow is .Reject {
+            q.rejected += 1u64
+            return .Rejected
+        }
+        if q.config.overflow is .DropNewest {
+            q.dropped_newest += 1u64
+            return .DroppedNewest
+        }
+        q.evict_index(0u64, false)
+        event_queue_append(mut q, item)
+        return .EvictedOldest
+    }
+    if q.config.overflow is .Reject {
+        q.rejected += 1u64
+        return .Rejected
+    }
+    if q.config.overflow is .DropNewest {
+        q.dropped_newest += 1u64
+        return .DroppedNewest
+    }
+    if event_queue_lowest_index(q) is .Some(idx) {
+        q.evict_index(idx, false)
+        event_queue_append(mut q, item)
+        return .EvictedOldest
+    }
+    // The queue contains only control events; protect them and drop the incoming event.
+    q.dropped_newest += 1u64
+    .DroppedNewest
+}
+
+/// Removes and returns the highest-priority queued event; FIFO within each priority class.
+pub fn BoundedEventQueue.pop_next(mut q: BoundedEventQueue) -> Option<QueuedEvent> {
+    if q.items.len() == 0u64 { return .None }
+    let best: u64 = 0u64
+    let best_rank: u64 = event_priority_rank(q.items[0].priority)
+    for i in 1..q.items.len() {
+        let rank = event_priority_rank(q.items[i].priority)
+        if rank < best_rank {
+            best = i
+            best_rank = rank
+        }
+    }
+    let out = q.items[best].clone()
+    event_queue_remove(mut q, best)
+    q.popped += 1u64
+    .Some(out)
+}
+
+/// Drop queued references for one kind (for example on reconnect cleanup) and return the count.
+pub fn BoundedEventQueue.remove_kind(mut q: BoundedEventQueue, kind: str) -> u64 {
+    let removed: u64 = 0u64
+    let kept: Vec<QueuedEvent> = []
+    for item in q.items.view_of() {
+        if item.kind == kind { removed += 1u64 } else { kept.push(item.clone()) }
+    }
+    q.items = kept
+    if removed > 0u64 { q.evicted_oldest += removed }
+    removed
+}
+
+/// Clears the queue and returns the number of discarded references.
+pub fn BoundedEventQueue.clear(mut q: BoundedEventQueue) -> u64 {
+    let n = q.items.len()
+    q.items = []
+    n
+}
+
+/// Identifier-free JSON diagnostics: depth, capacity, saturation, overflow policy, counters
+/// and current/pushed counts by priority class. No event payloads or identifiers are stored.
+pub fn BoundedEventQueue.diagnostics_json(q: BoundedEventQueue) -> str {
+    let ctl: u64 = 0u64
+    let inter: u64 = 0u64
+    let evs: u64 = 0u64
+    for item in q.items.view_of() {
+        if item.priority is .Control { ctl += 1u64 }
+        else if item.priority is .Interaction { inter += 1u64 }
+        else { evs += 1u64 }
+    }
+    let cap = q.config.cap
+    let ratio: u64 = if cap == 0u64 { 1_000u64 } else { q.items.len() * 1_000u64 / cap }
+    let out: str = std.text.with_capacity(384u64)
+    out.push("{\"capacity\":${cap},\"depth\":${q.items.len()},\"high_water\":${q.high_water},\"saturated\":${if q.items.len() >= cap && cap > 0u64 { "true" } else { "false" }}")
+    out.push(",\"saturation_permille\":${ratio},\"overflow\":${json_string(overflow_policy_label(q.config.overflow))}")
+    out.push(",\"enqueued\":${q.enqueued},\"popped\":${q.popped},\"dropped_newest\":${q.dropped_newest},\"evicted_oldest\":${q.evicted_oldest},\"evicted_priority\":${q.evicted_priority},\"evicted_control\":${q.evicted_control},\"rejected\":${q.rejected}")
+    out.push(",\"depth_by_priority\":{\"control\":${ctl},\"interaction\":${inter},\"event\":${evs}}")
+    out.push(",\"accepted_by_priority\":{\"control\":${q.pushes_control},\"interaction\":${q.pushes_interaction},\"event\":${q.pushes_event}}}")
+    out
+}
+
+/// Slow-handler policy for measuring/isolating handlers that exceed expected latency. The
+/// effectful runtime already isolates per-job handlers with cancellation tokens and timeouts;
+/// this pure policy provides matching classification for custom pipelines and diagnostics.
+@derive(Copy, std.Eq, std.Show)
+pub struct HandlerBudget {
+    pub slow_ms: u64 = 1_000u64,
+    pub timeout_ms: u64 = 5_000u64,
+}
+
+pub fn HandlerBudget.default() -> HandlerBudget { HandlerBudget {} }
+
+pub fn HandlerBudget.validate(b: HandlerBudget) -> Result<(), str> {
+    if b.slow_ms == 0u64 || b.timeout_ms < b.slow_ms || b.timeout_ms > 60_000u64 { return .Err("handler budget out of range") }
+    .Ok(())
+}
+
+/// Counters for handler duration classification. Fixed size (5 x u64).
+@derive(Copy, std.Eq, std.Show)
+pub struct SlowHandlerStats {
+    pub samples: u64 = 0u64,
+    pub slow: u64 = 0u64,
+    pub timed_out: u64 = 0u64,
+    pub total_ms: u64 = 0u64,
+    pub max_ms: u64 = 0u64,
+}
+
+/// Records one handler duration and returns `"timeout"`, `"slow"` or `"ok"`.
+pub fn SlowHandlerStats.record(mut s: SlowHandlerStats, elapsed_ms: u64, budget: HandlerBudget) -> str {
+    s.samples += 1u64
+    s.total_ms += elapsed_ms
+    if elapsed_ms > s.max_ms { s.max_ms = elapsed_ms }
+    if elapsed_ms >= budget.timeout_ms {
+        s.timed_out += 1u64
+        return "timeout"
+    }
+    if elapsed_ms >= budget.slow_ms {
+        s.slow += 1u64
+        return "slow"
+    }
+    "ok"
+}
+
+pub fn SlowHandlerStats.json(s: SlowHandlerStats) -> str {
+    let avg: u64 = if s.samples == 0u64 { 0u64 } else { s.total_ms / s.samples }
+    "{\"samples\":${s.samples},\"slow\":${s.slow},\"timed_out\":${s.timed_out},\"total_ms\":${s.total_ms},\"avg_ms\":${avg},\"max_ms\":${s.max_ms}}"
+}
