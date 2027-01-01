@@ -8,7 +8,7 @@
 
 | Line | Source unique tests | Pure/offline source | Strict native source | Executed in this correction batch |
 | --- | --- | --- | --- | --- |
-| Unreleased `v0.19.0-preview` development (PRs #38–#47) | **1011** | **989** | **22** | Focused `v019` regression **56/56 passed** after the local-receipt deadline correction; prior consolidated pure/offline lane **986/986 passed**; strict native **22 not rerun**; **no claim of 1011 passing** |
+| Unreleased `v0.19.0-preview` development (PRs #38–#47) | **1011** | **989** | **22** | Focused `v019` regression **56/56 passed**; consolidated pure/offline lane **989/989 passed** (`picked=989 executed=989 passed=989 failed=0 skipped=0 refused=0`); strict native **22 not rerun**; **no claim of 1011 passing** |
 
 - **Correction results:** 38-package `blood check` ok and `blood lint` 0 findings after the local
   receipt response-budget correction. Source inventory recalculated by listing the same CI package
@@ -20,11 +20,10 @@
   structured-error hardening and HTTP-interaction/Webhook-Events local-receipt duplicate-wait
   deadline regressions for accepted future/past/normal timestamps, exhausted budgets and
   completion within budget). The final correction was verified with focused `v019` regression
-  **56/56 passed**, workspace check/lint and the earlier independent consumer compile using the
-  original v0.18.0 `Command` trait contract; the previous consolidated pure/offline lane passed
-  **986/986** before the added regressions and final consolidated verification is run on the final
-  integrated candidate. No benchmark campaign, soak, native-provider consumer run or live Discord
-  operation was performed for this correction batch.
+  **56/56 passed**, workspace check/lint, the earlier independent consumer compile using the
+  original v0.18.0 `Command` trait contract, and the final consolidated pure/offline suite
+  **989/989 passed** on the integrated candidate. No benchmark campaign, soak, native-provider
+  consumer run or live Discord operation was performed for this correction batch.
 - **Review corrections covered:** #38 MESSAGE-menu snapshot kind guard; #39 guild/parent message
   scope cleanup after channel/thread cache eviction; #40 bounded HTTP interaction duplicate
   suppression (cached replay, no empty 202 responses, bounded waiting during concurrent pending

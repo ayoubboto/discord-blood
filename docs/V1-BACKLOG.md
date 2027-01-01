@@ -13,11 +13,10 @@
 > **Unreleased v0.19.0-preview development batch (PRs #38–#47, independently reviewed and
 > reconciled):** no merge, tag or publication yet. Source inventory on the local integration
 > candidate is **1011 unique tests = 989 pure/offline + 22 strict native**; the final
-> local-receipt deadline correction passed focused `v019` regression **56/56** with 38-package
-> check ok and lint 0 findings (prior consolidated pure/offline lane passed 986/986 before the
-> added regressions, with final consolidated verification on the integrated candidate). The 22
-> strict native tests remain in source but were not rerun in this correction batch, so no "1011
-> passing" claim is made.
+> local-receipt deadline correction passed focused `v019` regression **56/56**, 38-package check
+> ok and lint 0 findings, and consolidated pure/offline suite **989/989 passed** on the integrated
+> candidate. The 22 strict native tests remain in source but were not rerun in this correction
+> batch, so no "1011 passing" claim is made.
 > Published `v0.18.0-preview` evidence remains separate and unchanged: **955/955 unique tests**
 > (**933/933 pure/offline** + **22/22 strict native**), 36 packages, 87 benchmark availability.
 > v0.19 includes HTTP interactions and signed Webhook Events (with bounded duplicate/retry
@@ -80,7 +79,7 @@
 
 > Checked items below record published `v0.18.0-preview` evidence unless explicitly marked as unreleased v0.19 development. v0.19 development is not published and has not rerun strict native, benchmarks, soak, consumer or live lanes.
 
-- [x] **Unreleased v0.19 development correction candidate:** 38-package `blood check` ok and `blood lint` 0 findings; final local-receipt deadline correction passed focused `v019` regression **56/56** (prior consolidated pure/offline lane **986/986 passed**); source inventory **1011 unique tests = 989 pure/offline + 22 strict native**. The 22 strict native tests were not rerun for this correction batch; no "1011 passing" claim is made.
+- [x] **Unreleased v0.19 development correction candidate:** 38-package `blood check` ok and `blood lint` 0 findings; final local-receipt deadline correction passed focused `v019` regression **56/56** and consolidated pure/offline suite **989/989 passed**; source inventory **1011 unique tests = 989 pure/offline + 22 strict native**. The 22 strict native tests were not rerun for this correction batch; no "1011 passing" claim is made.
 - [x] Full 36-package `blood check` and `blood lint` (0 findings) on the final corrected `v0.18.0-preview` release.
 - [x] Workspace test inventory reconciled and verified: **955/955 unique tests passed** = **933/933 pure/offline** + **22/22 strict native** on the final corrected release (native run in isolated temp environment with verified official libdave 1.3.0/libopus 1.6.1 plus FFmpeg 9.0.1); historical 932 unique/942 executions clarified; CI duplicate step removed without losing coverage.
 - [x] Fresh isolated core and Opus/DAVE/FFmpeg consumers (lock/check/lint/test/build/run; core no-token exit 2); provider consumers passed 1/1 each with verified providers and active resources 0.
