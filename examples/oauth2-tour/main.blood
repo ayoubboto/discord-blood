@@ -1,0 +1,44 @@
+/// Deterministic offline OAuth2 authorization URL tour. It uses the RFC 7636 PKCE test vector
+/// and never contacts Discord or reads credentials. Real applications should generate a fresh
+/// verifier and state with `OAuth2Pkce.generate()` and `oauth2_generate_state()` instead.
+namespace oauth2_tour;
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio } {
+        let client = match bdiscord.OAuth2Client.new_public("332269999912132097", "https://example.com/callback") {
+            .Ok(c) => c,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("invalid client fixture: ${e}")
+                return 1u8
+            },
+        }
+        let pkce = match bdiscord.OAuth2Pkce.from_verifier("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("invalid PKCE fixture: ${e}")
+                return 1u8
+            },
+        }
+        let options = bdiscord.OAuth2AuthorizeOptions.new()
+            .with_scopes([bdiscord.OAuth2Scope.Identify, bdiscord.OAuth2Scope.GuildsJoin])
+            .with_state("offline-state-123")
+            .with_prompt("consent")
+            .with_pkce(pkce)
+        let url = match client.authorization_url(options) {
+            .Ok(u) => u,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("invalid authorization request: ${e}")
+                return 1u8
+            },
+        }
+        std.sys.Stdio.write_out_or_broken_pipe("authorization_url=${url}\n") ?? false
+        std.sys.Stdio.write_out_or_broken_pipe("pkce_challenge=${pkce.challenge}\n") ?? false
+        std.sys.Stdio.write_out_or_broken_pipe("pkce_method=${pkce.challenge_method}\n") ?? false
+        let scopes = match bdiscord.oauth2_scope_string([bdiscord.OAuth2Scope.Identify, bdiscord.OAuth2Scope.GuildsJoin]) {
+            .Ok(v) => v,
+            .Err(_) => "",
+        }
+        std.sys.Stdio.write_out_or_broken_pipe("scopes=${scopes}\n") ?? false
+        0u8
+    }
+}
