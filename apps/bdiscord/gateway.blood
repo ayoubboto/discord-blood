@@ -526,15 +526,15 @@ priv fn listen_loop(bot: Client, token: str, seconds: u64, urgent: std.sync.Chan
     listen_loop_controlled(bot,token,seconds,urgent,jobs,gate,control)
 }
 
-priv fn sleep_or_stop(ms: u64, control: RunControl) -> bool needs { std.sys.Clock } {
+priv fn sleep_or_stop(ms: u64, control: RunControl, shard_id: u64) -> bool needs { std.sys.Clock } {
     let remaining = ms
     while remaining > 0u64 {
-        if control.is_stopping() { return true }
+        if control.is_stopping_for_shard(shard_id, std.sys.Clock.now()) { return true }
         let slice = if remaining > 50u64 { 50u64 } else { remaining }
         std.time.sleep(std.time.millis(slice.to_i64()))
         remaining -= slice
     }
-    control.is_stopping()
+    control.is_stopping_for_shard(shard_id, std.sys.Clock.now())
 }
 
 priv fn listen_loop_controlled(bot: Client, token: str, seconds: u64, urgent: std.sync.Channel<Delivery>, jobs: std.sync.Channel<Delivery>, gate: std.sync.Channel<StartGate>, control: RunControl) -> RunReport needs {
@@ -632,7 +632,7 @@ priv fn listen_loop_controlled_presence_bridge(bot: Client, token: str, seconds:
         return RunReport { invalid: true, transcript: "lifecycle starting hook failed\n" }
     }
     while !machine.stopping && std.sys.Clock.now() < deadline {
-        if control.is_stopping() {
+        if control.is_stopping_for_shard(bot.shard_id, std.sys.Clock.now()) {
             stopped = true
             machine.stopping = true
             break
@@ -644,7 +644,7 @@ priv fn listen_loop_controlled_presence_bridge(bot: Client, token: str, seconds:
             // cannot reconnect within the runtime budget is transport exhaustion.
             if identify_after >= deadline { transport_exhausted = true; break }
             let wait_ms = (identify_after - clock) / 1_000_000 + 1u64
-            if sleep_or_stop(wait_ms, control) {
+            if sleep_or_stop(wait_ms, control, bot.shard_id) {
                 stopped = true
                 machine.stopping = true
                 break
@@ -661,7 +661,7 @@ priv fn listen_loop_controlled_presence_bridge(bot: Client, token: str, seconds:
                 if std.sys.Clock.now() + machine.backoff_ms * 1_000_000u64 < deadline {
                     let wait_ms = reconnect_wait_ms(machine.backoff_ms, std.sys.Clock.now())
                     machine.note_reconnect(wait_ms)
-                    if sleep_or_stop(wait_ms, control) {
+                    if sleep_or_stop(wait_ms, control, bot.shard_id) {
                         stopped = true
                         machine.stopping = true
                         break
@@ -679,7 +679,7 @@ priv fn listen_loop_controlled_presence_bridge(bot: Client, token: str, seconds:
         // socket so the session stays resumable (Discord invalidates sessions closed 1000/1001).
         let disc = ""
         while !machine.stopping && std.sys.Clock.now() < deadline {
-            if control.is_stopping() {
+            if control.is_stopping_for_shard(bot.shard_id, std.sys.Clock.now()) {
                 stopped = true
                 machine.stopping = true
                 disc = "graceful"
@@ -792,6 +792,7 @@ priv fn listen_loop_controlled_presence_bridge(bot: Client, token: str, seconds:
                         metric_dispatch(mut metrics,machine.dispatch_t)
                         if machine.dispatch_t == "READY" {
                             online = true
+                            control.mark_shard_ready(bot.shard_id)
                             // Initial READY keeps configured collectors; a replacement session cancels them.
                             if stream.session_ready() { stream.cancel_all() }
                             out.push("${machine.reason}\n")
@@ -809,6 +810,7 @@ priv fn listen_loop_controlled_presence_bridge(bot: Client, token: str, seconds:
                             }
                         } else if machine.dispatch_t == "RESUMED" {
                             online = true
+                            control.mark_shard_ready(bot.shard_id)
                             out.push("${machine.reason}\n")
                             let resumed_event = LifecycleEvent { phase: LifecyclePhase.Resumed, shard_id: bot.shard_id, shard_count: bot.shard_count, resumed: true }
                             if emit_lifecycle(bot, resumed_event) is .Err(_) { out.push("lifecycle resumed hook failed\n") }
@@ -871,6 +873,8 @@ priv fn listen_loop_controlled_presence_bridge(bot: Client, token: str, seconds:
                 },
             }
         }
+        // Disconnect/reconnect/failed attempt is no longer ready; clear readiness before close/backoff.
+        control.clear_shard_ready(bot.shard_id)
         let reason = exit_disconnect(disc)
         machine.note_disconnect(reason)
         if closes_normally(reason) {
@@ -888,7 +892,7 @@ priv fn listen_loop_controlled_presence_bridge(bot: Client, token: str, seconds:
             if std.sys.Clock.now() + machine.backoff_ms * 1_000_000u64 < deadline {
                 let wait_ms = reconnect_wait_ms(machine.backoff_ms, std.sys.Clock.now())
                 machine.note_reconnect(wait_ms)
-                if sleep_or_stop(wait_ms, control) {
+                if sleep_or_stop(wait_ms, control, bot.shard_id) {
                     stopped = true
                     machine.stopping = true
                     break
@@ -966,7 +970,7 @@ priv fn listen_loop_effectful_controlled_presence_bridge(bot: Client, token: str
         return RunReport { invalid: true, transcript: "lifecycle starting hook failed\n" }
     }
     while !machine.stopping && std.sys.Clock.now() < deadline {
-        if control.is_stopping() {
+        if control.is_stopping_for_shard(bot.shard_id, std.sys.Clock.now()) {
             stopped = true
             machine.stopping = true
             break
@@ -978,7 +982,7 @@ priv fn listen_loop_effectful_controlled_presence_bridge(bot: Client, token: str
             // cannot reconnect within the runtime budget is transport exhaustion.
             if identify_after >= deadline { transport_exhausted = true; break }
             let wait_ms = (identify_after - clock) / 1_000_000 + 1u64
-            if sleep_or_stop(wait_ms, control) {
+            if sleep_or_stop(wait_ms, control, bot.shard_id) {
                 stopped = true
                 machine.stopping = true
                 break
@@ -995,7 +999,7 @@ priv fn listen_loop_effectful_controlled_presence_bridge(bot: Client, token: str
                 if std.sys.Clock.now() + machine.backoff_ms * 1_000_000u64 < deadline {
                     let wait_ms = reconnect_wait_ms(machine.backoff_ms, std.sys.Clock.now())
                     machine.note_reconnect(wait_ms)
-                    if sleep_or_stop(wait_ms, control) {
+                    if sleep_or_stop(wait_ms, control, bot.shard_id) {
                         stopped = true
                         machine.stopping = true
                         break
@@ -1013,7 +1017,7 @@ priv fn listen_loop_effectful_controlled_presence_bridge(bot: Client, token: str
         // socket so the session stays resumable (Discord invalidates sessions closed 1000/1001).
         let disc = ""
         while !machine.stopping && std.sys.Clock.now() < deadline {
-            if control.is_stopping() {
+            if control.is_stopping_for_shard(bot.shard_id, std.sys.Clock.now()) {
                 stopped = true
                 machine.stopping = true
                 disc = "graceful"
@@ -1126,6 +1130,7 @@ priv fn listen_loop_effectful_controlled_presence_bridge(bot: Client, token: str
                         metric_dispatch(mut metrics,machine.dispatch_t)
                         if machine.dispatch_t == "READY" {
                             online = true
+                            control.mark_shard_ready(bot.shard_id)
                             // Initial READY keeps configured collectors; a replacement session cancels them.
                             if stream.session_ready() { stream.cancel_all() }
                             out.push("${machine.reason}\n")
@@ -1143,6 +1148,7 @@ priv fn listen_loop_effectful_controlled_presence_bridge(bot: Client, token: str
                             }
                         } else if machine.dispatch_t == "RESUMED" {
                             online = true
+                            control.mark_shard_ready(bot.shard_id)
                             out.push("${machine.reason}\n")
                             let resumed_event = LifecycleEvent { phase: LifecyclePhase.Resumed, shard_id: bot.shard_id, shard_count: bot.shard_count, resumed: true }
                             if emit_lifecycle(bot, resumed_event) is .Err(_) { out.push("lifecycle resumed hook failed\n") }
@@ -1205,6 +1211,8 @@ priv fn listen_loop_effectful_controlled_presence_bridge(bot: Client, token: str
                 },
             }
         }
+        // Disconnect/reconnect/failed attempt is no longer ready; clear readiness before close/backoff.
+        control.clear_shard_ready(bot.shard_id)
         let reason = exit_disconnect(disc)
         machine.note_disconnect(reason)
         if closes_normally(reason) {
@@ -1222,7 +1230,7 @@ priv fn listen_loop_effectful_controlled_presence_bridge(bot: Client, token: str
             if std.sys.Clock.now() + machine.backoff_ms * 1_000_000u64 < deadline {
                 let wait_ms = reconnect_wait_ms(machine.backoff_ms, std.sys.Clock.now())
                 machine.note_reconnect(wait_ms)
-                if sleep_or_stop(wait_ms, control) {
+                if sleep_or_stop(wait_ms, control, bot.shard_id) {
                     stopped = true
                     machine.stopping = true
                     break
