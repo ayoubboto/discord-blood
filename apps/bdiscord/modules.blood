@@ -1054,7 +1054,20 @@ priv fn Client.dispatch_inner(bot: Client,mut state: DispatchState,e: Event,now_
             if free >= state.capacity { return rejected_with(bot,r.failure_handler,e,"capacity","",0) }
         }
         let has_observers = bot.observers.len() > 0u64
-        let result = if r.typed is .Some(handler) {
+        let result = if r.typed_auto is .Some(handler) {
+            let input = if has_observers { bot.notify(e) } else { e.clone() }
+            let ctx = CommandContext {
+                event: input.clone(),
+                command: r.key.clone(),
+                subcommand: input.subcommand.clone(),
+                options: CommandOptions { event: input.clone() },
+                now_ms: now_ms,
+            }
+            match handler(ctx, state.state) {
+                .Ok(answer) => answer.clone(),
+                .Err(err) => return rejected_error(bot,r.failure_handler,e,err),
+            }
+        } else if r.typed is .Some(handler) {
             let input = if has_observers { bot.notify(e) } else { e.clone() }
             let ctx = CommandContext {
                 event: input.clone(),

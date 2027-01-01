@@ -527,6 +527,8 @@ pub struct Route {
     pub typed: Option<fn(CommandContext, StateStore) -> Result<Reply, CommandError>> = .None,
     pub typed_event: Option<fn(EventContext, StateStore) -> Result<Reply, CommandError>> = .None,
     pub typed_menu: Option<fn(ContextMenuContext, StateStore) -> Result<Reply, CommandError>> = .None,
+    /// Typed autocomplete handler registered with [[Client.autocomplete_typed]].
+    pub typed_auto: Option<fn(CommandContext, StateStore) -> Result<Reply, CommandError>> = .None,
     pub failure_handler: Option<fn(CommandFailure) -> str> = .None,
     pub kind: str,
     pub key: str,

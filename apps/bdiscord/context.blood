@@ -199,6 +199,9 @@ pub fn CommandOptions.focused(o: CommandOptions) -> Option<str> {
     .Some(o.event.focused.clone())
 }
 
+/// Name of the currently focused autocomplete option, or `.None`.
+pub fn CommandOptions.focused_key(o: CommandOptions) -> Option<str> { CommandOptions.focused(o) }
+
 /// Typed command context. State is passed separately as `StateStore` because Blood stored
 /// handlers cannot capture services or own a linear handle.
 pub struct CommandContext {
@@ -254,6 +257,67 @@ pub fn Event.context(e: Event) -> CommandContext {
 
 pub fn Event.event_context(e: Event) -> EventContext {
     EventContext { event: e.clone(), now_ms: 0u64 }
+}
+
+/// Name of the focused option in a typed autocomplete callback, or `.None` when absent.
+pub fn CommandContext.focused_option(ctx: CommandContext) -> Option<str> {
+    ctx.options.focused_key()
+}
+
+/// Current partial text/value typed into the focused autocomplete option (empty when absent).
+pub fn CommandContext.focused_value(ctx: CommandContext) -> str {
+    match ctx.options.focused_key() {
+        .Some(name) => ctx.event.option(name),
+        .None => "",
+    }
+}
+
+/// Whether the focused autocomplete option is `name`.
+pub fn CommandContext.focused_is(ctx: CommandContext, name: str) -> bool {
+    ctx.event.focused == name
+}
+
+/// Register a typed autocomplete route for `command` on a client. Existing manual
+/// `Client.on("autocomplete", command, fn(Event) -> Reply)` routes remain supported; if both
+/// exist, the first registered matching route handles the event.
+pub fn Client.autocomplete_typed(mut bot: Client, command: str, handler: fn(CommandContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    if std.text.char_count(command) == 0u64 || std.text.char_count(command) > 100u64 {
+        return .Err("invalid autocomplete route")
+    }
+    for r in bot.routes.view_of() {
+        if r.kind == "autocomplete" && r.key == command && r.typed_auto is .Some(_) {
+            return .Err("duplicate autocomplete route")
+        }
+    }
+    bot.routes.push(Route {
+        kind: "autocomplete",
+        key: command.clone(),
+        handle: unavailable_event,
+        typed_auto: .Some(handler),
+    })
+    .Ok(())
+}
+
+/// Register a typed autocomplete route on a module. Duplicate autocomplete routes invalidate the
+/// module, matching duplicate command validation.
+pub fn CommandModule.autocomplete_typed(mut m: CommandModule, command: str, handler: fn(CommandContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    if std.text.char_count(command) == 0u64 || std.text.char_count(command) > 100u64 {
+        m.invalid = true
+        return .Err("invalid autocomplete route")
+    }
+    for r in m.routes.view_of() {
+        if r.kind == "autocomplete" && r.key == command {
+            m.invalid = true
+            return .Err("duplicate autocomplete route")
+        }
+    }
+    m.routes.push(Route {
+        kind: "autocomplete",
+        key: command.clone(),
+        handle: unavailable_event,
+        typed_auto: .Some(handler),
+    })
+    .Ok(())
 }
 
 /// Register a typed raw-event handler. The handler receives the shared `StateStore` by mutable

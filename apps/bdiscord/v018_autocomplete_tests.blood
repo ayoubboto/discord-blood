@@ -1,0 +1,147 @@
+namespace bdiscord;
+
+// v0.18.0: typed derived-command autocomplete registration.
+
+/// Search with autocomplete.
+@derive(Command)
+@Command(name: "auto-search")
+pub struct AutoSearch {
+    /// Query to complete.
+    @Command(autocomplete: true)
+    pub query: str,
+    /// Result limit.
+    pub limit: Option<u64>,
+}
+
+/// Protected autocomplete command.
+@derive(Command)
+@Command(name: "protected-auto", permission: 8192)
+pub struct ProtectedAuto {
+    /// Filter to complete.
+    @Command(autocomplete: true)
+    pub filter: str,
+}
+
+/// Command without autocomplete options.
+@derive(Command)
+@Command(name: "no-auto")
+pub struct NoAuto {
+    /// Plain text.
+    pub text: str,
+}
+
+priv fn v018_auto_slash(ctx: CommandContext, state: StateStore) -> Result<Reply, CommandError> {
+    let _ = ctx
+    let _ = state.len()
+    .Ok(reply("search"))
+}
+
+priv fn v018_auto_complete(ctx: CommandContext, state: StateStore) -> Result<Reply, CommandError> {
+    let _ = state.len()
+    if ctx.focused_is("query") {
+        if ctx.focused_value() == "al" {
+            return .Ok(suggestions_pairs([("Alpha", "alpha"), ("Alpine", "alpine")]))
+        }
+        return .Ok(suggestions(["alpha", "amber"]))
+    }
+    .Ok(suggestions([]))
+}
+
+priv fn v018_protected_complete(ctx: CommandContext, state: StateStore) -> Result<Reply, CommandError> {
+    let _ = ctx
+    let _ = state.len()
+    .Ok(suggestions(["secret-filter"]))
+}
+
+priv fn v018_manual_complete(e: Event) -> Reply {
+    let _ = e
+    suggestions(["manual"])
+}
+
+priv fn v018_auto_event(name: str, focused: str, value: str, permissions: u64) -> Event {
+    Event {
+        kind: "autocomplete",
+        name: name.clone(),
+        focused: focused.clone(),
+        interaction_type: 4u64,
+        command_type: 1u64,
+        user_id: "100",
+        guild: "1",
+        channel: "2",
+        permissions: permissions,
+        keys: [focused.clone()],
+        values: [value.clone()],
+    }
+}
+
+test "v018 derived autocomplete registers typed callback and preserves manual routes" {
+    let bot = Client {}
+    assert bot.command_decl_autocomplete<AutoSearch>(v018_auto_slash, v018_auto_complete).is_ok()
+    assert bot.help_text().contains("/auto-search - Search with autocomplete.")
+    let .Some(completed) = bot.dispatch(v018_auto_event("auto-search", "query", "al", 0u64)) else { assert false; return }
+    assert completed.kind == 8u64
+    assert completed.data.contains("\"name\":\"Alpha\",\"value\":\"alpha\"")
+    assert completed.data.contains("\"name\":\"Alpine\",\"value\":\"alpine\"")
+    let .Some(prefix) = bot.dispatch(v018_auto_event("auto-search", "query", "am", 0u64)) else { assert false; return }
+    assert prefix.kind == 8u64 && prefix.data.contains("\"value\":\"alpha\"") && prefix.data.contains("\"value\":\"amber\"")
+    let .Some(other) = bot.dispatch(v018_auto_event("auto-search", "limit", "1", 0u64)) else { assert false; return }
+    assert other.kind == 8u64 && other.data == "{\"choices\":[]}"
+
+    let ctx = v018_auto_event("auto-search", "query", "am", 0u64).context()
+    assert ctx.focused_option() is .Some("query")
+    assert ctx.focused_value() == "am"
+    assert ctx.focused_is("query") && !ctx.focused_is("limit")
+    assert ctx.options.focused_key() is .Some("query")
+
+    let manual = Client {}
+    manual.on("autocomplete", "manual", v018_manual_complete)
+    let .Some(mr) = manual.dispatch(v018_auto_event("manual", "anything", "x", 0u64)) else { assert false; return }
+    assert mr.kind == 8u64 && mr.data.contains("\"value\":\"manual\"")
+
+    let empty = Client {}
+    let .Ok(no_spec) = NoAuto.command_spec() else { assert false; return }
+    assert no_spec.name == "no-auto"
+    assert empty.command_decl_autocomplete<NoAuto>(v018_auto_slash, v018_auto_complete).is_err()
+    assert empty.routes.len() == 0u64
+}
+
+test "v018 derived autocomplete works through modules and preserves parent permission checks" {
+    let module = CommandModule.new("auto")
+    assert module.command_decl_autocomplete<AutoSearch>(v018_auto_slash, v018_auto_complete).is_ok()
+    let bot = Client {}
+    assert bot.mount(module).is_ok()
+    let .Some(r) = bot.dispatch(v018_auto_event("auto-search", "query", "am", 0u64)) else { assert false; return }
+    assert r.kind == 8u64 && r.data.contains("\"value\":\"alpha\"")
+
+    let protected = Client {}
+    assert protected.command_decl_autocomplete<ProtectedAuto>(v018_auto_slash, v018_protected_complete).is_ok()
+    let .Some(denied) = protected.dispatch(v018_auto_event("protected-auto", "filter", "s", 0u64)) else { assert false; return }
+    assert denied.kind == 8u64 && denied.data == "{\"choices\":[]}"
+    let .Some(allowed) = protected.dispatch(v018_auto_event("protected-auto", "filter", "s", 8192u64)) else { assert false; return }
+    assert allowed.kind == 8u64 && allowed.data.contains("\"value\":\"secret-filter\"")
+
+    let manual_bot = Client {}
+    assert manual_bot.autocomplete_typed("direct", v018_auto_complete).is_ok()
+    let .Some(direct) = manual_bot.dispatch(v018_auto_event("direct", "query", "al", 0u64)) else { assert false; return }
+    assert direct.kind == 8u64 && direct.data.contains("\"value\":\"alpha\"")
+    assert manual_bot.autocomplete_typed("direct", v018_auto_complete).is_err()
+    assert manual_bot.routes.len() == 1u64
+
+    let duplicate_client = Client {}
+    assert duplicate_client.command_decl_autocomplete<AutoSearch>(v018_auto_slash, v018_auto_complete).is_ok()
+    let route_count = duplicate_client.routes.len()
+    assert duplicate_client.command_decl_autocomplete<AutoSearch>(v018_auto_slash, v018_auto_complete).is_err()
+    assert duplicate_client.routes.len() == route_count
+
+    let mixed = Client {}
+    mixed.on("autocomplete", "mixed", v018_manual_complete)
+    assert mixed.autocomplete_typed("mixed", v018_auto_complete).is_ok()
+    let .Some(mixed_manual) = mixed.dispatch(v018_auto_event("mixed", "query", "al", 0u64)) else { assert false; return }
+    assert mixed_manual.kind == 8u64 && mixed_manual.data.contains("\"value\":\"manual\"")
+
+    let dup_module = CommandModule.new("auto2")
+    assert dup_module.command_decl_autocomplete<AutoSearch>(v018_auto_slash, v018_auto_complete).is_ok()
+    assert dup_module.autocomplete_typed("auto-search", v018_auto_complete).is_err()
+    let dup_mount = Client {}
+    assert dup_mount.mount(dup_module).is_err() && dup_mount.routes.len() == 0u64
+}
