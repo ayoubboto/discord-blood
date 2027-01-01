@@ -29,11 +29,18 @@ expiry are rejected as `expired`. Allocation failures fail closed without mutati
 
 ## Shared IDENTIFY budget
 
-`identify_configure` stores shard count, normalized concurrency width (1-64), remaining session
-starts, reset timing and one next-slot timestamp per bucket. `identify_refresh` accepts a
-discovery update only when the captured discovery/configuration generation exactly matches;
-per-bucket slots are preserved and successful refresh increments that generation. Reservations
-do not change the discovery generation.
+`identify_configure(lease_name, owner, fence, expected_generation, shard_count,
+max_concurrency, remaining, reset_after_ms, now_ms)` and
+`identify_refresh(lease_name, owner, fence, remaining, reset_after_ms,
+expected_generation, now_ms)` are lease-gated coordinator operations. Both require a live
+lease whose owner and fence exactly match the presented token, exact expected
+discovery/configuration generation matching, and fail closed on provider faults, invalid
+bounds, stale ownership or stale generations without mutating the budget, slots or generation.
+`identify_configure` stores shard count, normalized concurrency width (1-64), remaining
+session starts, reset timing and one next-slot timestamp per bucket. `identify_refresh`
+preserves per-bucket slots and successful refresh increments the discovery generation.
+Reservations do not change the discovery generation. Diagnostic `identify_ops` counters
+report `configured`, `refreshed`, `reserved`, `denied` and `control_denied`.
 
 `identify_reserve(lease_name, owner, fence, shard_index, expected_generation, now_ms)`
 atomically:
@@ -79,17 +86,17 @@ and failure defaults are derived from our own SDK (`rate_limits.blood`, `limits.
 `ratelimit.blood`) in
 [V020-SHARED-STATE-PROPOSAL.md](V020-SHARED-STATE-PROPOSAL.md).
 
-**Known foundation gaps to close in later work:** `identify_refresh` and `identify_configure`
-are not yet lease-gated, there is no coordinator-fenced rolling-restart issuance operation,
-shared rate-limit provider coordination is not implemented, lease-loss socket
-abort/session-clear behavior is not wired into the supervisor/Gateway paths, and the in-memory
-store does not enforce clock-skew bounds beyond caller-supplied `now_ms`. See the proposal's
-"Relationship to the implemented second-batch foundation" section for the required semantics.
+**Known foundation gaps to close in later work:** there is no coordinator-fenced
+rolling-restart issuance operation yet, shared rate-limit provider coordination is not
+implemented, lease-loss socket abort/session-clear behavior is not wired into the
+supervisor/Gateway paths, and the in-memory store does not enforce clock-skew bounds beyond
+caller-supplied `now_ms`. See the proposal's "Relationship to the implemented second-batch
+foundation" section for the required semantics.
 
 ## Deterministic contract tests
 
 `shared_state_tests.blood` covers lease ownership, expiry, stale fencing, the bounded lease
-record cap and expired-record reclamation, scheduler leadership, lease-fenced IDENTIFY
-reservations and generation/refresh/exhaustion semantics, invalid shard rejection, bounded
-expiring CAS state with versioned deletes, fault injection, secret-free diagnostics and the
-in-memory service layer.
+record cap and expired-record reclamation, scheduler leadership, lease-gated IDENTIFY
+configure/refresh/reserve with stale-generation and fault rejection, generation/refresh/
+exhaustion semantics, invalid shard rejection, bounded expiring CAS state with versioned
+deletes, fault injection, secret-free diagnostics and the in-memory service layer.
