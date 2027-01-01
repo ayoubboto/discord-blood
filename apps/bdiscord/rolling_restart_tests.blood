@@ -1,0 +1,255 @@
+namespace bdiscord;
+
+// v0.20.0 second batch: controlled rolling shard restart execution integrated with the
+// supervisor, readiness confirmation, cancellation and failure recovery.
+
+@derive(Copy, std.Eq, std.Show)
+priv struct RtConn {
+    pub id: u64 = 0u64,
+    pub shard: Option<u64> = .None,
+    pub open: bool = false,
+    pub hello_sent: bool = false,
+    pub ready_sent: bool = false,
+}
+
+priv struct RtState {
+    pub next_id: u64 = 1u64,
+    pub step_ns: u64 = 50_000_000u64,
+    pub ready_budget: u64 = 0u64,
+    pub ready_emitted: u64 = 0u64,
+    pub conns: Vec<RtConn> = [],
+    pub connects: u64 = 0u64,
+    pub sent: Vec<str> = [],
+    pub aborted: u64 = 0u64,
+    pub closed: u64 = 0u64,
+}
+
+priv fn rt_shutdown(move state: std.sync.Mutex<RtState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv fn rt_state_new(step_ns: u64, ready_budget: u64) -> std.sync.Mutex<RtState> {
+    std.sync.Mutex.new(RtState { step_ns: step_ns, ready_budget: ready_budget })
+}
+
+priv fn rt_parse_shard(text: str) -> Option<u64> {
+    if !text.contains("\"op\":2") { return .None }
+    let marker = "\"shard\":["
+    let pos = text.find(marker) ?? 0u64
+    if pos == 0u64 { return .None }
+    let start = pos + marker.len()
+    if start >= text.len() { return .None }
+    .Some(parse_u64(text[start..text.len()].clone()))
+}
+
+priv fn rt_index(s: RtState, id: u64) -> Option<u64> {
+    for i in 0..s.conns.len() {
+        if s.conns[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv service RtCtrl {
+    fn connects() -> u64;
+    fn sent() -> Vec<str>;
+    fn aborted() -> u64;
+    fn ready_emitted() -> u64;
+}
+
+priv layer RollingTestGateway(move step_ns: u64, ready_budget: u64): GatewayTransport, RtCtrl needs { std.sim.ClockCtrl, std.sys.Clock, std.tasks.Tasks } {
+    let state: std.sync.Mutex<RtState> = rt_state_new(step_ns, ready_budget)
+    defer rt_shutdown(move state)
+
+    fn connect(url: str, now: u64) -> Result<u64, GatewayTransportError> {
+        let _ = url
+        let _ = now
+        std.sync.Mutex.with<RtState, Result<u64, GatewayTransportError>>(state, |mut s: RtState| -> Result<u64, GatewayTransportError> {
+            let id = s.next_id
+            s.next_id += 1u64
+            s.connects += 1u64
+            s.conns.push(RtConn { id: id, open: true })
+            .Ok(id)
+        })
+    }
+
+    fn send_text(id: u64, text: str, deadline: u64) -> Result<(), GatewayTransportError> {
+        let _ = deadline
+        std.sync.Mutex.with<RtState, Result<(), GatewayTransportError>>(state, |mut s: RtState| -> Result<(), GatewayTransportError> {
+            let .Some(i) = rt_index(s, id) else { return .Err(GatewayTransportError { detail: "unknown connection", kind: .Closed }) }
+            if !s.conns[i].open { return .Err(GatewayTransportError { detail: "closed", kind: .Closed }) }
+            if s.conns[i].shard is .None {
+                if rt_parse_shard(text) is .Some(v) { s.conns[i].shard = .Some(v) }
+            }
+            s.sent.push(text.clone())
+            .Ok(())
+        })
+    }
+
+    fn next_event(id: u64, deadline: u64) -> Result<Option<GatewayEvent>, GatewayTransportError> {
+        let _ = deadline
+        let step = std.sync.Mutex.with<RtState, u64>(state, |mut s: RtState| -> u64 { s.step_ns })
+        if step > 0u64 { std.sim.ClockCtrl.advance(step) }
+        let result = std.sync.Mutex.with<RtState, Result<Option<GatewayEvent>, GatewayTransportError>>(state, |mut s: RtState| -> Result<Option<GatewayEvent>, GatewayTransportError> {
+            let .Some(i) = rt_index(s, id) else { return .Err(GatewayTransportError { detail: "unknown connection", kind: .Closed }) }
+            if !s.conns[i].open { return .Err(GatewayTransportError { detail: "closed", kind: .Closed }) }
+            if !s.conns[i].hello_sent {
+                s.conns[i].hello_sent = true
+                return .Ok(Option.Some(GatewayEvent.Text { text: "{\"op\":10,\"d\":{\"heartbeat_interval\":41250}}" }))
+            }
+            if !s.conns[i].ready_sent {
+                let budget_ok = s.ready_budget == 0u64 || s.ready_emitted < s.ready_budget
+                if budget_ok {
+                    s.conns[i].ready_sent = true
+                    s.ready_emitted += 1u64
+                    let shard = s.conns[i].shard ?? 0u64
+                    let text = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-${shard}-${s.ready_emitted}\",\"resume_gateway_url\":\"wss://gateway.discord.gg/\",\"application\":{\"id\":\"9\"},\"user\":{\"username\":\"bot\",\"id\":\"${shard}\"}}}"
+                    return .Ok(Option.Some(GatewayEvent.Text { text: text }))
+                }
+            }
+            .Err(GatewayTransportError { detail: "gateway read timeout", kind: .Timeout })
+        })
+        match result {
+            .Err(e) => {
+                if e.kind is .Timeout && step > 0u64 {
+                    let _ = try { std.tasks.sleep(std.time.millis(1))?; true } catch { std.tasks.Cancelled { .. } => false }
+                }
+                .Err(e)
+            },
+            .Ok(v) => .Ok(v),
+        }
+    }
+
+    fn close(id: u64, code: u16, timeout: u64) {
+        let _ = code
+        let _ = timeout
+        std.sync.Mutex.with<RtState, ()>(state, |mut s: RtState| {
+            if rt_index(s, id) is .Some(i) { s.conns[i].open = false }
+            s.closed += 1u64
+        })
+    }
+
+    fn abort(id: u64) {
+        std.sync.Mutex.with<RtState, ()>(state, |mut s: RtState| {
+            if rt_index(s, id) is .Some(i) { s.conns[i].open = false }
+            s.aborted += 1u64
+        })
+    }
+
+    fn connects() -> u64 { std.sync.Mutex.with<RtState, u64>(state, |mut s: RtState| -> u64 { s.connects }) }
+    fn sent() -> Vec<str> { std.sync.Mutex.with<RtState, Vec<str>>(state, |mut s: RtState| -> Vec<str> { s.sent.clone() }) }
+    fn aborted() -> u64 { std.sync.Mutex.with<RtState, u64>(state, |mut s: RtState| -> u64 { s.aborted }) }
+    fn ready_emitted() -> u64 { std.sync.Mutex.with<RtState, u64>(state, |mut s: RtState| -> u64 { s.ready_emitted }) }
+}
+
+test "v020 rolling restart config validates bounds and max unavailable" {
+    let cfg = RollingRestartExecutionConfig.default()
+    assert RollingRestartExecutionConfig.validate(cfg, 4u64).is_ok()
+    assert RollingRestartExecutionConfig.validate(cfg, 0u64).is_err()
+    assert RollingRestartExecutionConfig.validate(cfg, 65u64).is_err()
+    assert RollingRestartExecutionConfig.validate(RollingRestartExecutionConfig { batch_size: 0u64 }, 4u64).is_err()
+    assert RollingRestartExecutionConfig.validate(RollingRestartExecutionConfig { batch_size: 2u64, max_unavailable: 1u64 }, 4u64).is_err()
+    assert RollingRestartExecutionConfig.validate(RollingRestartExecutionConfig { max_unavailable: 0u64 }, 4u64).is_err()
+    assert RollingRestartExecutionConfig.validate(RollingRestartExecutionConfig { max_unavailable: 5u64 }, 4u64).is_err()
+    assert RollingRestartExecutionConfig.validate(RollingRestartExecutionConfig { stagger_ms: 60_001u64 }, 4u64).is_err()
+    assert RollingRestartExecutionConfig.validate(RollingRestartExecutionConfig { readiness_timeout_ms: 0u64 }, 4u64).is_err()
+    assert RollingRestartExecutionConfig.validate(RollingRestartExecutionConfig { max_restart_failures: 11u64 }, 4u64).is_err()
+    let p = RollingRestartExecutionConfig { batch_size: 2u64, max_unavailable: 2u64, stagger_ms: 100u64, drain_ms: 200u64 }.policy()
+    assert p.batch_size == 2u64 && p.stagger_ms == 100u64 && p.drain_ms == 200u64
+    let rep = RollingRestartExecutionReport { enabled: true, shard_count: 2u64, batch_size: 1u64 }
+    let .Ok(v) = decode_json(rep.json()) else { assert false; return }
+    assert json_bool(v, "enabled") && json_number(v, "shard_count") == "2" && !rep.json().contains("token")
+}
+
+test "v020 run control per-shard restart and readiness bits are isolated" {
+    let c = RunControl.new()
+    assert !c.shard_ready(0u64) && c.ready_shard_count() == 0u64
+    c.mark_shard_ready(0u64)
+    c.mark_shard_ready(1u64)
+    assert c.shard_ready(0u64) && c.shard_ready(1u64) && c.ready_shard_count() == 2u64
+    assert !c.shard_restart_requested(1u64) && c.request_shard_restart(1u64)
+    assert c.shard_restart_requested(1u64) && !c.request_shard_restart(1u64)
+    assert !c.shard_restart_requested(0u64)
+    assert !c.is_stopping_for_shard(0u64, 0u64) && c.is_stopping_for_shard(1u64, 0u64)
+    c.clear_shard_restart(1u64)
+    assert !c.shard_restart_requested(1u64) && c.shard_ready(1u64)
+    c.clear_shard_ready(1u64)
+    assert !c.shard_ready(1u64) && c.ready_shard_count() == 1u64 && c.shard_ready(0u64)
+    assert !c.request_shard_restart(64u64) && !c.shard_ready(64u64)
+    let _ = c.stop()
+    assert c.is_stopping_for_shard(0u64, 0u64) && c.is_stopping_for_shard(1u64, 0u64)
+}
+
+test "v020 rolling restart supervisor restarts shards in controlled batches with readiness" {
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    provide { std.sim.SimClockStore, std.sim.SimClock, RollingTestGateway(50_000_000u64, 0u64), http.Client.Stub(move cfg), std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
+        http.ClientStubCtrl.on_get("/api/v10/gateway/bot", 200, m5v15_discovery(2u64, 2u64, 2u64))
+        std.sim.ClockCtrl.advance(10_000_000_000u64)
+        let bot = Client { intents: 1u64 }
+        let control = RunControl.new()
+        let rolling = RollingRestartExecutionConfig { batch_size: 1u64, max_unavailable: 1u64, readiness_timeout_ms: 9_000u64, operation_timeout_ms: 30_000u64, max_restart_failures: 1u64 }
+        let report = bot.run_shards_rolling_restart_controlled_with_transport("token", 8u64, ShardSupervisorConfig {}, rolling, control)
+        assert report.rolling.ok && !report.rolling.failed && !report.rolling.cancelled && !report.rolling.timed_out
+        assert report.ok && report.shard_count == 2u64 && report.completed == 2u64
+        assert report.rolling.batches_planned == 2u64 && report.rolling.batches_completed == 2u64
+        assert report.rolling.restarts_requested == 2u64 && report.rolling.restarts_ready == 2u64
+        assert report.rolling.max_unavailable_observed <= 1u64 && report.rolling.readiness_timeouts == 0u64
+        assert report.shards[0].attempts == 2u64 && report.shards[1].attempts == 2u64
+        assert report.restarts == 2u64
+        assert report.health.len() == 2u64 && report.health[0].healthy && report.health[1].healthy
+        assert RtCtrl.connects() == 4u64 && RtCtrl.ready_emitted() == 4u64
+        // Each shard performed a fresh IDENTIFY for both generations and respected budget.
+        let sent = RtCtrl.sent()
+        let ident0: u64 = 0u64
+        let ident1: u64 = 0u64
+        for f in sent.view_of() {
+            if f.contains("\"op\":2") && f.contains("\"shard\":[0,2]") { ident0 += 1u64 }
+            if f.contains("\"op\":2") && f.contains("\"shard\":[1,2]") { ident1 += 1u64 }
+        }
+        assert ident0 == 2u64 && ident1 == 2u64
+        assert report.identify_budget.remaining == 1u64 && report.identify_budget.generation == 6u64
+        let diag = report.diagnostics_json()
+        let .Ok(v) = decode_json(diag) else { assert false; return }
+        let .Some(rv) = json_field(v, "rolling") else { assert false; return }
+        assert json_bool(rv, "ok") && json_number(rv, "batches_completed") == "2" && json_number(rv, "restarts_ready") == "2"
+        assert !diag.contains("transcript") && !diag.contains("token")
+    }
+}
+
+test "v020 rolling restart readiness timeout fails closed and is bounded" {
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    // Both initial shards become ready; replacement connections never become ready.
+    provide { std.sim.SimClockStore, std.sim.SimClock, RollingTestGateway(50_000_000u64, 2u64), http.Client.Stub(move cfg), std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
+        http.ClientStubCtrl.on_get("/api/v10/gateway/bot", 200, m5v15_discovery(2u64, 4u64, 2u64))
+        std.sim.ClockCtrl.advance(10_000_000_000u64)
+        let bot = Client { intents: 1u64 }
+        let control = RunControl.new()
+        let rolling = RollingRestartExecutionConfig { batch_size: 1u64, max_unavailable: 1u64, readiness_timeout_ms: 300u64, operation_timeout_ms: 30_000u64, max_restart_failures: 0u64 }
+        let report = bot.run_shards_rolling_restart_controlled_with_transport("token", 8u64, ShardSupervisorConfig {}, rolling, control)
+        assert !report.ok && report.rolling.enabled && !report.rolling.ok
+        assert report.rolling.failed && report.rolling.error == "restart_readiness_timeout"
+        assert report.rolling.readiness_timeouts == 1u64 && report.rolling.restart_failures == 1u64
+        assert report.rolling.restarts_requested == 1u64 && report.rolling.restarts_ready == 0u64
+        assert report.rolling.batches_completed == 0u64
+        let diag = report.diagnostics_json()
+        assert diag.contains("restart_readiness_timeout") && !diag.contains("token")
+    }
+}
+
+test "v020 rolling restart respects pre-cancelled run control" {
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    provide { std.sim.SimClockStore, std.sim.SimClock, RollingTestGateway(50_000_000u64, 0u64), http.Client.Stub(move cfg), std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
+        http.ClientStubCtrl.on_get("/api/v10/gateway/bot", 200, m5v15_discovery(1u64, 2u64, 1u64))
+        std.sim.ClockCtrl.advance(10_000_000_000u64)
+        let bot = Client { intents: 1u64 }
+        let control = RunControl.new()
+        let _ = control.stop()
+        let report = bot.run_shards_rolling_restart_controlled_with_transport("token", 2u64, ShardSupervisorConfig {}, RollingRestartExecutionConfig.default(), control)
+        assert !report.ok && report.rolling.enabled && !report.rolling.ok
+        assert report.rolling.cancelled && report.rolling.error == "cancelled_before_ready"
+        assert report.rolling.restarts_requested == 0u64 && report.rolling.batches_completed == 0u64
+        assert RtCtrl.connects() == 0u64
+    }
+}
