@@ -39,44 +39,120 @@ test "v020 shared state leases enforce ownership expiry fencing and stale-owner 
     SharedStateStore.close(move store)
 }
 
+test "v020 shared state bounds lease records and reclaims expired entries" {
+    let store = SharedStateStore.new()
+    for i in 0..SHARED_LEASE_MAX_RECORDS {
+        let g = store.lease_acquire("lease:${i}", "owner-a", 100u64, 10u64)
+        assert g.acquired && g.fence == i + 1u64
+    }
+    let full = store.lease_acquire("overflow", "owner-a", 100u64, 10u64)
+    assert !full.acquired && full.reason == "capacity"
+    assert store.lease_count(10u64) == SHARED_LEASE_MAX_RECORDS
+    // At expiry a new acquisition reclaims expired entries rather than exceeding the cap.
+    let reclaimed = store.lease_acquire("reclaimed", "owner-b", 100u64, 111u64)
+    assert reclaimed.acquired && reclaimed.fence == SHARED_LEASE_MAX_RECORDS + 1u64
+    assert store.lease_count(111u64) == 1u64
+    assert store.lease_view("lease:0", 111u64) is .None
+    assert store.diagnostics_json(111u64).contains("\"max\":256")
+    // Same-name expired replacement also reclaims with a higher fence.
+    let next = store.lease_acquire("reclaimed", "owner-c", 100u64, 212u64)
+    assert next.acquired && next.fence == SHARED_LEASE_MAX_RECORDS + 2u64
+    SharedStateStore.close(move store)
+}
+
+test "v020 shared state identify reservations require live ownership and fencing" {
+    let store = SharedStateStore.new()
+    let cfg = store.identify_configure(2u64, 1u64, 4u64, 60_000u64, 1_000u64)
+    let lease = store.lease_acquire("shard:0", "worker-a", 100u64, 1_000u64)
+    assert lease.acquired && lease.fence == 1u64
+    let missing = store.identify_reserve("shard:9", "worker-a", 1u64, 0u64, cfg.generation, 1_000u64)
+    assert !missing.granted && missing.reason == "missing_lease"
+    let wrong_owner = store.identify_reserve("shard:0", "worker-b", lease.fence, 0u64, cfg.generation, 1_000u64)
+    assert !wrong_owner.granted && wrong_owner.reason == "stale_owner"
+    let wrong_fence = store.identify_reserve("shard:0", "worker-a", 99u64, 0u64, cfg.generation, 1_000u64)
+    assert !wrong_fence.granted && wrong_fence.reason == "stale_owner"
+    let invalid = store.identify_reserve("", "worker-a", 1u64, 0u64, cfg.generation, 1_000u64)
+    assert !invalid.granted && invalid.reason == "invalid_lease"
+    assert store.identify_view(1_000u64).remaining == 4u64 && store.identify_view(1_000u64).generation == cfg.generation
+    let expired = store.identify_reserve("shard:0", "worker-a", lease.fence, 0u64, cfg.generation, 1_100u64)
+    assert !expired.granted && expired.reason == "expired"
+    assert store.identify_view(1_100u64).remaining == 4u64
+    let new_lease = store.lease_acquire("shard:0", "worker-b", 100u64, 1_100u64)
+    assert new_lease.acquired && new_lease.fence == 2u64
+    let stale_owner = store.identify_reserve("shard:0", "worker-a", lease.fence, 0u64, cfg.generation, 1_100u64)
+    assert !stale_owner.granted && stale_owner.reason == "stale_owner"
+    assert store.identify_view(1_100u64).remaining == 4u64
+    let granted = store.identify_reserve("shard:0", "worker-b", new_lease.fence, 0u64, cfg.generation, 1_100u64)
+    assert granted.granted && granted.bucket == 0u64 && granted.generation == cfg.generation
+    assert store.identify_view(1_100u64).remaining == 3u64
+    SharedStateStore.close(move store)
+}
+
 test "v020 shared state identify budget coordinates buckets budget generation and refresh" {
     let store = SharedStateStore.new()
     let cfg = store.identify_configure(4u64, 2u64, 3u64, 60_000u64, 1_000u64)
     assert cfg.configured && cfg.generation == 1u64 && cfg.remaining == 3u64 && cfg.max_concurrency == 2u64
     assert cfg.reset_at_ms == 61_000u64 && !cfg.exhausted
-    let p0 = store.identify_reserve(0u64, cfg.generation, 1_000u64)
-    assert p0.granted && p0.bucket == 0u64 && p0.at_ms == 1_000u64 && p0.generation == 2u64
-    let p0b = store.identify_reserve(0u64, 0u64, 1_000u64)
+    let l0 = store.lease_acquire("shard:0", "worker-a", 60_000u64, 1_000u64)
+    let l1 = store.lease_acquire("shard:1", "worker-a", 60_000u64, 1_000u64)
+    let l2 = store.lease_acquire("shard:2", "worker-a", 60_000u64, 1_000u64)
+    let l3 = store.lease_acquire("shard:3", "worker-a", 60_000u64, 1_000u64)
+    assert l0.acquired && l1.acquired && l2.acquired && l3.acquired
+    let p0 = store.identify_reserve("shard:0", "worker-a", l0.fence, 0u64, cfg.generation, 1_000u64)
+    assert p0.granted && p0.bucket == 0u64 && p0.at_ms == 1_000u64 && p0.generation == 1u64
+    assert store.identify_view(1_000u64).generation == 1u64 && store.identify_view(1_000u64).remaining == 2u64
+    let p0b = store.identify_reserve("shard:0", "worker-a", l0.fence, 0u64, cfg.generation, 1_000u64)
     assert !p0b.granted && p0b.reason == "bucket_wait" && p0b.wait_ms == 5_100u64 && p0b.at_ms == 6_100u64
-    let p1 = store.identify_reserve(1u64, 0u64, 1_000u64)
-    assert p1.granted && p1.bucket == 1u64 && p1.generation == 3u64
-    let stale = store.identify_reserve(2u64, 1u64, 6_100u64)
-    assert !stale.granted && stale.reason == "stale_generation" && stale.generation == 3u64
-    let p2 = store.identify_reserve(2u64, 3u64, 6_100u64)
-    assert p2.granted && p2.bucket == 0u64 && p2.generation == 4u64
-    let exhausted = store.identify_reserve(3u64, 0u64, 6_100u64)
+    let p1 = store.identify_reserve("shard:1", "worker-a", l1.fence, 1u64, cfg.generation, 1_000u64)
+    assert p1.granted && p1.bucket == 1u64 && p1.generation == 1u64
+    let zero_gen = store.identify_reserve("shard:2", "worker-a", l2.fence, 2u64, 0u64, 6_100u64)
+    assert !zero_gen.granted && zero_gen.reason == "stale_generation" && zero_gen.generation == 1u64
+    let stale = store.identify_reserve("shard:2", "worker-a", l2.fence, 2u64, 99u64, 6_100u64)
+    assert !stale.granted && stale.reason == "stale_generation"
+    let bad_shard = store.identify_reserve("shard:3", "worker-a", l3.fence, 4u64, cfg.generation, 6_100u64)
+    assert !bad_shard.granted && bad_shard.reason == "invalid_shard"
+    assert store.identify_view(6_100u64).remaining == 1u64
+    let p2 = store.identify_reserve("shard:2", "worker-a", l2.fence, 2u64, cfg.generation, 6_100u64)
+    assert p2.granted && p2.bucket == 0u64 && p2.generation == 1u64
+    let exhausted = store.identify_reserve("shard:3", "worker-a", l3.fence, 3u64, cfg.generation, 6_100u64)
     assert !exhausted.granted && exhausted.reason == "exhausted" && exhausted.wait_ms == 54_900u64
     let view = store.identify_view(6_100u64)
-    assert view.exhausted && view.remaining == 0u64 && view.generation == 4u64
-    assert !store.identify_refresh(5u64, 60_000u64, 3u64, 7_000u64)
-    assert store.identify_refresh(5u64, 60_000u64, 4u64, 7_000u64)
+    assert view.exhausted && view.remaining == 0u64 && view.generation == 1u64
+    assert !store.identify_refresh(5u64, 60_000u64, 0u64, 7_000u64)
+    assert !store.identify_refresh(5u64, 60_000u64, 99u64, 7_000u64)
+    assert store.identify_refresh(5u64, 60_000u64, cfg.generation, 7_000u64)
     let refreshed = store.identify_view(7_000u64)
-    assert refreshed.remaining == 5u64 && refreshed.generation == 5u64 && !refreshed.exhausted
-    let p3 = store.identify_reserve(0u64, 5u64, 7_000u64)
+    assert refreshed.remaining == 5u64 && refreshed.generation == 2u64 && !refreshed.exhausted
+    let old_gen = store.identify_reserve("shard:0", "worker-a", l0.fence, 0u64, cfg.generation, 7_000u64)
+    assert !old_gen.granted && old_gen.reason == "stale_generation" && store.identify_view(7_000u64).remaining == 5u64
+    let p3 = store.identify_reserve("shard:0", "worker-a", l0.fence, 0u64, refreshed.generation, 7_000u64)
     assert !p3.granted && p3.reason == "bucket_wait" && p3.wait_ms == 4_200u64
-    let p4 = store.identify_reserve(1u64, 5u64, 7_000u64)
-    assert p4.granted && p4.bucket == 1u64
-    let p5 = store.identify_reserve(4u64, 0u64, 11_200u64)
-    assert p5.granted && p5.bucket == 0u64
-    assert store.identify_configure(65u64, 2u64, 1u64, 0u64, 7_000u64).generation == 7u64
+    let p4 = store.identify_reserve("shard:1", "worker-a", l1.fence, 1u64, refreshed.generation, 7_000u64)
+    assert p4.granted && p4.bucket == 1u64 && p4.generation == 2u64
+    let p5 = store.identify_reserve("shard:2", "worker-a", l2.fence, 2u64, refreshed.generation, 11_200u64)
+    assert p5.granted && p5.bucket == 0u64 && p5.generation == 2u64
+    let invalid_cfg = store.identify_configure(65u64, 2u64, 1u64, 0u64, 11_200u64)
+    assert invalid_cfg.generation == 2u64 && invalid_cfg.remaining == 3u64
     let fresh = SharedStateStore.new()
-    assert !fresh.identify_reserve(0u64, 0u64, 0u64).granted
-    assert fresh.identify_reserve(0u64, 0u64, 0u64).reason == "not_configured"
+    let unconfigured = fresh.identify_reserve("missing", "owner", 1u64, 0u64, 0u64, 0u64)
+    assert !unconfigured.granted && unconfigured.reason == "not_configured"
     let diag = store.diagnostics_json(11_200u64)
     let .Ok(v) = decode_json(diag) else { assert false; return }
     let .Some(id) = json_field(v, "identify") else { assert false; return }
-    assert json_number(id, "generation") == "7" && json_number(id, "max_concurrency") == "2"
+    assert json_number(id, "generation") == "2" && json_number(id, "max_concurrency") == "2"
     assert !diag.contains("token") && !diag.contains("session")
+
+    // After reset_at passes the exhausted budget still requires an explicit refresh.
+    let reset = SharedStateStore.new()
+    let rcfg = reset.identify_configure(1u64, 1u64, 1u64, 1_000u64, 0u64)
+    let rl = reset.lease_acquire("shard:0", "worker-a", 60_000u64, 0u64)
+    assert reset.identify_reserve("shard:0", "worker-a", rl.fence, 0u64, rcfg.generation, 0u64).granted
+    let stale_reset = reset.identify_reserve("shard:0", "worker-a", rl.fence, 0u64, rcfg.generation, 5_000u64)
+    assert !stale_reset.granted && stale_reset.reason == "exhausted" && stale_reset.wait_ms == 0u64
+    assert reset.identify_view(5_000u64).exhausted
+    assert reset.identify_refresh(2u64, 1_000u64, rcfg.generation, 5_000u64)
+    assert reset.identify_view(5_000u64).remaining == 2u64 && !reset.identify_view(5_000u64).exhausted
+    SharedStateStore.close(move reset)
     SharedStateStore.close(move store)
     SharedStateStore.close(move fresh)
 }
@@ -114,6 +190,7 @@ test "v020 shared state kv is bounded versioned expiring and secret-free in diag
     let updated = store.state_get("session:1", 30u64)
     let .Some(v1) = updated else { assert false; return }
     assert v1.version == 2u64 && v1.value == "next"
+    assert !store.state_delete("session:1", 0u64) && store.state_get("session:1", 30u64) is .Some(_)
     assert !store.state_delete("session:1", 1u64)
     assert store.state_delete("session:1", 2u64)
     assert store.state_get("session:1", 30u64) is .None
@@ -144,8 +221,8 @@ test "v020 shared state fault injection fails closed without mutating state" {
     assert !denied.acquired && denied.reason == "unavailable"
     assert !store.lease_renew("scheduler", "owner-a", 1u64, 1_000u64, 20u64).acquired
     assert !store.lease_release("scheduler", "owner-a", 1u64).released
-    assert !store.identify_reserve(0u64, 0u64, 20u64).granted
-    assert store.identify_reserve(0u64, 0u64, 20u64).reason == "unavailable"
+    assert !store.identify_reserve("scheduler", "owner-a", 1u64, 0u64, 0u64, 20u64).granted
+    assert store.identify_reserve("scheduler", "owner-a", 1u64, 0u64, 0u64, 20u64).reason == "unavailable"
     assert !store.identify_refresh(5u64, 1_000u64, 1u64, 20u64)
     assert !store.state_put("k", "v2", 0u64, 20u64).ok
     assert store.state_get("k", 20u64) is .None
@@ -169,8 +246,10 @@ test "v020 shared state provider service exposes the in-memory reference layer" 
         assert SharedStateProvider.scheduler_leader(60u64) is .Some(_)
         let cfg = SharedStateProvider.identify_configure(2u64, 1u64, 2u64, 1_000u64, 50u64)
         assert cfg.configured && cfg.remaining == 2u64
-        let permit = SharedStateProvider.identify_reserve(0u64, cfg.generation, 50u64)
-        assert permit.granted
+        let shard_lease = SharedStateProvider.lease_acquire("shard:0", "worker-1", 1_000u64, 50u64)
+        assert shard_lease.acquired
+        let permit = SharedStateProvider.identify_reserve("shard:0", "worker-1", shard_lease.fence, 0u64, cfg.generation, 50u64)
+        assert permit.granted && permit.generation == cfg.generation
         assert SharedStateProvider.state_cas("k", 0u64, "v", 0u64, 50u64).ok
         let got = SharedStateProvider.state_get("k", 50u64)
         assert got is .Some(_)

@@ -7,7 +7,8 @@ workers and defaults remain compatible.
 ## What changed
 
 - New `handler_isolation.blood` provides a bounded `HandlerQueueState` with:
-  - `handler_queue_new(config)` / `handler_queue_push` / `handler_queue_pop` /
+  - `handler_queue_new(config)` (returns `Result` and validates `EventQueueConfig`; invalid
+    capacities such as 0 or >4096 are rejected) / `handler_queue_push` / `handler_queue_pop` /
     `handler_queue_len` / `handler_queue_clear` / `handler_queue_diagnostics_json`.
   - `EventQueueConfig` capacity (1-1024 for runtime events) and explicit `OverflowPolicy`
     (`DropNewest`, `DropOldest`, `Reject`).
@@ -36,19 +37,27 @@ workers and defaults remain compatible.
   cannot occupy interaction workers, acknowledgement workers or the Gateway heartbeat/session
   loop. Existing interaction/autocomplete paths are unchanged.
 - `EffectMetrics` adds event queue overflow counters (`event_queue_dropped`,
-  `event_queue_evicted`, `event_queue_rejected`) and handler timing counters
+  `event_queue_evicted`, `event_queue_rejected`), drain accounting counters
+  (`event_queue_cancelled`, `event_queue_discarded`) and handler timing counters
   (`handler_samples`, `handlers_slow`, `handler_total_ms`, `handler_max_ms`), merged by the
   shard supervisor and included in `RunReport.diagnostics_json()` / supervisor diagnostics.
+- Graceful-completion draining is bounded by the configured `shutdown_grace_ms`: when the
+  Gateway loop completes, `event_stop` is stopped with that deadline. Workers may dispatch
+  queued events only until expiry, then stop dispatching, cancel cooperative in-flight work,
+  and discard/account remaining queued events (`event_queue_discarded`) and unfinished work
+  (`RunReport.unfinished_effect_jobs`). External cancellation stops dispatch immediately.
 - Each handler execution is timed around the handler call; cancellation/timeout behavior uses
   the existing per-job `CancelSource`, timeout loop and cooperative cancellation checks.
 
 ## Deterministic tests
 
-`handler_isolation_tests.blood` covers queue capacity/overflow/priority/FIFO behavior and
-diagnostics, RuntimeConfig validation and metric merging, plus an effectful scripted Gateway run
-with `effectful_events=true` proving three MESSAGE_CREATE events are enqueued/completed through
-the isolated queue with handler timing samples and secret-free diagnostics. Existing effectful
-and background test filters also pass.
+`handler_isolation_tests.blood` covers validated queue construction and invalid capacity
+rejection, queue capacity/overflow/priority/FIFO behavior and diagnostics, RuntimeConfig
+validation and metric merging, an effectful scripted Gateway run with `effectful_events=true`
+proving three MESSAGE_CREATE events are enqueued/completed through the isolated queue, and a
+slow-handler drain regression proving shutdown grace bounds dispatch, cancels cooperative work
+and accounts cancelled/discarded/unfinished events. Existing effectful and background test
+filters also pass.
 
 ## Blood runtime limitations
 

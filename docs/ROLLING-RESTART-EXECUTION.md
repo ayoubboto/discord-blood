@@ -28,9 +28,15 @@ effectful rolling variant is not added in this batch.
   simultaneously unavailable/restarting. Before starting a batch the coordinator counts
   currently non-ready shards and waits rather than exceeding the bound.
 - `stagger_ms` / `drain_ms`: passed to `RollingRestartState`; batch start spacing uses
-  `max(stagger_ms, drain_ms)`.
-- `readiness_timeout_ms`: bounded wait for a restarted batch to confirm READY/RESUMED.
-- `operation_timeout_ms`: upper bound for the rolling phase.
+  `max(stagger_ms, drain_ms)` measured from the rolling phase readiness checkpoint.
+- `readiness_timeout_ms`: base wait for a restarted batch to confirm READY/RESUMED. Effective
+  initial readiness timeout is derived by adding legitimate IDENTIFY bucket spacing waits
+  `(ceil(shard_count / max_concurrency) - 1) * 5100 ms`; effective batch readiness timeout adds
+  `ceil(batch_size / max_concurrency) * 5100 ms` (including the cooldown armed by the previous
+  generation). These derived bounds prevent default runs with narrow concurrency from timing
+  out on legitimate session-start spacing.
+- `operation_timeout_ms`: upper bound for the rolling phase, starting at the initial readiness
+  checkpoint rather than supervisor launch; initial startup/readiness time does not consume it.
 - `max_restart_failures`: bounded retry count when a restarted batch does not confirm readiness
   (a retry re-requests the batch restart). Exhaustion fails closed and stops the supervisor.
 
@@ -44,8 +50,14 @@ error label. It contains no tokens, transcripts or identifiers.
 - `RunControl` now carries per-shard restart and readiness bits (`request_shard_restart`,
   `clear_shard_restart`, `shard_restart_requested`, `mark_shard_ready`,
   `clear_shard_ready`, `shard_ready`, `ready_shard_count`, `is_stopping_for_shard`).
-- The Gateway loop checks `is_stopping_for_shard` (global stop/deadline or that shard's restart
-  bit), closes normally on an intentional restart, and marks the shard ready on READY/RESUMED.
+- The Gateway loops check `is_stopping_for_shard` (global stop/deadline or that shard's restart
+  bit), close normally on an intentional restart, and mark the shard ready on READY/RESUMED.
+- Readiness bits are cleared on disconnect, reconnect backoff, failed attempts and when a shard
+  task starts/finishes a generation. `mark_shard_ready` refuses to set readiness while a
+  restart request is pending, and the coordinator requests the restart before clearing the
+  ready bit, so stale-generation READY frames cannot satisfy a newer restart.
+- `max_unavailable` is enforced against the live ready mask, so unexpected disconnects (which
+  clear readiness) prevent the coordinator from starting another batch until shards recover.
 - Only the targeted shard's socket exits for an individual restart; heartbeat/session control
   for other shards continues. Existing per-shard failure retry/fatal handling is retained.
 - Before starting a replacement generation the task refreshes the shared IDENTIFY budget from
@@ -57,15 +69,19 @@ error label. It contains no tokens, transcripts or identifiers.
   readiness failure stops the control and reports `timed_out`/`failed` with an error label.
 - Overlapping restart operations are prevented: one coordinator owns the rolling loop; a shard
   request bit is single-flight until cleared by the shard task; the next batch starts only after
-  readiness confirmation (or bounded failure retry).
+  readiness confirmation (or bounded failure retry). Rolling schedule and operation timeout both
+  start from the readiness checkpoint after initial launch, preserving configured stagger/drain
+  spacing even when initial readiness was slow.
 
 ## Deterministic tests
 
-`rolling_restart_tests.blood` covers config bounds and max-unavailable validation, RunControl
-per-shard restart/readiness isolation, a two-shard controlled rolling restart with readiness
-confirmation and budget refresh/generation accounting, readiness timeout fail-closed behavior
-and pre-cancelled control. A test transport advances simulated time deterministically without
-opening sockets.
+`rolling_restart_tests.blood` covers config bounds, max-unavailable validation and derived
+readiness timeout calculations, RunControl per-shard restart/readiness isolation and stale
+readiness gating, a two-shard controlled rolling restart with readiness confirmation and budget
+refresh/generation accounting, default readiness with narrow concurrency, delayed initial
+readiness with stagger/drain and rolling-phase operation timeout checks, disconnect readiness
+clearing, readiness timeout fail-closed behavior and pre-cancelled control. A test transport
+advances simulated time deterministically without opening sockets.
 
 ## Limits
 

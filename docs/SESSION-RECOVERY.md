@@ -22,13 +22,18 @@ can call around controlled runs, while existing defaults remain unchanged.
 - `SessionCheckpoint`: shard id, session id, trusted resume base, application id, sequence
   flag/value and update time. `Show` redacts session id, resume base and application id.
 - `session_checkpoint_from_session(shard_id, session, now_ms)`: captures only when a session id
-  exists and a supplied resume URL passes the existing `trusted_resume` TLS/authority check.
-- `GatewaySession.apply_checkpoint(checkpoint)`: validates and restores resume state without
-  touching tokens or network state. Invalid/untrusted checkpoints leave the session unchanged.
+  exists, `shard_id` matches the session's shard identity, and a supplied resume URL passes the
+  existing `trusted_resume` TLS/authority check.
+- `GatewaySession.apply_checkpoint(checkpoint)`: validates the checkpoint and requires its shard
+  id to match the target session shard; restores resume state without touching tokens or network
+  state and resets stale connection lifecycle/timer fields. Invalid, untrusted or cross-shard
+  checkpoints leave the session unchanged.
 - `save_session_checkpoint(checkpoint, now_ms, ttl_ms)` / `load_session_checkpoint(shard_id,
   now_ms)` / `clear_session_checkpoint(shard_id)` using the existing `StateBackend` service.
-  Loads validate schema, bounds, trusted resume authority and shard matching; corrupt or
-  mismatched records fail closed with a redacted `StateError`.
+  Loads require all schema fields with exact JSON types, canonical unsigned decimal numbers,
+  strict boolean fields, bounds, trusted resume authority and shard matching; missing,
+  malformed or mismatched records fail closed with a redacted `StateError` and can never default
+  to shard zero.
 - `SessionCheckpoint.diagnostics_json()`: identifier-free fields only (`has_session`,
   `has_seq`, `resume_trusted`, shard id, timestamps/counts). It never emits session id, resume
   host or application id.
@@ -66,5 +71,7 @@ The storage encoding is deliberately separate from diagnostics (`storage_json` /
 ## Tests
 
 `session_recovery_tests.blood` covers capture/redaction/restore/RESUME payload construction,
-StateBackend save/load/TTL/clear round-trip, untrusted resume URL rejection, malformed storage,
-shard mismatch and secret-free error/diagnostic output.
+StateBackend save/load/TTL/clear round-trip, untrusted resume URL rejection, malformed/missing
+storage fields and JSON types, canonical number and boolean validation, cross-shard capture and
+apply rejection with unchanged target sessions, shard mismatch and secret-free
+error/diagnostic output.

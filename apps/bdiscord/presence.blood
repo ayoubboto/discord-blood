@@ -130,16 +130,22 @@ pub struct PresenceMetrics {
     pub dropped: u64 = 0u64,
     pub coalesced: u64 = 0u64,
     pub critical: u64 = 0u64,
-    /// Application outbound frames (for example bridge opcode 4 voice state updates) sent
-    /// under the shared Gateway send window.
+    /// Application outbound frames (for example bridge opcode 4 voice state updates)
+    /// successfully transmitted under the shared Gateway send window.
     pub application: u64 = 0u64,
+    /// Pacing slots reserved for application frames (before send attempts).
+    pub application_reserved: u64 = 0u64,
+    /// Application send attempts passed to the transport.
+    pub application_attempts: u64 = 0u64,
+    /// Application send attempts that failed or are delivery-ambiguous (never retried).
+    pub application_failed: u64 = 0u64,
     /// Loop iterations where an application/bridge frame was waiting because the shared
     /// 120/60s window was saturated.
     pub outbound_blocked: u64 = 0u64,
 }
 
 pub fn PresenceMetrics.json(m: PresenceMetrics) -> str {
-    "{\"sent\":${m.sent},\"dropped\":${m.dropped},\"coalesced\":${m.coalesced},\"critical\":${m.critical},\"application\":${m.application},\"outbound_blocked\":${m.outbound_blocked}}"
+    "{\"sent\":${m.sent},\"dropped\":${m.dropped},\"coalesced\":${m.coalesced},\"critical\":${m.critical},\"application\":${m.application},\"application_reserved\":${m.application_reserved},\"application_attempts\":${m.application_attempts},\"application_failed\":${m.application_failed},\"outbound_blocked\":${m.outbound_blocked}}"
 }
 
 /// Per-connection outbound pacing state. Critical frames are always allowed and counted against
@@ -161,6 +167,9 @@ pub struct GatewayPacer {
     pub coalesced: u64 = 0u64,
     pub critical: u64 = 0u64,
     pub application: u64 = 0u64,
+    pub application_reserved: u64 = 0u64,
+    pub application_attempts: u64 = 0u64,
+    pub application_failed: u64 = 0u64,
     pub outbound_blocked: u64 = 0u64,
 }
 
@@ -211,9 +220,12 @@ pub fn GatewayPacer.application_slots(p: GatewayPacer, now_ms: u64) -> u64 {
     p.max_events - p.event_count
 }
 
-/// Claims one shared-window slot for a non-critical application frame (bridge opcode 4 voice
-/// state update). Returns false and increments `outbound_blocked` when the window is saturated;
-/// the bounded bridge queue retains the frame for a later loop slice.
+/// Reserves one shared-window pacing slot for a non-critical application frame (bridge opcode 4
+/// voice state update). Returns false and increments `outbound_blocked` when the window is
+/// saturated. This only records a reservation (`application_reserved`); the caller records send
+/// attempts and confirmed transmissions separately with [[GatewayPacer.note_application_attempt]]
+/// and [[GatewayPacer.note_application_sent]], or failure with
+/// [[GatewayPacer.note_application_failed]].
 pub fn GatewayPacer.claim_application(mut p: GatewayPacer, now_ms: u64) -> bool {
     if p.application_slots(now_ms) == 0u64 {
         p.outbound_blocked += 1u64
@@ -221,8 +233,20 @@ pub fn GatewayPacer.claim_application(mut p: GatewayPacer, now_ms: u64) -> bool 
     }
     pacer_roll(mut p, now_ms)
     p.event_count += 1u64
-    p.application += 1u64
+    p.application_reserved += 1u64
     true
+}
+
+pub fn GatewayPacer.note_application_attempt(mut p: GatewayPacer) {
+    p.application_attempts += 1u64
+}
+
+pub fn GatewayPacer.note_application_sent(mut p: GatewayPacer) {
+    p.application += 1u64
+}
+
+pub fn GatewayPacer.note_application_failed(mut p: GatewayPacer) {
+    p.application_failed += 1u64
 }
 
 pub fn GatewayPacer.note_outbound_blocked(mut p: GatewayPacer) {
@@ -291,7 +315,17 @@ pub fn GatewayPacer.next_wakeup_ns(p: GatewayPacer, now_ns: u64) -> Option<u64> 
 }
 
 pub fn GatewayPacer.metrics(p: GatewayPacer) -> PresenceMetrics {
-    PresenceMetrics { sent: p.sent, dropped: p.dropped, coalesced: p.coalesced, critical: p.critical, application: p.application, outbound_blocked: p.outbound_blocked }
+    PresenceMetrics {
+        sent: p.sent,
+        dropped: p.dropped,
+        coalesced: p.coalesced,
+        critical: p.critical,
+        application: p.application,
+        application_reserved: p.application_reserved,
+        application_attempts: p.application_attempts,
+        application_failed: p.application_failed,
+        outbound_blocked: p.outbound_blocked,
+    }
 }
 
 /// Bounds a presence send so a slow socket cannot delay the next heartbeat. The transport deadline
@@ -302,9 +336,9 @@ pub fn presence_send_deadline(now_ns: u64, next_beat_ns: u64) -> u64 {
 }
 
 pub fn GatewayPacer.diagnostics_json(p: GatewayPacer) -> str {
-    let out: str = std.text.with_capacity(192u64)
+    let out: str = std.text.with_capacity(256u64)
     out.push("{\"sent\":${p.sent},\"dropped\":${p.dropped},\"coalesced\":${p.coalesced},\"critical\":${p.critical}")
-    out.push(",\"application\":${p.application},\"outbound_blocked\":${p.outbound_blocked}")
+    out.push(",\"application\":${p.application},\"application_reserved\":${p.application_reserved},\"application_attempts\":${p.application_attempts},\"application_failed\":${p.application_failed},\"outbound_blocked\":${p.outbound_blocked}")
     out.push(",\"pending\":${if p.pending is .Some(_) { "true" } else { "false" }}")
     out.push(",\"events\":${p.event_count},\"presence_events\":${p.presence_count}}")
     out
