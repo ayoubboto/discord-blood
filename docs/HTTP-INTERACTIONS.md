@@ -35,8 +35,12 @@ adapter needed for the endpoint path without changing existing bot handlers.
   timestamp replay window. An exact duplicate within that window is not dispatched again: a
   completed duplicate replays the cached callback response (status/body when the body is within
   16 KiB). In-flight duplicates through `InteractionHttpApp` wait (bounded by the remaining
-  Discord response deadline: signed request timestamp plus 3 seconds) for the owning handler to
-  publish its cached callback response, then replay it; if no response is available before the
+  response budget measured from local monotonic request receipt: receipt time plus 3 seconds; the
+  signed timestamp is used only for signature verification and freshness checks and clock skew
+  never extends the budget) for the owning handler to publish its cached callback response, then
+  replay it. Validation, processing, lock acquisition and waiting consume that same budget, which
+  is recalculated from the local clock after waiting; an exhausted budget fails promptly while
+  already-completed cached responses still replay. If no response is available before the
   deadline, the duplicate fails explicitly with HTTP `500`. Empty HTTP `202` acknowledgements are
   not returned. A duplicate of an oversized callback whose body could not be retained in the
   bounded cache also fails explicitly with HTTP `500` instead of silently acknowledging an
@@ -78,8 +82,8 @@ The additions are in the `bdiscord` namespace (`apps/bdiscord/http_interactions.
 | `HttpInteractionResponse` | Status, content type and body returned by the pure endpoint handler. |
 | `Client.handle_http_interaction(state, config, request, now_ms)` | Verify, PING/PONG and shared-dispatch one interaction without sockets; pending or uncached-oversized duplicates fail explicitly with `500`. |
 | `interaction_callback_json(reply)` | Serialize a validated `Reply` as a Discord interaction callback body. |
-| `http_interaction_response_deadline_ms(timestamp)` | Discord response deadline (epoch ms) for a signed timestamp header (`seconds * 1000 + 3000`), or `.None` when invalid/overflowing. |
-| `InteractionHttpApp(bot, config)` | `pkg/http` `App` layer mounting `POST /interactions`; waits for in-flight duplicates within the remaining response deadline or fails explicitly. |
+| `http_response_deadline_ms(receipt_ms)` | Local response deadline from monotonic receipt time (`receipt_ms + 3000`, saturating at `u64.MAX`); never derived from the signed timestamp. |
+| `InteractionHttpApp(bot, config)` | `pkg/http` `App` layer mounting `POST /interactions`; captures local receipt time at request entry and waits for in-flight duplicates within the remaining response budget or fails explicitly. |
 | `INTERACTION_HTTP_MAX_SKEW_MS`, `INTERACTION_HTTP_MAX_BODY_BYTES`, `INTERACTION_HTTP_PATH`, `INTERACTION_HTTP_PONG_BODY`, `INTERACTION_HTTP_SEEN_CAP`, `INTERACTION_HTTP_MAX_SEEN_CAP`, `INTERACTION_HTTP_DUPLICATE_RESPONSE_MAX_BYTES`, `INTERACTION_HTTP_RESPONSE_DEADLINE_MS`, `INTERACTION_HTTP_DUPLICATE_FAILURE_STATUS` | Defaults and constants (including duplicate suppression cap, cached response bound, 3-second response deadline and explicit `500` duplicate-failure status). |
 
 `HttpInteractionError` never stores signatures, interaction tokens or bodies. Error status codes
@@ -131,8 +135,10 @@ timestamps, body bounds, cross-application signatures, PING/PONG, slash command 
 components, autocomplete, context menus, modal submissions, interaction scope filtering,
 unsupported asynchronous replies, duplicate/replay suppression (cached replay, explicit failure
 for pending/oversized/capacity conditions, bounded wait replay, pending-reservation preservation,
-replay-window boundary and bounded seen cap/concurrent reservation), app-layer body-size
-prechecks and the `pkg/http` adapter through `http.call` without opening a socket.
+local-receipt response-budget regressions for accepted future/past/normal timestamps, exhausted
+budgets and completion within budget, replay-window boundary and bounded seen cap/concurrent
+reservation), app-layer body-size prechecks and the `pkg/http` adapter through `http.call`
+without opening a socket.
 
 Live endpoint registration in the Discord Developer Portal and live HTTPS delivery remain
 deferred and were not performed during v0.19 offline development.

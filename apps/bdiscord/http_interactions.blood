@@ -24,7 +24,8 @@ pub const INTERACTION_HTTP_MAX_SEEN_CAP: u64 = 2_048u64;
 /// seen cache; later duplicates of such a response fail explicitly instead of acknowledging an
 /// undelivered callback.
 pub const INTERACTION_HTTP_DUPLICATE_RESPONSE_MAX_BYTES: u64 = 16_384u64;
-/// Discord's initial interaction response deadline from the signed request timestamp.
+/// Discord's initial interaction response budget measured from local monotonic request receipt
+/// (never from the signed request timestamp, so accepted clock skew cannot extend it).
 pub const INTERACTION_HTTP_RESPONSE_DEADLINE_MS: u64 = 3_000u64;
 /// Explicit failure status when a duplicate cannot be safely waited for, replayed, cached or
 /// recorded (never an empty acknowledgement such as HTTP 202).
@@ -268,7 +269,7 @@ priv fn interaction_reply_needs_worker(r: Reply) -> bool {
 
 priv enum HttpPreparedInteraction {
     Pong,
-    Dispatch(Event, u64),
+    Dispatch(Event),
 }
 
 priv enum HiReserveOutcome {
@@ -278,12 +279,11 @@ priv enum HiReserveOutcome {
     Failure,
 }
 
-/// Deadline (epoch milliseconds) by which Discord expects the initial interaction callback
-/// response, computed from the signed `X-Signature-Timestamp` seconds plus the 3-second window.
-pub fn http_interaction_response_deadline_ms(timestamp: str) -> Option<u64> {
-    let .Some(seconds) = interaction_parse_timestamp_seconds(timestamp) else { return .None }
-    if seconds > (std.u64.MAX - INTERACTION_HTTP_RESPONSE_DEADLINE_MS) / 1000u64 { return .None }
-    .Some(seconds * 1000u64 + INTERACTION_HTTP_RESPONSE_DEADLINE_MS)
+/// Local response deadline (monotonic milliseconds) from the local receipt time plus the 3-second
+/// response budget. Saturates at `u64.MAX` instead of overflowing.
+pub fn http_response_deadline_ms(receipt_ms: u64) -> u64 {
+    if receipt_ms > std.u64.MAX - INTERACTION_HTTP_RESPONSE_DEADLINE_MS { return std.u64.MAX }
+    receipt_ms + INTERACTION_HTTP_RESPONSE_DEADLINE_MS
 }
 
 priv fn hi_encode_duplicate_response(r: HttpInteractionResponse) -> str {
@@ -345,40 +345,68 @@ priv fn hi_reserve_seen(mut seen: InteractionSeen, id: str, now_ms: u64) -> HiRe
     }
 }
 
-/// Reserve `id` or wait (bounded by the remaining Discord response deadline) for an in-flight
-/// handler to publish its cached response. Pending reservations are never evicted; capacity
-/// exhaustion and deadline expiry return explicit `Failure`.
-priv fn hi_acquire_seen_wait(seen_store: std.sync.Shared<std.sync.Mutex<InteractionSeen>>, id: str, now_ms: u64, deadline_ms: u64) -> HiReserveOutcome needs { std.sys.Clock } {
-    let remaining_ms = if deadline_ms > now_ms { deadline_ms - now_ms } else { 0u64 }
+/// Reserve `id` or wait (bounded by the remaining Discord response budget measured from local
+/// monotonic receipt) for an in-flight handler to publish its cached response. Clock readings are
+/// refreshed on every pass so validation, locking and waiting time consume the budget; expired
+/// budgets fail promptly, while already completed cached responses still replay. Pending
+/// reservations are never evicted; capacity exhaustion returns explicit `Failure`.
+priv fn hi_acquire_seen_wait(seen_store: std.sync.Shared<std.sync.Mutex<InteractionSeen>>, id: str, deadline_ms: u64) -> HiReserveOutcome needs { std.sys.Clock } {
     let outcome: HiReserveOutcome = HiReserveOutcome.Failure
     let done = false
     while !done {
-        let next = std.sync.Shared.with_mutex<InteractionSeen, HiReserveOutcome>(seen_store, |mut seen: InteractionSeen| -> HiReserveOutcome {
-            hi_reserve_seen(mut seen, id.clone(), now_ms)
-        })
-        match next {
-            HiReserveOutcome.Reserved => {
-                outcome = HiReserveOutcome.Reserved
-                done = true
-            },
-            HiReserveOutcome.Response(response) => {
-                outcome = HiReserveOutcome.Response(response)
-                done = true
-            },
-            HiReserveOutcome.Failure => {
-                outcome = HiReserveOutcome.Failure
-                done = true
-            },
-            HiReserveOutcome.Pending => {
-                if remaining_ms == 0u64 {
+        let now_ms = std.sys.Clock.now() / 1_000_000u64
+        if now_ms >= deadline_ms {
+            // Budget already exhausted: only an already-completed cached response may replay.
+            let lookup = std.sync.Shared.with_mutex<InteractionSeen, HiSeenState>(seen_store, |mut seen: InteractionSeen| -> HiSeenState {
+                hi_lookup_seen(seen, id.clone(), now_ms)
+            })
+            match lookup {
+                HiSeenState.Cached(response) => {
+                    outcome = HiReserveOutcome.Response(response)
+                    done = true
+                },
+                _ => {
                     outcome = HiReserveOutcome.Failure
                     done = true
-                } else {
-                    let slice = if remaining_ms > 5u64 { 5u64 } else { remaining_ms }
-                    std.time.sleep(std.time.millis(slice.to_i64()))
-                    remaining_ms -= slice
-                }
-            },
+                },
+            }
+        } else {
+            let next = std.sync.Shared.with_mutex<InteractionSeen, HiReserveOutcome>(seen_store, |mut seen: InteractionSeen| -> HiReserveOutcome {
+                hi_reserve_seen(mut seen, id.clone(), now_ms)
+            })
+            match next {
+                HiReserveOutcome.Reserved => {
+                    let after_ms = std.sys.Clock.now() / 1_000_000u64
+                    if after_ms >= deadline_ms {
+                        let _ = std.sync.Shared.with_mutex<InteractionSeen, bool>(seen_store, |mut seen: InteractionSeen| -> bool {
+                            seen.remove(id.clone())
+                        })
+                        outcome = HiReserveOutcome.Failure
+                    } else {
+                        outcome = HiReserveOutcome.Reserved
+                    }
+                    done = true
+                },
+                HiReserveOutcome.Response(response) => {
+                    outcome = HiReserveOutcome.Response(response)
+                    done = true
+                },
+                HiReserveOutcome.Failure => {
+                    outcome = HiReserveOutcome.Failure
+                    done = true
+                },
+                HiReserveOutcome.Pending => {
+                    let after_ms = std.sys.Clock.now() / 1_000_000u64
+                    if after_ms >= deadline_ms {
+                        outcome = HiReserveOutcome.Failure
+                        done = true
+                    } else {
+                        let remaining_ms = deadline_ms - after_ms
+                        let slice = if remaining_ms > 5u64 { 5u64 } else { remaining_ms }
+                        std.time.sleep(std.time.millis(slice.to_i64()))
+                    }
+                },
+            }
         }
     }
     outcome
@@ -409,8 +437,7 @@ priv fn hi_prepare(bot: Client, config: InteractionEndpointConfig, request: Inte
     }
     let .Some(e) = event_from("INTERACTION_CREATE", value, bot.prefix) else { return .Err(HttpInteractionResponse.status(400u16)) }
     if !valid_id(e.id) { return .Err(HttpInteractionResponse.status(400u16)) }
-    let deadline_ms = http_interaction_response_deadline_ms(request.timestamp) ?? (now_ms + INTERACTION_HTTP_RESPONSE_DEADLINE_MS)
-    .Ok(HttpPreparedInteraction.Dispatch(e, deadline_ms))
+    .Ok(HttpPreparedInteraction.Dispatch(e))
 }
 
 priv fn hi_dispatch_event(bot: Client, mut state: DispatchState, e: Event, now_ms: u64) -> HttpInteractionResponse {
@@ -457,10 +484,7 @@ pub fn Client.handle_http_interaction(bot: Client, mut state: DispatchState, con
     }
     let e = match prepared {
         HttpPreparedInteraction.Pong => return HttpInteractionResponse.ok(INTERACTION_HTTP_PONG_BODY),
-        HttpPreparedInteraction.Dispatch(ev, deadline_ms) => {
-            let _ = deadline_ms
-            ev
-        },
+        HttpPreparedInteraction.Dispatch(ev) => ev,
     }
     state.http_seen.cap = config.max_seen_interactions
     state.http_seen.ttl_ms = config.max_timestamp_skew_ms
@@ -511,6 +535,9 @@ pub layer InteractionHttpApp(bot: Client, config: InteractionEndpointConfig): ht
     }
 
     fn handle(mut req: http.Request) -> http.Response {
+        // Local monotonic receipt time is the only response-budget origin; the signed timestamp
+        // below is used exclusively for signature verification and freshness validation.
+        let receipt_ms = std.sys.Clock.now() / 1_000_000u64
         if http.unmatched_response(req) is .Some(res) { return res }
         if req.route_id() != 0u32 { return http.Response.status(404u16) }
         let head = req.head()
@@ -525,28 +552,35 @@ pub layer InteractionHttpApp(bot: Client, config: InteractionEndpointConfig): ht
         let timestamp = req.header("x-signature-timestamp") ?? ""
         let raw = req.body_bytes()
         let request = InteractionHttpRequest.from_bytes(signature, timestamp, raw)
-        let now_ms = std.sys.Clock.now() / 1_000_000u64
-        let prepared = match hi_prepare(bot, config, request, now_ms) {
+        let prepared = match hi_prepare(bot, config, request, receipt_ms) {
             .Ok(p) => p,
             .Err(response) => return hi_wire_response(response),
         }
-        let (e, deadline_ms) = match prepared {
+        let e = match prepared {
             HttpPreparedInteraction.Pong => return hi_wire_response(HttpInteractionResponse.ok(INTERACTION_HTTP_PONG_BODY)),
-            HttpPreparedInteraction.Dispatch(ev, deadline_ms) => (ev, deadline_ms),
+            HttpPreparedInteraction.Dispatch(ev) => ev,
         }
+        let deadline_ms = http_response_deadline_ms(receipt_ms)
         let eid = e.id.clone()
-        let outcome = hi_acquire_seen_wait(seen_store, eid, now_ms, deadline_ms)
+        let outcome = hi_acquire_seen_wait(seen_store, eid, deadline_ms)
         match outcome {
             HiReserveOutcome.Reserved => (),
             HiReserveOutcome.Response(response) => return hi_wire_response(response),
             HiReserveOutcome.Pending => return hi_wire_response(HttpInteractionResponse.status(INTERACTION_HTTP_DUPLICATE_FAILURE_STATUS)),
             HiReserveOutcome.Failure => return hi_wire_response(HttpInteractionResponse.status(INTERACTION_HTTP_DUPLICATE_FAILURE_STATUS)),
         }
+        let dispatch_ms = std.sys.Clock.now() / 1_000_000u64
+        if dispatch_ms >= deadline_ms {
+            let _ = std.sync.Shared.with_mutex<InteractionSeen, bool>(seen_store, |mut seen: InteractionSeen| -> bool {
+                seen.remove(eid)
+            })
+            return hi_wire_response(HttpInteractionResponse.status(INTERACTION_HTTP_DUPLICATE_FAILURE_STATUS))
+        }
         let response = std.sync.Shared.with_mutex<DispatchState, HttpInteractionResponse>(store, |mut state: DispatchState| -> HttpInteractionResponse {
-            hi_dispatch_event(bot, mut state, e, now_ms)
+            hi_dispatch_event(bot, mut state, e, dispatch_ms)
         })
         let recorded = std.sync.Shared.with_mutex<InteractionSeen, bool>(seen_store, |mut seen: InteractionSeen| -> bool {
-            if hi_complete_seen(mut seen, eid, now_ms, response) { return true }
+            if hi_complete_seen(mut seen, eid, dispatch_ms, response) { return true }
             let _ = seen.remove(eid)
             false
         })
