@@ -142,7 +142,7 @@ M3 adds typed application command CRUD, command permissions and safe deployment 
 | `GET /webhooks/{webhook.id}/{webhook.token}/messages/{message.id}` | Supported + New typed helper | Existing `Webhook.get_message`; `Webhook.get_message_typed` adds `thread_id`. |
 | `PATCH /webhooks/{webhook.id}/{webhook.token}/messages/{message.id}` | Supported + New typed helper | Existing `Webhook.edit_message`; `Webhook.edit_message_typed` adds `thread_id`/`with_components` and returns `Message`. |
 | `DELETE /webhooks/{webhook.id}/{webhook.token}/messages/{message.id}` | Supported + New typed helper | Existing `Webhook.delete_message`; `Webhook.delete_message_typed` adds `thread_id`. |
-| Outgoing webhook events | Deferred | Separate webhook-events resource; not implemented in M2. |
+| Outgoing webhook events (inbound Webhook Events URL) | New (v0.19 development) | Inbound signed HTTP endpoint: `parse_webhook_event_request` / `handle_webhook_event` / `WebhookEventHttpApp`; Ed25519 + timestamp + raw-body verification shared with HTTP interactions; PING `type: 0` → 204, event `type: 1` envelope decoding, typed `APPLICATION_AUTHORIZED`/`APPLICATION_DEAUTHORIZED`/entitlement/message accessors and unknown-event preservation. See [WEBHOOK-EVENTS.md](WEBHOOK-EVENTS.md). |
 
 ## Invites
 

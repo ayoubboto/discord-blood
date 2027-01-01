@@ -109,5 +109,9 @@ components, autocomplete, context menus, modal submissions, interaction scope fi
 unsupported asynchronous replies and the `pkg/http` adapter through `http.call` without opening
 a socket.
 
+For the related inbound Webhook Events endpoint (PING `type: 0` → 204 and event envelope
+`type: 1`), see [WEBHOOK-EVENTS.md](WEBHOOK-EVENTS.md), which reuses this module's signature,
+timestamp and raw-body verification.
+
 Live endpoint registration in the Discord Developer Portal and live HTTPS delivery remain
 deferred and were not performed during v0.19 offline development.

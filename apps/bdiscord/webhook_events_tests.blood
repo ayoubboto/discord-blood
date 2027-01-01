@@ -1,0 +1,195 @@
+namespace bdiscord;
+
+// v0.19.0: verified inbound Webhook Events endpoint and envelope decoding coverage.
+
+priv const WE_SEED_HEX: str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+priv const WE_PUBLIC_HEX: str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+priv const WE_NOW_MS: u64 = 1_700_000_000_000u64;
+priv const WE_TIMESTAMP: str = "1700000000";
+
+priv fn we_seed() -> [u8; 32] {
+    let bytes: Vec<u8> = std.text.from_hex(WE_SEED_HEX) ?? []
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { seed[i] = bytes[i] }
+    seed
+}
+
+priv fn we_sign(timestamp: str, body: str) -> str {
+    let raw: [u8] = body
+    let msg = std.bytes.Bytes.with_capacity(timestamp.len() + raw.len)
+    msg.push_str(timestamp)
+    msg.push_bytes(raw)
+    let signature = std.crypto.ed25519_sign(we_seed(), msg.into_vec())
+    std.text.to_hex(signature)
+}
+
+priv fn we_request_at(timestamp: str, body: str) -> WebhookEventRequest {
+    WebhookEventRequest.from_text(we_sign(timestamp, body), timestamp, body)
+}
+
+priv fn we_config() -> WebhookEventEndpointConfig {
+    match WebhookEventEndpointConfig.new(WE_PUBLIC_HEX) {
+        .Ok(c) => c,
+        .Err(_) => WebhookEventEndpointConfig {},
+    }
+}
+
+priv fn we_ack_handler(e: WebhookEvent) -> Result<(), str> {
+    if e.ping { return .Err("ping must not invoke handler") }
+    .Ok(())
+}
+
+priv fn we_fail_handler(e: WebhookEvent) -> Result<(), str> {
+    let _ = e
+    .Err("private handler detail")
+}
+
+priv layer WeAckHandler: WebhookEventHandler {
+    fn handle(e: WebhookEvent) -> Result<(), str> {
+        we_ack_handler(e)
+    }
+}
+
+priv fn we_ping_json() -> str {
+    r#"{"version":1,"application_id":"1234560123453231555","type":0}"#
+}
+
+priv fn we_event_json(event_type: str, data: str) -> str {
+    if data.len() == 0u64 {
+        return "{\"version\":1,\"application_id\":\"1234560123453231555\",\"type\":1,\"event\":{\"type\":\"${event_type}\",\"timestamp\":\"2024-10-18T14:42:53.064834\"}}"
+    }
+    "{\"version\":1,\"application_id\":\"1234560123453231555\",\"type\":1,\"event\":{\"type\":\"${event_type}\",\"timestamp\":\"2024-10-18T14:42:53.064834\",\"data\":${data}}}"
+}
+
+test "v019 webhook event endpoint verifies PING events and handler outcomes" {
+    let cfg = we_config()
+    assert WebhookEventEndpointConfig.validate(cfg).is_ok()
+    assert WebhookEventEndpointConfig.new("bad").is_err()
+    let tight = cfg.with_max_timestamp_skew_ms(1u64)
+    let tight = tight.with_max_body_bytes(1u64)
+    assert WebhookEventEndpointConfig.validate(tight).is_ok()
+    assert WebhookEventEndpointConfig.validate(cfg.with_max_body_bytes(0u64)).is_err()
+
+    let ping_body = we_ping_json()
+    let ping = match parse_webhook_event_request(cfg, we_request_at(WE_TIMESTAMP, ping_body), WE_NOW_MS) {
+        .Ok(e) => e,
+        .Err(_) => { assert false; return },
+    }
+    assert ping.ping && ping.webhook_type == 0u64 && ping.event_type == "" && !ping.known
+    assert ping.application_id == "1234560123453231555" && ping.version == 1u64
+    let pong = handle_webhook_event(cfg, we_request_at(WE_TIMESTAMP, ping_body), WE_NOW_MS, we_fail_handler)
+    assert pong.status == 204u16 && pong.body == ""
+
+    let event_body = we_event_json("FUTURE_EVENT", r#"{"value":7}"#)
+    let event = match parse_webhook_event_request(cfg, we_request_at(WE_TIMESTAMP, event_body), WE_NOW_MS) {
+        .Ok(e) => e,
+        .Err(_) => { assert false; return },
+    }
+    assert !event.ping && event.webhook_type == 1u64 && event.event_type == "FUTURE_EVENT"
+    assert !event.known && event.timestamp == "2024-10-18T14:42:53.064834" && event.data.contains("\"value\":7")
+    let accepted = handle_webhook_event(cfg, we_request_at(WE_TIMESTAMP, event_body), WE_NOW_MS, we_ack_handler)
+    assert accepted.status == 204u16 && accepted.body == ""
+    let failed = handle_webhook_event(cfg, we_request_at(WE_TIMESTAMP, event_body), WE_NOW_MS, we_fail_handler)
+    assert failed.status == 500u16 && failed.body == "" && failed.content_type == ""
+}
+
+test "v019 webhook event endpoint rejects tampered malformed and oversized requests" {
+    let cfg = we_config()
+    let body = we_event_json("APPLICATION_AUTHORIZED", "{}")
+    let valid = we_request_at(WE_TIMESTAMP, body)
+    let tampered = WebhookEventRequest.from_text(valid.signature, valid.timestamp, we_event_json("APPLICATION_AUTHORIZED", r#"{"changed":true}"#))
+    assert parse_webhook_event_request(cfg, tampered, WE_NOW_MS) is .Err(HttpInteractionError.InvalidSignature)
+    assert handle_webhook_event(cfg, tampered, WE_NOW_MS, we_ack_handler).status == 401u16
+    let no_sig = WebhookEventRequest.from_text("", valid.timestamp, body)
+    assert parse_webhook_event_request(cfg, no_sig, WE_NOW_MS) is .Err(HttpInteractionError.MissingSignature)
+    let bad_ts = WebhookEventRequest.from_text(valid.signature, "not-a-time", body)
+    assert parse_webhook_event_request(cfg, bad_ts, WE_NOW_MS) is .Err(HttpInteractionError.InvalidTimestamp)
+    let stale = we_request_at("1699999699", body)
+    assert parse_webhook_event_request(cfg, stale, WE_NOW_MS) is .Err(HttpInteractionError.TimestampOutsideWindow)
+    assert handle_webhook_event(cfg, stale, WE_NOW_MS, we_ack_handler).status == 401u16
+    let bounded = cfg.with_max_body_bytes(4u64)
+    assert parse_webhook_event_request(bounded, valid, WE_NOW_MS) is .Err(HttpInteractionError.BodyTooLarge)
+    assert handle_webhook_event(bounded, valid, WE_NOW_MS, we_ack_handler).status == 413u16
+
+    let malformed_bodies = [
+        "not json",
+        "[]",
+        r#"{"version":1,"application_id":"1234560123453231555","type":2}"#,
+        r#"{"version":2,"application_id":"1234560123453231555","type":0}"#,
+        r#"{"version":1,"application_id":"bad","type":0}"#,
+        r#"{"version":1,"application_id":"1234560123453231555","type":1}"#,
+        r#"{"version":1,"application_id":"1234560123453231555","type":1,"event":{"type":"","timestamp":"t"}}"#,
+        r#"{"version":1,"application_id":"1234560123453231555","type":1,"event":{"type":"APPLICATION_AUTHORIZED"}}"#,
+        r#"{"version":1,"application_id":"1234560123453231555","type":"1"}"#,
+    ]
+    for raw in malformed_bodies {
+        let req = we_request_at(WE_TIMESTAMP, raw)
+        assert parse_webhook_event_request(cfg, req, WE_NOW_MS) is .Err(HttpInteractionError.MalformedBody)
+        assert handle_webhook_event(cfg, req, WE_NOW_MS, we_ack_handler).status == 400u16
+    }
+}
+
+test "v019 webhook event envelope decodes typed event payloads" {
+    assert webhook_event_known("APPLICATION_AUTHORIZED") && webhook_event_known("APPLICATION_DEAUTHORIZED")
+    assert webhook_event_known("ENTITLEMENT_CREATE") && webhook_event_known("ENTITLEMENT_DELETE")
+    assert webhook_event_known("LOBBY_MESSAGE_CREATE") && webhook_event_known("GAME_DIRECT_MESSAGE_DELETE")
+    assert webhook_event_known("QUEST_USER_ENROLLMENT")
+    assert !webhook_event_known("FUTURE_EVENT") && !webhook_event_known("")
+    let cfg = we_config()
+
+    let authorized_data = r#"{"integration_type":0,"user":{"id":"3","username":"alice"},"scopes":["applications.commands","bot"],"guild":{"id":"5","name":"Guild","owner_id":"9"}}"#
+    let auth_body = we_event_json("APPLICATION_AUTHORIZED", authorized_data)
+    let .Ok(auth) = parse_webhook_event_request(cfg, we_request_at(WE_TIMESTAMP, auth_body), WE_NOW_MS) else { assert false; return }
+    assert auth.known && auth.event_type == "APPLICATION_AUTHORIZED"
+    let .Some(parsed) = auth.application_authorized() else { assert false; return }
+    assert parsed.integration_type == .Some(0u64) && parsed.scopes == ["applications.commands", "bot"]
+    let .Some(user) = parsed.user else { assert false; return }
+    assert user.id == "3" && user.username == "alice"
+    assert parsed.guild_id == "5"
+    let .Some(guild) = auth.authorized_guild() else { assert false; return }
+    assert guild.id == "5" && guild.name == "Guild" && guild.owner == "9"
+    assert auth.application_deauthorized() is .None && auth.entitlement() is .None && auth.message() is .None
+
+    let deauth_body = we_event_json("APPLICATION_DEAUTHORIZED", r#"{"user":{"id":"3","username":"alice"}}"#)
+    let .Ok(deauth) = parse_webhook_event_request(cfg, we_request_at(WE_TIMESTAMP, deauth_body), WE_NOW_MS) else { assert false; return }
+    let .Some(deauth_user) = deauth.application_deauthorized() else { assert false; return }
+    assert deauth_user.id == "3" && deauth.application_authorized() is .None
+
+    let ent_data = r#"{"id":"10","sku_id":"11","application_id":"1234560123453231555","user_id":"3","type":4,"deleted":false}"#
+    let ent_body = we_event_json("ENTITLEMENT_CREATE", ent_data)
+    let .Ok(ent_event) = parse_webhook_event_request(cfg, we_request_at(WE_TIMESTAMP, ent_body), WE_NOW_MS) else { assert false; return }
+    let .Some(ent) = ent_event.entitlement() else { assert false; return }
+    assert ent.id == "10" && ent.sku_id == "11" && ent.user_id == "3" && ent.kind == 4u64
+
+    let msg_data = r#"{"id":"9","channel_id":"8","author":{"id":"3"},"content":"hi","timestamp":"2026"}"#
+    let msg_body = we_event_json("LOBBY_MESSAGE_CREATE", msg_data)
+    let .Ok(msg_event) = parse_webhook_event_request(cfg, we_request_at(WE_TIMESTAMP, msg_body), WE_NOW_MS) else { assert false; return }
+    let .Some(msg) = msg_event.message() else { assert false; return }
+    assert msg.id == "9" && msg.content == "hi" && msg_event.entitlement() is .None
+
+    let omitted_body = we_event_json("QUEST_USER_ENROLLMENT", "")
+    let .Ok(omitted) = parse_webhook_event_request(cfg, we_request_at(WE_TIMESTAMP, omitted_body), WE_NOW_MS) else { assert false; return }
+    assert omitted.data == "" && omitted.data_payload() is .None && omitted.known
+    let bad_data = WebhookEvent { event_type: "APPLICATION_AUTHORIZED", data: "bad" }
+    assert bad_data.data_payload() is .None && bad_data.application_authorized() is .None
+    assert bad_data.authorized_guild() is .None
+}
+
+test "v019 webhook event HTTP app layer acknowledges verified requests" {
+    let cfg = we_config()
+    let ping_body = we_ping_json()
+    let ping = we_request_at("0", ping_body)
+    let event_body = we_event_json("APPLICATION_DEAUTHORIZED", r#"{"user":{"id":"3","username":"alice"}}"#)
+    let event = we_request_at("0", event_body)
+    let bad = WebhookEventRequest.from_text("deadbeef", "0", ping_body)
+    provide { WebhookEventHttpApp(cfg), WeAckHandler, std.sys.Clock.Fixed } {
+        let ping_resp = http.call(http.Method.Post, "/webhook-events", "X-Signature-Ed25519: ${ping.signature}\r\nX-Signature-Timestamp: ${ping.timestamp}\r\n", ping_body)
+        assert ping_resp.status == 204u16 && ping_resp.body.as_bytes().len() == 0u64
+        let event_resp = http.call(http.Method.Post, "/webhook-events", "X-Signature-Ed25519: ${event.signature}\r\nX-Signature-Timestamp: ${event.timestamp}\r\n", event_body)
+        assert event_resp.status == 204u16
+        let bad_resp = http.call(http.Method.Post, "/webhook-events", "X-Signature-Ed25519: ${bad.signature}\r\nX-Signature-Timestamp: ${bad.timestamp}\r\n", ping_body)
+        assert bad_resp.status == 401u16
+        assert http.call(http.Method.Get, "/webhook-events").status == 405u16
+        assert http.call(http.Method.Post, "/missing", "", ping_body).status == 404u16
+    }
+}

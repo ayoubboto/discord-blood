@@ -1,0 +1,321 @@
+/// Inbound Discord Webhook Events endpoints (outgoing webhooks) built on the same Ed25519,
+/// timestamp-window and raw-body verification used by the HTTP interactions endpoint.
+/// PING (`type: 0`) and acknowledged events (`type: 1`) return `204 No Content`.
+namespace bdiscord;
+
+/// Default HTTP mount path used by [[WebhookEventHttpApp]].
+pub const WEBHOOK_EVENTS_PATH: str = "/webhook-events";
+/// Discord webhook-event envelope PING type.
+pub const WEBHOOK_EVENTS_TYPE_PING: u64 = 0u64;
+/// Discord webhook-event envelope event type.
+pub const WEBHOOK_EVENTS_TYPE_EVENT: u64 = 1u64;
+/// Default upper bound for a raw webhook-event request body (1 MiB).
+pub const WEBHOOK_EVENTS_MAX_BODY_BYTES: u64 = 1_048_576u64;
+
+/// Configuration for an inbound Webhook Events endpoint. Same verification policy as
+/// [[InteractionEndpointConfig]]: public key subgroup validation, timestamp skew window and
+/// raw-body bound.
+@derive(std.Eq, std.Show)
+pub struct WebhookEventEndpointConfig {
+    pub public_key_hex: str = "",
+    pub max_timestamp_skew_ms: u64 = INTERACTION_HTTP_MAX_SKEW_MS,
+    pub max_body_bytes: u64 = WEBHOOK_EVENTS_MAX_BODY_BYTES,
+}
+
+pub fn WebhookEventEndpointConfig.new(public_key_hex: str) -> Result<WebhookEventEndpointConfig, HttpInteractionError> {
+    let out = WebhookEventEndpointConfig { public_key_hex: public_key_hex.clone() }
+    match WebhookEventEndpointConfig.validate(out) {
+        .Ok(_) => .Ok(out),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn WebhookEventEndpointConfig.with_max_timestamp_skew_ms(c: WebhookEventEndpointConfig, ms: u64) -> WebhookEventEndpointConfig {
+    let out = c.clone()
+    out.max_timestamp_skew_ms = ms
+    out
+}
+
+pub fn WebhookEventEndpointConfig.with_max_body_bytes(c: WebhookEventEndpointConfig, bytes: u64) -> WebhookEventEndpointConfig {
+    let out = c.clone()
+    out.max_body_bytes = bytes
+    out
+}
+
+pub fn WebhookEventEndpointConfig.validate(c: WebhookEventEndpointConfig) -> Result<(), HttpInteractionError> {
+    verify_config(c)
+}
+
+priv fn as_interaction_config(c: WebhookEventEndpointConfig) -> InteractionEndpointConfig {
+    InteractionEndpointConfig {
+        public_key_hex: c.public_key_hex.clone(),
+        max_timestamp_skew_ms: c.max_timestamp_skew_ms,
+        max_body_bytes: c.max_body_bytes,
+    }
+}
+
+priv fn verify_config(c: WebhookEventEndpointConfig) -> Result<(), HttpInteractionError> {
+    InteractionEndpointConfig.validate(as_interaction_config(c))
+}
+
+/// Raw signed HTTP webhook-event request headers and exact body bytes.
+@derive(std.Eq, std.Show)
+pub struct WebhookEventRequest {
+    pub signature: str = "",
+    pub timestamp: str = "",
+    pub body: Vec<u8> = [],
+}
+
+pub fn WebhookEventRequest.from_text(signature: str, timestamp: str, body: str) -> WebhookEventRequest {
+    let raw: [u8] = body
+    let bytes: Vec<u8> = Vec.with_capacity(raw.len)
+    for i in 0..raw.len { bytes.push(raw[i]) }
+    WebhookEventRequest { signature: signature.clone(), timestamp: timestamp.clone(), body: bytes }
+}
+
+pub fn WebhookEventRequest.from_bytes(signature: str, timestamp: str, body: [u8]) -> WebhookEventRequest {
+    let bytes: Vec<u8> = Vec.with_capacity(body.len)
+    for i in 0..body.len { bytes.push(body[i]) }
+    WebhookEventRequest { signature: signature.clone(), timestamp: timestamp.clone(), body: bytes }
+}
+
+/// Decoded Webhook Events envelope. `data` retains the raw inner `event.data` JSON object;
+/// `ping` is true for `type: 0` requests. `known` reports whether `event_type` is one of the
+/// documented webhook event names (false for PING and future unknown event types).
+@derive(std.Eq, std.Show)
+pub struct WebhookEvent {
+    pub version: u64 = 0u64,
+    pub application_id: str = "",
+    pub webhook_type: u64 = 0u64,
+    pub event_type: str = "",
+    pub timestamp: str = "",
+    pub data: str = "",
+    pub ping: bool = false,
+    pub known: bool = false,
+}
+
+/// Result of handling a Webhook Events HTTP request. Successful acknowledgements are `204`
+/// with an empty body; verification errors map to `401`/`413`/`400` and handler failures to
+/// `500` without exposing handler details.
+@derive(std.Eq, std.Show)
+pub struct WebhookEventResponse {
+    pub status: u16 = 204u16,
+    pub content_type: str = "",
+    pub body: str = "",
+}
+
+pub fn WebhookEventResponse.no_content() -> WebhookEventResponse {
+    WebhookEventResponse { status: 204u16, content_type: "", body: "" }
+}
+
+pub fn WebhookEventResponse.status(status: u16) -> WebhookEventResponse {
+    WebhookEventResponse { status: status, content_type: "", body: "" }
+}
+
+/// Whether `name` is a documented Discord Webhook Events event type.
+pub fn webhook_event_known(name: str) -> bool {
+    name == "APPLICATION_AUTHORIZED" || name == "APPLICATION_DEAUTHORIZED"
+        || name == "ENTITLEMENT_CREATE" || name == "ENTITLEMENT_UPDATE" || name == "ENTITLEMENT_DELETE"
+        || name == "QUEST_USER_ENROLLMENT"
+        || name == "LOBBY_MESSAGE_CREATE" || name == "LOBBY_MESSAGE_UPDATE" || name == "LOBBY_MESSAGE_DELETE"
+        || name == "GAME_DIRECT_MESSAGE_CREATE" || name == "GAME_DIRECT_MESSAGE_UPDATE" || name == "GAME_DIRECT_MESSAGE_DELETE"
+}
+
+/// Verify, validate and decode a Webhook Events request. The signature is checked over the
+/// timestamp header plus the exact raw body bytes before any JSON decoding.
+pub fn parse_webhook_event_request(config: WebhookEventEndpointConfig, request: WebhookEventRequest, now_ms: u64) -> Result<WebhookEvent, HttpInteractionError> {
+    let ireq = InteractionHttpRequest {
+        signature: request.signature.clone(),
+        timestamp: request.timestamp.clone(),
+        body: request.body.clone(),
+    }
+    match verify_http_interaction_request(as_interaction_config(config), ireq, now_ms) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let text_body = std.text.from_utf8_slice(request.body.view_of()) ?? ""
+    let .Ok(value) = decode_json(text_body) else { return .Err(HttpInteractionError.MalformedBody) }
+    if !(value is .Object) { return .Err(HttpInteractionError.MalformedBody) }
+    let version_text = json_number(value, "version")
+    let version = strict_decimal(version_text)
+    if "${version}" != version_text || version != 1u64 { return .Err(HttpInteractionError.MalformedBody) }
+    let application_id = json_str(value, "application_id")
+    if !valid_id(application_id) { return .Err(HttpInteractionError.MalformedBody) }
+    let type_text = json_number(value, "type")
+    let webhook_type = strict_decimal(type_text)
+    if "${webhook_type}" != type_text { return .Err(HttpInteractionError.MalformedBody) }
+    if webhook_type == WEBHOOK_EVENTS_TYPE_PING {
+        return .Ok(WebhookEvent {
+            version: version,
+            application_id: application_id,
+            webhook_type: webhook_type,
+            ping: true,
+        })
+    }
+    if webhook_type != WEBHOOK_EVENTS_TYPE_EVENT { return .Err(HttpInteractionError.MalformedBody) }
+    let .Some(event_v) = json_field(value, "event") else { return .Err(HttpInteractionError.MalformedBody) }
+    if !(event_v is .Object) { return .Err(HttpInteractionError.MalformedBody) }
+    let event_type = json_str(event_v, "type")
+    let name_n = std.text.char_count(event_type)
+    if name_n == 0u64 || name_n > 100u64 { return .Err(HttpInteractionError.MalformedBody) }
+    let timestamp = json_str(event_v, "timestamp")
+    if timestamp.len() == 0u64 { return .Err(HttpInteractionError.MalformedBody) }
+    let data = if json_field(event_v, "data") is .Some(dv) { dv.encode() } else { "" }
+    .Ok(WebhookEvent {
+        version: version,
+        application_id: application_id,
+        webhook_type: webhook_type,
+        event_type: event_type.clone(),
+        timestamp: timestamp,
+        data: data,
+        ping: false,
+        known: webhook_event_known(event_type),
+    })
+}
+
+/// Handle one verified Webhook Events request: PING returns `204` without calling `handler`;
+/// an event invokes `handler` and returns `204` on success or a detail-free `500` on failure.
+pub fn handle_webhook_event(config: WebhookEventEndpointConfig, request: WebhookEventRequest, now_ms: u64, handler: fn(WebhookEvent) -> Result<(), str>) -> WebhookEventResponse {
+    let event = match parse_webhook_event_request(config, request, now_ms) {
+        .Ok(e) => e,
+        .Err(err) => return WebhookEventResponse.status(http_interaction_error_status(err)),
+    }
+    if event.ping { return WebhookEventResponse.no_content() }
+    match handler(event) {
+        .Ok(_) => WebhookEventResponse.no_content(),
+        .Err(_) => WebhookEventResponse.status(500u16),
+    }
+}
+
+/// Decoded `event.data` payload, or `.None` when absent or malformed.
+pub fn WebhookEvent.data_payload(e: WebhookEvent) -> Option<std.json.Value> {
+    if e.data.len() == 0u64 { return .None }
+    match decode_json(e.data) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Decoded `APPLICATION_AUTHORIZED` payload.
+@derive(std.Eq, std.Show)
+pub struct WebhookApplicationAuthorized {
+    pub integration_type: Option<u64> = .None,
+    pub user: Option<User> = .None,
+    pub scopes: Vec<str> = [],
+    pub guild_id: str = "",
+}
+
+pub fn WebhookEvent.application_authorized(e: WebhookEvent) -> Option<WebhookApplicationAuthorized> {
+    if e.event_type != "APPLICATION_AUTHORIZED" { return .None }
+    let .Some(v) = e.data_payload() else { return .None }
+    if !(v is .Object) { return .None }
+    let integration_type: Option<u64> = match json_field(v, "integration_type") {
+        .None => .None,
+        .Some(x) => match x {
+            .Number { value } => {
+                let n = strict_decimal(value.text)
+                if "${n}" != value.text { return .None }
+                .Some(n)
+            },
+            _ => return .None,
+        },
+    }
+    let user: Option<User> = match json_field(v, "user") {
+        .None => .None,
+        .Some(u) => match User.parse(u) {
+            .Some(parsed) => .Some(parsed),
+            .None => return .None,
+        },
+    }
+    let guild_id = match json_field(v, "guild") {
+        .None => "",
+        .Some(g) => json_str(g, "id"),
+    }
+    .Some(WebhookApplicationAuthorized {
+        integration_type: integration_type,
+        user: user,
+        scopes: json_str_list(v, "scopes"),
+        guild_id: guild_id,
+    })
+}
+
+/// Parsed guild snapshot for an `APPLICATION_AUTHORIZED` payload, when present.
+pub fn WebhookEvent.authorized_guild(e: WebhookEvent) -> Option<Guild> {
+    if e.event_type != "APPLICATION_AUTHORIZED" { return .None }
+    let .Some(v) = e.data_payload() else { return .None }
+    match json_field(v, "guild") {
+        .Some(g) => Guild.parse(g),
+        .None => .None,
+    }
+}
+
+/// Decoded user for `APPLICATION_DEAUTHORIZED`.
+pub fn WebhookEvent.application_deauthorized(e: WebhookEvent) -> Option<User> {
+    if e.event_type != "APPLICATION_DEAUTHORIZED" { return .None }
+    let .Some(v) = e.data_payload() else { return .None }
+    match json_field(v, "user") {
+        .Some(u) => User.parse(u),
+        .None => .None,
+    }
+}
+
+/// Decoded entitlement for `ENTITLEMENT_CREATE`, `ENTITLEMENT_UPDATE` or `ENTITLEMENT_DELETE`.
+pub fn WebhookEvent.entitlement(e: WebhookEvent) -> Option<Entitlement> {
+    if e.event_type != "ENTITLEMENT_CREATE" && e.event_type != "ENTITLEMENT_UPDATE" && e.event_type != "ENTITLEMENT_DELETE" { return .None }
+    let .Some(v) = e.data_payload() else { return .None }
+    if !(v is .Object) { return .None }
+    Entitlement.parse(v)
+}
+
+/// Decoded message for lobby/game direct-message webhook events, when the data is a message object.
+pub fn WebhookEvent.message(e: WebhookEvent) -> Option<Message> {
+    if !e.event_type.starts_with("LOBBY_MESSAGE_") && !e.event_type.starts_with("GAME_DIRECT_MESSAGE_") { return .None }
+    let .Some(v) = e.data_payload() else { return .None }
+    if !(v is .Object) { return .None }
+    Message.parse(v)
+}
+
+/// Application-supplied handler for acknowledged Webhook Events.
+pub service WebhookEventHandler {
+    fn handle(e: WebhookEvent) -> Result<(), str>;
+}
+
+/// `pkg/http` application layer exposing `POST /webhook-events` with signature verification and
+/// `204` acknowledgements. Provide it alongside `std.sys.Host` and a [[WebhookEventHandler]]:
+///
+/// ```
+/// priv layer MyWebhookHandler: WebhookEventHandler {
+///     fn handle(e: WebhookEvent) -> Result<(), str> {
+///         // Process e.event_type / e.data_payload() without logging credentials.
+///         .Ok(())
+///     }
+/// }
+///
+/// provide { std.sys.Host, WebhookEventHttpApp(config), MyWebhookHandler } {
+///     http.serve(8080)?
+/// }
+/// ```
+pub layer WebhookEventHttpApp(config: WebhookEventEndpointConfig): http.App needs { std.sys.Clock, WebhookEventHandler } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, WEBHOOK_EVENTS_PATH, 0u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        if req.route_id() != 0u32 { return http.Response.status(404u16) }
+        let signature = req.header("x-signature-ed25519") ?? ""
+        let timestamp = req.header("x-signature-timestamp") ?? ""
+        let raw = req.body_bytes()
+        let request = WebhookEventRequest.from_bytes(signature, timestamp, raw)
+        let now_ms = std.sys.Clock.now() / 1_000_000u64
+        let event = match parse_webhook_event_request(config, request, now_ms) {
+            .Ok(e) => e,
+            .Err(err) => return http.Response.empty(http_interaction_error_status(err)),
+        }
+        if event.ping { return http.Response.empty(204u16) }
+        match WebhookEventHandler.handle(event) {
+            .Ok(_) => http.Response.empty(204u16),
+            .Err(_) => http.Response.empty(500u16),
+        }
+    }
+}

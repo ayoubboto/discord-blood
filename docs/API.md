@@ -2,6 +2,18 @@
 
 > **Packaging note:** the SDK is the `bdiscord` library package in `apps/bdiscord`; the `bdiscord` executable is built from the separate `apps/bdiscord-cli` package. The published `v0.18.0-preview` library is installed with `blood pkg add github:ayoubboto/discord-blood@v0.18.0-preview --path apps/bdiscord` under Blood 0.0.30. The previous published `v0.17.0-preview` library is installed with `v0.17.0-preview` under Blood 0.0.29, and the earlier `v0.16.0-preview` release remains on Blood 0.0.26. The SDK requires `source:` root grants and explicit `tls.Tls` wiring; install it as documented in [Installation](INSTALL.md) (do not use older tags with Blood 0.0.30). The public `bdiscord` namespace and API are additive from 0.12.1. See [release-notes-0.18.0-preview.md](release-notes-0.18.0-preview.md), [release-notes-0.17.0-preview.md](release-notes-0.17.0-preview.md) and [QUICKSTART.md](QUICKSTART.md) for runnable examples. **Status:** `v0.18.0-preview` is published as the current GitHub pre-release on Blood 0.0.30 with **955/955 unique tests passing** (**933/933 pure/offline** + **22/22 strict native**) and **87/87 benchmark availability** on Windows x86-64. No live Discord operation was performed under Blood 0.0.29 or Blood 0.0.30. **Previous published `v0.17.0-preview`** (Blood 0.0.29) had **932 unique tests** (910 pure/offline + 22 strict native; historically reported as 942 executions because 10 `music-bot-core` tests were repeated). `v0.16.0-preview` remains on Blood 0.0.26 (**736** tests, **57** benchmarks), with focused live verification executed on 2026-12-29. Linux and macOS remain unverified and GitHub Actions remains blocked by the existing billing restriction.
 
+## Inbound Webhook Events (v0.19 development, additive)
+
+`WebhookEventEndpointConfig`, `WebhookEventRequest`, `WebhookEvent`, `WebhookEventResponse`,
+`parse_webhook_event_request`, `handle_webhook_event`, `WebhookApplicationAuthorized`,
+`webhook_event_known`, `WebhookEventHandler` and `WebhookEventHttpApp` add Discord's inbound
+Webhook Events endpoint (`POST /webhook-events`). Verification reuses the HTTP interactions
+Ed25519/timestamp/raw-body validation; PING (`type: 0`) and acknowledged events (`type: 1`)
+return `204 No Content`. Typed accessors decode `APPLICATION_AUTHORIZED`,
+`APPLICATION_DEAUTHORIZED`, entitlement and lobby/game direct-message data; unknown event types
+remain available with raw `data`. See [WEBHOOK-EVENTS.md](WEBHOOK-EVENTS.md). This work is
+stacked on the [HTTP interactions endpoint](HTTP-INTERACTIONS.md) PR.
+
 ## HTTP interactions (v0.19 development, additive)
 
 `bdiscord` now includes `InteractionEndpointConfig`, `InteractionHttpRequest`,
