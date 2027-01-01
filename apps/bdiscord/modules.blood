@@ -316,6 +316,53 @@ pub fn CommandModule.context_menu_typed(mut m: CommandModule, spec: ContextMenuB
     .Ok(())
 }
 
+/// Register a typed USER or MESSAGE context menu spec on this module with route-level policy.
+/// Duplicate names, invalid specs and invalid cooldowns invalidate the module.
+pub fn CommandModule.context_menu_spec_typed(mut m: CommandModule, spec: ApplicationCommandSpec, policy: CommandPolicy, handler: fn(ContextMenuContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    if spec.kind != COMMAND_TYPE_USER && spec.kind != COMMAND_TYPE_MESSAGE {
+        m.invalid = true
+        return .Err("context_menu_spec_typed requires USER or MESSAGE")
+    }
+    if policy.cooldown.ms > 86_400_000u64 || (policy.cooldown.scope != "user" && policy.cooldown.scope != "channel" && policy.cooldown.scope != "guild") {
+        m.invalid = true
+        return .Err("invalid cooldown")
+    }
+    let schema = match spec.build() {
+        .Ok(data) => data,
+        .Err(reason) => { m.invalid = true; return .Err(reason) },
+    }
+    let kind = if spec.kind == COMMAND_TYPE_USER { "user_command" } else { "message_command" }
+    let count: u64 = 0u64
+    for existing in m.routes.view_of() {
+        if existing.kind == kind {
+            if existing.key == spec.name {
+                m.invalid = true
+                return .Err("duplicate context menu command")
+            }
+            count += 1u64
+        }
+    }
+    if count >= 15u64 {
+        m.invalid = true
+        return .Err(if kind == "user_command" { "too many user commands" } else { "too many message commands" })
+    }
+    m.routes.push(Route {
+        kind: kind,
+        key: spec.name.clone(),
+        permission: strict_decimal(spec.default_member_permissions),
+        schema: schema,
+        spec: .Some(spec.clone()),
+        handle: unavailable_event,
+        typed_menu: .Some(handler),
+        checks: policy.checks.clone(),
+        middleware: policy.middleware.clone(),
+        cooldown: policy.cooldown.clone(),
+        ack: policy.ack,
+        defer_ephemeral: policy.defer_ephemeral,
+    })
+    .Ok(())
+}
+
 /// Apply route-level checks, middleware and cooldown to an existing context menu route.
 /// `kind` accepts `user`/`user_command` or `message`/`message_command`.
 pub fn CommandModule.context_menu_policy(mut m: CommandModule, name: str, kind: str, policy: CommandPolicy) -> Result<(), str> {
@@ -449,6 +496,8 @@ pub struct DispatchState {
     pub state: StateStore = StateStore.new(64u64, 0u64),
     /// Interactions rejected by the configured interaction scope before any stateful dispatch.
     pub scope_filtered: u64 = 0u64,
+    /// Bounded HTTP interaction duplicate suppression and bounded cached callback responses.
+    pub http_seen: InteractionSeen = InteractionSeen { cap: 512u64, ttl_ms: 300_000u64 },
 }
 
 /// Bounded try-lock: contended dispatch returns a safe busy reply instead of spinning forever
@@ -992,6 +1041,15 @@ priv fn Client.dispatch_inner(bot: Client,mut state: DispatchState,e: Event,now_
         if valid_id(e.origin_id) && e.name.starts_with("db:p:${e.origin_id}:") {return .Some(ephemeral("Panel expired. Run the command again."))}
     }
     if e.kind == "autocomplete" {
+        // Reject undeclared focused options before any middleware or cooldown reservation. Scoped
+        // metadata is bounded to the actual subcommand/group path.
+        let auto_precheck: Option<Route> = .None
+        for r in bot.routes.view_of() {
+            if r.kind == "autocomplete" && r.key == e.name { auto_precheck = .Some(r.clone()); break }
+        }
+        if auto_precheck is .Some(ar) && !route_autocomplete_focus_valid(ar, e) {
+            return .Some(suggestions([]))
+        }
         for parent in bot.routes.view_of() {
             if parent.kind == "slash" && parent.key == e.name {
                 if !has_permission(e.permissions,parent.permission) || !permitted(parent,e) { return .Some(suggestions([])) }
@@ -1022,6 +1080,9 @@ priv fn Client.dispatch_inner(bot: Client,mut state: DispatchState,e: Event,now_
             if !c.evaluate(e) { return rejected_with(bot,r.failure_handler,e,"guard","",0) }
         }
         if !permitted(r,e) { return rejected_with(bot,r.failure_handler,e,"guard","",0) }
+        if e.kind == "autocomplete" && !route_autocomplete_focus_valid(r, e) {
+            return .Some(suggestions([]))
+        }
         for mw in r.middleware.view_of() {
             let ctx = CommandContext {
                 event: e.clone(),
@@ -1062,6 +1123,7 @@ priv fn Client.dispatch_inner(bot: Client,mut state: DispatchState,e: Event,now_
                 subcommand: input.subcommand.clone(),
                 options: CommandOptions { event: input.clone() },
                 now_ms: now_ms,
+                autocomplete_options: route_autocomplete_options_for_event(r, e),
             }
             match handler(ctx, state.state) {
                 .Ok(answer) => answer.clone(),
@@ -1267,16 +1329,21 @@ pub fn prepare_effectful(bot: Client, mut state: DispatchState, e: Event, now_ms
         let .Some(p) = parent else {
             return PreparedEffect { allowed: false, reason: "not_found", reply: rejected_with(bot, .None, e, "guard", "", 0) }
         }
-        let parent_policy = effect_policy(bot, mut state, e, now_ms, p.permission, p.checks, p.guards, p.middleware, p.failure_handler, Cooldown {}, "", "")
-        if !parent_policy.allowed { return PreparedEffect { allowed: false, reason: parent_policy.reason, reply: parent_policy.reply } }
         let auto: Option<Route> = .None
         for r in bot.routes.view_of() {
             if r.kind == "autocomplete" && r.key == e.name { auto = .Some(r.clone()); break }
         }
         if auto is .Some(a) {
+            if !route_autocomplete_focus_valid(a, e) {
+                return PreparedEffect { allowed: false, reason: "validation", reply: .Some(suggestions([])) }
+            }
+        }
+        let parent_policy = effect_policy(bot, mut state, e, now_ms, p.permission, p.checks, p.guards, p.middleware, p.failure_handler, Cooldown {}, "", "")
+        if !parent_policy.allowed { return PreparedEffect { allowed: false, reason: parent_policy.reason, reply: parent_policy.reply } }
+        if auto is .Some(a) {
             let ap = effect_policy(bot, mut state, e, now_ms, a.permission, a.checks, a.guards, a.middleware, a.failure_handler, a.cooldown, "", "")
             if !ap.allowed { return PreparedEffect { allowed: false, reason: ap.reason, reply: ap.reply } }
-            return PreparedEffect { allowed: true, route_kind: "autocomplete", cooldown_key: ap.cooldown_key, ack: AckStrategy.Autocomplete }
+            return PreparedEffect { allowed: true, route_kind: "autocomplete", cooldown_key: ap.cooldown_key, autocomplete_options: route_autocomplete_options_for_event(a, e), ack: AckStrategy.Autocomplete }
         }
         return PreparedEffect { allowed: true, route_kind: "autocomplete", ack: AckStrategy.Autocomplete }
     }

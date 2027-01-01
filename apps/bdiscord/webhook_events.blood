@@ -1,0 +1,682 @@
+/// Inbound Discord Webhook Events endpoints (outgoing webhooks) built on the same Ed25519,
+/// timestamp-window and raw-body verification used by the HTTP interactions endpoint.
+/// PING (`type: 0`) and acknowledged events (`type: 1`) return `204 No Content`.
+namespace bdiscord;
+
+/// Default HTTP mount path used by [[WebhookEventHttpApp]].
+pub const WEBHOOK_EVENTS_PATH: str = "/webhook-events";
+/// Discord webhook-event envelope PING type.
+pub const WEBHOOK_EVENTS_TYPE_PING: u64 = 0u64;
+/// Discord webhook-event envelope event type.
+pub const WEBHOOK_EVENTS_TYPE_EVENT: u64 = 1u64;
+/// Default upper bound for a raw webhook-event request body (1 MiB).
+pub const WEBHOOK_EVENTS_MAX_BODY_BYTES: u64 = 1_048_576u64;
+/// Default bounded number of completed event delivery keys retained for idempotent retries.
+pub const WEBHOOK_EVENTS_SEEN_CAP: u64 = 512u64;
+/// Maximum configurable delivery-key cache size.
+pub const WEBHOOK_EVENTS_MAX_SEEN_CAP: u64 = 2_048u64;
+/// Retention for completed event delivery keys: Discord retries webhook events with exponential
+/// backoff for up to 10 minutes; 11 minutes keeps the record beyond that documented retry window.
+pub const WEBHOOK_EVENTS_DEDUPE_TTL_MS: u64 = 660_000u64;
+/// Explicit failure status when a duplicate delivery cannot be safely waited for, completed or
+/// recorded (never an empty HTTP 202 acknowledgement).
+pub const WEBHOOK_EVENTS_DUPLICATE_FAILURE_STATUS: u16 = 500u16;
+
+/// Configuration for an inbound Webhook Events endpoint. Same verification policy as
+/// [[InteractionEndpointConfig]]: public key subgroup validation, timestamp skew window and
+/// raw-body bound.
+@derive(std.Eq, std.Show)
+pub struct WebhookEventEndpointConfig {
+    pub public_key_hex: str = "",
+    pub max_timestamp_skew_ms: u64 = INTERACTION_HTTP_MAX_SKEW_MS,
+    pub max_body_bytes: u64 = WEBHOOK_EVENTS_MAX_BODY_BYTES,
+    /// Bounded number of completed delivery keys retained for duplicate/retry suppression.
+    pub max_seen_events: u64 = WEBHOOK_EVENTS_SEEN_CAP,
+}
+
+pub fn WebhookEventEndpointConfig.new(public_key_hex: str) -> Result<WebhookEventEndpointConfig, HttpInteractionError> {
+    let out = WebhookEventEndpointConfig { public_key_hex: public_key_hex.clone() }
+    match WebhookEventEndpointConfig.validate(out) {
+        .Ok(_) => .Ok(out),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn WebhookEventEndpointConfig.with_max_timestamp_skew_ms(c: WebhookEventEndpointConfig, ms: u64) -> WebhookEventEndpointConfig {
+    let out = c.clone()
+    out.max_timestamp_skew_ms = ms
+    out
+}
+
+pub fn WebhookEventEndpointConfig.with_max_body_bytes(c: WebhookEventEndpointConfig, bytes: u64) -> WebhookEventEndpointConfig {
+    let out = c.clone()
+    out.max_body_bytes = bytes
+    out
+}
+
+pub fn WebhookEventEndpointConfig.with_max_seen_events(c: WebhookEventEndpointConfig, count: u64) -> WebhookEventEndpointConfig {
+    let out = c.clone()
+    out.max_seen_events = count
+    out
+}
+
+pub fn WebhookEventEndpointConfig.validate(c: WebhookEventEndpointConfig) -> Result<(), HttpInteractionError> {
+    verify_config(c)
+}
+
+priv fn as_interaction_config(c: WebhookEventEndpointConfig) -> InteractionEndpointConfig {
+    InteractionEndpointConfig {
+        public_key_hex: c.public_key_hex.clone(),
+        max_timestamp_skew_ms: c.max_timestamp_skew_ms,
+        max_body_bytes: c.max_body_bytes,
+        max_seen_interactions: c.max_seen_events,
+    }
+}
+
+priv fn verify_config(c: WebhookEventEndpointConfig) -> Result<(), HttpInteractionError> {
+    InteractionEndpointConfig.validate(as_interaction_config(c))
+}
+
+/// Raw signed HTTP webhook-event request headers and exact body bytes.
+@derive(std.Eq, std.Show)
+pub struct WebhookEventRequest {
+    pub signature: str = "",
+    pub timestamp: str = "",
+    pub body: Vec<u8> = [],
+}
+
+pub fn WebhookEventRequest.from_text(signature: str, timestamp: str, body: str) -> WebhookEventRequest {
+    let raw: [u8] = body
+    let bytes: Vec<u8> = Vec.with_capacity(raw.len)
+    for i in 0..raw.len { bytes.push(raw[i]) }
+    WebhookEventRequest { signature: signature.clone(), timestamp: timestamp.clone(), body: bytes }
+}
+
+pub fn WebhookEventRequest.from_bytes(signature: str, timestamp: str, body: [u8]) -> WebhookEventRequest {
+    let bytes: Vec<u8> = Vec.with_capacity(body.len)
+    for i in 0..body.len { bytes.push(body[i]) }
+    WebhookEventRequest { signature: signature.clone(), timestamp: timestamp.clone(), body: bytes }
+}
+
+/// Decoded Webhook Events envelope. `data` retains the raw inner `event.data` JSON object;
+/// `ping` is true for `type: 0` requests. `known` reports whether `event_type` is one of the
+/// documented webhook event names (false for PING and future unknown event types).
+@derive(std.Eq, std.Show)
+pub struct WebhookEvent {
+    pub version: u64 = 0u64,
+    pub application_id: str = "",
+    pub webhook_type: u64 = 0u64,
+    pub event_type: str = "",
+    pub timestamp: str = "",
+    pub data: str = "",
+    pub ping: bool = false,
+    pub known: bool = false,
+    /// Stable delivery key derived from application, event type, event timestamp and data hash.
+    pub delivery_key: str = "",
+}
+
+/// Result of handling a Webhook Events HTTP request. Successful acknowledgements are `204`
+/// with an empty body; verification errors map to `401`/`413`/`400` and handler failures to
+/// `500` without exposing handler details.
+@derive(std.Eq, std.Show)
+pub struct WebhookEventResponse {
+    pub status: u16 = 204u16,
+    pub content_type: str = "",
+    pub body: str = "",
+}
+
+pub fn WebhookEventResponse.no_content() -> WebhookEventResponse {
+    WebhookEventResponse { status: 204u16, content_type: "", body: "" }
+}
+
+pub fn WebhookEventResponse.status(status: u16) -> WebhookEventResponse {
+    WebhookEventResponse { status: status, content_type: "", body: "" }
+}
+
+/// Whether `name` is a documented Discord Webhook Events event type.
+pub fn webhook_event_known(name: str) -> bool {
+    name == "APPLICATION_AUTHORIZED" || name == "APPLICATION_DEAUTHORIZED"
+        || name == "ENTITLEMENT_CREATE" || name == "ENTITLEMENT_UPDATE" || name == "ENTITLEMENT_DELETE"
+        || name == "QUEST_USER_ENROLLMENT"
+        || name == "LOBBY_MESSAGE_CREATE" || name == "LOBBY_MESSAGE_UPDATE" || name == "LOBBY_MESSAGE_DELETE"
+        || name == "GAME_DIRECT_MESSAGE_CREATE" || name == "GAME_DIRECT_MESSAGE_UPDATE" || name == "GAME_DIRECT_MESSAGE_DELETE"
+}
+
+priv fn we_digit(ts: str, at: u64) -> Option<u64> {
+    if at >= ts.len() { return .None }
+    let c = ts.byte(at)
+    if c < 48u8 || c > 57u8 { return .None }
+    .Some((c - 48u8).to_u64())
+}
+
+priv fn we_two(ts: str, at: u64) -> Option<u64> {
+    let .Some(a) = we_digit(ts, at) else { return .None }
+    let .Some(b) = we_digit(ts, at + 1u64) else { return .None }
+    .Some(a * 10u64 + b)
+}
+
+priv fn we_days_in_month(year: u64, month: u64) -> u64 {
+    if month == 2u64 {
+        let leap = (year % 4u64 == 0u64 && year % 100u64 != 0u64) || year % 400u64 == 0u64
+        if leap { return 29u64 }
+        return 28u64
+    }
+    if month == 4u64 || month == 6u64 || month == 9u64 || month == 11u64 { return 30u64 }
+    31u64
+}
+
+/// Documented Webhook Events `event.timestamp` is ISO8601: `YYYY-MM-DDTHH:MM:SS`, optional
+/// fractional seconds, and optional `Z` or `±HH:MM` offset. Official Discord examples use both
+/// offset-less and `+00:00` forms, so both are accepted while malformed/out-of-range values fail.
+pub fn webhook_event_timestamp_valid(ts: str) -> bool {
+    if ts.len() < 19u64 || ts.len() > 48u64 { return false }
+    if ts.byte(4u64) != '-' || ts.byte(7u64) != '-' || ts.byte(10u64) != 'T' || ts.byte(13u64) != ':' || ts.byte(16u64) != ':' { return false }
+    let .Some(d0) = we_digit(ts, 0u64) else { return false }
+    let .Some(d1) = we_digit(ts, 1u64) else { return false }
+    let .Some(d2) = we_digit(ts, 2u64) else { return false }
+    let .Some(d3) = we_digit(ts, 3u64) else { return false }
+    let year = d0 * 1000u64 + d1 * 100u64 + d2 * 10u64 + d3
+    let .Some(month) = we_two(ts, 5u64) else { return false }
+    let .Some(day) = we_two(ts, 8u64) else { return false }
+    let .Some(hour) = we_two(ts, 11u64) else { return false }
+    let .Some(minute) = we_two(ts, 14u64) else { return false }
+    let .Some(second) = we_two(ts, 17u64) else { return false }
+    if month < 1u64 || month > 12u64 || day < 1u64 || day > we_days_in_month(year, month) { return false }
+    if hour > 23u64 || minute > 59u64 || second > 59u64 { return false }
+    let pos = 19u64
+    if pos < ts.len() && ts.byte(pos) == '.' {
+        let start = pos + 1u64
+        let end = start
+        while end < ts.len() {
+            let c = ts.byte(end)
+            if c < 48u8 || c > 57u8 { break }
+            end += 1u64
+        }
+        if end == start || end - start > 12u64 { return false }
+        pos = end
+    }
+    if pos == ts.len() { return true }
+    if ts.byte(pos) == 'Z' { return pos + 1u64 == ts.len() }
+    if ts.byte(pos) != '+' && ts.byte(pos) != '-' { return false }
+    if pos + 6u64 != ts.len() || ts.byte(pos + 3u64) != ':' { return false }
+    let .Some(oh) = we_two(ts, pos + 1u64) else { return false }
+    let .Some(om) = we_two(ts, pos + 4u64) else { return false }
+    oh <= 23u64 && om <= 59u64
+}
+
+priv fn we_data_hash(data: str) -> str {
+    let raw: [u8] = data
+    let digest = std.crypto.sha256(raw)
+    std.enc.base64_str(digest, std.enc.Base64.UrlNoPad)
+}
+
+priv struct WebhookDeliveryKeyParts {
+    pub application_id: str = "",
+    pub event_type: str = "",
+    pub timestamp: str = "",
+    pub data: str = "",
+}
+
+priv fn we_delivery_key(parts: WebhookDeliveryKeyParts) -> str {
+    "${parts.application_id}|${parts.event_type}|${parts.timestamp}|${we_data_hash(parts.data)}"
+}
+
+/// Verify, validate and decode a Webhook Events request. The signature is checked over the
+/// timestamp header plus the exact raw body bytes before any JSON decoding.
+pub fn parse_webhook_event_request(config: WebhookEventEndpointConfig, request: WebhookEventRequest, now_ms: u64) -> Result<WebhookEvent, HttpInteractionError> {
+    let ireq = InteractionHttpRequest {
+        signature: request.signature.clone(),
+        timestamp: request.timestamp.clone(),
+        body: request.body.clone(),
+    }
+    match verify_http_interaction_request(as_interaction_config(config), ireq, now_ms) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let text_body = std.text.from_utf8_slice(request.body.view_of()) ?? ""
+    let .Ok(value) = decode_json(text_body) else { return .Err(HttpInteractionError.MalformedBody) }
+    if !(value is .Object) { return .Err(HttpInteractionError.MalformedBody) }
+    let version_text = json_number(value, "version")
+    let version = strict_decimal(version_text)
+    if "${version}" != version_text || version != 1u64 { return .Err(HttpInteractionError.MalformedBody) }
+    let application_id = json_str(value, "application_id")
+    if !valid_id(application_id) { return .Err(HttpInteractionError.MalformedBody) }
+    let type_text = json_number(value, "type")
+    let webhook_type = strict_decimal(type_text)
+    if "${webhook_type}" != type_text { return .Err(HttpInteractionError.MalformedBody) }
+    if webhook_type == WEBHOOK_EVENTS_TYPE_PING {
+        return .Ok(WebhookEvent {
+            version: version,
+            application_id: application_id,
+            webhook_type: webhook_type,
+            ping: true,
+        })
+    }
+    if webhook_type != WEBHOOK_EVENTS_TYPE_EVENT { return .Err(HttpInteractionError.MalformedBody) }
+    let .Some(event_v) = json_field(value, "event") else { return .Err(HttpInteractionError.MalformedBody) }
+    if !(event_v is .Object) { return .Err(HttpInteractionError.MalformedBody) }
+    let event_type = json_str(event_v, "type")
+    let name_n = std.text.char_count(event_type)
+    if name_n == 0u64 || name_n > 100u64 { return .Err(HttpInteractionError.MalformedBody) }
+    let timestamp = json_str(event_v, "timestamp")
+    if !webhook_event_timestamp_valid(timestamp) { return .Err(HttpInteractionError.MalformedBody) }
+    let data = if json_field(event_v, "data") is .Some(dv) { dv.encode() } else { "" }
+    let delivery_key = we_delivery_key(WebhookDeliveryKeyParts { application_id: application_id.clone(), event_type: event_type.clone(), timestamp: timestamp.clone(), data: data.clone() })
+    .Ok(WebhookEvent {
+        version: version,
+        application_id: application_id,
+        webhook_type: webhook_type,
+        event_type: event_type.clone(),
+        timestamp: timestamp,
+        data: data,
+        ping: false,
+        known: webhook_event_known(event_type),
+        delivery_key: delivery_key,
+    })
+}
+
+/// Bounded state for Webhook Events delivery deduplication. `seen` uses the same bounded
+/// [[InteractionSeen]] primitive as Gateway/HTTP interactions, keyed by [[WebhookEvent.delivery_key]].
+/// Completed deliveries are remembered for [[WEBHOOK_EVENTS_DEDUPE_TTL_MS]] (longer than Discord's
+/// documented 10-minute retry window). Handler failures release the reservation so legitimate
+/// retries can invoke the handler again; successful duplicates return `204` without dispatch.
+@derive(std.Eq, std.Show)
+pub struct WebhookEventDeliveryState {
+    pub seen: InteractionSeen = InteractionSeen { cap: WEBHOOK_EVENTS_SEEN_CAP, ttl_ms: WEBHOOK_EVENTS_DEDUPE_TTL_MS },
+}
+
+pub fn WebhookEventDeliveryState.new(config: WebhookEventEndpointConfig) -> WebhookEventDeliveryState {
+    WebhookEventDeliveryState {
+        seen: InteractionSeen {
+            cap: config.max_seen_events,
+            ttl_ms: WEBHOOK_EVENTS_DEDUPE_TTL_MS,
+        },
+    }
+}
+
+@derive(Copy)
+priv enum WeReserveOutcome {
+    Reserved,
+    Completed,
+    Pending,
+    Failure,
+}
+
+priv fn we_reserve_state(mut state: WebhookEventDeliveryState, config: WebhookEventEndpointConfig, key: str, now_ms: u64, allow_reserve: bool) -> WeReserveOutcome {
+    state.seen.cap = config.max_seen_events
+    state.seen.ttl_ms = WEBHOOK_EVENTS_DEDUPE_TTL_MS
+    let completed = false
+    for i in 0u64..state.seen.ids.len() {
+        if (state.seen.ids.get(i) ?? "") != key { continue }
+        let stored: str = state.seen.values.get(i) ?? ""
+        let stamp: u64 = state.seen.stamps_ms.get(i) ?? 0u64
+        // Pending reservations are preserved until completed or released even across TTL
+        // boundaries and capacity pressure.
+        if stored == "pending" { return WeReserveOutcome.Pending }
+        let live = if now_ms < stamp { true } else { now_ms - stamp <= state.seen.ttl_ms }
+        if stored == "done" && live { completed = true }
+    }
+    if completed { return WeReserveOutcome.Completed }
+    if !allow_reserve { return WeReserveOutcome.Failure }
+    if state.seen.add_preserving(key, now_ms, "pending", "pending") {
+        WeReserveOutcome.Reserved
+    } else {
+        WeReserveOutcome.Failure
+    }
+}
+
+/// Bounded wait for an in-flight duplicate delivery to complete or be released, using the local
+/// monotonic response budget (never the signed request timestamp). Clock readings are refreshed
+/// on every pass so validation, locking and waiting time consume the budget; expired budgets fail
+/// promptly while completed cached deliveries still replay.
+priv fn we_acquire_delivery_wait(delivery_store: std.sync.Shared<std.sync.Mutex<WebhookEventDeliveryState>>, config: WebhookEventEndpointConfig, key: str, deadline_ms: u64) -> WeReserveOutcome needs { std.sys.Clock } {
+    let outcome: WeReserveOutcome = WeReserveOutcome.Failure
+    let done = false
+    while !done {
+        let now_ms = std.sys.Clock.now() / 1_000_000u64
+        let allow_reserve = now_ms < deadline_ms
+        let next = std.sync.Shared.with_mutex<WebhookEventDeliveryState, WeReserveOutcome>(delivery_store, |mut state: WebhookEventDeliveryState| -> WeReserveOutcome {
+            we_reserve_state(mut state, config, key.clone(), now_ms, allow_reserve)
+        })
+        match next {
+            WeReserveOutcome.Reserved => {
+                let after_ms = std.sys.Clock.now() / 1_000_000u64
+                if after_ms >= deadline_ms {
+                    let _ = std.sync.Shared.with_mutex<WebhookEventDeliveryState, bool>(delivery_store, |mut state: WebhookEventDeliveryState| -> bool {
+                        we_release_state(mut state, key.clone())
+                    })
+                    outcome = WeReserveOutcome.Failure
+                } else {
+                    outcome = WeReserveOutcome.Reserved
+                }
+                done = true
+            },
+            WeReserveOutcome.Completed => {
+                outcome = WeReserveOutcome.Completed
+                done = true
+            },
+            WeReserveOutcome.Failure => {
+                outcome = WeReserveOutcome.Failure
+                done = true
+            },
+            WeReserveOutcome.Pending => {
+                let after_ms = std.sys.Clock.now() / 1_000_000u64
+                if after_ms >= deadline_ms {
+                    outcome = WeReserveOutcome.Failure
+                    done = true
+                } else {
+                    let remaining_ms = deadline_ms - after_ms
+                    let slice = if remaining_ms > 5u64 { 5u64 } else { remaining_ms }
+                    std.time.sleep(std.time.millis(slice.to_i64()))
+                }
+            },
+        }
+    }
+    outcome
+}
+
+priv fn we_complete_state(mut state: WebhookEventDeliveryState, config: WebhookEventEndpointConfig, key: str, now_ms: u64) -> bool {
+    state.seen.cap = config.max_seen_events
+    state.seen.ttl_ms = WEBHOOK_EVENTS_DEDUPE_TTL_MS
+    if state.seen.update_value(key, now_ms, "done") { return true }
+    state.seen.add_preserving(key, now_ms, "done", "pending")
+}
+
+priv fn we_release_state(mut state: WebhookEventDeliveryState, key: str) -> bool {
+    state.seen.remove(key)
+}
+
+/// Handle one verified Webhook Events request with persistent bounded delivery deduplication:
+/// PING returns `204` without handler; a duplicate completed event returns `204` without invoking
+/// the handler; a handler failure releases the reservation and returns a detail-free `500` so
+/// Discord's documented retries can proceed. A pending duplicate in this single-state entry point
+/// fails explicitly with `500` (the HTTP layer waits within the remaining response deadline or
+/// fails explicitly). Completion recording failures release the reservation and fail explicitly.
+pub fn handle_webhook_event_with_state(config: WebhookEventEndpointConfig, request: WebhookEventRequest, now_ms: u64, mut state: WebhookEventDeliveryState, handler: fn(WebhookEvent) -> Result<(), str>) -> WebhookEventResponse {
+    let event = match parse_webhook_event_request(config, request, now_ms) {
+        .Ok(e) => e,
+        .Err(err) => return WebhookEventResponse.status(http_interaction_error_status(err)),
+    }
+    if event.ping { return WebhookEventResponse.no_content() }
+    let key = event.delivery_key.clone()
+    match we_reserve_state(mut state, config, key, now_ms, true) {
+        WeReserveOutcome.Completed => return WebhookEventResponse.no_content(),
+        WeReserveOutcome.Reserved => (),
+        WeReserveOutcome.Pending => return WebhookEventResponse.status(WEBHOOK_EVENTS_DUPLICATE_FAILURE_STATUS),
+        WeReserveOutcome.Failure => return WebhookEventResponse.status(WEBHOOK_EVENTS_DUPLICATE_FAILURE_STATUS),
+    }
+    match handler(event) {
+        .Ok(_) => {
+            if !we_complete_state(mut state, config, key, now_ms) {
+                let _ = we_release_state(mut state, key)
+                return WebhookEventResponse.status(WEBHOOK_EVENTS_DUPLICATE_FAILURE_STATUS)
+            }
+            WebhookEventResponse.no_content()
+        },
+        .Err(_) => {
+            let _ = we_release_state(mut state, key)
+            WebhookEventResponse.status(500u16)
+        },
+    }
+}
+
+/// Convenience single-call Webhook Events handler. PING returns `204`; a successful event returns
+/// `204`; handler failure returns a detail-free `500`. Use [[handle_webhook_event_with_state]]
+/// (or [[WebhookEventHttpApp]]) when state must persist across deliveries for duplicate
+/// suppression and retry idempotency.
+pub fn handle_webhook_event(config: WebhookEventEndpointConfig, request: WebhookEventRequest, now_ms: u64, handler: fn(WebhookEvent) -> Result<(), str>) -> WebhookEventResponse {
+    handle_webhook_event_with_state(config, request, now_ms, mut WebhookEventDeliveryState.new(config), handler)
+}
+
+/// Decoded `event.data` payload, or `.None` when absent or malformed.
+pub fn WebhookEvent.data_payload(e: WebhookEvent) -> Option<std.json.Value> {
+    if e.data.len() == 0u64 { return .None }
+    match decode_json(e.data) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Decoded `APPLICATION_AUTHORIZED` payload.
+@derive(std.Eq, std.Show)
+pub struct WebhookApplicationAuthorized {
+    pub integration_type: Option<u64> = .None,
+    pub user: Option<User> = .None,
+    pub scopes: Vec<str> = [],
+    pub guild_id: str = "",
+}
+
+pub fn WebhookEvent.application_authorized(e: WebhookEvent) -> Option<WebhookApplicationAuthorized> {
+    if e.event_type != "APPLICATION_AUTHORIZED" { return .None }
+    let .Some(v) = e.data_payload() else { return .None }
+    if !(v is .Object) { return .None }
+    let integration_type: Option<u64> = match json_field(v, "integration_type") {
+        .None => .None,
+        .Some(x) => match x {
+            .Number { value } => {
+                let n = strict_decimal(value.text)
+                if "${n}" != value.text { return .None }
+                .Some(n)
+            },
+            _ => return .None,
+        },
+    }
+    let user: Option<User> = match json_field(v, "user") {
+        .None => .None,
+        .Some(u) => match User.parse(u) {
+            .Some(parsed) => .Some(parsed),
+            .None => return .None,
+        },
+    }
+    let guild_id = match json_field(v, "guild") {
+        .None => "",
+        .Some(g) => json_str(g, "id"),
+    }
+    .Some(WebhookApplicationAuthorized {
+        integration_type: integration_type,
+        user: user,
+        scopes: json_str_list(v, "scopes"),
+        guild_id: guild_id,
+    })
+}
+
+/// Parsed guild snapshot for an `APPLICATION_AUTHORIZED` payload, when present.
+pub fn WebhookEvent.authorized_guild(e: WebhookEvent) -> Option<Guild> {
+    if e.event_type != "APPLICATION_AUTHORIZED" { return .None }
+    let .Some(v) = e.data_payload() else { return .None }
+    match json_field(v, "guild") {
+        .Some(g) => Guild.parse(g),
+        .None => .None,
+    }
+}
+
+/// Decoded user for `APPLICATION_DEAUTHORIZED`.
+pub fn WebhookEvent.application_deauthorized(e: WebhookEvent) -> Option<User> {
+    if e.event_type != "APPLICATION_DEAUTHORIZED" { return .None }
+    let .Some(v) = e.data_payload() else { return .None }
+    match json_field(v, "user") {
+        .Some(u) => User.parse(u),
+        .None => .None,
+    }
+}
+
+/// Decoded entitlement for `ENTITLEMENT_CREATE`, `ENTITLEMENT_UPDATE` or `ENTITLEMENT_DELETE`.
+pub fn WebhookEvent.entitlement(e: WebhookEvent) -> Option<Entitlement> {
+    if e.event_type != "ENTITLEMENT_CREATE" && e.event_type != "ENTITLEMENT_UPDATE" && e.event_type != "ENTITLEMENT_DELETE" { return .None }
+    let .Some(v) = e.data_payload() else { return .None }
+    if !(v is .Object) { return .None }
+    Entitlement.parse(v)
+}
+
+/// Stable delivery key for this event (empty for PING/malformed events). Handlers can use this as
+/// an application-level idempotency key when they complete side effects asynchronously.
+pub fn WebhookEvent.idempotency_key(e: WebhookEvent) -> str {
+    e.delivery_key.clone()
+}
+
+/// Lobby id for lobby/linked-channel message payloads, or empty when absent/malformed.
+pub fn WebhookEvent.lobby_id(e: WebhookEvent) -> str {
+    if !e.event_type.starts_with("LOBBY_MESSAGE_") && !e.event_type.starts_with("GAME_DIRECT_MESSAGE_") { return "" }
+    let .Some(v) = e.data_payload() else { return "" }
+    if !(v is .Object) { return "" }
+    let id = json_str(v, "lobby_id")
+    if !valid_id(id) { return "" }
+    id
+}
+
+/// Raw encoded `metadata` object for lobby/linked-channel messages, or empty when absent.
+pub fn WebhookEvent.message_metadata(e: WebhookEvent) -> str {
+    if !e.event_type.starts_with("LOBBY_MESSAGE_") && !e.event_type.starts_with("GAME_DIRECT_MESSAGE_") { return "" }
+    let .Some(v) = e.data_payload() else { return "" }
+    if !(v is .Object) { return "" }
+    match json_field(v, "metadata") {
+        .Some(mv) => mv.encode(),
+        .None => "",
+    }
+}
+
+/// Decoded `LOBBY_MESSAGE_DELETE` payload (official shape: `id` and `lobby_id` only, no
+/// `channel_id`).
+@derive(std.Eq, std.Show)
+pub struct WebhookLobbyMessageDelete {
+    pub id: str = "",
+    pub lobby_id: str = "",
+}
+
+pub fn WebhookEvent.lobby_message_delete(e: WebhookEvent) -> Option<WebhookLobbyMessageDelete> {
+    if e.event_type != "LOBBY_MESSAGE_DELETE" { return .None }
+    let .Some(v) = e.data_payload() else { return .None }
+    if !(v is .Object) { return .None }
+    let id = json_str(v, "id")
+    let lobby_id = json_str(v, "lobby_id")
+    if !valid_id(id) || !valid_id(lobby_id) { return .None }
+    .Some(WebhookLobbyMessageDelete { id: id, lobby_id: lobby_id })
+}
+
+/// Parse a message payload with the standard [[Message.parse]] first. For the documented SDK DM
+/// message object (and other SDK DM variants) that carries `channel.id` instead of `channel_id`,
+/// add only a local `channel_id` fallback and re-run the unchanged general parser. The general
+/// `Message.parse` behavior is not weakened for ordinary callers.
+priv fn we_parse_message(v: std.json.Value) -> Option<Message> {
+    if Message.parse(v) is .Some(m) { return .Some(m) }
+    // Never append a second channel_id field: the SDK DM fallback applies only when the
+    // payload has no channel_id field at all and carries channel.id instead.
+    if json_field(v, "channel_id") is .Some(_) { return .None }
+    let .Some(ch) = json_field(v, "channel") else { return .None }
+    if !(ch is .Object) { return .None }
+    let channel_id = json_str(ch, "id")
+    if !valid_id(json_str(v, "id")) || !valid_id(channel_id) { return .None }
+    let encoded = v.encode()
+    if encoded.len() < 2u64 || encoded.byte(encoded.len() - 1u64) != '}' { return .None }
+    let patched = "${encoded[0..encoded.len() - 1u64].clone()},\"channel_id\":${json_string(channel_id)}}"
+    let .Ok(pv) = decode_json(patched) else { return .None }
+    Message.parse(pv)
+}
+
+/// Decoded message for lobby/game direct-message webhook events, when the data is a message object
+/// (standard message, lobby message or SDK DM message with `channel.id`).
+pub fn WebhookEvent.message(e: WebhookEvent) -> Option<Message> {
+    if !e.event_type.starts_with("LOBBY_MESSAGE_") && !e.event_type.starts_with("GAME_DIRECT_MESSAGE_") { return .None }
+    let .Some(v) = e.data_payload() else { return .None }
+    if !(v is .Object) { return .None }
+    we_parse_message(v)
+}
+
+/// Application-supplied handler for acknowledged Webhook Events.
+pub service WebhookEventHandler {
+    fn handle(e: WebhookEvent) -> Result<(), str>;
+}
+
+priv fn we_new_delivery_store(config: WebhookEventEndpointConfig) -> std.sync.Shared<std.sync.Mutex<WebhookEventDeliveryState>> {
+    std.sync.Shared.new_mutex<WebhookEventDeliveryState>(WebhookEventDeliveryState.new(config))
+}
+
+/// `pkg/http` application layer exposing `POST /webhook-events` with signature verification,
+/// bounded delivery deduplication and `204` acknowledgements. Duplicate successful deliveries
+/// return `204` without invoking the handler; an in-flight duplicate waits (bounded by the
+/// remaining response deadline) for completion or release and otherwise fails explicitly with
+/// `500` (never an empty `202`); handler failures release the reservation and return `500` so
+/// Discord's documented retries can proceed. Provide it alongside `std.sys.Host` and a
+/// [[WebhookEventHandler]]:
+///
+/// ```
+/// priv layer MyWebhookHandler: WebhookEventHandler {
+///     fn handle(e: WebhookEvent) -> Result<(), str> {
+///         // Process e.event_type / e.data_payload() without logging credentials.
+///         .Ok(())
+///     }
+/// }
+///
+/// provide { std.sys.Host, WebhookEventHttpApp(config), MyWebhookHandler } {
+///     http.serve(8080)?
+/// }
+/// ```
+pub layer WebhookEventHttpApp(config: WebhookEventEndpointConfig): http.App needs { std.sys.Clock, WebhookEventHandler } {
+    let delivery_store: std.sync.Shared<std.sync.Mutex<WebhookEventDeliveryState>> = we_new_delivery_store(config)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, WEBHOOK_EVENTS_PATH, 0u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        // Local monotonic receipt time is the only response-budget origin; the signed timestamp
+        // below is used exclusively for signature verification and freshness validation.
+        let receipt_ms = std.sys.Clock.now() / 1_000_000u64
+        if http.unmatched_response(req) is .Some(res) { return res }
+        if req.route_id() != 0u32 { return http.Response.status(404u16) }
+        let head = req.head()
+        match WebhookEventEndpointConfig.validate(config) {
+            .Ok(_) => (),
+            .Err(err) => return http.Response.empty(http_interaction_error_status(err)),
+        }
+        if head.content_length > config.max_body_bytes || req.body_bytes().len() > config.max_body_bytes {
+            return http.Response.empty(http_interaction_error_status(HttpInteractionError.BodyTooLarge))
+        }
+        let signature = req.header("x-signature-ed25519") ?? ""
+        let timestamp = req.header("x-signature-timestamp") ?? ""
+        let raw = req.body_bytes()
+        let request = WebhookEventRequest.from_bytes(signature, timestamp, raw)
+        let event = match parse_webhook_event_request(config, request, receipt_ms) {
+            .Ok(e) => e,
+            .Err(err) => return http.Response.empty(http_interaction_error_status(err)),
+        }
+        if event.ping { return http.Response.empty(204u16) }
+        let key = event.delivery_key.clone()
+        let deadline_ms = http_response_deadline_ms(receipt_ms)
+        let outcome = we_acquire_delivery_wait(delivery_store, config, key, deadline_ms)
+        match outcome {
+            WeReserveOutcome.Completed => return http.Response.empty(204u16),
+            WeReserveOutcome.Reserved => (),
+            WeReserveOutcome.Pending => return http.Response.empty(WEBHOOK_EVENTS_DUPLICATE_FAILURE_STATUS),
+            WeReserveOutcome.Failure => return http.Response.empty(WEBHOOK_EVENTS_DUPLICATE_FAILURE_STATUS),
+        }
+        let dispatch_ms = std.sys.Clock.now() / 1_000_000u64
+        if dispatch_ms >= deadline_ms {
+            let _ = std.sync.Shared.with_mutex<WebhookEventDeliveryState, bool>(delivery_store, |mut state: WebhookEventDeliveryState| -> bool {
+                we_release_state(mut state, key)
+            })
+            return http.Response.empty(WEBHOOK_EVENTS_DUPLICATE_FAILURE_STATUS)
+        }
+        match WebhookEventHandler.handle(event) {
+            .Ok(_) => {
+                let record_ms = std.sys.Clock.now() / 1_000_000u64
+                let recorded = std.sync.Shared.with_mutex<WebhookEventDeliveryState, bool>(delivery_store, |mut state: WebhookEventDeliveryState| -> bool {
+                    we_complete_state(mut state, config, key, record_ms)
+                })
+                if !recorded {
+                    let _ = std.sync.Shared.with_mutex<WebhookEventDeliveryState, bool>(delivery_store, |mut state: WebhookEventDeliveryState| -> bool {
+                        we_release_state(mut state, key)
+                    })
+                    return http.Response.empty(WEBHOOK_EVENTS_DUPLICATE_FAILURE_STATUS)
+                }
+                http.Response.empty(204u16)
+            },
+            .Err(_) => {
+                let _ = std.sync.Shared.with_mutex<WebhookEventDeliveryState, bool>(delivery_store, |mut state: WebhookEventDeliveryState| -> bool {
+                    we_release_state(mut state, key)
+                })
+                http.Response.empty(500u16)
+            },
+        }
+    }
+}

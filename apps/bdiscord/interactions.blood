@@ -8,6 +8,8 @@ namespace bdiscord;
 pub struct InteractionSeen {
     pub ids: Vec<str> = [],
     pub stamps_ms: Vec<u64> = [],
+    /// Optional opaque value stored beside each id (for example a cached HTTP response marker).
+    pub values: Vec<str> = [],
     /// How many ids are kept at most (the oldest is dropped first).
     pub cap: u64 = 64u64,
     /// How long (milliseconds) an id counts as already answered.
@@ -19,42 +21,164 @@ pub fn InteractionSeen.new() -> InteractionSeen {
     InteractionSeen {}
 }
 
+priv fn interaction_seen_live(stamp: u64, now_ms: u64, ttl_ms: u64) -> bool {
+    if now_ms < stamp { return true }
+    now_ms - stamp <= ttl_ms
+}
+
 /// Whether `id` was already recorded within the time limit (a duplicate delivery).
 pub fn InteractionSeen.has(s: InteractionSeen, id: str, now_ms: u64) -> bool {
     for i in 0u64..s.ids.len() {
         let prev: str = s.ids.get(i) ?? ""
         let stamp: u64 = s.stamps_ms.get(i) ?? 0u64
-        if prev == id && now_ms <= stamp + s.ttl_ms { return true }
+        if prev == id && interaction_seen_live(stamp, now_ms, s.ttl_ms) { return true }
     }
     false
 }
 
-/// Records `id` at `now_ms`: expired entries are dropped first, and the oldest entries are
-/// dropped when the record is over its cap.
-pub fn InteractionSeen.add(mut s: InteractionSeen, id: str, now_ms: u64) {
+/// The opaque value stored for the most recent live entry for `id`, or `.None` when absent or
+/// expired. An entry recorded with plain [[InteractionSeen.add]] has an empty value.
+pub fn InteractionSeen.value(s: InteractionSeen, id: str, now_ms: u64) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 0u64..s.ids.len() {
+        let prev: str = s.ids.get(i) ?? ""
+        let stamp: u64 = s.stamps_ms.get(i) ?? 0u64
+        if prev == id && interaction_seen_live(stamp, now_ms, s.ttl_ms) {
+            found = .Some(s.values.get(i) ?? "")
+        }
+    }
+    found
+}
+
+/// Update the stored value of a live entry for `id`. Returns false when `id` is absent or expired.
+pub fn InteractionSeen.update_value(mut s: InteractionSeen, id: str, now_ms: u64, value: str) -> bool {
+    let changed = false
+    for i in 0u64..s.ids.len() {
+        let prev: str = s.ids.get(i) ?? ""
+        let stamp: u64 = s.stamps_ms.get(i) ?? 0u64
+        if prev == id && interaction_seen_live(stamp, now_ms, s.ttl_ms) {
+            if i < s.values.len() { s.values[i] = value.clone() } else { s.values.push(value.clone()) }
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Records `id` at `now_ms` with an opaque `value`: expired entries are dropped first, and the
+/// oldest entries are dropped when the record is over its cap.
+pub fn InteractionSeen.add_with_value(mut s: InteractionSeen, id: str, now_ms: u64, value: str) {
     let keep_ids: Vec<str> = Vec.with_capacity(s.ids.len() + 1u64)
     let keep_stamps: Vec<u64> = Vec.with_capacity(s.stamps_ms.len() + 1u64)
+    let keep_values: Vec<str> = Vec.with_capacity(s.ids.len() + 1u64)
     for i in 0u64..s.ids.len() {
         let stamp: u64 = s.stamps_ms.get(i) ?? 0u64
-        if now_ms <= stamp + s.ttl_ms {
+        if interaction_seen_live(stamp, now_ms, s.ttl_ms) {
             keep_ids.push(s.ids.get(i) ?? "")
             keep_stamps.push(stamp)
+            keep_values.push(s.values.get(i) ?? "")
         }
     }
     keep_ids.push(id.clone())
     keep_stamps.push(now_ms)
+    keep_values.push(value.clone())
     if keep_ids.len() > s.cap {
         let drop_ids: Vec<str> = Vec.with_capacity(keep_ids.len() - 1u64)
         let drop_stamps: Vec<u64> = Vec.with_capacity(keep_stamps.len() - 1u64)
+        let drop_values: Vec<str> = Vec.with_capacity(keep_values.len() - 1u64)
         for i in 1u64..keep_ids.len() {
             drop_ids.push(keep_ids.get(i) ?? "")
             drop_stamps.push(keep_stamps.get(i) ?? 0u64)
+            drop_values.push(keep_values.get(i) ?? "")
         }
         keep_ids = drop_ids
         keep_stamps = drop_stamps
+        keep_values = drop_values
     }
     s.ids = keep_ids
     s.stamps_ms = keep_stamps
+    s.values = keep_values
+}
+
+/// Records `id` at `now_ms` with an empty value (Gateway delivery deduplication).
+pub fn InteractionSeen.add(mut s: InteractionSeen, id: str, now_ms: u64) {
+    s.add_with_value(id, now_ms, "")
+}
+
+/// Records `id` with `value` while preserving live entries whose stored value equals
+/// `protected_value` (for example in-flight HTTP interaction/webhook reservations). Expired
+/// non-protected entries are dropped first; when the record is at capacity, the oldest
+/// non-protected entry is evicted. Returns false without changing the record when every live
+/// slot is protected (capacity exhausted) or when a live/protected entry for `id` already exists.
+pub fn InteractionSeen.add_preserving(mut s: InteractionSeen, id: str, now_ms: u64, value: str, protected_value: str) -> bool {
+    let keep_ids: Vec<str> = Vec.with_capacity(s.ids.len() + 1u64)
+    let keep_stamps: Vec<u64> = Vec.with_capacity(s.stamps_ms.len() + 1u64)
+    let keep_values: Vec<str> = Vec.with_capacity(s.ids.len() + 1u64)
+    for i in 0u64..s.ids.len() {
+        let prev: str = s.ids.get(i) ?? ""
+        let stamp: u64 = s.stamps_ms.get(i) ?? 0u64
+        let stored: str = s.values.get(i) ?? ""
+        let protected = stored == protected_value
+        if protected || interaction_seen_live(stamp, now_ms, s.ttl_ms) {
+            if prev == id { return false }
+            keep_ids.push(prev)
+            keep_stamps.push(stamp)
+            keep_values.push(stored)
+        }
+    }
+    if keep_ids.len() >= s.cap {
+        let evict: Option<u64> = .None
+        for i in 0u64..keep_ids.len() {
+            if (keep_values.get(i) ?? "") != protected_value {
+                evict = .Some(i)
+                break
+            }
+        }
+        if evict is .Some(index) {
+            let next_ids: Vec<str> = Vec.with_capacity(keep_ids.len() - 1u64)
+            let next_stamps: Vec<u64> = Vec.with_capacity(keep_stamps.len() - 1u64)
+            let next_values: Vec<str> = Vec.with_capacity(keep_values.len() - 1u64)
+            for i in 0u64..keep_ids.len() {
+                if i == index { continue }
+                next_ids.push(keep_ids.get(i) ?? "")
+                next_stamps.push(keep_stamps.get(i) ?? 0u64)
+                next_values.push(keep_values.get(i) ?? "")
+            }
+            keep_ids = next_ids
+            keep_stamps = next_stamps
+            keep_values = next_values
+        } else {
+            return false
+        }
+    }
+    keep_ids.push(id.clone())
+    keep_stamps.push(now_ms)
+    keep_values.push(value.clone())
+    s.ids = keep_ids
+    s.stamps_ms = keep_stamps
+    s.values = keep_values
+    true
+}
+
+/// Removes every entry for `id` (for example to release an in-flight reservation after a handler
+/// failure so a legitimate retry can proceed). Returns true when at least one entry was removed.
+pub fn InteractionSeen.remove(mut s: InteractionSeen, id: str) -> bool {
+    let keep_ids: Vec<str> = []
+    let keep_stamps: Vec<u64> = []
+    let keep_values: Vec<str> = []
+    let removed = false
+    for i in 0u64..s.ids.len() {
+        if (s.ids.get(i) ?? "") == id {
+            removed = true
+            continue
+        }
+        keep_ids.push(s.ids.get(i) ?? "")
+        keep_stamps.push(s.stamps_ms.get(i) ?? 0u64)
+        keep_values.push(s.values.get(i) ?? "")
+    }
+    s.ids = keep_ids
+    s.stamps_ms = keep_stamps
+    s.values = keep_values
+    removed
 }
 
 /// Whether a deferred acknowledgement reply counts as accepted: HTTP 200 or 204, nothing else.

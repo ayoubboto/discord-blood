@@ -7,7 +7,7 @@ deterministic offline tests.
 ## CLI
 
 ```sh
-bdiscord try <command> [options] [--button|--select|--modal] [--json]
+bdiscord try <command> [options] [--button|--select|--modal|--autocomplete] [--json]
 bdiscord inspect [--json] [--app ID] [--guild ID] [--remote JSON|--remote-file PATH]
 bdiscord doctor [--json]
 ```
@@ -18,8 +18,9 @@ bdiscord doctor [--json]
 | --- | --- |
 | `--subcommand PATH` | Slash subcommand path, for example `"role add"`. |
 | `--option key=value` | Slash option; repeat for multiple options. |
-| `--button`, `--select`, `--modal` | Simulate a component interaction instead of a slash command. |
-| `--value VALUE` | Select value; repeat for multi-select input. |
+| `--button`, `--select`, `--modal`, `--autocomplete` | Simulate a component or autocomplete interaction instead of a slash command. |
+| `--focused OPTION` | Focused option name for `--autocomplete`. |
+| `--value VALUE` | Select value (repeat for multi-select input) or partial value for `--autocomplete` (at most once for autocomplete; duplicates are a usage error). |
 | `--field key=value` | Modal field; repeat for multiple fields. |
 | `--source-message ID`, `--origin-id ID` | Component source/origin ids. |
 | `--user ID`, `--guild ID`, `--channel ID` | Invoking user, guild and channel context. |
@@ -48,7 +49,8 @@ Scripts are a JSON array. Each step is an object; `kind` defaults to `slash`.
   { "kind": "slash", "name": "search", "subcommand": "items", "options": { "query": "a" } },
   { "kind": "button", "name": "confirm:1", "source_message": "10", "origin_id": "20", "user_id": "100" },
   { "kind": "select", "name": "pick:1", "values": ["a", "b"] },
-  { "kind": "modal", "name": "feedback:1", "fields": { "name": "Ada" } }
+  { "kind": "modal", "name": "feedback:1", "fields": { "name": "Ada" } },
+  { "kind": "autocomplete", "name": "search", "subcommand": "items", "focused": "query", "value": "al", "options": { "limit": "5" } }
 ]
 ```
 

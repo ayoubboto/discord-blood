@@ -147,8 +147,10 @@ pub struct Event {
     pub voice_channel_start_time_data: str = "",
     /// True when the Gateway event name is not in the documented event set.
     pub unknown: bool = false,
-    /// Bounded raw payload for unknown events only; empty for known events.
+    /// Bounded raw payload for unknown events only; empty for known events or oversized payloads.
     pub unknown_data: str = "",
+    /// True when an unknown event payload exceeded [[MAX_UNKNOWN_EVENT_BYTES]] and was not retained.
+    pub unknown_truncated: bool = false,
 }
 
 pub fn Event.option(e: Event, key: str) -> str {
@@ -529,6 +531,12 @@ pub struct Route {
     pub typed_menu: Option<fn(ContextMenuContext, StateStore) -> Result<Reply, CommandError>> = .None,
     /// Typed autocomplete handler registered with [[Client.autocomplete_typed]].
     pub typed_auto: Option<fn(CommandContext, StateStore) -> Result<Reply, CommandError>> = .None,
+    /// Declared autocomplete option names for a derived autocomplete route; empty for manual
+    /// routes that accept any focused option.
+    pub autocomplete_options: Vec<str> = [],
+    /// Subcommand/group-path scoped autocomplete metadata for derived routes; empty for manual
+    /// routes that use the flat option list or accept any focused option.
+    pub autocomplete_scopes: Vec<AutocompleteScope> = [],
     pub failure_handler: Option<fn(CommandFailure) -> str> = .None,
     pub kind: str,
     pub key: str,
@@ -1137,7 +1145,12 @@ pub fn event_from(t: str, d: std.json.Value, prefix: str) -> Option<Event> {
     }
     if !gateway_event_known(t) {
         e.unknown = true
-        e.unknown_data = d.encode()
+        let encoded = d.encode()
+        if encoded.len() > MAX_UNKNOWN_EVENT_BYTES {
+            e.unknown_truncated = true
+        } else {
+            e.unknown_data = encoded
+        }
     }
     .Some(e)
 }

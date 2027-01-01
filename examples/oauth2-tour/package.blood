@@ -1,0 +1,12 @@
+Package {
+    name: "oauth2_tour"
+    version: "0.1.0"
+    entry: "oauth2_tour.main"
+    deps: [
+        Dep {
+            name: "bdiscord"
+            source: .Path { path: "../../apps/bdiscord" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+    ]
+}

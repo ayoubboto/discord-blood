@@ -193,6 +193,54 @@ pub fn command_option_opt_mentionable(ctx: CommandContext, name: str) -> Result<
     }
 }
 
+pub fn command_option_resolved_user(ctx: CommandContext, name: str) -> Result<User, CommandError> {
+    ctx.options.resolved_user(name)
+}
+
+pub fn command_option_opt_resolved_user(ctx: CommandContext, name: str) -> Result<Option<User>, CommandError> {
+    ctx.options.optional_resolved_user(name)
+}
+
+pub fn command_option_resolved_member(ctx: CommandContext, name: str) -> Result<Member, CommandError> {
+    ctx.options.resolved_member(name)
+}
+
+pub fn command_option_opt_resolved_member(ctx: CommandContext, name: str) -> Result<Option<Member>, CommandError> {
+    ctx.options.optional_resolved_member(name)
+}
+
+pub fn command_option_resolved_channel(ctx: CommandContext, name: str) -> Result<Channel, CommandError> {
+    ctx.options.resolved_channel(name)
+}
+
+pub fn command_option_opt_resolved_channel(ctx: CommandContext, name: str) -> Result<Option<Channel>, CommandError> {
+    ctx.options.optional_resolved_channel(name)
+}
+
+pub fn command_option_resolved_role(ctx: CommandContext, name: str) -> Result<Role, CommandError> {
+    ctx.options.resolved_role(name)
+}
+
+pub fn command_option_opt_resolved_role(ctx: CommandContext, name: str) -> Result<Option<Role>, CommandError> {
+    ctx.options.optional_resolved_role(name)
+}
+
+pub fn command_option_resolved_message(ctx: CommandContext, name: str) -> Result<Message, CommandError> {
+    ctx.options.resolved_message(name)
+}
+
+pub fn command_option_opt_resolved_message(ctx: CommandContext, name: str) -> Result<Option<Message>, CommandError> {
+    ctx.options.optional_resolved_message(name)
+}
+
+pub fn command_option_resolved_attachment(ctx: CommandContext, name: str) -> Result<Attachment, CommandError> {
+    ctx.options.resolved_attachment(name)
+}
+
+pub fn command_option_opt_resolved_attachment(ctx: CommandContext, name: str) -> Result<Option<Attachment>, CommandError> {
+    ctx.options.optional_resolved_attachment(name)
+}
+
 priv fn decl_choice_match_str(raw: str, value: str) -> bool {
     if raw.trim().len() == 0u64 { return true }
     for part in raw.split(",") {
@@ -370,12 +418,69 @@ pub fn command_unknown_subcommand(ctx: CommandContext) -> CommandError {
         command_option_role, command_option_opt_role,
         command_option_attachment, command_option_opt_attachment,
         command_option_mentionable, command_option_opt_mentionable,
+        command_option_resolved_user, command_option_opt_resolved_user,
+        command_option_resolved_member, command_option_opt_resolved_member,
+        command_option_resolved_channel, command_option_opt_resolved_channel,
+        command_option_resolved_role, command_option_opt_resolved_role,
+        command_option_resolved_message, command_option_opt_resolved_message,
+        command_option_resolved_attachment, command_option_opt_resolved_attachment,
         command_unknown_subcommand,
     ],
 )
 pub trait Command {
     fn command_spec() -> Result<ApplicationCommandSpec, str>;
     fn from_context(ctx: CommandContext) -> Result<Self, CommandError>;
+}
+
+/// Attributes accepted by `@derive(bdiscord.ContextMenu)` on an empty declaration struct:
+/// `kind` (`"user"` or `"message"`, required), `name` (defaults to the declaration name),
+/// `permission` (integer bitfield) or `permissions` (comma-separated permission names), `nsfw`,
+/// `contexts`, `integration_types`, `name_localizations`.
+pub struct ContextMenuAttrs {
+    pub name: str = "",
+    pub kind: str = "",
+    pub permission: i64 = 0,
+    pub permissions: str = "",
+    pub nsfw: bool = false,
+    pub contexts: str = "",
+    pub integration_types: str = "",
+    pub name_localizations: str = "",
+}
+
+/// A USER/MESSAGE context-menu declaration. Implemented by `@derive(bdiscord.ContextMenu)` on an
+/// empty struct; register with [[Client.context_menu_decl]] or
+/// [[CommandModule.context_menu_decl]] to reuse typed context-menu policies.
+@deriver(derive_context_menu, attrs: ContextMenuAttrs, uses: [command_spec_from_json])
+pub trait ContextMenu {
+    fn context_menu_spec() -> Result<ApplicationCommandSpec, str>;
+}
+
+/// Register a derived USER or MESSAGE context menu on a client with the default policy.
+pub fn Client.context_menu_decl<T: ContextMenu>(mut bot: Client, handler: fn(ContextMenuContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    bot.context_menu_decl_policy<T>(CommandPolicy {}, handler)
+}
+
+/// Register a derived USER or MESSAGE context menu on a client with route-level policy.
+pub fn Client.context_menu_decl_policy<T: ContextMenu>(mut bot: Client, policy: CommandPolicy, handler: fn(ContextMenuContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    let spec = match T.context_menu_spec() {
+        .Ok(s) => s,
+        .Err(reason) => return .Err(reason),
+    }
+    bot.context_menu_spec_typed(spec, policy, handler)
+}
+
+/// Register a derived USER or MESSAGE context menu on a module with the default policy.
+pub fn CommandModule.context_menu_decl<T: ContextMenu>(mut m: CommandModule, handler: fn(ContextMenuContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    m.context_menu_decl_policy<T>(CommandPolicy {}, handler)
+}
+
+/// Register a derived USER or MESSAGE context menu on a module with route-level policy.
+pub fn CommandModule.context_menu_decl_policy<T: ContextMenu>(mut m: CommandModule, policy: CommandPolicy, handler: fn(ContextMenuContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    let spec = match T.context_menu_spec() {
+        .Ok(s) => s,
+        .Err(reason) => { m.invalid = true; return .Err(reason) },
+    }
+    m.context_menu_spec_typed(spec, policy, handler)
 }
 
 /// Register a derived command on a client with the default policy.
@@ -406,17 +511,131 @@ pub fn CommandModule.command_decl_policy<T: Command>(mut m: CommandModule, polic
     m.command_spec_typed(spec, policy, handler)
 }
 
-priv fn command_options_have_autocomplete(options: Vec<ApplicationCommandOption>) -> bool {
+priv fn command_collect_autocomplete_names(options: Vec<ApplicationCommandOption>, mut out: Vec<str>) {
     for i in 0..options.len() {
-        if options[i].autocomplete { return true }
-        if command_options_have_autocomplete(options[i].options) { return true }
+        if options[i].autocomplete {
+            let name = options[i].name.clone()
+            let seen = for j in 0..out.len() { if out[j] == name { break true } } else { false }
+            if !seen { out.push(name) }
+        }
+        if options[i].options.len() > 0u64 {
+            command_collect_autocomplete_names(options[i].options, mut out)
+        }
+    }
+}
+
+/// Names of options declared with `autocomplete: true`, including nested subcommand/group options.
+pub fn command_autocomplete_option_names(spec: ApplicationCommandSpec) -> Vec<str> {
+    let out: Vec<str> = []
+    command_collect_autocomplete_names(spec.options, mut out)
+    out
+}
+
+/// Declared autocomplete option names scoped to one subcommand/group path (`""` for a command
+/// without subcommands). Paths are whitespace-normalized single-space token sequences.
+@derive(std.Eq, std.Show)
+pub struct AutocompleteScope {
+    pub path: str = "",
+    pub options: Vec<str> = [],
+}
+
+pub fn autocomplete_normalize_path(path: str) -> str {
+    let out = std.text.with_capacity(path.len())
+    let i: u64 = 0u64
+    while i < path.len() {
+        while i < path.len() && path.byte(i) <= 32u8 { i += 1u64 }
+        let start = i
+        while i < path.len() && path.byte(i) > 32u8 { i += 1u64 }
+        if i > start {
+            if out.len() > 0u64 { out.push(" ") }
+            out.push(path[start..i].clone())
+        }
+    }
+    out
+}
+
+/// Build declared autocomplete metadata scoped to the actual subcommand/group path. Commands
+/// without subcommands use one scope with path `""`; enum subcommands/groups include a scope for
+/// every subcommand path (including paths whose autocomplete option list is empty) so focused
+/// options cannot leak across subcommands.
+pub fn command_autocomplete_scopes(spec: ApplicationCommandSpec) -> Vec<AutocompleteScope> {
+    let has_subcommands = for i in 0..spec.options.len() {
+        if spec.options[i].kind == COMMAND_OPTION_SUB_COMMAND || spec.options[i].kind == COMMAND_OPTION_SUB_COMMAND_GROUP {
+            break true
+        }
+    } else { false }
+    if !has_subcommands {
+        let names = command_autocomplete_option_names(spec)
+        if names.len() == 0u64 { return [] }
+        return [AutocompleteScope { path: "", options: names }]
+    }
+    let scopes: Vec<AutocompleteScope> = []
+    for i in 0..spec.options.len() {
+        let option = spec.options[i].clone()
+        if option.kind == COMMAND_OPTION_SUB_COMMAND {
+            let names: Vec<str> = []
+            command_collect_autocomplete_names(option.options, mut names)
+            scopes.push(AutocompleteScope { path: autocomplete_normalize_path(option.name), options: names })
+        } else if option.kind == COMMAND_OPTION_SUB_COMMAND_GROUP {
+            for j in 0..option.options.len() {
+                let child = option.options[j].clone()
+                if child.kind == COMMAND_OPTION_SUB_COMMAND {
+                    let names: Vec<str> = []
+                    command_collect_autocomplete_names(child.options, mut names)
+                    scopes.push(AutocompleteScope {
+                        path: autocomplete_normalize_path("${option.name} ${child.name}"),
+                        options: names,
+                    })
+                }
+            }
+        }
+    }
+    scopes
+}
+
+/// Look up scoped option names for `subcommand`. Returns `.None` when the route has no scoped
+/// metadata (manual flat-option or unrestricted route), `.Some(options)` for a matching path and
+/// `.Some([])` when scoped metadata exists but no subcommand path matches.
+pub fn autocomplete_scoped_options(scopes: Vec<AutocompleteScope>, subcommand: str) -> Option<Vec<str>> {
+    if scopes.len() == 0u64 { return .None }
+    let want = autocomplete_normalize_path(subcommand)
+    for i in 0..scopes.len() {
+        if autocomplete_normalize_path(scopes[i].path) == want {
+            return .Some(scopes[i].options.clone())
+        }
+    }
+    .Some([])
+}
+
+/// Whether a route's declared autocomplete metadata accepts the event's focused option. Routes
+/// with no declared metadata preserve the legacy/manual behavior of accepting any focus.
+pub fn route_autocomplete_options_for_event(r: Route, e: Event) -> Vec<str> {
+    if r.autocomplete_scopes.len() > 0u64 {
+        match autocomplete_scoped_options(r.autocomplete_scopes, e.subcommand) {
+            .Some(options) => options,
+            .None => [],
+        }
+    } else {
+        r.autocomplete_options.clone()
+    }
+}
+
+pub fn route_autocomplete_focus_valid(r: Route, e: Event) -> bool {
+    let declared = r.autocomplete_scopes.len() > 0u64 || r.autocomplete_options.len() > 0u64
+    if !declared { return true }
+    if e.focused.len() == 0u64 { return false }
+    let options = route_autocomplete_options_for_event(r, e)
+    for i in 0..options.len() {
+        if options[i] == e.focused { return true }
     }
     false
 }
 
 /// Register a derived command and a typed autocomplete callback on a client. The command must
 /// declare at least one option with `autocomplete: true`; the callback receives a
-/// `CommandContext` with `focused_option()`/`focused_value()` helpers. Existing manual
+/// `CommandContext` with `focused_option()`/`focused_value()` and declared-option metadata.
+/// Callback selection is explicit because Blood 0.0.30 attribute structs cannot hold function
+/// values; the derive generates the command spec and autocomplete option metadata, while manual
 /// `Client.on("autocomplete", ...)` routes remain supported.
 pub fn Client.command_decl_autocomplete<T: Command>(mut bot: Client, handler: fn(CommandContext, StateStore) -> Result<Reply, CommandError>, autocomplete: fn(CommandContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
     bot.command_decl_autocomplete_policy<T>(CommandPolicy {}, handler, autocomplete)
@@ -428,9 +647,11 @@ pub fn Client.command_decl_autocomplete_policy<T: Command>(mut bot: Client, poli
         .Ok(s) => s,
         .Err(reason) => return .Err(reason),
     }
-    if !command_options_have_autocomplete(spec.options) {
+    let auto_options = command_autocomplete_option_names(spec)
+    if auto_options.len() == 0u64 {
         return .Err("command has no autocomplete options")
     }
+    let auto_scopes = command_autocomplete_scopes(spec)
     for r in bot.routes.view_of() {
         if r.kind == "autocomplete" && r.key == spec.name && r.typed_auto is .Some(_) {
             return .Err("duplicate autocomplete route")
@@ -438,7 +659,7 @@ pub fn Client.command_decl_autocomplete_policy<T: Command>(mut bot: Client, poli
     }
     let name = spec.name.clone()
     bot.command_spec_typed(spec, policy, handler)?
-    bot.autocomplete_typed(name, autocomplete)
+    bot.autocomplete_typed_scopes(name, auto_options, auto_scopes, autocomplete)
 }
 
 /// Register a derived command and typed autocomplete callback on a module.
@@ -452,10 +673,12 @@ pub fn CommandModule.command_decl_autocomplete_policy<T: Command>(mut m: Command
         .Ok(s) => s,
         .Err(reason) => { m.invalid = true; return .Err(reason) },
     }
-    if !command_options_have_autocomplete(spec.options) {
+    let auto_options = command_autocomplete_option_names(spec)
+    if auto_options.len() == 0u64 {
         m.invalid = true
         return .Err("command has no autocomplete options")
     }
+    let auto_scopes = command_autocomplete_scopes(spec)
     for r in m.routes.view_of() {
         if r.kind == "autocomplete" && r.key == spec.name {
             m.invalid = true
@@ -464,7 +687,7 @@ pub fn CommandModule.command_decl_autocomplete_policy<T: Command>(mut m: Command
     }
     let name = spec.name.clone()
     m.command_spec_typed(spec, policy, handler)?
-    m.autocomplete_typed(name, autocomplete)
+    m.autocomplete_typed_scopes(name, auto_options, auto_scopes, autocomplete)
 }
 
 // ---------------------------------------------------------------------------
@@ -663,8 +886,14 @@ priv fn decl_type_of(s: std.meta.Schema, ty: std.meta.Ty) -> Option<DeclType> fa
                 .Some(DeclType { kind: inner.kind, base: inner.base.clone(), optional: true })
             } else if path == "bdiscord.UserRef" {
                 .Some(DeclType { kind: COMMAND_OPTION_USER, base: "user", optional: false })
+            } else if path == "bdiscord.User" {
+                .Some(DeclType { kind: COMMAND_OPTION_USER, base: "resolved_user", optional: false })
+            } else if path == "bdiscord.Member" {
+                .Some(DeclType { kind: COMMAND_OPTION_USER, base: "resolved_member", optional: false })
             } else if path == "bdiscord.ChannelRef" {
                 .Some(DeclType { kind: COMMAND_OPTION_CHANNEL, base: "channel", optional: false })
+            } else if path == "bdiscord.Channel" {
+                .Some(DeclType { kind: COMMAND_OPTION_CHANNEL, base: "resolved_channel", optional: false })
             } else if path == "bdiscord.Role" {
                 .Some(DeclType { kind: COMMAND_OPTION_ROLE, base: "role", optional: false })
             } else if path == "bdiscord.Attachment" {
@@ -1060,6 +1289,54 @@ priv fn decl_enum_parse(mut b: std.meta.Builder, s: std.meta.Schema, variants: V
         }
     }
     tail
+}
+
+priv fn decl_context_menu_json(s: std.meta.Schema, info: std.meta.DefInfo, attrs: Vec<std.meta.AttrArg>) -> str fails { std.meta.Refused } {
+    let kind = std.meta.attr_str(attrs, "kind", "")?
+    let kind_id: u64 = if kind == "user" { COMMAND_TYPE_USER } else if kind == "message" { COMMAND_TYPE_MESSAGE } else {
+        fail std.meta.Refused { field: info.name.clone(), reason: "ContextMenu requires kind: \"user\" or \"message\"" }
+    }
+    let raw_name = std.meta.attr_str(attrs, "name", "")?
+    let name = if raw_name.len() > 0u64 { raw_name } else { info.name.clone() }
+    let out = std.text.with_capacity(192u64 + name.len())
+    out.push("{\"type\":${kind_id},\"name\":${decl_escape(name)}")
+    let permission = decl_permission_attr(attrs, info.name)?
+    if permission > 0i64 { out.push(",\"default_member_permissions\":\"${permission}\"") }
+    if std.meta.attr_bool(attrs, "nsfw")? { out.push(",\"nsfw\":true") }
+    let contexts = std.meta.attr_str(attrs, "contexts", "")?
+    if contexts.trim().len() > 0u64 { out.push(",\"contexts\":${decl_int_list_json(contexts, info.name)?}") }
+    let integrations = std.meta.attr_str(attrs, "integration_types", "")?
+    if integrations.trim().len() > 0u64 { out.push(",\"integration_types\":${decl_int_list_json(integrations, info.name)?}") }
+    let name_locs = decl_localizations_json(std.meta.attr_str(attrs, "name_localizations", "")?, info.name)?
+    if name_locs.len() > 0u64 { out.push(",\"name_localizations\":${name_locs}") }
+    out.push("}")
+    out
+}
+
+@budget(max_steps: 500000)
+pub fn derive_context_menu(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let info = std.meta.def_info(s, s.target)
+        let attrs = std.meta.def_attrs(s, s.target)
+        match info.shape {
+            std.meta.DefShape.Struct { linear: false, fields } => {
+                if fields.len() != 0u64 {
+                    fail std.meta.Refused { field: info.name.clone(), reason: "ContextMenu declarations must be empty structs; target data is read from ContextMenuContext" }
+                }
+            },
+            _ => fail std.meta.Refused { field: info.name.clone(), reason: "ContextMenu expects a non-linear empty struct" },
+        }
+        let json = decl_context_menu_json(s, info, attrs)?
+        let spec_fn = std.meta.declared_use(s, "bdiscord.command_spec_from_json")?
+        let b = std.meta.builder(s)
+        let body = quote { $spec_fn($json) }
+        let fns: Vec<std.meta.ImplFn> = [
+            std.meta.ImplFn { name: "context_menu_spec", overflow: std.meta.OverflowMode.Default, body },
+        ]
+        std.meta.emit(b, fns)
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
 }
 
 @budget(max_steps: 4000000)
