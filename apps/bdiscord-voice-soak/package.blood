@@ -4,7 +4,7 @@
 /// benchmarks remain separate in `apps/bdiscord-voice-audio-bench`.
 Package {
     name: "bdiscord_voice_soak"
-    version: "0.18.0"
+    version: "0.19.0"
     entry: "bdiscord_voice_soak.main"
     src: "."
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]

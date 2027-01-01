@@ -4,7 +4,7 @@
 /// FFmpeg decoding on synthetic local fixtures. No Discord connection or user audio is involved.
 Package {
     name: "bdiscord_voice_audio_bench"
-    version: "0.18.0"
+    version: "0.19.0"
     entry: "bdiscord_voice_audio_bench.main"
     src: "."
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]

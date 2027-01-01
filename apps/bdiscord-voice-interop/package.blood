@@ -2,7 +2,7 @@
 /// and libopus providers with pure-Blood media transport and real localhost UDP.
 Package {
     name: "bdiscord_voice_interop"
-    version: "0.18.0"
+    version: "0.19.0"
     src: "."
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [

@@ -6,7 +6,7 @@
 /// the library is missing, incompatible or fails to encode/decode.
 Package {
     name: "bdiscord_voice_opus"
-    version: "0.18.0"
+    version: "0.19.0"
     src: "."
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [

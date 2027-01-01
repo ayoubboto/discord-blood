@@ -1,6 +1,6 @@
 Package {
     name: "voice_audio"
-    version: "0.18.0"
+    version: "0.19.0"
     entry: "voice_audio.main"
     deps: [
         Dep {
