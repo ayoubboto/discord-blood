@@ -146,19 +146,23 @@ priv fn run_control_bit(shard_id: u64) -> Option<u64> {
 /// for the first request while no request was pending for that shard.
 pub fn RunControl.request_shard_restart(c: RunControl, shard_id: u64) -> bool {
     let .Some(bit) = run_control_bit(shard_id) else { return false }
+    rc_lock(c)
     let cur = c.restart_mask.load(std.sync.Ordering.Acquire)
-    if (cur & bit) != 0u64 { return false }
-    let (old, _) = c.restart_mask.compare_exchange(cur, cur | bit, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
-    if old == cur { return true }
-    // Conservative retry on contention: the bit is already set if another caller won.
-    return false
+    if (cur & bit) != 0u64 {
+        rc_unlock(c)
+        return false
+    }
+    c.restart_mask.store(cur | bit, std.sync.Ordering.Release)
+    rc_unlock(c)
+    true
 }
 
 pub fn RunControl.clear_shard_restart(c: RunControl, shard_id: u64) {
     let .Some(bit) = run_control_bit(shard_id) else { return }
+    rc_lock(c)
     let cur = c.restart_mask.load(std.sync.Ordering.Acquire)
-    if (cur & bit) == 0u64 { return }
-    let _ = c.restart_mask.compare_exchange(cur, cur ^ bit, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+    if (cur & bit) != 0u64 { c.restart_mask.store(cur ^ bit, std.sync.Ordering.Release) }
+    rc_unlock(c)
 }
 
 pub fn RunControl.shard_restart_requested(c: RunControl, shard_id: u64) -> bool {
@@ -166,18 +170,28 @@ pub fn RunControl.shard_restart_requested(c: RunControl, shard_id: u64) -> bool 
     (c.restart_mask.load(std.sync.Ordering.Acquire) & bit) != 0u64
 }
 
+/// Marks a shard ready only when no restart is pending for it. A stale generation cannot
+/// satisfy a newer restart because readiness is gated on the restart bit under the transition
+/// lock and the coordinator clears readiness after requesting the restart.
 pub fn RunControl.mark_shard_ready(c: RunControl, shard_id: u64) {
     let .Some(bit) = run_control_bit(shard_id) else { return }
+    rc_lock(c)
+    let restart = c.restart_mask.load(std.sync.Ordering.Acquire)
+    if (restart & bit) != 0u64 {
+        rc_unlock(c)
+        return
+    }
     let cur = c.ready_mask.load(std.sync.Ordering.Acquire)
-    if (cur & bit) != 0u64 { return }
-    let _ = c.ready_mask.compare_exchange(cur, cur | bit, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+    if (cur & bit) == 0u64 { c.ready_mask.store(cur | bit, std.sync.Ordering.Release) }
+    rc_unlock(c)
 }
 
 pub fn RunControl.clear_shard_ready(c: RunControl, shard_id: u64) {
     let .Some(bit) = run_control_bit(shard_id) else { return }
+    rc_lock(c)
     let cur = c.ready_mask.load(std.sync.Ordering.Acquire)
-    if (cur & bit) == 0u64 { return }
-    let _ = c.ready_mask.compare_exchange(cur, cur ^ bit, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+    if (cur & bit) != 0u64 { c.ready_mask.store(cur ^ bit, std.sync.Ordering.Release) }
+    rc_unlock(c)
 }
 
 pub fn RunControl.shard_ready(c: RunControl, shard_id: u64) -> bool {

@@ -831,6 +831,8 @@ priv fn listen_loop_controlled_presence_bridge(bot: Client, token: str, seconds:
                 },
             }
         }
+        // Disconnect/reconnect/failed attempt is no longer ready; clear readiness before close/backoff.
+        control.clear_shard_ready(bot.shard_id)
         let reason = exit_disconnect(disc)
         machine.note_disconnect(reason)
         if closes_normally(reason) {
@@ -1178,6 +1180,8 @@ priv fn listen_loop_effectful_controlled_presence_bridge(bot: Client, token: str
                 },
             }
         }
+        // Disconnect/reconnect/failed attempt is no longer ready; clear readiness before close/backoff.
+        control.clear_shard_ready(bot.shard_id)
         let reason = exit_disconnect(disc)
         machine.note_disconnect(reason)
         if closes_normally(reason) {
