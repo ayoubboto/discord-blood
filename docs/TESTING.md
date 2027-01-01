@@ -8,34 +8,40 @@
 
 | Line | Source unique tests | Pure/offline source | Strict native source | Executed in this correction batch |
 | --- | --- | --- | --- | --- |
-| Unreleased `v0.19.0-preview` development (PRs #38–#47) | **1009** | **987** | **22** | Focused `v019` regression **54/54 passed** after the Command-trait compatibility fix; prior consolidated pure/offline lane **986/986 passed**; strict native **22 not rerun**; **no claim of 1009 passing** |
+| Unreleased `v0.19.0-preview` development (PRs #38–#47) | **1011** | **989** | **22** | Focused `v019` regression **56/56 passed** after the local-receipt deadline correction; prior consolidated pure/offline lane **986/986 passed**; strict native **22 not rerun**; **no claim of 1011 passing** |
 
-- **Correction results:** 38-package `blood check` ok and `blood lint` 0 findings after the final
-  Command-trait compatibility correction. Source inventory recalculated by listing the same CI
-  package selectors: **987 pure/offline + 22 strict native = 1009 unique** (published
-  `v0.18.0-preview` was 955 unique = 933 pure/offline + 22 strict native; the unreleased batch adds
-  54 new pure/offline tests, including review regressions for #38–#47, OAuth2 callback
+- **Correction results:** 38-package `blood check` ok and `blood lint` 0 findings after the local
+  receipt response-budget correction. Source inventory recalculated by listing the same CI package
+  selectors: **989 pure/offline + 22 strict native = 1011 unique** (published `v0.18.0-preview`
+  was 955 unique = 933 pure/offline + 22 strict native; the unreleased batch adds 56 new
+  pure/offline tests, including review regressions for #38–#47, OAuth2 callback
   validation/endpoints/redaction, scoped autocomplete metadata and effectful prechecks plus legacy
   manual `Command` trait compatibility, direct pagination hard limits/member dedupe/timestamp ties,
-  structured-error hardening and final HTTP-interaction/Webhook-Events
-  duplicate-wait/explicit-failure semantics). The final correction was verified with focused
-  `v019` regression **54/54 passed**, workspace check/lint and an independent consumer compile
-  using the original v0.18.0 `Command` trait contract; the previous consolidated pure/offline lane
-  passed **986/986** before the added compatibility regression. No benchmark campaign, soak,
-  native-provider consumer run or live Discord operation was performed for this correction batch.
+  structured-error hardening and HTTP-interaction/Webhook-Events local-receipt duplicate-wait
+  deadline regressions for accepted future/past/normal timestamps, exhausted budgets and
+  completion within budget). The final correction was verified with focused `v019` regression
+  **56/56 passed**, workspace check/lint and the earlier independent consumer compile using the
+  original v0.18.0 `Command` trait contract; the previous consolidated pure/offline lane passed
+  **986/986** before the added regressions and final consolidated verification is run on the final
+  integrated candidate. No benchmark campaign, soak, native-provider consumer run or live Discord
+  operation was performed for this correction batch.
 - **Review corrections covered:** #38 MESSAGE-menu snapshot kind guard; #39 guild/parent message
   scope cleanup after channel/thread cache eviction; #40 bounded HTTP interaction duplicate
   suppression (cached replay, no empty 202 responses, bounded waiting during concurrent pending
-  handlers up to the remaining 3-second response deadline with explicit 500 failure, explicit
-  failure for oversized cached responses/capacity exhaustion/completion-recording failures,
-  protected pending reservations, replay-window retention, body-limit precheck and narrowed mutex
-  scope); #42 official SDK DM (`channel.id` fallback without duplicate `channel_id`) and
-  lobby-delete payload shapes without weakening `Message.parse`, documented ISO8601 timestamp
-  validation, bounded delivery-state deduplication (204 confirmed success and duplicate success,
-  no 202 pending acknowledgement, bounded waiting or explicit 500 failure for pending deliveries,
-  protected pending reservations/capacity handling, completion-recording failure release, failure
-  release for legitimate retries, 660 s retention > 10-minute retry window) and explicit delivery
-  limitations; #43 public-client PKCE enforcement, `role_connections.write` rejection for
+  handlers up to the remaining 3-second response budget measured from local monotonic receipt
+  time with clock readings refreshed after validation/locks/waiting and explicit 500 failure on
+  expiry, explicit failure for oversized cached responses/capacity exhaustion/completion-recording
+  failures, protected pending reservations, replay-window retention, body-limit precheck and
+  narrowed mutex scope, with deterministic regressions for accepted future/past/normal timestamps
+  and exhausted budgets); #42 official SDK DM (`channel.id` fallback without duplicate
+  `channel_id`) and lobby-delete payload shapes without weakening `Message.parse`, documented
+  ISO8601 timestamp validation, bounded delivery-state deduplication (204 confirmed success and
+  duplicate success, no 202 pending acknowledgement, local-monotonic-receipt bounded waiting or
+  explicit 500 failure for pending deliveries with expired budgets failing promptly, protected
+  pending reservations/capacity handling, completion-recording failure release, failure release
+  for legitimate retries, 660 s retention > 10-minute retry window, plus accepted future/past/
+  normal timestamp and exhausted-budget regressions) and explicit delivery limitations; #43
+  public-client PKCE enforcement, `role_connections.write` rejection for
   public/PKCE flows, authorization callback query validation, redaction before truncation and
   `/oauth2/@me` / `/oauth2/applications/@me` helpers; #44 restored the original v0.18.0 `Command`
   trait contract (`command_spec()` and `from_context(ctx)` only, no required autocomplete method),
