@@ -30,24 +30,38 @@ expiry are rejected as `expired`. Allocation failures fail closed without mutati
 ## Shared IDENTIFY budget
 
 `identify_configure` stores shard count, normalized concurrency width (1-64), remaining session
-starts, reset timing and one next-slot timestamp per bucket. `identify_reserve` atomically:
+starts, reset timing and one next-slot timestamp per bucket. `identify_refresh` accepts a
+discovery update only when the captured discovery/configuration generation exactly matches;
+per-bucket slots are preserved and successful refresh increments that generation. Reservations
+do not change the discovery generation.
 
+`identify_reserve(lease_name, owner, fence, shard_index, expected_generation, now_ms)`
+atomically:
+
+- requires a live lease record whose owner and fence exactly match the presented
+  `(lease_name, owner, fence)`; missing, stale-owner and expired leases are rejected without
+  consuming permit budget;
+- requires `shard_index < shard_count` and an exact `expected_generation` match (0 is never a
+  wildcard);
 - enforces the remaining session-start budget,
 - spaces reservations in the same bucket by 5100 ms,
 - returns `bucket_wait` with a deterministic wait time when a bucket is busy,
-- rejects requests carrying a stale generation,
-- increments the budget generation on successful reservations.
+- returns `exhausted` when remaining is zero; passing `reset_at_ms` does not automatically
+  restore remaining, so callers must call `identify_refresh` with the exact current generation.
 
-`identify_refresh` accepts a discovery update only when the captured generation still matches;
-per-bucket slots are preserved. RESUME remains exempt from consuming permits at the Gateway
-layer.
+All rejected reservations leave remaining permits, bucket slots and generation unchanged.
+RESUME remains exempt from consuming permits at the Gateway layer.
 
 ## In-memory reference provider
 
 `SharedStateStore` is a bounded, mutex-protected in-memory store with:
 
-- Lease records, a single IDENTIFY budget record, and at most 256 bounded key/value entries
-  (128-byte keys, 16 KiB values) with TTL and compare-and-swap versions.
+- At most `SHARED_LEASE_MAX_RECORDS` (256) distinct lease records; expired records are
+  reclaimed on acquisition and diagnostics, and new distinct acquisitions fail closed with
+  `capacity` when live records fill the bound.
+- A single IDENTIFY budget record and at most 256 bounded key/value entries (128-byte keys,
+  16 KiB values) with TTL and compare-and-swap versions. `state_delete` requires a nonzero
+  matching `expected_version`; version 0 is not an unconditional delete.
 - `SharedStateProvider.Memory(store)` layer delegating the service contract to a store handle.
 - `set_fault` deterministic injection (`unavailable` and similar labels) for contract tests;
   operations fail closed and diagnostics report the fault. Clearing the fault restores access
@@ -65,15 +79,17 @@ and failure defaults are derived from our own SDK (`rate_limits.blood`, `limits.
 `ratelimit.blood`) in
 [V020-SHARED-STATE-PROPOSAL.md](V020-SHARED-STATE-PROPOSAL.md).
 
-**Known foundation gaps to close in later work:** `identify_reserve`/`identify_refresh` do
-not yet carry or verify a lease owner/fence, `identify_configure` is not lease-gated, there is
-no coordinator-fenced rolling-restart issuance operation, lease-loss socket abort/session-clear
-behavior is not wired into the supervisor/Gateway paths, and the in-memory store does not
-enforce clock-skew bounds beyond caller-supplied `now_ms`. See the proposal's "Relationship to
-the implemented second-batch foundation" section for the required semantics.
+**Known foundation gaps to close in later work:** `identify_refresh` and `identify_configure`
+are not yet lease-gated, there is no coordinator-fenced rolling-restart issuance operation,
+shared rate-limit provider coordination is not implemented, lease-loss socket
+abort/session-clear behavior is not wired into the supervisor/Gateway paths, and the in-memory
+store does not enforce clock-skew bounds beyond caller-supplied `now_ms`. See the proposal's
+"Relationship to the implemented second-batch foundation" section for the required semantics.
 
 ## Deterministic contract tests
 
-`shared_state_tests.blood` covers lease ownership, expiry and stale fencing, scheduler
-leadership, IDENTIFY bucket spacing/generation/refresh/exhaustion, bounded expiring CAS state,
-fault injection, secret-free diagnostics and the in-memory service layer.
+`shared_state_tests.blood` covers lease ownership, expiry, stale fencing, the bounded lease
+record cap and expired-record reclamation, scheduler leadership, lease-fenced IDENTIFY
+reservations and generation/refresh/exhaustion semantics, invalid shard rejection, bounded
+expiring CAS state with versioned deletes, fault injection, secret-free diagnostics and the
+in-memory service layer.
