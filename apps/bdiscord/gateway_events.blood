@@ -506,6 +506,71 @@ pub fn gateway_intent_privileged(bit: u64) -> bool {
 /// Unknown Gateway events retain at most this many bytes of encoded payload.
 pub const MAX_UNKNOWN_EVENT_BYTES: u64 = 65_536u64;
 
+/// Per-resource cache policy for the Gateway snapshot cache. Defaults preserve the historical
+/// caps, no-expiry TTLs and oldest-first eviction.
+@derive(std.Eq, std.Show)
+pub struct GatewayCacheConfig {
+    pub guilds: CachePolicy = CachePolicy { cap: 128u64, ttl_ms: 0u64, eviction: CacheEviction.Oldest },
+    pub channels: CachePolicy = CachePolicy { cap: 512u64, ttl_ms: 0u64, eviction: CacheEviction.Oldest },
+    pub threads: CachePolicy = CachePolicy { cap: 512u64, ttl_ms: 0u64, eviction: CacheEviction.Oldest },
+    pub roles: CachePolicy = CachePolicy { cap: 512u64, ttl_ms: 0u64, eviction: CacheEviction.Oldest },
+    pub members: CachePolicy = CachePolicy { cap: 1024u64, ttl_ms: 0u64, eviction: CacheEviction.Oldest },
+    pub messages: CachePolicy = CachePolicy { cap: 512u64, ttl_ms: 0u64, eviction: CacheEviction.Oldest },
+    pub presences: CachePolicy = CachePolicy { cap: 1024u64, ttl_ms: 0u64, eviction: CacheEviction.Oldest },
+    pub voice_states: CachePolicy = CachePolicy { cap: 1024u64, ttl_ms: 0u64, eviction: CacheEviction.Oldest },
+    pub scheduled_events: CachePolicy = CachePolicy { cap: 256u64, ttl_ms: 0u64, eviction: CacheEviction.Oldest },
+    pub automod_rules: CachePolicy = CachePolicy { cap: 256u64, ttl_ms: 0u64, eviction: CacheEviction.Oldest },
+    pub invites: CachePolicy = CachePolicy { cap: 256u64, ttl_ms: 0u64, eviction: CacheEviction.Oldest },
+    pub command_permissions: CachePolicy = CachePolicy { cap: 256u64, ttl_ms: 0u64, eviction: CacheEviction.Oldest },
+}
+
+pub fn GatewayCacheConfig.default() -> GatewayCacheConfig { GatewayCacheConfig {} }
+
+pub fn GatewayCacheConfig.validate(cfg: GatewayCacheConfig) -> Result<(), str> {
+    if CachePolicy.validate(cfg.guilds) is .Err(r) { return .Err("guilds: ${r}") }
+    if CachePolicy.validate(cfg.channels) is .Err(r) { return .Err("channels: ${r}") }
+    if CachePolicy.validate(cfg.threads) is .Err(r) { return .Err("threads: ${r}") }
+    if CachePolicy.validate(cfg.roles) is .Err(r) { return .Err("roles: ${r}") }
+    if CachePolicy.validate(cfg.members) is .Err(r) { return .Err("members: ${r}") }
+    if CachePolicy.validate(cfg.messages) is .Err(r) { return .Err("messages: ${r}") }
+    if CachePolicy.validate(cfg.presences) is .Err(r) { return .Err("presences: ${r}") }
+    if CachePolicy.validate(cfg.voice_states) is .Err(r) { return .Err("voice_states: ${r}") }
+    if CachePolicy.validate(cfg.scheduled_events) is .Err(r) { return .Err("scheduled_events: ${r}") }
+    if CachePolicy.validate(cfg.automod_rules) is .Err(r) { return .Err("automod_rules: ${r}") }
+    if CachePolicy.validate(cfg.invites) is .Err(r) { return .Err("invites: ${r}") }
+    if CachePolicy.validate(cfg.command_permissions) is .Err(r) { return .Err("command_permissions: ${r}") }
+    .Ok(())
+}
+
+/// Identifier-free diagnostics snapshot for the Gateway cache and all resource caches.
+@derive(std.Eq, std.Show)
+pub struct GatewayCacheStats {
+    pub generation: u64 = 0u64,
+    pub resets: u64 = 0u64,
+    pub guilds: CacheStats = CacheStats {},
+    pub channels: CacheStats = CacheStats {},
+    pub threads: CacheStats = CacheStats {},
+    pub roles: CacheStats = CacheStats {},
+    pub members: CacheStats = CacheStats {},
+    pub messages: CacheStats = CacheStats {},
+    pub presences: CacheStats = CacheStats {},
+    pub voice_states: CacheStats = CacheStats {},
+    pub scheduled_events: CacheStats = CacheStats {},
+    pub automod_rules: CacheStats = CacheStats {},
+    pub invites: CacheStats = CacheStats {},
+    pub command_permissions: CacheStats = CacheStats {},
+    pub total_entries: u64 = 0u64,
+    pub total_capacity: u64 = 0u64,
+    pub total_hits: u64 = 0u64,
+    pub total_misses: u64 = 0u64,
+    pub total_puts: u64 = 0u64,
+    pub total_evictions: u64 = 0u64,
+    pub total_expired_removals: u64 = 0u64,
+    pub total_removals: u64 = 0u64,
+    pub total_clears: u64 = 0u64,
+    pub total_invalidations: u64 = 0u64,
+}
+
 /// Bounded typed snapshot cache updated from Gateway events. Keys are namespaced by guild/channel
 /// so a deleted guild cannot leave stale entries behind.
 pub struct GatewayCache {
@@ -521,6 +586,45 @@ pub struct GatewayCache {
     pub automod_rules: Cache = Cache { cap: 256u64, ttl_ms: 0u64 },
     pub invites: Cache = Cache { cap: 256u64, ttl_ms: 0u64 },
     pub command_permissions: Cache = Cache { cap: 256u64, ttl_ms: 0u64 },
+    /// Monotonic full-reset counter (READY and explicit clears).
+    pub resets: u64 = 0u64,
+    /// Monotonic cache generation, bumped on every full reset.
+    pub generation: u64 = 0u64,
+}
+
+/// Applies per-resource policies and trims excess entries with each cache's eviction strategy.
+pub fn GatewayCache.configure(mut c: GatewayCache, cfg: GatewayCacheConfig) -> Result<(), str> {
+    if GatewayCacheConfig.validate(cfg) is .Err(reason) { return .Err(reason) }
+    c.guilds.configure(cfg.guilds)
+    c.channels.configure(cfg.channels)
+    c.threads.configure(cfg.threads)
+    c.roles.configure(cfg.roles)
+    c.members.configure(cfg.members)
+    c.messages.configure(cfg.messages)
+    c.presences.configure(cfg.presences)
+    c.voice_states.configure(cfg.voice_states)
+    c.scheduled_events.configure(cfg.scheduled_events)
+    c.automod_rules.configure(cfg.automod_rules)
+    c.invites.configure(cfg.invites)
+    c.command_permissions.configure(cfg.command_permissions)
+    .Ok(())
+}
+
+pub fn GatewayCache.policy_config(c: GatewayCache) -> GatewayCacheConfig {
+    GatewayCacheConfig {
+        guilds: c.guilds.policy(),
+        channels: c.channels.policy(),
+        threads: c.threads.policy(),
+        roles: c.roles.policy(),
+        members: c.members.policy(),
+        messages: c.messages.policy(),
+        presences: c.presences.policy(),
+        voice_states: c.voice_states.policy(),
+        scheduled_events: c.scheduled_events.policy(),
+        automod_rules: c.automod_rules.policy(),
+        invites: c.invites.policy(),
+        command_permissions: c.command_permissions.policy(),
+    }
 }
 
 pub fn GatewayCache.clear(mut c: GatewayCache) {
@@ -536,6 +640,62 @@ pub fn GatewayCache.clear(mut c: GatewayCache) {
     c.automod_rules.clear()
     c.invites.clear()
     c.command_permissions.clear()
+    c.resets += 1u64
+    c.generation += 1u64
+}
+
+pub fn GatewayCache.stats(c: GatewayCache) -> GatewayCacheStats {
+    let guilds = c.guilds.stats()
+    let channels = c.channels.stats()
+    let threads = c.threads.stats()
+    let roles = c.roles.stats()
+    let members = c.members.stats()
+    let messages = c.messages.stats()
+    let presences = c.presences.stats()
+    let voice_states = c.voice_states.stats()
+    let scheduled_events = c.scheduled_events.stats()
+    let automod_rules = c.automod_rules.stats()
+    let invites = c.invites.stats()
+    let command_permissions = c.command_permissions.stats()
+    let out = GatewayCacheStats {
+        generation: c.generation,
+        resets: c.resets,
+        guilds: guilds.clone(),
+        channels: channels.clone(),
+        threads: threads.clone(),
+        roles: roles.clone(),
+        members: members.clone(),
+        messages: messages.clone(),
+        presences: presences.clone(),
+        voice_states: voice_states.clone(),
+        scheduled_events: scheduled_events.clone(),
+        automod_rules: automod_rules.clone(),
+        invites: invites.clone(),
+        command_permissions: command_permissions.clone(),
+    }
+    for s in [guilds, channels, threads, roles, members, messages, presences, voice_states, scheduled_events, automod_rules, invites, command_permissions] {
+        out.total_entries += s.entries
+        out.total_capacity += s.cap
+        out.total_hits += s.hits
+        out.total_misses += s.misses
+        out.total_puts += s.puts
+        out.total_evictions += s.evictions
+        out.total_expired_removals += s.expired_removals
+        out.total_removals += s.removals
+        out.total_clears += s.clears
+        out.total_invalidations += s.invalidations
+    }
+    out
+}
+
+/// Identifier-free JSON diagnostics for cache policy, depth, saturation and invalidation counts.
+pub fn GatewayCache.diagnostics_json(c: GatewayCache) -> str {
+    let s = c.stats()
+    let out: str = std.text.with_capacity(1536u64)
+    out.push("{\"generation\":${s.generation},\"resets\":${s.resets}")
+    out.push(",\"totals\":{\"entries\":${s.total_entries},\"capacity\":${s.total_capacity},\"hits\":${s.total_hits},\"misses\":${s.total_misses},\"puts\":${s.total_puts},\"evictions\":${s.total_evictions},\"expired_removals\":${s.total_expired_removals},\"removals\":${s.total_removals},\"clears\":${s.total_clears},\"invalidations\":${s.total_invalidations}}")
+    out.push(",\"caches\":{\"guilds\":${s.guilds.json()},\"channels\":${s.channels.json()},\"threads\":${s.threads.json()},\"roles\":${s.roles.json()},\"members\":${s.members.json()},\"messages\":${s.messages.json()},\"presences\":${s.presences.json()},\"voice_states\":${s.voice_states.json()},\"scheduled_events\":${s.scheduled_events.json()},\"automod_rules\":${s.automod_rules.json()},\"invites\":${s.invites.json()},\"command_permissions\":${s.command_permissions.json()}}}")
+    out
 }
 
 priv fn ge_key(prefix: str, scope: str, id: str) -> str {
@@ -578,6 +738,7 @@ priv fn ge_merge_object(base: str, patch: std.json.Value) -> str {
 }
 
 priv fn ge_cache_remove_scope(mut cache: Cache, scope: str) {
+    let before = cache.entries.len()
     let kept: Vec<CacheEntry> = []
     for item in cache.entries.view_of() {
         let parts = item.key.split(":")
@@ -585,18 +746,21 @@ priv fn ge_cache_remove_scope(mut cache: Cache, scope: str) {
         if !drop { kept.push(item.clone()) }
     }
     cache.entries = kept
+    cache.note_invalidations(before - cache.entries.len())
 }
 
 priv fn ge_cache_remove_prefix(mut cache: Cache, prefix: str) {
+    let before = cache.entries.len()
     let kept: Vec<CacheEntry> = []
     for item in cache.entries.view_of() {
         if !item.key.starts_with(prefix) { kept.push(item.clone()) }
     }
     cache.entries = kept
+    cache.note_invalidations(before - cache.entries.len())
 }
 
 priv fn ge_put_merged(mut cache: Cache, key: str, patch: std.json.Value, now: u64) {
-    let body = if cache.get(key, now) is .Some(old) { ge_merge_object(old, patch) } else { patch.encode() }
+    let body = if cache.lookup(key, now) is .Some(old) { ge_merge_object(old, patch) } else { patch.encode() }
     cache.put(key, body, now)
 }
 
@@ -623,13 +787,16 @@ priv fn ge_member_without_role(body: str, role_id: str) -> str {
 
 priv fn ge_remove_role_from_members(mut cache: Cache, guild: str, role_id: str) {
     let kept: Vec<CacheEntry> = []
+    let changed: u64 = 0u64
     for item in cache.entries.view_of() {
         let parts = item.key.split(":")
         let in_guild = parts.len() >= 3u64 && parts[1] == guild
         let body = if in_guild { ge_member_without_role(item.value, role_id) } else { item.value.clone() }
-        kept.push(CacheEntry { key: item.key.clone(), value: body, expires_ms: item.expires_ms })
+        if body != item.value { changed += 1u64 }
+        kept.push(CacheEntry { key: item.key.clone(), value: body, expires_ms: item.expires_ms, last_access_ms: item.last_access_ms })
     }
     cache.entries = kept
+    cache.note_invalidations(changed)
 }
 
 priv fn ge_remove_threads_for_parent(mut c: GatewayCache, guild: str, parent: str) {
@@ -645,7 +812,9 @@ priv fn ge_remove_threads_for_parent(mut c: GatewayCache, guild: str, parent: st
             kept.push(item.clone())
         }
     }
+    let before = c.threads.entries.len()
     c.threads.entries = kept
+    c.threads.note_invalidations(before - c.threads.entries.len())
     for i in 0..thread_ids.len() {
         ge_cache_remove_prefix(mut c.messages, "msg:${thread_ids[i]}:")
     }
@@ -695,25 +864,31 @@ priv fn ge_remove_messages_for_parent(mut c: GatewayCache, guild: str, parent: s
         if in_guild && belongs { continue }
         kept.push(item.clone())
     }
+    let before = c.messages.entries.len()
     c.messages.entries = kept
+    c.messages.note_invalidations(before - c.messages.entries.len())
 }
 
 priv fn ge_remove_messages_for_guild(mut cache: Cache, guild: str) {
+    let before = cache.entries.len()
     let kept: Vec<CacheEntry> = []
     for item in cache.entries.view_of() {
         if ge_message_guild(item.value) == guild { continue }
         kept.push(item.clone())
     }
     cache.entries = kept
+    cache.note_invalidations(before - cache.entries.len())
 }
 
 priv fn ge_remove_voice_states_for_channel(mut cache: Cache, channel: str) {
+    let before = cache.entries.len()
     let kept: Vec<CacheEntry> = []
     for item in cache.entries.view_of() {
         let on_channel = if decode_json(item.value) is .Ok(v) { json_str(v, "channel_id") == channel } else { false }
         if !on_channel { kept.push(item.clone()) }
     }
     cache.entries = kept
+    cache.note_invalidations(before - cache.entries.len())
 }
 
 priv fn ge_remove_guild(mut c: GatewayCache, guild: str) {
@@ -743,11 +918,13 @@ priv fn ge_remove_guild(mut c: GatewayCache, guild: str) {
     ge_cache_remove_scope(mut c.automod_rules, guild)
     ge_cache_remove_scope(mut c.command_permissions, guild)
     let kept_invites: Vec<CacheEntry> = []
+    let invite_before = c.invites.entries.len()
     for item in c.invites.entries.view_of() {
         let belongs = if decode_json(item.value) is .Ok(v) { json_str(v, "guild_id") == guild } else { false }
         if !belongs { kept_invites.push(item.clone()) }
     }
     c.invites.entries = kept_invites
+    c.invites.note_invalidations(invite_before - c.invites.entries.len())
 }
 
 pub fn GatewayCache.apply(mut c: GatewayCache, t: str, d: std.json.Value, e: Event, now: u64) {
@@ -915,7 +1092,7 @@ pub fn GatewayCache.apply(mut c: GatewayCache, t: str, d: std.json.Value, e: Eve
     if t == "MESSAGE_UPDATE" {
         if valid_id(e.channel) && valid_id(e.id) {
             let key = ge_key("msg", e.channel, e.id)
-            if c.messages.get(key.clone(), now) is .Some(_) {
+            if c.messages.lookup(key.clone(), now) is .Some(_) {
                 ge_put_merged(mut c.messages, key, d, now)
             } else {
                 let parent = ge_message_parent(c, now, e.guild, e.channel)
@@ -1094,74 +1271,78 @@ pub fn Event.unknown_was_truncated(e: Event) -> bool {
     e.unknown && e.unknown_truncated
 }
 
-pub fn StreamState.cached_guild(state: StreamState, id: str) -> Option<Guild> {
-    let .Some(body) = state.cache.guilds.get(ge_key("g", "", id), 0u64) else { return .None }
+/// Cached resource read accessors. These use the tracked cache lookup path so reads update
+/// hit/miss counters and the monotonic LRU access tick (including when the configured policy
+/// is [[CacheEviction.Lru]]); they pass `now_ms = 0`, preserving the historical behavior of not
+/// expiring entries against a wall clock inside these read helpers.
+pub fn StreamState.cached_guild(mut state: StreamState, id: str) -> Option<Guild> {
+    let .Some(body) = state.cache.guilds.lookup(ge_key("g", "", id), 0u64) else { return .None }
     let .Ok(v) = decode_json(body) else { return .None }
     Guild.parse(v)
 }
 
-pub fn StreamState.cached_channel(state: StreamState, guild: str, id: str) -> Option<Channel> {
-    let .Some(body) = state.cache.channels.get(ge_key("c", guild, id), 0u64) else { return .None }
+pub fn StreamState.cached_channel(mut state: StreamState, guild: str, id: str) -> Option<Channel> {
+    let .Some(body) = state.cache.channels.lookup(ge_key("c", guild, id), 0u64) else { return .None }
     let .Ok(v) = decode_json(body) else { return .None }
     Channel.parse(v)
 }
 
-pub fn StreamState.cached_thread(state: StreamState, guild: str, id: str) -> Option<Thread> {
-    let .Some(body) = state.cache.threads.get(ge_key("t", guild, id), 0u64) else { return .None }
+pub fn StreamState.cached_thread(mut state: StreamState, guild: str, id: str) -> Option<Thread> {
+    let .Some(body) = state.cache.threads.lookup(ge_key("t", guild, id), 0u64) else { return .None }
     let .Ok(v) = decode_json(body) else { return .None }
     Thread.parse(v)
 }
 
-pub fn StreamState.cached_role(state: StreamState, guild: str, id: str) -> Option<Role> {
-    let .Some(body) = state.cache.roles.get(ge_key("r", guild, id), 0u64) else { return .None }
+pub fn StreamState.cached_role(mut state: StreamState, guild: str, id: str) -> Option<Role> {
+    let .Some(body) = state.cache.roles.lookup(ge_key("r", guild, id), 0u64) else { return .None }
     let .Ok(v) = decode_json(body) else { return .None }
     Role.parse(v)
 }
 
-pub fn StreamState.cached_member(state: StreamState, guild: str, user: str) -> Option<Member> {
-    let .Some(body) = state.cache.members.get(ge_key("m", guild, user), 0u64) else { return .None }
+pub fn StreamState.cached_member(mut state: StreamState, guild: str, user: str) -> Option<Member> {
+    let .Some(body) = state.cache.members.lookup(ge_key("m", guild, user), 0u64) else { return .None }
     let .Ok(v) = decode_json(body) else { return .None }
     Member.parse(guild, v)
 }
 
-pub fn StreamState.cached_message(state: StreamState, channel: str, id: str) -> Option<Message> {
-    let .Some(body) = state.cache.messages.get(ge_key("msg", channel, id), 0u64) else { return .None }
+pub fn StreamState.cached_message(mut state: StreamState, channel: str, id: str) -> Option<Message> {
+    let .Some(body) = state.cache.messages.lookup(ge_key("msg", channel, id), 0u64) else { return .None }
     let .Ok(v) = decode_json(body) else { return .None }
     Message.parse(v)
 }
 
-pub fn StreamState.cached_presence(state: StreamState, guild: str, user: str) -> Option<Presence> {
-    let .Some(body) = state.cache.presences.get(ge_key("p", guild, user), 0u64) else { return .None }
+pub fn StreamState.cached_presence(mut state: StreamState, guild: str, user: str) -> Option<Presence> {
+    let .Some(body) = state.cache.presences.lookup(ge_key("p", guild, user), 0u64) else { return .None }
     let .Ok(v) = decode_json(body) else { return .None }
     Presence.parse(v)
 }
 
-pub fn StreamState.cached_voice_state(state: StreamState, guild: str, user: str) -> Option<VoiceState> {
-    let .Some(body) = state.cache.voice_states.get(ge_key("v", guild, user), 0u64) else { return .None }
+pub fn StreamState.cached_voice_state(mut state: StreamState, guild: str, user: str) -> Option<VoiceState> {
+    let .Some(body) = state.cache.voice_states.lookup(ge_key("v", guild, user), 0u64) else { return .None }
     let .Ok(v) = decode_json(body) else { return .None }
     VoiceState.parse(v)
 }
 
-pub fn StreamState.cached_scheduled_event(state: StreamState, guild: str, id: str) -> Option<ScheduledEvent> {
-    let .Some(body) = state.cache.scheduled_events.get(ge_key("se", guild, id), 0u64) else { return .None }
+pub fn StreamState.cached_scheduled_event(mut state: StreamState, guild: str, id: str) -> Option<ScheduledEvent> {
+    let .Some(body) = state.cache.scheduled_events.lookup(ge_key("se", guild, id), 0u64) else { return .None }
     let .Ok(v) = decode_json(body) else { return .None }
     ScheduledEvent.parse(v)
 }
 
-pub fn StreamState.cached_automod_rule(state: StreamState, guild: str, id: str) -> Option<AutoModerationRule> {
-    let .Some(body) = state.cache.automod_rules.get(ge_key("am", guild, id), 0u64) else { return .None }
+pub fn StreamState.cached_automod_rule(mut state: StreamState, guild: str, id: str) -> Option<AutoModerationRule> {
+    let .Some(body) = state.cache.automod_rules.lookup(ge_key("am", guild, id), 0u64) else { return .None }
     let .Ok(v) = decode_json(body) else { return .None }
     AutoModerationRule.parse(v)
 }
 
-pub fn StreamState.cached_invite(state: StreamState, code: str) -> Option<Invite> {
-    let .Some(body) = state.cache.invites.get(ge_key("inv", "", code), 0u64) else { return .None }
+pub fn StreamState.cached_invite(mut state: StreamState, code: str) -> Option<Invite> {
+    let .Some(body) = state.cache.invites.lookup(ge_key("inv", "", code), 0u64) else { return .None }
     let .Ok(v) = decode_json(body) else { return .None }
     Invite.parse(v)
 }
 
-pub fn StreamState.cached_command_permissions(state: StreamState, guild: str, command: str) -> Option<GuildApplicationCommandPermissions> {
-    let .Some(body) = state.cache.command_permissions.get(ge_key("cp", guild, command), 0u64) else { return .None }
+pub fn StreamState.cached_command_permissions(mut state: StreamState, guild: str, command: str) -> Option<GuildApplicationCommandPermissions> {
+    let .Some(body) = state.cache.command_permissions.lookup(ge_key("cp", guild, command), 0u64) else { return .None }
     let .Ok(v) = decode_json(body) else { return .None }
     GuildApplicationCommandPermissions.parse(v)
 }
