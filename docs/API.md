@@ -2,6 +2,90 @@
 
 > **Packaging note:** the SDK is the `bdiscord` library package in `apps/bdiscord`; the `bdiscord` executable is built from the separate `apps/bdiscord-cli` package. The published `v0.18.0-preview` library is installed with `blood pkg add github:ayoubboto/discord-blood@v0.18.0-preview --path apps/bdiscord` under Blood 0.0.30. The previous published `v0.17.0-preview` library is installed with `v0.17.0-preview` under Blood 0.0.29, and the earlier `v0.16.0-preview` release remains on Blood 0.0.26. The SDK requires `source:` root grants and explicit `tls.Tls` wiring; install it as documented in [Installation](INSTALL.md) (do not use older tags with Blood 0.0.30). The public `bdiscord` namespace and API are additive from 0.12.1. See [release-notes-0.18.0-preview.md](release-notes-0.18.0-preview.md), [release-notes-0.17.0-preview.md](release-notes-0.17.0-preview.md) and [QUICKSTART.md](QUICKSTART.md) for runnable examples. **Status:** `v0.18.0-preview` is published as the current GitHub pre-release on Blood 0.0.30 with **955/955 unique tests passing** (**933/933 pure/offline** + **22/22 strict native**) and **87/87 benchmark availability** on Windows x86-64. No live Discord operation was performed under Blood 0.0.29 or Blood 0.0.30. **Previous published `v0.17.0-preview`** (Blood 0.0.29) had **932 unique tests** (910 pure/offline + 22 strict native; historically reported as 942 executions because 10 `music-bot-core` tests were repeated). `v0.16.0-preview` remains on Blood 0.0.26 (**736** tests, **57** benchmarks), with focused live verification executed on 2026-12-29. Linux and macOS remain unverified and GitHub Actions remains blocked by the existing billing restriction.
 
+## HTTP interactions (v0.19 development, additive)
+
+`bdiscord` now includes `InteractionEndpointConfig`, `InteractionHttpRequest`,
+`HttpInteractionResponse`, `HttpInteractionError`, `verify_interaction_signature`,
+`verify_http_interaction_request`, `Client.handle_http_interaction`,
+`interaction_callback_json` and the `pkg/http` `InteractionHttpApp(bot, config)` layer mounting
+`POST /interactions`. Verification uses official Blood `std.crypto.ed25519_verify_bytes` over the
+timestamp and exact raw body, enforces timestamp skew and bounded bodies, handles PING/PONG and
+routes slash commands, context menus, components, autocomplete and modals through the same
+`event_from` + `Client.dispatch_at` path as Gateway interactions. Synchronous callback replies are
+supported; handlers that queue worker-managed follow-ups/deferred plans fail closed with `500`.
+See [HTTP-INTERACTIONS.md](HTTP-INTERACTIONS.md) for configuration, status codes, examples and
+security notes. This addition is unreleased and does not alter existing Gateway-only APIs.
+
+## Inbound Webhook Events (v0.19 development, additive)
+
+`WebhookEventEndpointConfig`, `WebhookEventRequest`, `WebhookEvent`, `WebhookEventResponse`,
+`parse_webhook_event_request`, `handle_webhook_event`, `WebhookApplicationAuthorized`,
+`webhook_event_known`, `WebhookEventHandler` and `WebhookEventHttpApp` add Discord's inbound
+Webhook Events endpoint (`POST /webhook-events`). Verification reuses the HTTP interactions
+Ed25519/timestamp/raw-body validation; PING (`type: 0`) and acknowledged events (`type: 1`)
+return `204 No Content`. Typed accessors decode `APPLICATION_AUTHORIZED`,
+`APPLICATION_DEAUTHORIZED`, entitlement and lobby/game direct-message data; unknown event types
+remain available with raw `data`. See [WEBHOOK-EVENTS.md](WEBHOOK-EVENTS.md).
+
+## Command framework additions (v0.19 development, additive)
+
+- **Resolved entity option decoding:** derived commands accept `User`, `Member` and `Channel`
+  fields that decode snapshots from interaction `resolved` data (`Role` prefers resolved data
+  and preserves the id-only fallback). Manual handlers can use `CommandOptions.resolved_user`,
+  `resolved_member`, `resolved_channel`, `resolved_role`, `resolved_message`,
+  `resolved_attachment` and their `optional_resolved_*` variants, plus matching
+  `command_option_resolved_*` helpers.
+- **Derived context menus:** `@derive(bdiscord.ContextMenu)` on an empty struct with
+  `@bdiscord.ContextMenu(kind: "user"|"message", name: ..., permissions: ..., ...)` generates
+  `context_menu_spec()`; register with `Client.context_menu_decl`/`_policy` or
+  `CommandModule.context_menu_decl`/`_policy`. New `context_menu_typed_policy`,
+  `context_menu_spec_typed` and `CommandModule.context_menu_spec_typed` provide slash-command
+  policy parity; `ContextMenuContext.target_user_snapshot()`, `target_member()` and `target_id()`
+  expose resolved targets.
+- **Subcommand ergonomics:** `CommandContext.subcommand_path()`, `subcommand_group()`,
+  `subcommand_leaf()`, `in_subcommand_group(group)` and `subcommand_is(path)` normalize and
+  inspect group/leaf paths.
+
+See [M5.2-COMMAND-DECLARATIONS.md](M5.2-COMMAND-DECLARATIONS.md) for examples and type mapping.
+These additions are unreleased and do not alter existing command, context-menu, autocomplete or
+policy APIs.
+
+## REST coverage additions (v0.19 development, additive)
+
+- **Binary widget images:** `BinaryReply` (`status`, `content_type`, `bytes`, `is_png()`) and
+  `Rest.widget_image(guild, style)` / `fetch_widget_image(guild, style)` fetch
+  `GET /guilds/{guild.id}/widget.png` without authentication, preserve exact bytes, bound the
+  response to 5 MiB and convert non-2xx responses to structured `ApiError`.
+- **Invite creation with `target_users_file`:** `InviteOptions.target_users_file` sends
+  `payload_json` plus the CSV file as multipart/form-data with `role_ids` and audit reason
+  support. It is mutually exclusive with `target_user_ids`, bounded to 1 MiB and rejected on
+  multipart boundary collisions. Existing JSON invite creation and target-users update APIs are
+  unchanged.
+- **Application role connections:** `RoleConnectionMetadata` with type constants,
+  `role_connection_metadata_type_name`, parse/build validation and localization support;
+  `Rest.application_role_connection_metadata` / `update_application_role_connection_metadata`;
+  `ApplicationRoleConnection`, `ApplicationRoleConnection.metadata_value`,
+  `ApplicationRoleConnectionEdit`, `Rest.current_user_role_connection` /
+  `update_current_user_role_connection` / `delete_current_user_role_connection` (using a Bearer
+  client from `Rest.new_bearer` or `OAuth2Token.rest()`), and `OAUTH_SCOPE_ROLE_CONNECTIONS_WRITE`.
+  See [ROLE-CONNECTIONS.md](ROLE-CONNECTIONS.md) for examples and validation rules.
+## Gateway cache and event decoding reliability (v0.19 development, additive)
+
+- Gateway cache update events (`GUILD_UPDATE`, `CHANNEL_UPDATE`, `THREAD_UPDATE`,
+  `GUILD_ROLE_UPDATE`, `GUILD_MEMBER_UPDATE`, `MESSAGE_UPDATE`, `PRESENCE_UPDATE`, scheduled
+  events and AutoMod rules) merge partial payloads into cached snapshots instead of replacing
+  omitted fields.
+- Deletions keep scoped state consistent: `GUILD_MEMBER_REMOVE` clears the member plus that
+  guild's presence/voice state; `CHANNEL_DELETE` clears the channel, messages, child
+  threads/messages and channel voice states; `THREAD_DELETE` clears messages; `GUILD_ROLE_DELETE`
+  removes the role id from cached members; `GUILD_DELETE` clears only that guild's slice (or all
+  caches when no guild id is present); `GUILD_CREATE` refreshes that guild's slice before
+  reseeding. Existing cache caps and bounded memory behavior are unchanged.
+- Unknown Gateway events retain at most `MAX_UNKNOWN_EVENT_BYTES` (65,536 bytes). Oversized
+  payloads set `Event.unknown_truncated` / `Event.unknown_was_truncated()` and leave
+  `unknown_data` empty, so `unknown_payload()` returns `.None`. See
+  [GATEWAY-EVENT-COVERAGE.md](GATEWAY-EVENT-COVERAGE.md).
+
 ## OAuth2 framework (v0.19 development, additive)
 
 New `OAuth2Scope` (all documented scopes with typed parse/format helpers), `OAuth2Pkce` using
@@ -11,6 +95,24 @@ code exchange, refresh, client credentials, revocation; separate from bot-token 
 `Show`, bearer `rest()`), and structured redacted `OAuth2Error`. All token requests are
 form-encoded and tested offline with deterministic stubs. See [OAUTH2.md](OAUTH2.md) and
 `examples/oauth2-tour`.
+
+## OAuth2 callback and current-authorization additions (v0.19 development, additive)
+
+- **Authorization URL and callback validation:** public clients must use PKCE and cannot request
+  `role_connections.write`; PKCE also rejects `role_connections.write`, and
+  `applications.commands.update` remains client-credentials-only. `OAuth2Callback.parse_query`,
+  `OAuth2Callback.validate(callback, expected_state)` and `oauth2_validate_callback_query`
+  reject duplicate/conflicting/oversized/malformed callback parameters, require exact issuer
+  `https://discord.com` and matching non-empty state, map authorization errors to bounded redacted
+  `OAuth2Error`s and redact callback `Show` output.
+- **Current authorization and application:** `OAuth2Authorization` (`application_id`,
+  `application_name`, `application_icon`, `application_description`, `scopes`, `expires`,
+  optional `user`, `has_scope`), `Rest.oauth2_authorization()` (`GET /oauth2/@me`, Bearer client
+  only), `OAuth2Token.authorization()` and `Rest.oauth2_application()`
+  (`GET /oauth2/applications/@me`, bot-token client only). Bot/Bearer mismatches fail locally;
+  all tests use deterministic HTTP stubs and no live Discord request was performed.
+- **Redaction:** OAuth2 client/token/error/PKCE/callback `Show` and error parsing redact
+  credentials before truncation.
 
 ## Blood 0.0.30 compiler migration (v0.18.0-preview published)
 
@@ -285,7 +387,7 @@ See [MUSIC.md](MUSIC.md) for the full music API, commands, queue semantics, pane
 All additions are additive and source-compatible. `CommandPolicy.defer_ephemeral` and `ComponentRoute.defer_ephemeral` request private deferred acknowledgements without changing the `AckStrategy` enum. See [release-notes-0.16.0-preview.md](release-notes-0.16.0-preview.md), [LIVE-VERIFICATION-0.16.0.md](LIVE-VERIFICATION-0.16.0.md) and [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md).
 
 - **REST path consistency:** `valid_rest_path` applies `..`/`//` and percent-encoded traversal/separator checks only to the path component; legitimate encoded query parameters (`...`, `%2F`, `%2E`, `%25`) remain accepted. `%00` remains rejected everywhere.
-- **Command-permission scope clarity:** `Rest.guild_command_permissions`/`command_permissions` read guild command permissions; `Rest.edit_command_permissions` PUT requires a caller-supplied Bearer token and documents `applications.commands.permissions.update`. OAuth2 authorization flows, token acquisition/refresh and local scope verification are not implemented; the batch edit endpoint is disabled by Discord and not implemented.
+- **Command-permission scope clarity:** `Rest.guild_command_permissions`/`command_permissions` read guild command permissions; `Rest.edit_command_permissions` PUT requires a caller-supplied Bearer token and documents `applications.commands.permissions.update`. At the v0.16.0 checkpoint OAuth2 authorization flows, token acquisition/refresh and local scope verification were not implemented; unreleased v0.19 development adds the OAuth2 framework (authorization URL/PKCE, code exchange, refresh, client credentials, revocation, callback validation and `/oauth2/@me` / `/oauth2/applications/@me` helpers), while per-request local scope verification remains absent. The batch edit endpoint is disabled by Discord and not implemented.
 - **M7-A/M7-B tests/benchmarks:** 729 M7-A tests preserved + 7 M7-B privacy/reply regressions (**736** total) and all 57 benchmarks preserved. Final baseline remains `docs/performance-baseline-0.16.0-m6.json` (no performance change claimed).
 
 ## 0.16.0 M6 additions (in v0.16.0-preview)
@@ -297,6 +399,12 @@ All additions are additive; existing APIs and literals remain source-compatible.
 - **Version:** SDK/CLI/showcase/benchmark package versions and `VERSION_TRIPLE` are `0.16.0` in the published `v0.16.0-preview`.
 - **M6 tests/benchmarks:** 9 additional tests (727 total) and the existing 57 benchmarks preserved. Final baseline: `docs/performance-baseline-0.16.0-m6.json`.
 
+## 0.19.0 additions (v0.19 development, additive)
+
+- **Bounded pagination collectors:** `PaginationLimits` (`max_items`, `max_pages`; defaults 1,000/10, caps 10,000/1,000), `PageCollector<T>` and `CollectedPage<T>` add bounded multi-page collection on top of the existing `*_page` helpers. `CollectedPage` exposes `items`, `pages`, `next_cursor`, `has_more`, `truncated`, `stop_reason`, `is_empty()` and `has_continuation()`. Collectors reject duplicate items across pages (`duplicate_item`) and non-progressing cursors (`stalled_cursor`), enforce item/page limits on direct `PageCollector.new`/`add_page` paths as well as wrappers (zero/over-cap limits return `validation`), and support optional item stop predicates for early termination. Archived-thread member merging deduplicates by `(thread id, user id)` and preserves the same user across different threads. ISO8601 timestamp cursors cannot order exact timestamp ties; identical/repeated timestamp cursors fail closed as `stalled_cursor` (documented limitation).
+- **Endpoint collectors:** `Rest.collect_messages`, `Guild.collect_members`, `Guild.collect_bans`, `Rest.collect_reaction_users`, `Rest.collect_poll_voters`, `ScheduledEvent.collect_users`, `Thread.collect_members`, `Rest.collect_current_user_guilds`, `Rest.collect_entitlements`, `Rest.collect_sku_subscriptions`, `Rest.collect_audit_log` (`CollectedAuditLog` merges/deduplicates related objects), `Channel.collect_archived_threads`, `Channel.collect_joined_private_archived_threads` (`CollectedThreadsPage` merges/deduplicates members) and `Rest.collect_channel_pins`. Existing single-page helpers and legacy `Channel.history`/`Page.next_before` remain unchanged. See [PAGINATION.md](PAGINATION.md).
+- **Structured error diagnostics:** `FieldError.json()` and `ApiError.json()` emit bounded, sanitized and credential-redacted JSON diagnostics with `kind`, `status`, `code`, `code_name`, `retry_ms`, `message`, `truncated` and flattened `errors`; `ApiError.user_message()` returns a short safe user-facing message by structured category, retry delay, validation field error and status. Field paths, field codes, error kinds and messages all use the same credential redaction; truncation flags are measured after redaction for messages, paths and codes (so redaction that shortens text does not mark an otherwise intact error `truncated`, while redaction that expands text past a limit does). Manually constructed `ApiError` values are serialized and shown through the same field-count (64) and character bounds as parsed errors, with `ApiError.json()` reporting `truncated: true` when the serialized view had to drop or cut fields; the public `errors` vector is left unchanged. `Rest.create_sticker` failures now use the shared structured error parser so validation bodies, field errors, messages and redaction are preserved consistently.
+
 ## 0.18.0 additions (v0.18.0-preview published)
 
 - **Offline project scaffolding:** `bdiscord new <NAME> [--tag TAG] [--dry-run]` creates a minimal Blood 0.0.30 project pinned to the published `v0.18.0-preview` tag by default, with `package.blood`, an offline-testable derived `/ping` command in `main.blood`, and `README.md`. The generated README records Blood 0.0.30 or newer for the default release, uses documented compiler requirements for known historical tags (`v0.17.0-preview`/0.0.29, `v0.16.0-preview`/0.0.26, `v0.15`/`v0.14`/`v0.13.2`/0.0.25, `v0.13.1`/0.0.24), and defers arbitrary custom tags to their release notes without inventing a compiler requirement. Use `--dry-run` to preview files, `--tag` to select another valid Git tag (generated package/README text uses the requested tag, never a hardcoded default), and note existing directories are never overwritten. Project names that normalize to reserved Blood keywords are rejected; tag validation rejects surrounding whitespace, invalid Git ref forms (`..`, `@{`, `//`, leading/trailing `/`, leading `-`, `refs/`, `.`/`.lock` components, trailing `.`) and unsupported characters. Files are written to a sibling staging directory and renamed into place only after all writes succeed; failures remove the staging directory and leave no partial project, while existing directories/files (including sibling staging-like paths) are preserved. Public helper functions: `scaffold_files`, `scaffold_write_files`, `scaffold_validate_project_name`, `scaffold_validate_tag`, `scaffold_exec_words`, `ScaffoldFile` and `SCAFFOLD_DEFAULT_TAG`. No token, network request or Discord connection is used.
@@ -306,10 +414,10 @@ All additions are additive; existing APIs and literals remain source-compatible.
 
 All additions are additive; existing command APIs remain unchanged. See [M5.2-COMMAND-DECLARATIONS.md](M5.2-COMMAND-DECLARATIONS.md) for the full guide and examples.
 
-- **Derive API:** `@derive(bdiscord.Command)` on a struct generates `Command.command_spec()` and `Command.from_context(ctx)`; on an enum it generates subcommands, with a nested enum variant declaring a subcommand group. `CommandAttrs` documents type/field/variant attributes (`name`, `description`, `permission`, `permissions`, `nsfw`, `dm_permission`, `contexts`, `integration_types`, `name_localizations`, `description_localizations`, `choices`, `min`, `max`, `min_length`, `max_length`, `channel_types`, `autocomplete`). `permissions` accepts comma-separated Discord permission names (case-insensitive, optional `perm_` prefix) as an alternative to the integer `permission` bitfield; the two are mutually exclusive even for an explicit `permission: 0`, all names resolve to the shared `PERM_*` constants (including bits 48–52), and `command_permission_mask(permission: Option<i64>, permissions: str) -> Result<u64, str>` exposes the same validation/mapping at runtime.
-- **Type mapping:** `str` → STRING, `bool` → BOOLEAN, signed/unsigned integers → INTEGER, `f32`/`f64` → NUMBER, `UserRef` → USER, `ChannelRef` → CHANNEL, `Role` → ROLE, `Attachment` → ATTACHMENT, `Mentionable` → MENTIONABLE; `Option<T>` marks an option optional. Descriptions come from doc comments. `Mentionable` carries `id`, optional `user`/`role` snapshots from `resolved` data, and `is_user()`/`is_role()` helpers; `CommandOptions` and generated decoders expose typed mentionable access.
+- **Derive API:** `@derive(bdiscord.Command)` on a struct generates `Command.command_spec()` and `Command.from_context(ctx)`; on an enum it generates subcommands, with a nested enum variant declaring a subcommand group. `CommandAttrs` documents type/field/variant attributes (`name`, `description`, `permission`, `permissions`, `nsfw`, `dm_permission`, `contexts`, `integration_types`, `name_localizations`, `description_localizations`, `choices`, `min`, `max`, `min_length`, `max_length`, `channel_types`, `autocomplete`). `permissions` accepts comma-separated Discord permission names (case-insensitive, optional `perm_` prefix) as an alternative to the integer `permission` bitfield; the two are mutually exclusive even for an explicit `permission: 0`, all names resolve to the shared `PERM_*` constants (including bits 48Ã¢â‚¬â€œ52), and `command_permission_mask(permission: Option<i64>, permissions: str) -> Result<u64, str>` exposes the same validation/mapping at runtime.
+- **Type mapping:** `str` Ã¢â€ â€™ STRING, `bool` Ã¢â€ â€™ BOOLEAN, signed/unsigned integers Ã¢â€ â€™ INTEGER, `f32`/`f64` Ã¢â€ â€™ NUMBER, `UserRef` Ã¢â€ â€™ USER, `ChannelRef` Ã¢â€ â€™ CHANNEL, `Role` Ã¢â€ â€™ ROLE, `Attachment` Ã¢â€ â€™ ATTACHMENT, `Mentionable` Ã¢â€ â€™ MENTIONABLE; `Option<T>` marks an option optional. Descriptions come from doc comments. `Mentionable` carries `id`, optional `user`/`role` snapshots from `resolved` data, and `is_user()`/`is_role()` helpers; `CommandOptions` and generated decoders expose typed mentionable access.
 - **Policy helpers:** `CommandPolicy.new()`, `.cooldown(ms, scope)`, `.check(Check)`, `.middleware(Middleware)`, `.ack(AckStrategy)` and `.defer_ephemeral()` compose route policies as immutable values; existing `CommandPolicy` struct literals remain supported.
-- **Typed autocomplete:** `Client.command_decl_autocomplete<T>` / `command_decl_autocomplete_policy<T>` and `CommandModule.command_decl_autocomplete<T>` / `command_decl_autocomplete_policy<T>` register a derived command with a typed `fn(CommandContext, StateStore) -> Result<Reply, CommandError>` autocomplete callback after verifying the command declares an autocomplete option. `Client.autocomplete_typed`/`CommandModule.autocomplete_typed` register direct typed routes; `CommandContext.focused_option()`, `focused_value()` and `focused_is(name)` plus `CommandOptions.focused_key()` inspect the focused option. They reject duplicate typed autocomplete routes before mutation (duplicate module autocomplete routes invalidate the module, matching duplicate command validation). Existing manual `Client.on("autocomplete", ...)` and effectful `AppHandlers.autocomplete` remain unchanged; if a manual and typed route match, the first registered route handles the event.
+- **Typed autocomplete:** `Client.command_decl_autocomplete<T>` / `command_decl_autocomplete_policy<T>` and `CommandModule.command_decl_autocomplete<T>` / `command_decl_autocomplete_policy<T>` register a derived command with a typed `fn(CommandContext, StateStore) -> Result<Reply, CommandError>` autocomplete callback after verifying the command declares an autocomplete option. The public `Command` trait keeps its original v0.18.0 contract (`command_spec()` and `from_context(ctx)` only); autocomplete metadata is computed from `T.command_spec()` with `command_autocomplete_option_names(spec)` (flat compatibility list) and `command_autocomplete_scopes(spec)` (path-scoped `AutocompleteScope` metadata; `autocomplete_scoped_options` resolves a subcommand/group path, and `route_autocomplete_focus_valid`/`route_autocomplete_options_for_event` expose route-level validation). Registration stores both flat and scoped metadata without adding any required trait method, preserving legacy manual implementations. `CommandContext.autocomplete_option_names()` returns only scoped names for the actual subcommand/group path and `focused_option_declared()` reflects that scope; focused options from another path or undeclared options return empty choices before middleware/cooldown in pure and effectful paths. `Client.autocomplete_typed_scopes`/`CommandModule.autocomplete_typed_scopes` accept explicit scopes; existing `autocomplete_typed`/`autocomplete_typed_options` remain compatible for flat/unrestricted manual routes. `CommandContext.focused_option()`, `focused_value()` and `focused_is(name)` plus `CommandOptions.focused_key()` inspect the focused option. They reject duplicate typed autocomplete routes before mutation (duplicate module autocomplete routes invalidate the module). Existing manual `Client.on("autocomplete", ...)` and effectful `AppHandlers.autocomplete` remain unchanged; if a manual and typed route match, the first registered route handles the event. Offline simulation adds `simulate_autocomplete_sub`, script kind `"autocomplete"` with `subcommand`/`options`/`focused`/`value`, and `bdiscord try --autocomplete --subcommand PATH --option key=value --focused OPTION [--value TEXT]`; duplicate `--value` for autocomplete is a CLI usage error.
 - **Registration:** `Client.command_decl<T>(handler)`, `Client.command_decl_policy<T>(policy, handler)`, `CommandModule.command_decl<T>(handler)` and `CommandModule.command_decl_policy<T>(policy, handler)` register the generated `ApplicationCommandSpec` through the existing `command_spec_typed` path. No automatic deployment or destructive synchronization is performed.
 - **Simulator:** `simulate_slash_sub(bot, name, subcommand, options, opts)` and `bdiscord try --subcommand "role add"` simulate subcommand paths; script steps accept `"subcommand"`.
 - **Examples:** `examples/m52-ping`, `m52-user-info`, `m52-options`, `m52-moderation`, `m52-panel`, `m52-workflow`, `m52-groups` and `m52-help`.
@@ -361,8 +469,8 @@ All additions are additive; existing public APIs, literals and the 681 M2 baseli
 ### Components V2 builders and validation
 
 - **New builders/models:** `MenuActionItem` (`new`, `danger`, `link`, `description`, `emoji`, `disabled`, `build`), `OverflowMenuBuilder` (`new`, `group`, `item`, `link`, `add`, `build`), `MediaGalleryItem` (`new`, `description`, `spoiler`), `ThumbnailSpec` (`new`, `description`, `spoiler`, `size`), `CollapsibleBuilder` (`new`, `item`, `text`, `separator`, `action_row`, `section`, `section_thumbnail`, `section_link`, `section_thumbnail_spec`, `section_overflow`, `gallery`, `gallery_items`, `file`, `build`), `V2Builder` (top-level Components V2 without a Container). Constants `COMPONENT_*`, `COMPONENTS_V2_MAX` (40), `COLLAPSIBLE_ITEMS_MAX` (10), `OVERFLOW_GROUPS_MAX`/`OVERFLOW_ITEMS_MAX` (8), `GALLERY_ITEMS_MAX` (10), `THUMBNAIL_DESCRIPTION_MAX` (1024).
-- **PanelBuilder additions:** `new_top_level()`, `section_texts(texts, button_id, button_label)` (1–3 Text Displays), `file(url, spoiler)` (type 13, `attachment://` only), `collapsible(builder)` (type 24), `section_overflow(text, menu)` (section accessory type 25), `section_thumbnail_spec(text, spec)` (thumbnail description/spoiler/size), `gallery_items(items)` (per-item descriptions/spoilers), `ephemeral(on)`. Discord counts the Container itself toward the 40-component message limit; `PanelBuilder.components_count` starts at 1 for a Container panel and 0 for a top-level V2 panel. Component counts include collapsible children and overflow menu items; aggregate text includes collapsible text. `RowBuilder.overflow(menu)` adds an Overflow Menu to an action row (buttons + overflow up to 5, not with selects); `RowBuilder.premium(sku_id)` adds a style-6 premium button; `RowBuilder.button_emoji_only(...)` adds an emoji-only button; `SelectMenuConfig` plus `select_options_config`/`user_select_config`/`role_select_config`/`mentionable_select_config`/`channel_select_config` add min/max/disabled controls. `MessageBuilder.row` rejects overflow rows because legacy messages cannot use Components V2.
-- **Raw validation:** Components V2 requires the `IS_COMPONENTS_V2` flag (32768), rejects content/embeds/poll/stickers, enforces 40 components (including the Container) and 4000 aggregate text characters, and validates allowed component types/contexts (top-level, container, collapsible, section, action row, accessory, overflow). Legacy messages allow up to 5 action rows of buttons or one select and reject V2-only components. File requires `attachment://`; media/thumbnail accept http(s) or `attachment://`; `attachment://` references must match an attachment filename in the same message payload. Section children are Text Displays and accessories are Button/Thumbnail/Overflow Menu; collapsibles cannot nest; overflow menus have 1–8 groups and 1–8 items total.
+- **PanelBuilder additions:** `new_top_level()`, `section_texts(texts, button_id, button_label)` (1Ã¢â‚¬â€œ3 Text Displays), `file(url, spoiler)` (type 13, `attachment://` only), `collapsible(builder)` (type 24), `section_overflow(text, menu)` (section accessory type 25), `section_thumbnail_spec(text, spec)` (thumbnail description/spoiler/size), `gallery_items(items)` (per-item descriptions/spoilers), `ephemeral(on)`. Discord counts the Container itself toward the 40-component message limit; `PanelBuilder.components_count` starts at 1 for a Container panel and 0 for a top-level V2 panel. Component counts include collapsible children and overflow menu items; aggregate text includes collapsible text. `RowBuilder.overflow(menu)` adds an Overflow Menu to an action row (buttons + overflow up to 5, not with selects); `RowBuilder.premium(sku_id)` adds a style-6 premium button; `RowBuilder.button_emoji_only(...)` adds an emoji-only button; `SelectMenuConfig` plus `select_options_config`/`user_select_config`/`role_select_config`/`mentionable_select_config`/`channel_select_config` add min/max/disabled controls. `MessageBuilder.row` rejects overflow rows because legacy messages cannot use Components V2.
+- **Raw validation:** Components V2 requires the `IS_COMPONENTS_V2` flag (32768), rejects content/embeds/poll/stickers, enforces 40 components (including the Container) and 4000 aggregate text characters, and validates allowed component types/contexts (top-level, container, collapsible, section, action row, accessory, overflow). Legacy messages allow up to 5 action rows of buttons or one select and reject V2-only components. File requires `attachment://`; media/thumbnail accept http(s) or `attachment://`; `attachment://` references must match an attachment filename in the same message payload. Section children are Text Displays and accessories are Button/Thumbnail/Overflow Menu; collapsibles cannot nest; overflow menus have 1Ã¢â‚¬â€œ8 groups and 1Ã¢â‚¬â€œ8 items total.
 - **M3.1 limitations:** the batch edit command permissions endpoint is disabled by Discord; Bearer scopes (`applications.commands.update`, `applications.commands.permissions.update`) are documented by constants but not verified locally; concurrent command registration is not prevented (Discord POST is an upsert); component validation is structural and does not replace server-side authorization or content validation; no authenticated Discord operations or publication were performed.
 
 ## 0.16.0 M2 additions (0.16.0 checkpoint)
@@ -379,7 +487,7 @@ All additions are additive; existing public APIs, literals and the 664 M1 baseli
 - **Invites:** `Rest.delete_invite_typed`, `invite_target_users`, `add_invite_target_user`, `remove_invite_target_user`, `update_invite_target_users` (multipart CSV), `bulk_add_invite_target_users`, `bulk_remove_invite_target_users`, `invite_target_users_job_status` (`InviteTargetUsersJobStatus`); `InviteOptions` adds `target_user_ids`/`role_ids`; `Invite` parses `roles` and partial guild fields.
 - **Applications:** `Rest.current_application`, `Rest.modify_current_application` (`ApplicationEdit`, `InstallParams`), `Rest.application_activity_instance` (`ActivityInstance`, `ActivityLocation`); `Application` parses additional documented fields.
 - **Shared typed REST helpers:** `Rest.checked_shared`, `checked_reason_shared`, `checked_multipart`, `checked_multipart_reason`, `checked_multipart_shared`, `checked_multipart_reason_shared`, `checked_json_shared`, `checked_json_reason_shared`. The REST layer retries only confirmed 429 responses; transport/5xx failures are never retried automatically, so destructive operations are not replayed on ambiguous outcomes.
-- **M2 limitations:** no command deployment APIs (future APIs must default to read-only planning; destructive pruning/replacement require explicit opt-in); OAuth2 role connections, guild widget PNG, outgoing webhook events, Create Channel Invite `target_users_file` multipart and full application-command CRUD remain deferred; no authenticated Discord operations or publication.
+- **M2 limitations:** no command deployment APIs (future APIs must default to read-only planning; destructive pruning/replacement require explicit opt-in); OAuth2 role connections, guild widget PNG, outgoing webhook events, Create Channel Invite `target_users_file` multipart and full application-command CRUD remain deferred; no authenticated Discord operations or publication. (Historical M2 limitations; unreleased v0.19 development subsequently adds OAuth2 role connections, a guild widget PNG `BinaryReply`, the verified inbound Webhook Events endpoint, invite `target_users_file` multipart, typed read-only-by-default command deployment, the OAuth2 framework and bounded pagination collectors.)
 
 ## 0.16.0 M1 additions (0.16.0 checkpoint)
 
@@ -401,7 +509,7 @@ All additions are additive; existing public APIs and the 635 M5 baseline tests a
 - **Async logging accounting:** `LogControl` gained default `attempted()`, `filtered()`, `enqueued()`, `in_flight()`, `rejected()` and `failed()` counters. `Log.AsyncFile` implements all of them; `Log.File`/`Log.Stdio` implement `attempted()`, `filtered()` and `failed()` (async-only counters return 0). General identity: `attempted == filtered + written + rejected + failed + queued + in_flight`; `dropped == rejected + failed`; `enqueued == written + failed + queued + in_flight`. `rejected` counts pre-enqueue drops (invalid config, oversized record, closed logger or full queue); `failed` counts post-enqueue write/rotation failures. Queue-overload behavior: when the bounded queue is full, `emit` increments `rejected` and `dropped`, does not block and does not set `last_error`; the record is not enqueued. The async worker now merges per-record deltas into shared counters instead of publishing a stale local snapshot, so concurrent `emit` drops and errors are preserved.
 - **Standalone bot M6 composition:** the separate standalone bot project composes `http.Client.Reactor` + `HttpPoolMetrics.Reactor`, `StateBackend.Journal`, `Log.AsyncFile` with a forked worker and shutdown/join, and `RateLimits.Shared` together in its live path. Its configuration adds `BOT_LOG_ASYNC_QUEUE_CAPACITY` (1..=65536, default 1024) and `log_file_config`/`state_backend_config` helpers. The SDK remains general-purpose; no bot-specific APIs were added.
 - **Sharding and coordination boundaries:** the supervisor accepts at most 64 shards (`ShardSupervisorConfig.max_shards` 1..=64); discovery rejects counts outside that bound and explicit counts below Discord's recommendation. Background scheduling and background workers run only on shard zero; reminders and scheduled tasks remain shard-zero-only. All coordination is single-process only: separate processes have independent IDENTIFY gates, rate-limit books, presence pacing and scheduler state, with no cross-process lock, leader election, shared IDENTIFY budget or exactly-once scheduled-job guarantee. Persistent scheduler state may duplicate jobs across processes; manual shard processes must coordinate IDENTIFY externally.
-- **M6 limitations:** POSIX mode tightening is a no-op on Windows; no cross-process state/log lock is provided; no audited TLS/crypto, HTTP interaction signature verification or voice/DAVE support is claimed. Per-command guild application-command permission REST endpoints (`Rest.guild_command_permissions`, `Rest.command_permissions`, `Rest.edit_command_permissions`) are implemented and offline-tested; the PUT requires a caller-supplied Bearer token with documented `applications.commands.permissions.update` scope. OAuth2 authorization flows, token acquisition/refresh and local scope verification are not implemented; the batch edit-permissions endpoint is disabled by Discord and not implemented. No authenticated live verification or publication was performed for v0.15.0-preview.
+- **M6 limitations:** POSIX mode tightening is a no-op on Windows; no cross-process state/log lock is provided; no audited TLS/crypto, HTTP interaction signature verification or voice/DAVE support is claimed at the v0.16.0 checkpoint. Per-command guild application-command permission REST endpoints (`Rest.guild_command_permissions`, `Rest.command_permissions`, `Rest.edit_command_permissions`) are implemented and offline-tested; the PUT requires a caller-supplied Bearer token with documented `applications.commands.permissions.update` scope. At that checkpoint OAuth2 authorization flows, token acquisition/refresh and local scope verification were not implemented; unreleased v0.19 development adds the OAuth2 framework (including callback validation and `/oauth2/@me` helpers) and verified inbound HTTP interactions/Webhook Events, while per-request local scope verification remains absent; the batch edit-permissions endpoint is disabled by Discord and not implemented. No authenticated live verification or publication was performed for v0.15.0-preview.
 
 ## 0.15.0 M5 additions
 
@@ -499,7 +607,7 @@ All additions are additive; existing public APIs and the 507 v0.13.2 baseline te
 - **Acknowledgement strategies:** `AckStrategy` (`Defer`, `DeferUpdate`, `Autocomplete`, `Immediate`) and `effect_ack_strategy(e)`. Slash/context-menu interactions defer with type 5; button/select/modal interactions use type 6 deferred update only when a source message exists, otherwise type 5; autocomplete is never deferred and replies with type 8 (empty choices on timeout/failure). `AckStrategy.Immediate` is an opt-in fast-response path via `CommandPolicy { ack: AckStrategy.Immediate }`: the handler runs before any callback and its reply (including a modal-opening type 9) is sent as the immediate callback. **Limitation:** a modal cannot be opened after a deferred acknowledgement; use `Immediate` only for fast handlers that do not perform slow filesystem/database/REST work.
 - **Acknowledgement gate and cooldown safety:** deferred callbacks carry an effect id; the effect worker waits for the ack worker to confirm the callback before invoking the handler. A failed/expired acknowledgement sets `ack_failed`, releases the cooldown and never runs protected handler operations. On handler failure/timeout/cancel, the cooldown is released only when no `HandlerRuntime` REST attempt occurred during the job; ambiguous or partially successful REST outcomes keep the cooldown so repeated destructive work is not permitted.
 - **Immediate acknowledgement mutation guard:** `HandlerRuntime` gained additive default ops `begin_immediate`, `end_immediate` and `immediate_active`. While an `AckStrategy.Immediate` handler is executing before its callback is confirmed, `HandlerRuntime.Live` refuses mutating REST methods (`POST`, `PATCH`, `PUT`, `DELETE`) with `RestOutcome.NotSent` and `error: "ack_pending"`; read-only `GET`/`HEAD`/`OPTIONS` remain allowed. This prevents an immediate handler from silently performing a protected REST mutation before acknowledgement confirmation. **Limitations:** durable `StateBackend` writes and direct `http.Client` calls made outside `HandlerRuntime` are not gated by this guard; immediate handlers must be fast and should only return static replies or open modals. Use deferred acknowledgement for mutations.
-- **Bounded effectful workers:** configurable queue capacity (1–1024) and worker count (1–4); autocomplete uses a dedicated bounded queue/worker so it stays responsive while interaction workers are saturated. Duplicate interactions are rejected by the existing seen-id guard; queue saturation returns safe busy/empty responses and releases cooldowns. Active handlers receive a cooperative `cancel` token and `deadline_ms` in their context; timeout/stop cancels the token and reports `jobs_timed_out`/`jobs_cancelled`. Handlers must cooperate via `HandlerRuntime.is_cancelled(ctx.cancel)` or cancellation-aware waits; forced termination is not possible.
+- **Bounded effectful workers:** configurable queue capacity (1Ã¢â‚¬â€œ1024) and worker count (1Ã¢â‚¬â€œ4); autocomplete uses a dedicated bounded queue/worker so it stays responsive while interaction workers are saturated. Duplicate interactions are rejected by the existing seen-id guard; queue saturation returns safe busy/empty responses and releases cooldowns. Active handlers receive a cooperative `cancel` token and `deadline_ms` in their context; timeout/stop cancels the token and reports `jobs_timed_out`/`jobs_cancelled`. Handlers must cooperate via `HandlerRuntime.is_cancelled(ctx.cancel)` or cancellation-aware waits; forced termination is not possible.
 - **Run entry points:** `Client.run_report_controlled_effectful`, `Client.run_report_controlled_effectful_shared`, `Client.run_report_controlled_effectful_with_transport`, `Client.run_controlled_effectful`, `Client.run_controlled_effectful_shared`, `Client.run_controlled_effectful_with_transport`, `Client.run_effectful`, `Client.run_report_effectful`. The `*_with_transport` variants accept caller-provided `RateLimits` and `GatewayTransport` for deterministic stub transports and shared preflight/runtime rate limits.
 - **Effect diagnostics:** `EffectMetrics` on `RunReport.effect` (`jobs_enqueued`, `jobs_completed`, `jobs_failed`, `jobs_timed_out`, `jobs_cancelled`, `queue_saturated`, `ack_deferred`, `ack_immediate`, `authorization_denied`, `cooldown_denied`, `ownership_denied`, `middleware_denied`, `rest_confirmed_success`, `rest_confirmed_failure`, `rest_ambiguous`, `rest_not_sent`) and `RunReport.unfinished_effect_jobs`; included in `diagnostics_json()` and preserved by `merge_worker_failure`. Pure runs report zero effect counters.
 - **M5 integration note:** effectful handlers run on bounded workers, not on the Gateway heartbeat/acknowledgement path. `Log.File` remains synchronous; use `Log.AsyncFile` with a bounded queue for Gateway-adjacent logging, and never call `flush()`/`shutdown()` from Gateway heartbeat or acknowledgement paths.
@@ -510,7 +618,7 @@ All additions are additive; existing public APIs and the 507 v0.13.2 baseline te
 - **Scheduler service:** `BackgroundScheduler` (`add`, `cancel`, `is_cancelled`, `restore`, `tick`, `started`, `record`, `saturated`, `infos`, `results`, `metrics`) with layers `BackgroundScheduler.Local` (in-memory), `BackgroundScheduler.Persistent` (needs `StateBackend`, persists job specs/schedule state under `__bg_scheduler`), and `BackgroundScheduler.Noop` (used by M5 entry points that do not opt into jobs). Capacity is bounded to 32 jobs and 32 recent results.
 - **Named routing:** `AppHandlers.job(job: BackgroundJobInvocation, cancel: Option<CancelToken>) -> BackgroundJobOutcome`; handlers route by `job.name` and can use `HandlerRuntime`, `StateBackend`, confirmed REST results and shared `RateLimits` for conditional automation.
 - **Scheduling semantics:** `tick(now_ms)` returns at most one invocation per due job, enforces `max_runs`, and coalesces missed intervals (`next_due = now + interval`; no catch-up bursts). `deadline_ms == 0` uses `BACKGROUND_DEFAULT_DEADLINE_MS` (15 s). No automatic retries: ambiguous, failed, timed-out and destructive outcomes are recorded and the next occurrence (if any) follows the normal schedule.
-- **Concurrency and isolation:** background jobs use a dedicated bounded queue (`RuntimeConfig.background_queue_capacity`, 1–256) and dedicated workers (`RuntimeConfig.background_workers`, 1–4), separate from Gateway heartbeats, acknowledgements and interaction workers. Queue saturation skips the occurrence and increments `saturated`; no burst is generated.
+- **Concurrency and isolation:** background jobs use a dedicated bounded queue (`RuntimeConfig.background_queue_capacity`, 1Ã¢â‚¬â€œ256) and dedicated workers (`RuntimeConfig.background_workers`, 1Ã¢â‚¬â€œ4), separate from Gateway heartbeats, acknowledgements and interaction workers. Queue saturation skips the occurrence and increments `saturated`; no burst is generated.
 - **Cancellation and shutdown:** `BackgroundScheduler.cancel(name)` cancels scheduled and running jobs cooperatively; workers also observe `RunControl` stop and cancel active handlers via `CancelToken`. `RunReport.background` and `RunReport.unfinished_background_jobs` report structured counters and remaining queued jobs; included in `diagnostics_json()` and preserved by `merge_worker_failure`.
 - **Run entry points:** `Client.run_report_controlled_effectful_jobs`, `..._jobs_shared`, `..._jobs_with_transport`, `Client.run_controlled_effectful_jobs`, `..._jobs_shared`, `..._jobs_with_transport`, `Client.run_effectful_jobs`. M5 entry points remain unchanged and use `BackgroundScheduler.Noop`.
 - **Persistence limitation:** optional persistence is bounded by `StateBackend` limits and stores job specs/schedule state only (results/metrics are in-memory). Crash recovery may skip or repeat an occurrence; **exactly-once execution is not claimed**. Storage failures are reported through `persist_failed` and do not crash the scheduler.
@@ -679,12 +787,12 @@ All additions are additive; existing 0.11 calls keep working.
 | --- | --- |
 | `MessageBuilder.forward`, `MessageBuilder.forward_in_guild` | Forward a message with a type 1 `message_reference` (cannot be combined with replies or panels). |
 | `MessageBuilder.sticker` | Add up to 3 unique sticker ids (rejects duplicates and panel mixing). |
-| `SharedClientTheme`, `MessageBuilder.shared_client_theme` | Validated shared client theme (up to 5 hex colors, angle ≤ 360, mix ≤ 100, base theme ≤ 4). |
+| `SharedClientTheme`, `MessageBuilder.shared_client_theme` | Validated shared client theme (up to 5 hex colors, angle Ã¢â€°Â¤ 360, mix Ã¢â€°Â¤ 100, base theme Ã¢â€°Â¤ 4). |
 | `FileUpload.spoiler`, `MessageBuilder.keep_attachment_spoiler` | Spoiler metadata for new and kept attachments. |
 | `MessageReference`, `MessageSnapshot`, `StickerItem`, expanded `Message` | Parsed references, snapshots, sticker items, shared client theme, flags, type, webhook id, edited timestamp, pinned flag and raw referenced message. |
-| `ModalBuilder.file_upload` | File Upload component (type 19) inside a Label (type 18) with `min_values`/`max_values` 0–10, `required` rules and up to 10 `file_types` (`image`, `video`, `audio` or dot-prefixed extensions). `file_types` filters by file extension only and does **not** establish file-content safety; validate uploaded content server-side. |
+| `ModalBuilder.file_upload` | File Upload component (type 19) inside a Label (type 18) with `min_values`/`max_values` 0Ã¢â‚¬â€œ10, `required` rules and up to 10 `file_types` (`image`, `video`, `audio` or dot-prefixed extensions). `file_types` filters by file extension only and does **not** establish file-content safety; validate uploaded content server-side. |
 | `Rest.channel_member_permissions`, `Rest.channel_role_permissions` | Computed member/role permissions with `implicit` query flag. |
-| `Rest.set_voice_status` | Set or clear a voice channel status (≤ 500 characters, audit-log reason). |
+| `Rest.set_voice_status` | Set or clear a voice channel status (Ã¢â€°Â¤ 500 characters, audit-log reason). |
 | `Rest.follow_channel`, `FollowedChannel` | Follow an announcement channel into a target channel. |
 | `Rest.add_group_recipient`, `Rest.remove_group_recipient`, `GroupDmRecipient` | Group DM recipient management (`GroupDmRecipient { user, access_token, nick }`); Show output redacts `access_token`. |
 | `VOICE_CHANNEL_STATUS_UPDATE` | Populates `Event.channel`/`guild`/`text` and invalidates the REST cache. |
@@ -711,7 +819,7 @@ All additions are additive; existing 0.10 calls keep working.
 | `Member.timed_out(m, now)` | Whether `communication_disabled_until` is still in the future. `Member.timeout`/`Member.edit` validate a future timeout up to 28 days; Discord also rejects timeouts for owners and administrators. |
 | `Guild.highest_role(g, m)`, `Guild.can_manage_role(g, actor, role)`, `Guild.can_manage_member(g, actor, target)` | Hierarchy helpers; equal positions are ordered by snowflake id (lower id higher), managed roles cannot be edited, deleted or reordered, and the owner outranks members. |
 | `Overwrite.role`, `Overwrite.member`, `Overwrite.valid`, `Channel.overwrite_for`, `Channel.set_overwrite`, `Channel.delete_overwrite` | Typed overwrite construction, lookup and channel overwrite endpoints. |
-| `Rest.request_reason`, `Rest.checked_reason` | Optional audit-log reason sent as `X-Audit-Log-Reason` (URL-encoded, ≤512 characters). |
+| `Rest.request_reason`, `Rest.checked_reason` | Optional audit-log reason sent as `X-Audit-Log-Reason` (URL-encoded, Ã¢â€°Â¤512 characters). |
 
 ```blood
 let raw = channel.permissions_for(guild, member)
@@ -741,8 +849,8 @@ let .Ok(role) = guild.create_role(mut api, RoleEdit { name:.Some("Verified"), pe
 | API | Usage |
 | --- | --- |
 | `Ban`, `BanOptions`, `BulkBanResult`, `PruneOptions`, `PruneResult` | Typed moderation models. |
-| `Guild.ban`, `Guild.unban`, `Guild.bans`, `Guild.ban_info`, `Guild.bulk_ban`, `Guild.prune_members`, `Guild.prune_count` | Ban, unban, list, bulk ban (≤200 users) and prune operations. |
-| `Member.timeout`, `Member.remove_timeout`, `Message.delete`, `Rest.bulk_delete_messages` | Timeout and message deletion helpers; bulk delete preserves the 2–100 and 14-day rules. |
+| `Guild.ban`, `Guild.unban`, `Guild.bans`, `Guild.ban_info`, `Guild.bulk_ban`, `Guild.prune_members`, `Guild.prune_count` | Ban, unban, list, bulk ban (Ã¢â€°Â¤200 users) and prune operations. |
+| `Member.timeout`, `Member.remove_timeout`, `Message.delete`, `Rest.bulk_delete_messages` | Timeout and message deletion helpers; bulk delete preserves the 2Ã¢â‚¬â€œ100 and 14-day rules. |
 | `AuditLog`, `AuditEntry`, `AuditChange`, `AuditOptions`, `Rest.audit_log` | Typed audit-log page with `limit`, `before`, `after`, `action_type` and `user_id` filters. Raw `Rest.audit` remains available. |
 
 ```blood
@@ -755,7 +863,7 @@ let .Ok(log) = api.audit_log("1", AuditOptions { limit:25u64, action_type:.Some(
 | API | Usage |
 | --- | --- |
 | `ScheduledEvent`, `ScheduledEventBuilder`, `ScheduledEventEdit`, `ScheduledEventUser` | Scheduled event models and builder. |
-| `Guild.scheduled_events`, `Guild.scheduled_event`, `Guild.create_event`, `ScheduledEvent.edit`, `ScheduledEvent.delete`, `ScheduledEvent.users`, `ScheduledEvent.start`, `ScheduledEvent.end`, `ScheduledEvent.cancel` | CRUD, subscribed users and validated status transitions (SCHEDULED → ACTIVE, ACTIVE → COMPLETED, SCHEDULED → CANCELED; completed/canceled are terminal). |
+| `Guild.scheduled_events`, `Guild.scheduled_event`, `Guild.create_event`, `ScheduledEvent.edit`, `ScheduledEvent.delete`, `ScheduledEvent.users`, `ScheduledEvent.start`, `ScheduledEvent.end`, `ScheduledEvent.cancel` | CRUD, subscribed users and validated status transitions (SCHEDULED Ã¢â€ â€™ ACTIVE, ACTIVE Ã¢â€ â€™ COMPLETED, SCHEDULED Ã¢â€ â€™ CANCELED; completed/canceled are terminal). |
 | `Event.guild_snapshot`, `Event.channel_snapshot`, `Event.ban`, `Event.scheduled_event`, `Event.voice_state`, `Event.presence`, `Event.attachments` | Typed snapshots for expanded Gateway events. |
 | `VoiceState`, `Presence` | Voice-state and presence models. |
 | Expanded `event_from` | Guild, channel, member remove, message delete/bulk, ban, scheduled event, voice state, presence, typing, webhooks and integrations events. |
@@ -776,7 +884,7 @@ let .Ok(event) = guild.create_event(mut api, spec) else { ... }
 | `Collector.keys` | Dedup state; reaction add/remove/readd sequences are not suppressed. |
 
 ```blood
-let c = bdiscord.Collector.reaction(bdiscord.CollectorScope { channel:"20", author:"30" }, "10", "👍", deadline_ms, 2u64)
+let c = bdiscord.Collector.reaction(bdiscord.CollectorScope { channel:"20", author:"30" }, "10", "Ã°Å¸â€˜Â", deadline_ms, 2u64)
 client.collect(c)
 ```
 
@@ -838,11 +946,11 @@ All additions are additive; existing 0.9 calls keep working.
 | `Reply.followup(text)`, `Reply.followup_ephemeral(text)`, `Reply.followup_data(data, ephemeral)` | Queue follow-up messages after the interaction callback. Up to `MAX_FOLLOWUPS` (25) per reply; Discord additionally limits user-installed apps not in a guild to 5. |
 | `Reply.edit_original(text)`, `Reply.edit_original_data(data)`, `Reply.delete_original()` | Edit or delete the original interaction response after the callback. Edit and delete cannot be combined. |
 | `EmbedBuilder.update()`, `RowBuilder.update()`, `PanelBuilder.update()`, `MessageBuilder.update()`, `update(data)` | Kind-7 update replies for component interactions. |
-| `MessageBuilder` | Combines content (≤2000 chars), up to 10 embeds (6000 chars total), up to 5 action rows, or one Components V2 panel; supports `reply_to`, `ephemeral`, `suppress_notifications`, `allowed_mentions`, `build`, `reply`, `update`, `send`. |
+| `MessageBuilder` | Combines content (Ã¢â€°Â¤2000 chars), up to 10 embeds (6000 chars total), up to 5 action rows, or one Components V2 panel; supports `reply_to`, `ephemeral`, `suppress_notifications`, `allowed_mentions`, `build`, `reply`, `update`, `send`. |
 | `AllowedMentions` | Explicit mention policy: `none()`, `users(ids)`, `roles(ids)`, `everyone()`, `reply_user(bool)`. Defaults to `{"parse":[]}`. |
 | `Event.values_for(key)`, `Event.member()`, `Event.message()`, `Event.role()` | Multi-value field access and typed snapshots populated by `event_from` for message, member and role events. |
 | `SlashBuilder.user_option`, `channel_option`, `role_option`, `mentionable_option`, `number_option`, `signed_integer_option` | Remaining Discord option types (6, 7, 8, 9, 10 and signed 4). |
-| `SlashBuilder.choice`, `integer_choice`, `number_choice`, `min_length` | Up to 25 choices per string/integer/number option and string `min_length` (0–6000, not above `max_length`). Choices cannot be combined with autocomplete. |
+| `SlashBuilder.choice`, `integer_choice`, `number_choice`, `min_length` | Up to 25 choices per string/integer/number option and string `min_length` (0Ã¢â‚¬â€œ6000, not above `max_length`). Choices cannot be combined with autocomplete. |
 | `Client.register_global(api, app)`, `Client.sync_global(api, app, apply)` | Global command upsert and read-before-write sync. `sync_guild`/`sync_global` share the same non-destructive comparison. |
 | `ApiError.is_rate_limit()`, `is_not_found()`, `is_forbidden()`, `is_server_error()`, `is_transport()`, `retry_after_ms()` | Typed error predicates and retry accessor. |
 | `CommandModule.on_failure(handler)` | Per-module failure renderer; takes precedence over `Client.on_failure` for routes owned by the module. |
@@ -919,7 +1027,7 @@ let msg_cmd = bdiscord.ContextMenuBuilder.new("Quote message", "message")
 if client.context_menu(msg_cmd, quote_message).is_err() { return bdiscord.Client {} }
 ```
 
-- `ContextMenuBuilder.new(name, kind)` accepts `"user"` or `"message"`; names are 1–32 characters and may contain mixed case and spaces.
+- `ContextMenuBuilder.new(name, kind)` accepts `"user"` or `"message"`; names are 1Ã¢â‚¬â€œ32 characters and may contain mixed case and spaces.
 - `permission`, `nsfw`, `contexts`, `integration_types`, `localize_name` and `build` mirror the slash metadata.
 - `Client.context_menu` and `CommandModule.context_menu` register routes of kind `"user_command"` / `"message_command"`; `Client.commands()` emits types 2/3 and enforces 15 USER + 15 MESSAGE commands.
 - `event_from` sets `Event.command_type`, `Event.target_id`, `Event.target_user()` and `Event.target_message()` from `data.target_id` and `data.resolved`.
@@ -932,7 +1040,7 @@ let m = bdiscord.ModalBuilder.new("review", "Feedback")
 m.input("text", "What changed?", 2u64, true, 1800u64)
 m.select("topic", "Topic", "Choose", [
     bdiscord.SelectOption { label: "Commands", value: "commands", description: "Slash commands" },
-    bdiscord.SelectOption { label: "Components", value: "components", emoji: "🧩" },
+    bdiscord.SelectOption { label: "Components", value: "components", emoji: "Ã°Å¸Â§Â©" },
 ], bdiscord.ModalSelectOptions { required: true, multiple: false })
 m.radio("priority", "Priority", [
     bdiscord.SelectOption { label: "Low", value: "low" },
@@ -946,7 +1054,7 @@ m.reply()
 - `ModalBuilder` adds `select` (with `ModalSelectOptions { required, multiple }`), `user_select`, `role_select`, `mentionable_select`, `channel_select`, `radio`, `checkbox_group`, `checkbox` and `color`; each wraps one control in a Label and respects the 5-component modal limit.
 - `SelectOption { label, value, description, emoji, default }`; `value` defaults to `label`.
 - Modal submissions expose values through `Event.option`, `Event.values_for`, `Event.required_text`, `Event.uint` and `Event.boolean`; multi-value controls repeat their key and `values_for` returns every value.
-- Raw modal replies are validated for option counts, lengths, min/max values, required rules, colour defaults and the 1–5 component limit before a cooldown is committed.
+- Raw modal replies are validated for option counts, lengths, min/max values, required rules, colour defaults and the 1Ã¢â‚¬â€œ5 component limit before a cooldown is committed.
 
 ### Modal collectors
 
@@ -964,17 +1072,17 @@ client.collect(c)
 ```blood
 let row = bdiscord.RowBuilder.new()
 row.select_options("topic", "Pick", [
-    bdiscord.SelectOption { label: "Commands", value: "commands", description: "Slash commands", emoji: "🧩", default: true },
+    bdiscord.SelectOption { label: "Commands", value: "commands", description: "Slash commands", emoji: "Ã°Å¸Â§Â©", default: true },
     bdiscord.SelectOption { label: "Components", value: "components" },
 ], 1u64, 2u64)
 row.role_select("role", "Role")
 row.mentionable_select("target", "Target")
 row.channel_select("channel", "Channel", [0u64, 15u64])
-row.button_emoji("ok", "OK", 3u64, "✅", false)
-row.link_emoji("Docs", "https://discord.com/developers/docs", "📚")
+row.button_emoji("ok", "OK", 3u64, "Ã¢Å“â€¦", false)
+row.link_emoji("Docs", "https://discord.com/developers/docs", "Ã°Å¸â€œÅ¡")
 ```
 
-- `RowBuilder.select_options` supports descriptions, emoji, defaults and `min_values`/`max_values`; `role_select`, `mentionable_select` and `channel_select` add types 6–8.
+- `RowBuilder.select_options` supports descriptions, emoji, defaults and `min_values`/`max_values`; `role_select`, `mentionable_select` and `channel_select` add types 6Ã¢â‚¬â€œ8.
 - `button_emoji` adds emoji and disabled state; `link_emoji` adds emoji to link buttons. `emoji_json` accepts a Unicode emoji or `name:id` for custom emoji.
 
 ### Advanced Components V2
@@ -1024,22 +1132,22 @@ let .Ok(post) = forum.start_forum_thread(mut api, "Bug report", "Details", [tag_
 ```blood
 let poll = bdiscord.PollBuilder.new("Lunch?")
 poll.answer("Pizza", "")
-poll.answer("Tacos", "🌮")
+poll.answer("Tacos", "Ã°Å¸Å’Â®")
 poll.duration(24u64)
 let msg = bdiscord.MessageBuilder.new()
 msg.poll(poll)
 msg.send(mut api, channel)
 ```
 
-- `PollBuilder` validates question 1–300 chars, 1–10 answers of 1–55 chars, duration 1–768 hours and optional emoji.
+- `PollBuilder` validates question 1Ã¢â‚¬â€œ300 chars, 1Ã¢â‚¬â€œ10 answers of 1Ã¢â‚¬â€œ55 chars, duration 1Ã¢â‚¬â€œ768 hours and optional emoji.
 - `MessageBuilder.poll` attaches one poll; polls cannot be mixed with Components V2 panels.
-- `Poll.parse`, `Message.poll`, `Event.poll()`, `Rest.end_poll` and `Rest.poll_voters` (limit 1–100, optional `after`).
+- `Poll.parse`, `Message.poll`, `Event.poll()`, `Rest.end_poll` and `Rest.poll_voters` (limit 1Ã¢â‚¬â€œ100, optional `after`).
 
 ### Reactions
 
 ```blood
-let target = bdiscord.ReactionTarget { channel: channel, message: message, emoji: "👍" }
-let _ = api.remove_reaction(channel, message, "👍")
+let target = bdiscord.ReactionTarget { channel: channel, message: message, emoji: "Ã°Å¸â€˜Â" }
+let _ = api.remove_reaction(channel, message, "Ã°Å¸â€˜Â")
 let _ = api.clear_reactions(channel, message)
 let _ = api.reaction_users(target, "", 100u64)
 ```
@@ -1092,8 +1200,8 @@ See the [workshop](WORKSHOP.md) for complete usage, registration modes and limit
 | Call | Behavior |
 | --- | --- |
 | `CommandModule.new(name)` | Create a named set of statically compiled handlers. |
-| `module.guard(predicate)` | Add an ordered Event → bool guard to the whole module. |
-| `module.command(spec, cooldown, handler)` | Attach a SlashBuilder to an Event → Result<Reply,str> handler. Check the result. |
+| `module.guard(predicate)` | Add an ordered Event Ã¢â€ â€™ bool guard to the whole module. |
+| `module.command(spec, cooldown, handler)` | Attach a SlashBuilder to an Event Ã¢â€ â€™ Result<Reply,str> handler. Check the result. |
 | `module.component(kind,key,handler)` | Add a button, select, modal or autocomplete route. |
 | `client.mount(module)` | Validate route collisions and the full command list before committing. |
 | `client.unmount(name)` | Remove the routes owned by a configured module. |
@@ -1119,18 +1227,18 @@ See the [workshop](WORKSHOP.md) for complete usage, registration modes and limit
 | `expired_jobs` | a queued job was dropped or downgraded because its deadline had passed |
 | `duplicate_interactions` | an interaction was ignored because its id was already seen |
 
-A callback and its later edit have separate outcomes. If the work queue fills after a successful deferral, the worker counts the saturation and the outcome of its “Busy” edit. Diagnostic counters can overlap. A known wait increments `rate_limited` when it prevents a request. A suppressed lookup can still lead to a successful error edit. An actual HTTP 429 on an edit counts as a failed delivery and updates the rate book. The workers release the counter lock before HTTP and snapshot the totals after joining, including on worker failure.
+A callback and its later edit have separate outcomes. If the work queue fills after a successful deferral, the worker counts the saturation and the outcome of its Ã¢â‚¬Å“BusyÃ¢â‚¬Â edit. Diagnostic counters can overlap. A known wait increments `rate_limited` when it prevents a request. A suppressed lookup can still lead to a successful error edit. An actual HTTP 429 on an edit counts as a failed delivery and updates the rate book. The workers release the counter lock before HTTP and snapshot the totals after joining, including on worker failure.
 
 ## Earlier APIs
 
-[Example modes and permissions](index.md) · [Migration](MIGRATION.md)
+[Example modes and permissions](index.md) Ã‚Â· [Migration](MIGRATION.md)
 
 ## New SDK calls
 
 - `SlashBuilder.group(child)` takes a builder containing direct subcommands. Match the space-separated path in Event.subcommand. A group cannot contain another group.
-- `Collector` accepts kind "button" or "select" with exact custom_id, source_message, channel and author. Set an absolute monotonic until_ms and limit 1–100. Event.collected contains button IDs or the first value per menu submission. Event.collection_complete marks the final matching event. Overlapping matches expose the last matching collector snapshot. Normal handlers remain responsible for responding.
+- `Collector` accepts kind "button" or "select" with exact custom_id, source_message, channel and author. Set an absolute monotonic until_ms and limit 1Ã¢â‚¬â€œ100. Event.collected contains button IDs or the first value per menu submission. Event.collection_complete marks the final matching event. Overlapping matches expose the last matching collector snapshot. Normal handlers remain responsible for responding.
 - `Rest.upload(channel,name,data)` posts a single binary slice in files[0]. Use a nonempty ASCII basename of up to 128 bytes with letters, digits, dot, dash or underscore. The client caps files at 20 MiB and rejects boundary collisions. Check the HTTP status before assuming delivery.
-- `Rest.audit(guild,limit,before)` returns an uncached raw REST reply. Pass 1–100 and an empty string for the first page or an entry ID for the next.
+- `Rest.audit(guild,limit,before)` returns an uncached raw REST reply. Pass 1Ã¢â‚¬â€œ100 and an empty string for the first page or an entry ID for the next.
 - `Rest.apply_event(t,d)` accepts individual Gateway event names and data. Message changes invalidate channel-specific keys and aggregate searches. Other recognized mutations flush the cache. If you only have an epoch, use sync_epoch. Avoid doing both for each event.
 - A retained Rest observes every attempt (including a 429 that is later retried) and stores up to 256 route mappings and 256 cooldowns. Shared bucket hashes are scoped by channel or guild. A known wait above 30 seconds returns a local 429 with retry_after_ms. Each client has independent state. Low-level calls and Gateway workers do not share this book.
 - `Discovery.parse`, `StartGate` and `Client.run_managed` support the example launcher. It checks available worker slots and an initial budget for all shards, with a local cap of 64 shards and 64 buckets; `max_concurrency` 0 is treated as one bucket, as in `session_start_plan`. Each IDENTIFY consumes a permit, with 5100 ms reserved per bucket. RESUME uses none. Exhaustion stops the affected shard. Refresh discovery before a new launch. M5 adds `Discovery.plan`/`resolve`, `ShardSupervisorConfig` and the single-process supervisor entry points with bounded restarts and cooperative shutdown; cross-process coordination and automatic shared budget renewal across processes are still not provided.
@@ -1144,18 +1252,18 @@ A callback and its later edit have separate outcomes. If the work queue fills af
 - `SlashBuilder.integer_option(name, description, required, low, high)` uses inclusive nonnegative bounds. Boolean and attachment options are also available.
 
 ## Client (`client.blood`)
-- `Client {}` — `intents`, `prefix` ("!"), `routes`, `builtins`
+- `Client {}` Ã¢â‚¬â€ `intents`, `prefix` ("!"), `routes`, `builtins`
 - `Client.command(name, description, handler)`, `Client.on_command(name, description, argument, permission, handler)`
-- `Client.on(kind, key, handler)` — kinds: `button`, `select`, `modal`, `slash`, `prefix`
+- `Client.on(kind, key, handler)` Ã¢â‚¬â€ kinds: `button`, `select`, `modal`, `slash`, `prefix`
 - `Client.dispatch(Event) -> Option<Reply>`, `Client.commands() -> Result<str, str>`
 - `reply(text)`, `ephemeral(text)`, `announce(channel, text)`, `Event.option(key)`
 
 ## Builders (`builders.blood`)
-- `EmbedBuilder.new()` → `.title`, `.description`, `.color`, `.footer`, `.image`, `.thumbnail`, `.field(name, value, inline)`, `.build()`, `.reply()`
-- `RowBuilder.new()` → `.button(id, label, style)`, `.link(label, url)`, `.select(id, placeholder, labels)`, `.user_select(id, placeholder)`, `.build()`, `.reply()`
-- `ModalBuilder.new(id, title)` → `.input(id, label, style 1|2, required, max_length)`, `.build()`, `.reply()` (kind 9)
-- `PanelBuilder.new()` → `.accent(rgb)`, `.text(s)`, `.separator(divider, spacing 1|2)`, `.section(text, button_id, button_label)`, `.gallery(urls)`, `.build()` (flag 32768), `.reply()`
-- `SlashBuilder.new(name, description)` → `.permission(bit)`, `.text_option(name, description, required, max_length)`, `.build()`
+- `EmbedBuilder.new()` Ã¢â€ â€™ `.title`, `.description`, `.color`, `.footer`, `.image`, `.thumbnail`, `.field(name, value, inline)`, `.build()`, `.reply()`
+- `RowBuilder.new()` Ã¢â€ â€™ `.button(id, label, style)`, `.link(label, url)`, `.select(id, placeholder, labels)`, `.user_select(id, placeholder)`, `.build()`, `.reply()`
+- `ModalBuilder.new(id, title)` Ã¢â€ â€™ `.input(id, label, style 1|2, required, max_length)`, `.build()`, `.reply()` (kind 9)
+- `PanelBuilder.new()` Ã¢â€ â€™ `.accent(rgb)`, `.text(s)`, `.separator(divider, spacing 1|2)`, `.section(text, button_id, button_label)`, `.gallery(urls)`, `.build()` (flag 32768), `.reply()`
+- `SlashBuilder.new(name, description)` Ã¢â€ â€™ `.permission(bit)`, `.text_option(name, description, required, max_length)`, `.build()`
 
 ## REST (`api.blood`, `discord.blood`)
 - `Rest.new(token)`, `.request(method, path, body)`, `.send(channel, Card)`, `.edit(channel, id, text)`, `.delete_message(channel, id)`, `.react(channel, id, emoji)`, `.get_cached(path, now_ms), .clear_cache()`
@@ -1174,7 +1282,7 @@ A callback and its later edit have separate outcomes. If the work queue fills af
 - `PRIVATE_FILE_MODE`, `private_file_mode_supported()`, `secure_file_mode(fd)`, `secure_existing_file(path)` (`file_security.blood`)
 
 Channel overwrite resolution (`models.blood`): `Channel.permissions_for(c, g, m)` follows Discord's
-algorithm — guild base permissions (`@everyone` role, member roles, owner Administrator), then the
+algorithm Ã¢â‚¬â€ guild base permissions (`@everyone` role, member roles, owner Administrator), then the
 `@everyone` channel overwrite, then every matching non-everyone role overwrite aggregated (all
 denies together, then all allows together, so the result does not depend on role order), then the
 member-specific overwrite (deny, then allow). Owner and Administrator bypass every overwrite. A
@@ -1248,7 +1356,7 @@ The live check requires View Channel, Send Messages and Read Message History. Ma
 - `SlashBuilder.sub(child)` accepts one level of subcommands with parent permissions. `suggest_text` enables string autocomplete. Use `client.on("autocomplete","guide",topics)` and `suggestions(items)`. See apps/hello/main.blood for /guide find and /guide context. Values are decoded as strings. Type 8 responses take up to 25 nonempty suggestions, limited to 100 characters each.
 - `Guild.parse`, `Channel.parse`, `Message.parse`, `Member.parse` and roles from `Guild.role` produce snapshots. Inspect names, IDs, nicknames, message content and timestamps. Use `Member.display`, `Member.has_role`, `Role.has`, `Channel.send`, `Message.edit` and `Message.link`. Role.has checks one role, without channel overrides or effective member resolution. The preview models cover selected fields.
 - `Rest.checked` returns ApiError with kind, HTTP status, Discord code and retry milliseconds. Transport failures have status zero. Older REST methods retain their string errors.
-- `Channel.history(mut api, before, limit)` accepts an empty first cursor and a limit of 1–100. Pass the returned page.before to the next call. Stop on an empty cursor. A completely full final page can require one extra empty request.
+- `Channel.history(mut api, before, limit)` accepts an empty first cursor and a limit of 1Ã¢â‚¬â€œ100. Pass the returned page.before to the next call. Stop on an empty cursor. A completely full final page can require one extra empty request.
 - `StreamState.ingest` updates a 256-entry, five-minute local display-name cache. It seeds up to 64 channels per guild creation, applies channel updates and deletions, and clears on READY or guild removal. See Event.guild_name and Event.channel_name. This is independent of the REST cache, which invalidates local writes.
 - `Collector` matches one author in one channel, deduplicates IDs and accepts at most 100 messages before an absolute deadline in milliseconds. Add it to Client.collectors before starting. Set until_ms from the same std.sys.Clock.now() / 1_000_000 clock. Matching events expose Event.collected. Use one collector per author and channel. Lifecycle: collectors registered before startup survive the initial READY; a later READY starts a replacement session (`StreamState.session_ready()` is true from the second READY on) and the gateway calls `StreamState.cancel_all()`; RESUMED keeps them; `StreamState.sweep(now)` releases expired ids and text and is also called by the idle gateway loop, so expiry does not need another event; `Collector.cancel()` cancels explicitly; a collector becomes complete at its limit; shutdown cancels all collectors. The prefix parser removes the command name from captured prefix text.
 - `Client.shard_id` and `Client.shard_count` are checked before connecting. Manual --shard mode manages one session per process. Consult Discord Get Gateway Bot for the recommended count and session start limits. Coordinate identify timing externally. M5 provides a single-process supervisor (`Client.run_shards_controlled_*`) with a shared IDENTIFY gate, shared ambient `RateLimits`, shard-zero-only scheduled work and aggregate diagnostics; cross-process coordination and a shared cache are not included.
@@ -1291,4 +1399,4 @@ Known limitations:
 
 ## Historical verification records
 
-Historical API review fixes and live verification notes for 0.7.0–0.9.0 are preserved in [docs/history/api-verification-0.7-to-0.9.md](history/api-verification-0.7-to-0.9.md).
+Historical API review fixes and live verification notes for 0.7.0Ã¢â‚¬â€œ0.9.0 are preserved in [docs/history/api-verification-0.7-to-0.9.md](history/api-verification-0.7-to-0.9.md).

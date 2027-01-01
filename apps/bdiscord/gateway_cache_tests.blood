@@ -1,0 +1,169 @@
+namespace bdiscord;
+
+// v0.19.0: bounded Gateway cache partial merges, deletion/invalidation consistency and
+// bounded unknown-event payload retention.
+
+priv fn StreamState.gcc_ingest_json(mut state: StreamState, t: str, raw: str, now: u64) -> Event {
+    let .Ok(d) = decode_json(raw) else {
+        assert false
+        return Event {}
+    }
+    match state.ingest(t, d, "!", now) {
+        .Some(e) => e,
+        .None => Event {},
+    }
+}
+
+test "v019 gateway cache merges partial updates and keeps member role state consistent" {
+    let state = StreamState {}
+    let guild = state.gcc_ingest_json("GUILD_CREATE", r#"{"id":"1","name":"Guild","owner_id":"9","description":"old","channels":[{"id":"2","guild_id":"1","name":"general","type":0}],"roles":[{"id":"7","name":"Mod","permissions":"8192","position":1},{"id":"8","name":"Helper","permissions":"0","position":2}],"members":[{"user":{"id":"3","username":"alice"},"nick":"Ali","roles":["7","8"]}]}"#, 1u64)
+    assert guild.kind == "GUILD_CREATE"
+
+    // Partial GUILD_UPDATE preserves omitted fields.
+    let _ = state.gcc_ingest_json("GUILD_UPDATE", r#"{"id":"1","description":"new"}"#, 2u64)
+    let .Some(g) = state.cached_guild("1") else { assert false; return }
+    assert g.name == "Guild" && g.owner == "9" && g.description == "new"
+
+    // Partial CHANNEL_UPDATE preserves name/type while applying new fields.
+    let _ = state.gcc_ingest_json("CHANNEL_UPDATE", r#"{"id":"2","guild_id":"1","topic":"topic"}"#, 3u64)
+    let .Some(ch) = state.cached_channel("1", "2") else { assert false; return }
+    assert ch.name == "general" && ch.kind == "0" && ch.topic == "topic"
+
+    // Partial GUILD_ROLE_UPDATE preserves permissions/position from the snapshot.
+    let _ = state.gcc_ingest_json("GUILD_ROLE_UPDATE", r#"{"guild_id":"1","role":{"id":"7","name":"Moderator"}}"#, 4u64)
+    let .Some(role) = state.cached_role("1", "7") else { assert false; return }
+    assert role.name == "Moderator" && role.bits == 8192u64 && role.position == "1"
+
+    // Partial GUILD_MEMBER_UPDATE without roles/joined_at merges into the cached snapshot.
+    let _ = state.gcc_ingest_json("GUILD_MEMBER_UPDATE", r#"{"guild_id":"1","user":{"id":"3","username":"alice"},"nick":"NewNick"}"#, 5u64)
+    let .Some(member) = state.cached_member("1", "3") else { assert false; return }
+    assert member.nick == "NewNick" && member.username == "alice" && member.has_role("7") && member.has_role("8")
+
+    // Role deletion removes the role from cached members but leaves other roles intact.
+    let _ = state.gcc_ingest_json("GUILD_ROLE_DELETE", r#"{"guild_id":"1","role_id":"7"}"#, 6u64)
+    assert state.cached_role("1", "7") is .None
+    let .Some(after_role) = state.cached_member("1", "3") else { assert false; return }
+    assert !after_role.has_role("7") && after_role.has_role("8") && after_role.nick == "NewNick"
+
+    // Partial THREAD_UPDATE merges cached thread fields.
+    let _ = state.gcc_ingest_json("THREAD_CREATE", r#"{"id":"20","guild_id":"1","parent_id":"2","name":"thread","owner_id":"3","type":11}"#, 7u64)
+    let _ = state.gcc_ingest_json("THREAD_UPDATE", r#"{"id":"20","guild_id":"1","parent_id":"2","name":"renamed","type":11,"thread_metadata":{"archived":true,"locked":false,"auto_archive_duration":1440}}"#, 8u64)
+    let .Some(thread) = state.cached_thread("1", "20") else { assert false; return }
+    assert thread.name == "renamed" && thread.parent == "2" && thread.archived
+
+    // Partial PRESENCE_UPDATE preserves the cached user when omitted.
+    let _ = state.gcc_ingest_json("PRESENCE_UPDATE", r#"{"guild_id":"1","user":{"id":"3","username":"alice"},"status":"idle","activities":[],"client_status":{}}"#, 9u64)
+    let _ = state.gcc_ingest_json("PRESENCE_UPDATE", r#"{"guild_id":"1","status":"dnd"}"#, 10u64)
+    // Presence parsing tolerates missing user; status update cached under empty user is ignored safely.
+    assert state.cached_presence("1", "3") is .Some(_)
+}
+
+test "v019 gateway cache deletion and member removal clean scoped state across guilds" {
+    let state = StreamState {}
+    let _ = state.gcc_ingest_json("GUILD_CREATE", r#"{"id":"1","name":"One","owner_id":"9","channels":[{"id":"2","guild_id":"1","name":"general","type":0},{"id":"4","guild_id":"1","name":"other","type":0}],"roles":[],"members":[{"user":{"id":"3","username":"alice"},"roles":[]}]}"#, 1u64)
+    let _ = state.gcc_ingest_json("GUILD_CREATE", r#"{"id":"5","name":"Two","owner_id":"9","channels":[{"id":"6","guild_id":"5","name":"second","type":0}],"roles":[],"members":[{"user":{"id":"3","username":"alice"},"roles":[]}]}"#, 1u64)
+    let _ = state.gcc_ingest_json("MESSAGE_CREATE", r#"{"id":"10","channel_id":"2","guild_id":"1","author":{"id":"3"},"content":"one","timestamp":"2026"}"#, 2u64)
+    let _ = state.gcc_ingest_json("MESSAGE_CREATE", r#"{"id":"11","channel_id":"4","guild_id":"1","author":{"id":"3"},"content":"keep","timestamp":"2026"}"#, 2u64)
+    let _ = state.gcc_ingest_json("MESSAGE_CREATE", r#"{"id":"12","channel_id":"6","guild_id":"5","author":{"id":"3"},"content":"two","timestamp":"2026"}"#, 2u64)
+    let _ = state.gcc_ingest_json("THREAD_CREATE", r#"{"id":"20","guild_id":"1","parent_id":"2","name":"child","type":11}"#, 2u64)
+    let _ = state.gcc_ingest_json("MESSAGE_CREATE", r#"{"id":"21","channel_id":"20","guild_id":"1","author":{"id":"3"},"content":"thread","timestamp":"2026"}"#, 2u64)
+    let _ = state.gcc_ingest_json("VOICE_STATE_UPDATE", r#"{"guild_id":"1","channel_id":"2","user_id":"3","session_id":"s1"}"#, 3u64)
+    let _ = state.gcc_ingest_json("VOICE_STATE_UPDATE", r#"{"guild_id":"5","channel_id":"6","user_id":"3","session_id":"s2"}"#, 3u64)
+    let _ = state.gcc_ingest_json("PRESENCE_UPDATE", r#"{"guild_id":"1","user":{"id":"3"},"status":"online","activities":[],"client_status":{}}"#, 3u64)
+    let _ = state.gcc_ingest_json("PRESENCE_UPDATE", r#"{"guild_id":"5","user":{"id":"3"},"status":"online","activities":[],"client_status":{}}"#, 3u64)
+
+    // Deleting one channel clears its messages, child threads/messages and voice states.
+    let _ = state.gcc_ingest_json("CHANNEL_DELETE", r#"{"id":"2","guild_id":"1"}"#, 4u64)
+    assert state.cached_channel("1", "2") is .None
+    assert state.cached_message("2", "10") is .None
+    assert state.cached_thread("1", "20") is .None && state.cached_message("20", "21") is .None
+    assert state.cached_voice_state("1", "3") is .None
+    assert state.cached_channel("1", "4") is .Some(_) && state.cached_message("4", "11") is .Some(_)
+    assert state.cached_voice_state("5", "3") is .Some(_)
+
+    // Member removal also invalidates that member's presence and voice state only in that guild.
+    let _ = state.gcc_ingest_json("GUILD_MEMBER_REMOVE", r#"{"guild_id":"1","user":{"id":"3","username":"alice"}}"#, 5u64)
+    assert state.cached_member("1", "3") is .None
+    assert state.cached_presence("1", "3") is .None
+    assert state.cached_member("5", "3") is .Some(_) && state.cached_presence("5", "3") is .Some(_)
+
+    // GUILD_DELETE removes only that guild's slice; other guilds and their messages survive.
+    let _ = state.gcc_ingest_json("GUILD_DELETE", r#"{"id":"5"}"#, 6u64)
+    assert state.cached_guild("5") is .None && state.cached_channel("5", "6") is .None
+    assert state.cached_member("5", "3") is .None && state.cached_message("6", "12") is .None
+    assert state.cached_guild("1") is .Some(_) && state.cached_channel("1", "4") is .Some(_)
+    assert state.cached_message("4", "11") is .Some(_)
+
+    // Deleting a different guild without an id falls back to clearing safely.
+    let _ = state.gcc_ingest_json("GUILD_DELETE", r#"{}"#, 7u64)
+    assert state.cached_guild("1") is .None && state.cached_message("4", "11") is .None
+}
+
+test "v019 gateway cache deletes scoped messages after channel and thread eviction" {
+    let state = StreamState {}
+    let _ = state.gcc_ingest_json("GUILD_CREATE", r#"{"id":"1","name":"One","owner_id":"9","channels":[{"id":"2","guild_id":"1","name":"parent","type":0},{"id":"4","guild_id":"1","name":"other","type":0}],"roles":[],"members":[]}"#, 1u64)
+    let _ = state.gcc_ingest_json("GUILD_CREATE", r#"{"id":"5","name":"Two","owner_id":"9","channels":[{"id":"6","guild_id":"5","name":"second","type":0}],"roles":[],"members":[]}"#, 1u64)
+    let _ = state.gcc_ingest_json("THREAD_CREATE", r#"{"id":"20","guild_id":"1","parent_id":"2","name":"child","type":11}"#, 2u64)
+    let _ = state.gcc_ingest_json("MESSAGE_CREATE", r#"{"id":"10","channel_id":"2","guild_id":"1","author":{"id":"3"},"content":"parent","timestamp":"2026"}"#, 2u64)
+    let _ = state.gcc_ingest_json("MESSAGE_CREATE", r#"{"id":"11","channel_id":"4","guild_id":"1","author":{"id":"3"},"content":"sibling","timestamp":"2026"}"#, 2u64)
+    let _ = state.gcc_ingest_json("MESSAGE_CREATE", r#"{"id":"21","channel_id":"20","guild_id":"1","author":{"id":"3"},"content":"thread","timestamp":"2026"}"#, 2u64)
+    let _ = state.gcc_ingest_json("MESSAGE_CREATE", r#"{"id":"12","channel_id":"6","guild_id":"5","author":{"id":"3"},"content":"other guild","timestamp":"2026"}"#, 2u64)
+
+    // Evict the original thread and channel snapshots while messages remain cached.
+    for i in 0..520u64 {
+        let thread_raw = "{\"id\":\"${3000u64 + i}\",\"guild_id\":\"1\",\"parent_id\":\"9\",\"name\":\"flood\",\"type\":11}"
+        let .Ok(td) = decode_json(thread_raw) else { assert false; return }
+        let _ = state.ingest("THREAD_CREATE", td, "!", 10u64)
+        let chan_raw = "{\"id\":\"${4000u64 + i}\",\"guild_id\":\"1\",\"name\":\"flood\",\"type\":0}"
+        let .Ok(cd) = decode_json(chan_raw) else { assert false; return }
+        let _ = state.ingest("CHANNEL_CREATE", cd, "!", 10u64)
+    }
+    assert state.cached_thread("1", "20") is .None
+    assert state.cached_channel("1", "2") is .None && state.cached_channel("1", "4") is .None
+    assert state.cached_message("2", "10") is .Some(_)
+    assert state.cached_message("4", "11") is .Some(_)
+    assert state.cached_message("20", "21") is .Some(_)
+    assert state.cached_message("6", "12") is .Some(_)
+
+    // Parent channel deletion removes its messages and evicted child-thread messages without
+    // touching a sibling channel in the same guild or another guild.
+    let _ = state.gcc_ingest_json("CHANNEL_DELETE", r#"{"id":"2","guild_id":"1"}"#, 20u64)
+    assert state.cached_message("2", "10") is .None
+    assert state.cached_message("20", "21") is .None
+    assert state.cached_message("4", "11") is .Some(_)
+    assert state.cached_message("6", "12") is .Some(_)
+
+    // Guild deletion removes cached messages even when their channel snapshot was evicted,
+    // while preserving another guild's messages and bounded cache sizes.
+    let _ = state.gcc_ingest_json("GUILD_DELETE", r#"{"id":"1"}"#, 21u64)
+    assert state.cached_message("4", "11") is .None
+    assert state.cached_message("6", "12") is .Some(_)
+    assert state.cached_guild("5") is .Some(_)
+    assert state.cache.messages.entries.len() <= 512u64
+    assert state.cache.channels.entries.len() <= 512u64 && state.cache.threads.entries.len() <= 512u64
+}
+
+test "v019 gateway cache stays bounded and unknown payload retention is bounded" {
+    let state = StreamState {}
+    assert state.cache.guilds.cap == 128u64 && state.cache.channels.cap == 512u64 && state.cache.roles.cap == 512u64
+    assert state.cache.members.cap == 1024u64 && state.cache.messages.cap == 512u64
+    for i in 0..520u64 {
+        let raw = "{\"id\":\"${i + 1000u64}\",\"guild_id\":\"99\",\"name\":\"channel\",\"type\":0}"
+        let .Ok(d) = decode_json(raw) else { assert false; return }
+        let _ = state.ingest("CHANNEL_CREATE", d, "!", i + 1u64)
+    }
+    assert state.cache.channels.entries.len() == 512u64
+    assert state.cached_channel("99", "1000") is .None
+    assert state.cached_channel("99", "1519") is .Some(_)
+
+    let small = state.gcc_ingest_json("FUTURE_EVENT", r#"{"id":"1","detail":"kept"}"#, 1000u64)
+    assert small.unknown && !small.unknown_was_truncated()
+    assert small.unknown_payload() is .Some(_) && small.unknown_data.contains("kept")
+
+    let huge = "{\"id\":\"2\",\"blob\":\"${std.text.repeat("x", MAX_UNKNOWN_EVENT_BYTES + 64u64)}\"}"
+    let big = state.gcc_ingest_json("FUTURE_EVENT", huge, 1001u64)
+    assert big.unknown && big.unknown_was_truncated()
+    assert big.unknown_data.len() == 0u64 && big.unknown_payload() is .None
+    let known = state.gcc_ingest_json("MESSAGE_CREATE", r#"{"id":"30","channel_id":"2","author":{"id":"3"},"content":"known","timestamp":"2026"}"#, 1002u64)
+    assert !known.unknown && !known.unknown_was_truncated()
+}

@@ -1,0 +1,247 @@
+namespace bdiscord;
+
+// v0.19.0: derived context-menu declarations, resolved entity decoding and subcommand helpers.
+
+/// Inspect a user.
+@derive(Copy, ContextMenu)
+@ContextMenu(kind: "user", name: "Inspect Member", permissions: "manage_messages", nsfw: true, contexts: "0,1", integration_types: "0", name_localizations: "fr=Inspecter membre")
+pub struct InspectMemberMenu {}
+
+/// Quote a message.
+@derive(Copy, ContextMenu)
+@ContextMenu(kind: "message", name: "Quote Message")
+pub struct QuoteMessageMenu {}
+
+/// Look up resolved entities.
+@derive(Command)
+@Command(name: "lookup")
+pub struct LookupResolved {
+    /// Target user.
+    pub user: User,
+    /// Target channel.
+    pub channel: Channel,
+    /// Target role.
+    pub role: Role,
+    /// Target attachment.
+    pub file: Attachment,
+    /// Optional member snapshot.
+    pub member: Option<Member>,
+}
+
+priv fn cf_menu_user(ctx: ContextMenuContext, state: StateStore) -> Result<Reply, CommandError> {
+    let _ = state.len()
+    let .Some(user) = ctx.target_user_snapshot() else {
+        return .Err(CommandError.validation("target", "Missing target user snapshot."))
+    }
+    .Ok(reply("user:${user.username}:${user.id}"))
+}
+
+priv fn cf_menu_message(ctx: ContextMenuContext, state: StateStore) -> Result<Reply, CommandError> {
+    let _ = state.len()
+    match ctx.target_message() {
+        .Some(m) => .Ok(reply("message:${m.content}")),
+        .None => .Err(CommandError.validation("target", "Missing target message.")),
+    }
+}
+
+priv fn cf_menu_mw(ctx: CommandContext, state: StateStore) -> Result<(), CommandError> {
+    let _ = ctx
+    let _ = state.len()
+    .Ok(())
+}
+
+priv fn cf_lookup_handler(ctx: CommandContext, state: StateStore) -> Result<Reply, CommandError> {
+    let _ = state.len()
+    let args = LookupResolved.from_context(ctx)?
+    .Ok(reply("lookup:${args.user.username}:${args.channel.name}:${args.role.name}"))
+}
+
+test "v019 derived context menu declarations validate metadata and register" {
+    let .Ok(user_spec) = InspectMemberMenu.context_menu_spec() else { assert false; return }
+    assert user_spec.kind == COMMAND_TYPE_USER
+    assert user_spec.name == "Inspect Member" && user_spec.description == ""
+    assert user_spec.default_member_permissions == "8192"
+    assert user_spec.nsfw && user_spec.contexts == [0u64, 1u64] && user_spec.integration_types == [0u64]
+    assert user_spec.name_localizations.len() == 1u64
+    assert user_spec.name_localizations[0].0 == "fr" && user_spec.name_localizations[0].1 == "Inspecter membre"
+
+    let .Ok(message_spec) = QuoteMessageMenu.context_menu_spec() else { assert false; return }
+    assert message_spec.kind == COMMAND_TYPE_MESSAGE && message_spec.name == "Quote Message"
+    assert message_spec.default_member_permissions == "" && !message_spec.nsfw
+
+    let bot = Client {}
+    assert bot.context_menu_decl<InspectMemberMenu>(cf_menu_user).is_ok()
+    assert bot.context_menu_decl<InspectMemberMenu>(cf_menu_user).is_err()
+    assert bot.context_menu_decl<QuoteMessageMenu>(cf_menu_message).is_ok()
+    assert bot.routes.len() == 2u64
+    let .Ok(schema) = bot.commands() else { assert false; return }
+    assert schema.contains("\"type\":2,\"name\":\"Inspect Member\"")
+    assert schema.contains("\"default_member_permissions\":\"8192\"")
+    assert schema.contains("\"type\":3,\"name\":\"Quote Message\"")
+
+    // Typed spec registration rejects slash commands and invalid cooldown configs without mutation.
+    let rejected = Client {}
+    let wrong = ApplicationCommandSpec.new(COMMAND_TYPE_CHAT_INPUT, "wrong", "Wrong")
+    assert rejected.context_menu_spec_typed(wrong, CommandPolicy {}, cf_menu_user).is_err()
+    let ok_spec = match ApplicationCommandSpec.from_context_menu(ContextMenuBuilder.new("Check", "user")) {
+        .Ok(v) => v,
+        .Err(_) => ApplicationCommandSpec.new(COMMAND_TYPE_USER, "Check", ""),
+    }
+    assert rejected.context_menu_spec_typed(ok_spec, CommandPolicy { cooldown: Cooldown { ms: 10u64, scope: "oops" } }, cf_menu_user).is_err()
+    assert rejected.routes.len() == 0u64
+}
+
+test "v019 derived context menu dispatches targets and applies shared policy" {
+    let bot = Client {}
+    let policy = CommandPolicy.new()
+        .cooldown(500u64, "user")
+        .check(Check.guild_only())
+        .middleware(Middleware { name: "cf", run: cf_menu_mw })
+    assert bot.context_menu_decl_policy<InspectMemberMenu>(policy, cf_menu_user).is_ok()
+    assert bot.context_menu_decl<QuoteMessageMenu>(cf_menu_message).is_ok()
+    let state = DispatchState.new()
+
+    let .Ok(raw) = decode_json(r#"{"id":"200","type":2,"guild_id":"7","channel_id":"9","member":{"user":{"id":"6","username":"alice"},"permissions":"8192"},"data":{"name":"Inspect Member","type":2,"target_id":"42","resolved":{"users":{"42":{"id":"42","username":"bob"}}}}}"#) else { assert false; return }
+    let .Some(event) = event_from("INTERACTION_CREATE", raw, "!") else { assert false; return }
+    assert event.kind == "user_command" && event.target_id == "42"
+    let .Some(first) = bot.dispatch_at(mut state, event, 0u64) else { assert false; return }
+    assert first.data.contains("user:bob:42")
+    let .Some(cool) = bot.dispatch_at(mut state, event, 100u64) else { assert false; return }
+    assert cool.data.contains("Try again")
+    let lacking_guild = Event { kind: "user_command", name: "Inspect Member", user_id: "8", guild: "", permissions: 8192u64, target_id: "42", target_user_data: .Some(UserRef { id: "42" }) }
+    let .Some(denied) = bot.dispatch_at(mut state, lacking_guild, 200u64) else { assert false; return }
+    assert denied.data.contains("unavailable")
+
+    let .Ok(msg_raw) = decode_json(r#"{"id":"201","type":2,"guild_id":"7","channel_id":"9","member":{"user":{"id":"6","username":"alice"}},"data":{"name":"Quote Message","type":3,"target_id":"77","resolved":{"messages":{"77":{"id":"77","channel_id":"20","author":{"id":"30"},"content":"hello","timestamp":"2026"}}}}}"#) else { assert false; return }
+    let .Some(msg_event) = event_from("INTERACTION_CREATE", msg_raw, "!") else { assert false; return }
+    let .Some(msg_reply) = bot.dispatch_at(mut state, msg_event, 0u64) else { assert false; return }
+    assert msg_reply.data.contains("message:hello")
+
+    // Typed context handler exposes user snapshot and member snapshot from resolved data.
+    let ctx = ContextMenuContext {
+        event: event.clone(),
+        command: "Inspect Member",
+        options: CommandOptions { event: event.clone() },
+        target_user: event.target_user(),
+        target_message: event.target_message(),
+    }
+    let .Some(snapshot) = ctx.target_user_snapshot() else { assert false; return }
+    assert snapshot.id == "42" && snapshot.username == "bob"
+    assert ctx.target_member() is .None
+    assert ctx.target_id() == "42"
+
+    let module = CommandModule.new("menus")
+    assert module.context_menu_decl<InspectMemberMenu>(cf_menu_user).is_ok()
+    let mounted = Client {}
+    assert mounted.mount(module).is_ok()
+    assert mounted.routes.len() == 1u64
+    let .Some(module_reply) = mounted.dispatch(event) else { assert false; return }
+    assert module_reply.data.contains("user:bob:42")
+    assert mounted.context_menu_decl<InspectMemberMenu>(cf_menu_user).is_err()
+}
+
+test "v019 derived resolved command fields decode resolved entities" {
+    let .Ok(spec) = LookupResolved.command_spec() else { assert false; return }
+    assert spec.name == "lookup" && spec.options.len() == 5u64
+    assert spec.options[0].kind == COMMAND_OPTION_USER && !spec.options[4].required
+    assert spec.options[1].kind == COMMAND_OPTION_CHANNEL && spec.options[2].kind == COMMAND_OPTION_ROLE
+    assert spec.options[3].kind == COMMAND_OPTION_ATTACHMENT && spec.options[4].kind == COMMAND_OPTION_USER
+    let .Ok(raw) = decode_json(r#"{"id":"300","type":2,"guild_id":"1","channel_id":"2","member":{"user":{"id":"6"}},"data":{"name":"lookup","type":1,"options":[{"name":"user","type":6,"value":"4"},{"name":"member","type":6,"value":"4"},{"name":"channel","type":7,"value":"2"},{"name":"role","type":8,"value":"7"},{"name":"file","type":11,"value":"40"}],"resolved":{"users":{"4":{"id":"4","username":"bob"}},"members":{"4":{"nick":"Bobby","roles":["7"],"joined_at":"2026-01-01T00:00:00Z"}},"channels":{"2":{"id":"2","guild_id":"1","name":"general","type":0}},"roles":{"7":{"id":"7","name":"Mod","permissions":"0","position":1}},"attachments":{"40":{"id":"40","filename":"a.txt","size":3,"url":"https://cdn/a","proxy_url":"https://media/a"}}}}}"#) else { assert false; return }
+    let .Some(event) = event_from("INTERACTION_CREATE", raw, "!") else { assert false; return }
+    let ctx = event.context()
+    let .Ok(args) = LookupResolved.from_context(ctx) else { assert false; return }
+    assert args.user.id == "4" && args.user.username == "bob"
+    let .Some(member) = args.member else { assert false; return }
+    assert member.nick == "Bobby" && member.roles == ["7"]
+    assert args.channel.id == "2" && args.channel.name == "general"
+    assert args.role.id == "7" && args.role.name == "Mod"
+    assert args.file.id == "40" && args.file.filename == "a.txt"
+    let .Ok(resolved_user) = ctx.options.resolved_user("user") else { assert false; return }
+    assert resolved_user.username == "bob"
+    let .Ok(resolved_member) = ctx.options.optional_resolved_member("member") else { assert false; return }
+    let .Some(member2) = resolved_member else { assert false; return }
+    assert member2.nick == "Bobby"
+    let .Ok(resolved_role) = ctx.options.resolved_role("role") else { assert false; return }
+    assert resolved_role.name == "Mod"
+    assert ctx.options.resolved_message("missing") is .Err(CommandError { .. })
+    let .Ok(role_opt) = ctx.options.optional_resolved_role("role") else { assert false; return }
+    let .Some(role) = role_opt else { assert false; return }
+    assert role.name == "Mod"
+    assert ctx.options.optional_resolved_user("missing") == .Ok(.None)
+
+    // Present options without resolved snapshots fail validation with the safe field name.
+    let missing = Event { kind: "slash", name: "lookup", keys: ["user"], values: ["4"] }
+    assert LookupResolved.from_context(missing.context()).is_err()
+    assert missing.context().options.resolved_user("user") is .Err(CommandError { .. })
+    let .Err(err) = missing.context().options.resolved_user("user") else { assert false; return }
+    assert err.field == "user" && err.message.contains("not resolved") && err.kind is CommandErrorKind.Validation
+    let bot_ok = Client {}
+    assert bot_ok.command_decl<LookupResolved>(cf_lookup_handler).is_ok()
+    let .Some(reply_value) = bot_ok.dispatch(event) else { assert false; return }
+    assert reply_value.data.contains("lookup:bob:general:Mod")
+    let reg = CommandOptions { event: missing }
+    assert reg.optional_resolved_user("user") is .Err(CommandError { .. })
+    let bad = Event { kind: "slash", name: "lookup", keys: ["user"], values: ["bad"] }
+    assert bad.context().options.resolved_user("user") is .Err(CommandError { .. })
+}
+
+test "v019 subcommand helpers normalize groups leaves and direct subcommands" {
+    let event = Event { kind: "slash", name: "admin" }
+    let grouped = CommandContext { event: event.clone(), command: "admin", subcommand: "  role   add  ", options: CommandOptions { event: event.clone() } }
+    assert grouped.subcommand_path() == ["role", "add"]
+    assert grouped.subcommand_group() is .Some("role")
+    assert grouped.subcommand_leaf() == "add"
+    assert grouped.in_subcommand_group("role")
+    assert !grouped.in_subcommand_group("add")
+    assert grouped.subcommand_is("role add")
+    assert grouped.subcommand_is(" role   add ")
+    assert !grouped.subcommand_is("role")
+    assert !grouped.subcommand_is("role remove")
+
+    let direct = CommandContext { event: event.clone(), command: "admin", subcommand: "show", options: CommandOptions { event: event.clone() } }
+    assert direct.subcommand_path() == ["show"]
+    assert direct.subcommand_group() is .None
+    assert direct.subcommand_leaf() == "show"
+    assert direct.subcommand_is("show")
+    assert !direct.in_subcommand_group("show")
+
+    let none = CommandContext { event: event.clone(), command: "admin", subcommand: "   ", options: CommandOptions { event: event.clone() } }
+    assert none.subcommand_path().len() == 0u64
+    assert none.subcommand_group() is .None && none.subcommand_leaf() == ""
+    assert none.subcommand_is("")
+}
+
+test "v019 context menu snapshots ignore incompatible message targets" {
+    let .Ok(raw) = decode_json(r#"{"id":"202","type":2,"guild_id":"7","channel_id":"9","member":{"user":{"id":"6"}},"data":{"name":"Quote Message","type":3,"target_id":"77","resolved":{"users":{"77":{"id":"77","username":"wrong-user"}},"members":{"77":{"nick":"Wrong Member","roles":[],"joined_at":"2026-01-01T00:00:00Z"}},"messages":{"77":{"id":"77","channel_id":"20","author":{"id":"30"},"content":"hello","timestamp":"2026"}}}}}"#) else { assert false; return }
+    let .Some(message_event) = event_from("INTERACTION_CREATE", raw, "!") else { assert false; return }
+    assert message_event.kind == "message_command" && message_event.target_id == "77"
+    // Resolved users/members from mentions or reactions may share the target id, but MESSAGE
+    // menus must not leak them through USER-menu snapshot accessors.
+    assert message_event.resolved_user("77") is .Some(_)
+    assert message_event.resolved_member("77") is .Some(_)
+    let message_ctx = ContextMenuContext {
+        event: message_event.clone(),
+        command: "Quote Message",
+        options: CommandOptions { event: message_event.clone() },
+        target_user: message_event.target_user(),
+        target_message: message_event.target_message(),
+    }
+    assert message_ctx.target_user_snapshot() is .None
+    assert message_ctx.target_member() is .None
+    assert message_ctx.target_message() is .Some(_)
+    assert message_ctx.target_id() == "77"
+
+    let non_user = ContextMenuContext { event: Event { kind: "slash", target_id: "77", resolved_data: r#"{"users":{"77":{"id":"77","username":"wrong"}}}"# } }
+    assert non_user.target_user_snapshot() is .None && non_user.target_member() is .None
+
+    let user_event = Event { kind: "user_command", target_id: "42", resolved_data: r#"{"users":{"42":{"id":"42","username":"bob"}},"members":{"42":{"nick":"Bobby","roles":[],"joined_at":"2026-01-01T00:00:00Z"}}}"# }
+    let user_ctx = ContextMenuContext {
+        event: user_event.clone(),
+        command: "Inspect Member",
+        options: CommandOptions { event: user_event.clone() },
+        target_user: user_event.target_user(),
+        target_message: user_event.target_message(),
+    }
+    assert user_ctx.target_user_snapshot() is .Some(_)
+    assert user_ctx.target_member() is .Some(_)
+}

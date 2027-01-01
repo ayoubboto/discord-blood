@@ -193,6 +193,54 @@ pub fn command_option_opt_mentionable(ctx: CommandContext, name: str) -> Result<
     }
 }
 
+pub fn command_option_resolved_user(ctx: CommandContext, name: str) -> Result<User, CommandError> {
+    ctx.options.resolved_user(name)
+}
+
+pub fn command_option_opt_resolved_user(ctx: CommandContext, name: str) -> Result<Option<User>, CommandError> {
+    ctx.options.optional_resolved_user(name)
+}
+
+pub fn command_option_resolved_member(ctx: CommandContext, name: str) -> Result<Member, CommandError> {
+    ctx.options.resolved_member(name)
+}
+
+pub fn command_option_opt_resolved_member(ctx: CommandContext, name: str) -> Result<Option<Member>, CommandError> {
+    ctx.options.optional_resolved_member(name)
+}
+
+pub fn command_option_resolved_channel(ctx: CommandContext, name: str) -> Result<Channel, CommandError> {
+    ctx.options.resolved_channel(name)
+}
+
+pub fn command_option_opt_resolved_channel(ctx: CommandContext, name: str) -> Result<Option<Channel>, CommandError> {
+    ctx.options.optional_resolved_channel(name)
+}
+
+pub fn command_option_resolved_role(ctx: CommandContext, name: str) -> Result<Role, CommandError> {
+    ctx.options.resolved_role(name)
+}
+
+pub fn command_option_opt_resolved_role(ctx: CommandContext, name: str) -> Result<Option<Role>, CommandError> {
+    ctx.options.optional_resolved_role(name)
+}
+
+pub fn command_option_resolved_message(ctx: CommandContext, name: str) -> Result<Message, CommandError> {
+    ctx.options.resolved_message(name)
+}
+
+pub fn command_option_opt_resolved_message(ctx: CommandContext, name: str) -> Result<Option<Message>, CommandError> {
+    ctx.options.optional_resolved_message(name)
+}
+
+pub fn command_option_resolved_attachment(ctx: CommandContext, name: str) -> Result<Attachment, CommandError> {
+    ctx.options.resolved_attachment(name)
+}
+
+pub fn command_option_opt_resolved_attachment(ctx: CommandContext, name: str) -> Result<Option<Attachment>, CommandError> {
+    ctx.options.optional_resolved_attachment(name)
+}
+
 priv fn decl_choice_match_str(raw: str, value: str) -> bool {
     if raw.trim().len() == 0u64 { return true }
     for part in raw.split(",") {
@@ -370,12 +418,69 @@ pub fn command_unknown_subcommand(ctx: CommandContext) -> CommandError {
         command_option_role, command_option_opt_role,
         command_option_attachment, command_option_opt_attachment,
         command_option_mentionable, command_option_opt_mentionable,
+        command_option_resolved_user, command_option_opt_resolved_user,
+        command_option_resolved_member, command_option_opt_resolved_member,
+        command_option_resolved_channel, command_option_opt_resolved_channel,
+        command_option_resolved_role, command_option_opt_resolved_role,
+        command_option_resolved_message, command_option_opt_resolved_message,
+        command_option_resolved_attachment, command_option_opt_resolved_attachment,
         command_unknown_subcommand,
     ],
 )
 pub trait Command {
     fn command_spec() -> Result<ApplicationCommandSpec, str>;
     fn from_context(ctx: CommandContext) -> Result<Self, CommandError>;
+}
+
+/// Attributes accepted by `@derive(bdiscord.ContextMenu)` on an empty declaration struct:
+/// `kind` (`"user"` or `"message"`, required), `name` (defaults to the declaration name),
+/// `permission` (integer bitfield) or `permissions` (comma-separated permission names), `nsfw`,
+/// `contexts`, `integration_types`, `name_localizations`.
+pub struct ContextMenuAttrs {
+    pub name: str = "",
+    pub kind: str = "",
+    pub permission: i64 = 0,
+    pub permissions: str = "",
+    pub nsfw: bool = false,
+    pub contexts: str = "",
+    pub integration_types: str = "",
+    pub name_localizations: str = "",
+}
+
+/// A USER/MESSAGE context-menu declaration. Implemented by `@derive(bdiscord.ContextMenu)` on an
+/// empty struct; register with [[Client.context_menu_decl]] or
+/// [[CommandModule.context_menu_decl]] to reuse typed context-menu policies.
+@deriver(derive_context_menu, attrs: ContextMenuAttrs, uses: [command_spec_from_json])
+pub trait ContextMenu {
+    fn context_menu_spec() -> Result<ApplicationCommandSpec, str>;
+}
+
+/// Register a derived USER or MESSAGE context menu on a client with the default policy.
+pub fn Client.context_menu_decl<T: ContextMenu>(mut bot: Client, handler: fn(ContextMenuContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    bot.context_menu_decl_policy<T>(CommandPolicy {}, handler)
+}
+
+/// Register a derived USER or MESSAGE context menu on a client with route-level policy.
+pub fn Client.context_menu_decl_policy<T: ContextMenu>(mut bot: Client, policy: CommandPolicy, handler: fn(ContextMenuContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    let spec = match T.context_menu_spec() {
+        .Ok(s) => s,
+        .Err(reason) => return .Err(reason),
+    }
+    bot.context_menu_spec_typed(spec, policy, handler)
+}
+
+/// Register a derived USER or MESSAGE context menu on a module with the default policy.
+pub fn CommandModule.context_menu_decl<T: ContextMenu>(mut m: CommandModule, handler: fn(ContextMenuContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    m.context_menu_decl_policy<T>(CommandPolicy {}, handler)
+}
+
+/// Register a derived USER or MESSAGE context menu on a module with route-level policy.
+pub fn CommandModule.context_menu_decl_policy<T: ContextMenu>(mut m: CommandModule, policy: CommandPolicy, handler: fn(ContextMenuContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    let spec = match T.context_menu_spec() {
+        .Ok(s) => s,
+        .Err(reason) => { m.invalid = true; return .Err(reason) },
+    }
+    m.context_menu_spec_typed(spec, policy, handler)
 }
 
 /// Register a derived command on a client with the default policy.
@@ -663,8 +768,14 @@ priv fn decl_type_of(s: std.meta.Schema, ty: std.meta.Ty) -> Option<DeclType> fa
                 .Some(DeclType { kind: inner.kind, base: inner.base.clone(), optional: true })
             } else if path == "bdiscord.UserRef" {
                 .Some(DeclType { kind: COMMAND_OPTION_USER, base: "user", optional: false })
+            } else if path == "bdiscord.User" {
+                .Some(DeclType { kind: COMMAND_OPTION_USER, base: "resolved_user", optional: false })
+            } else if path == "bdiscord.Member" {
+                .Some(DeclType { kind: COMMAND_OPTION_USER, base: "resolved_member", optional: false })
             } else if path == "bdiscord.ChannelRef" {
                 .Some(DeclType { kind: COMMAND_OPTION_CHANNEL, base: "channel", optional: false })
+            } else if path == "bdiscord.Channel" {
+                .Some(DeclType { kind: COMMAND_OPTION_CHANNEL, base: "resolved_channel", optional: false })
             } else if path == "bdiscord.Role" {
                 .Some(DeclType { kind: COMMAND_OPTION_ROLE, base: "role", optional: false })
             } else if path == "bdiscord.Attachment" {
@@ -1060,6 +1171,54 @@ priv fn decl_enum_parse(mut b: std.meta.Builder, s: std.meta.Schema, variants: V
         }
     }
     tail
+}
+
+priv fn decl_context_menu_json(s: std.meta.Schema, info: std.meta.DefInfo, attrs: Vec<std.meta.AttrArg>) -> str fails { std.meta.Refused } {
+    let kind = std.meta.attr_str(attrs, "kind", "")?
+    let kind_id: u64 = if kind == "user" { COMMAND_TYPE_USER } else if kind == "message" { COMMAND_TYPE_MESSAGE } else {
+        fail std.meta.Refused { field: info.name.clone(), reason: "ContextMenu requires kind: \"user\" or \"message\"" }
+    }
+    let raw_name = std.meta.attr_str(attrs, "name", "")?
+    let name = if raw_name.len() > 0u64 { raw_name } else { info.name.clone() }
+    let out = std.text.with_capacity(192u64 + name.len())
+    out.push("{\"type\":${kind_id},\"name\":${decl_escape(name)}")
+    let permission = decl_permission_attr(attrs, info.name)?
+    if permission > 0i64 { out.push(",\"default_member_permissions\":\"${permission}\"") }
+    if std.meta.attr_bool(attrs, "nsfw")? { out.push(",\"nsfw\":true") }
+    let contexts = std.meta.attr_str(attrs, "contexts", "")?
+    if contexts.trim().len() > 0u64 { out.push(",\"contexts\":${decl_int_list_json(contexts, info.name)?}") }
+    let integrations = std.meta.attr_str(attrs, "integration_types", "")?
+    if integrations.trim().len() > 0u64 { out.push(",\"integration_types\":${decl_int_list_json(integrations, info.name)?}") }
+    let name_locs = decl_localizations_json(std.meta.attr_str(attrs, "name_localizations", "")?, info.name)?
+    if name_locs.len() > 0u64 { out.push(",\"name_localizations\":${name_locs}") }
+    out.push("}")
+    out
+}
+
+@budget(max_steps: 500000)
+pub fn derive_context_menu(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let info = std.meta.def_info(s, s.target)
+        let attrs = std.meta.def_attrs(s, s.target)
+        match info.shape {
+            std.meta.DefShape.Struct { linear: false, fields } => {
+                if fields.len() != 0u64 {
+                    fail std.meta.Refused { field: info.name.clone(), reason: "ContextMenu declarations must be empty structs; target data is read from ContextMenuContext" }
+                }
+            },
+            _ => fail std.meta.Refused { field: info.name.clone(), reason: "ContextMenu expects a non-linear empty struct" },
+        }
+        let json = decl_context_menu_json(s, info, attrs)?
+        let spec_fn = std.meta.declared_use(s, "bdiscord.command_spec_from_json")?
+        let b = std.meta.builder(s)
+        let body = quote { $spec_fn($json) }
+        let fns: Vec<std.meta.ImplFn> = [
+            std.meta.ImplFn { name: "context_menu_spec", overflow: std.meta.OverflowMode.Default, body },
+        ]
+        std.meta.emit(b, fns)
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
 }
 
 @budget(max_steps: 4000000)
