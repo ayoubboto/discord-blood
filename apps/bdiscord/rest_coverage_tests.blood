@@ -1,0 +1,206 @@
+namespace bdiscord;
+
+// v0.19.0: REST coverage for invite multipart target_users_file, guild widget PNG binary
+// responses and OAuth2 application role connections/metadata.
+
+priv fn rcc_invite_json() -> str {
+    r#"{"code":"abc","guild":{"id":"1"},"channel":{"id":"2"},"uses":0,"max_uses":5,"max_age":3600,"temporary":false,"created_at":"2026-01-01T00:00:00Z"}"#
+}
+
+priv fn rcc_metadata_json() -> str {
+    r#"[{"type":3,"key":"level","name":"Level","name_localizations":{"fr":"Niveau"},"description":"Profile level","description_localizations":{"fr":"Niveau du profil"}}]"#
+}
+
+priv fn rcc_connection_json() -> str {
+    r#"{"platform_name":"GitHub","platform_username":"octocat","metadata":{"level":"42","verified":"1"}}"#
+}
+
+test "v019 invite create supports target_users_file multipart and validates conflicts" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/api/v10/channels/2/invites", 201, rcc_invite_json())
+        let api = Rest.new("stub")
+        let options = InviteOptions {
+            max_age: 3600u64,
+            max_uses: 5u64,
+            unique: true,
+            role_ids: ["7", "8"],
+            target_users_file: "111\n222\n",
+            reason: "Community",
+        }
+        let .Ok(invite) = api.create_invite("2", options) else { assert false; return }
+        assert invite.code == "abc"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0].headers.get("content-type") == .Some("multipart/form-data; boundary=BloodDiscordFormBoundary070")
+        assert sent[0].headers.get("x-audit-log-reason") == .Some("Community")
+        let .Bytes { data } = sent[0].body else { assert false; return }
+        let text = std.text.from_utf8_lossy(data.view_of())
+        assert text.contains("name=\"payload_json\"") && text.contains("name=\"target_users_file\"; filename=\"target_users.csv\"")
+        assert text.contains("Content-Type: text/csv") && text.contains("111\n222\n")
+        assert text.contains("\"role_ids\":[\"7\",\"8\"]") && text.contains("\"unique\":true")
+        assert !text.contains("\"target_user_ids\"")
+
+        let before = http.ClientStubCtrl.request_count()
+        assert api.create_invite("2", InviteOptions { target_user_ids: ["3"], target_users_file: "3\n" }).is_err()
+        assert api.create_invite("2", InviteOptions { target_users_file: std.text.repeat("a", 1_048_577u64) }).is_err()
+        assert api.create_invite("2", InviteOptions { target_users_file: "3\n${UPLOAD_BOUNDARY}\n" }).is_err()
+        assert api.create_invite("2", InviteOptions { target_users_file: "3\n", role_ids: ["bad"] }).is_err()
+        assert http.ClientStubCtrl.request_count() == before
+    }
+}
+
+test "v019 guild widget image returns binary PNG and structured errors" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        let png: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0x00u8, 0xFFu8]
+        let headers = http.ClientHeaders.new()
+        let _ = headers.set("Content-Type", "image/png") ?? ()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Target { target: "/api/guilds/2/widget.png?style=shield" }, 200u16, headers, move png))
+        let api = Rest.new("stub-token")
+        let .Ok(image) = api.widget_image("2", "shield") else { assert false; return }
+        assert image.status == 200u16 && image.content_type == "image/png"
+        assert image.bytes.len() == 10u64 && image.bytes[0] == 0x89u8 && image.bytes[9] == 0xFFu8
+        assert image.is_png()
+        let shown = "${image}"
+        assert shown.contains("BinaryReply { status: 200") && shown.contains("bytes: 10") && shown.contains("content_type: image/png")
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64 && sent[0].headers.get("authorization") is .None
+        let before = http.ClientStubCtrl.request_count()
+        assert api.widget_image("bad", "shield").is_err()
+        assert api.widget_image("2", "huge").is_err()
+        assert fetch_widget_image("2", "huge").is_err()
+        assert http.ClientStubCtrl.request_count() == before
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let err_headers = http.ClientHeaders.new()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Target { target: "/api/guilds/3/widget.png?style=banner1" }, 404u16, err_headers, std.bytes.of_str(r#"{"message":"Unknown Guild","code":10004}"#)))
+        let .Err(err) = api.widget_image("3", "banner1") else { assert false; return }
+        assert err.status == 404u16 && err.code == 10004u64 && err.message.contains("Unknown Guild")
+        assert !err.message.contains("stub-token")
+        let tiny = BinaryReply { status: 200u16, content_type: "image/png", bytes: [0x89u8, 0x50u8] }
+        assert !tiny.is_png()
+    }
+}
+
+test "v019 role connection metadata models build parse and validate" {
+    assert OAUTH_SCOPE_ROLE_CONNECTIONS_WRITE == "role_connections.write"
+    assert role_connection_metadata_type_name(1u64) == "INTEGER_LESS_THAN_OR_EQUAL"
+    assert role_connection_metadata_type_name(6u64) == "DATETIME_GREATER_THAN_OR_EQUAL"
+    assert role_connection_metadata_type_name(8u64) == "BOOLEAN_NOT_EQUAL"
+    assert role_connection_metadata_type_name(0u64) == "" && role_connection_metadata_type_name(9u64) == ""
+    let m = RoleConnectionMetadata.new(ROLE_CONNECTION_METADATA_INTEGER_EQUAL, "level", "Level", "Profile level")
+    let localized = m.localize_name("fr", "Niveau")
+    let localized2 = localized.localize_description("fr", "Niveau du profil")
+    let .Ok(json) = RoleConnectionMetadata.build(localized2) else { assert false; return }
+    assert json.contains("\"type\":3,\"key\":\"level\"")
+    assert json.contains("\"name_localizations\":{\"fr\":\"Niveau\"}")
+    assert json.contains("\"description_localizations\":{\"fr\":\"Niveau du profil\"}")
+    let .Ok(v) = decode_json(json) else { assert false; return }
+    let .Some(parsed) = RoleConnectionMetadata.parse(v) else { assert false; return }
+    assert parsed.kind == 3u64 && parsed.key == "level" && parsed.name_localizations[0].1 == "Niveau"
+    let .Ok(list_v) = decode_json(rcc_metadata_json()) else { assert false; return }
+    let .List { items } = list_v else { assert false; return }
+    let .Some(parsed2) = RoleConnectionMetadata.parse(items.get(0).clone()) else { assert false; return }
+    assert parsed2.description_localizations[0].1 == "Niveau du profil"
+
+    assert RoleConnectionMetadata.build(RoleConnectionMetadata.new(0u64, "level", "L", "D")).is_err()
+    assert RoleConnectionMetadata.build(RoleConnectionMetadata.new(3u64, "Level", "L", "D")).is_err()
+    assert RoleConnectionMetadata.build(RoleConnectionMetadata.new(3u64, "level-key", "L", "D")).is_err()
+    assert RoleConnectionMetadata.build(RoleConnectionMetadata.new(3u64, std.text.repeat("a", 51u64), "L", "D")).is_err()
+    assert RoleConnectionMetadata.build(RoleConnectionMetadata.new(3u64, "level", "", "D")).is_err()
+    assert RoleConnectionMetadata.build(RoleConnectionMetadata.new(3u64, "level", std.text.repeat("n", 101u64), "D")).is_err()
+    assert RoleConnectionMetadata.build(RoleConnectionMetadata.new(3u64, "level", "L", "")).is_err()
+    assert RoleConnectionMetadata.build(RoleConnectionMetadata.new(3u64, "level", "L", std.text.repeat("d", 201u64))).is_err()
+    let base_loc = RoleConnectionMetadata.new(3u64, "level", "L", "D")
+    let bad_loc = base_loc.localize_name("xx", "X")
+    assert RoleConnectionMetadata.build(bad_loc).is_err()
+    let dup_base = RoleConnectionMetadata.new(3u64, "level", "L", "D")
+    let dup_one = dup_base.localize_name("fr", "A")
+    let dup_loc = dup_one.localize_name("fr", "B")
+    assert RoleConnectionMetadata.build(dup_loc).is_err()
+    let .Ok(bad_json) = decode_json(r#"{"type":9,"key":"level","name":"L","description":"D"}"#) else { assert false; return }
+    assert RoleConnectionMetadata.parse(bad_json) is .None
+}
+
+test "v019 role connection metadata endpoints validate and preserve schemas" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/api/v10/applications/1/role-connections/metadata", 200, rcc_metadata_json())
+        http.ClientStubCtrl.on_put("/api/v10/applications/1/role-connections/metadata", 200, rcc_metadata_json())
+        let api = Rest.new("bot-token")
+        let .Ok(records) = api.application_role_connection_metadata("1") else { assert false; return }
+        assert records.len() == 1u64 && records[0].key == "level" && records[0].kind == 3u64
+        let rec_base = RoleConnectionMetadata.new(3u64, "level", "Level", "Profile level")
+        let rec = rec_base.localize_name("fr", "Niveau")
+        let .Ok(updated) = api.update_application_role_connection_metadata("1", [rec]) else { assert false; return }
+        assert updated.len() == 1u64 && updated[0].name_localizations[0].1 == "Niveau"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2u64
+        assert sent[0].headers.get("authorization") == .Some("Bot bot-token")
+        let .Json { data } = sent[1].body else { assert false; return }
+        assert data.starts_with("[{\"type\":3,\"key\":\"level\"") && data.contains("\"name_localizations\":{\"fr\":\"Niveau\"}")
+        let before = http.ClientStubCtrl.request_count()
+        let dup: Vec<RoleConnectionMetadata> = [RoleConnectionMetadata.new(3u64, "level", "A", "B"), RoleConnectionMetadata.new(4u64, "level", "C", "D")]
+        assert api.update_application_role_connection_metadata("1", dup).is_err()
+        let too_many: Vec<RoleConnectionMetadata> = []
+        for i in 0..6u64 { too_many.push(RoleConnectionMetadata.new(3u64, "key_${i}", "Name", "Desc")) }
+        assert api.update_application_role_connection_metadata("1", too_many).is_err()
+        assert api.application_role_connection_metadata("bad").is_err()
+        assert api.update_application_role_connection_metadata("bad", []).is_err()
+        assert http.ClientStubCtrl.request_count() == before
+    }
+}
+
+test "v019 user role connection endpoints require bearer and round-trip metadata" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/api/v10/users/@me/applications/1/role-connection", 200, rcc_connection_json())
+        http.ClientStubCtrl.on_put("/api/v10/users/@me/applications/1/role-connection", 200, rcc_connection_json())
+        http.ClientStubCtrl.on_delete("/api/v10/users/@me/applications/1/role-connection", 204, "")
+        let oauth = Rest.new_bearer("oauth-token")
+        let .Ok(connection) = oauth.current_user_role_connection("1") else { assert false; return }
+        assert connection.platform_name == .Some("GitHub") && connection.platform_username == .Some("octocat")
+        assert connection.metadata_value("level") == .Some("42") && connection.metadata_value("missing") is .None
+
+        let edit = ApplicationRoleConnectionEdit {
+            platform_name: .Some("GitHub"),
+            platform_username: .Some("octocat"),
+            metadata: .Some([("level", "42"), ("verified", "1")]),
+        }
+        let .Ok(updated) = oauth.update_current_user_role_connection("1", edit) else { assert false; return }
+        assert updated.metadata_value("verified") == .Some("1")
+        let .Ok(deleted) = oauth.delete_current_user_role_connection("1") else { assert false; return }
+        assert deleted.status == 204u16
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 3u64
+        assert sent[0].headers.get("authorization") == .Some("Bearer oauth-token")
+        assert sent[1].headers.get("authorization") == .Some("Bearer oauth-token")
+        let .Json { data } = sent[1].body else { assert false; return }
+        assert data.contains("\"platform_name\":\"GitHub\"") && data.contains("\"metadata\":{\"level\":\"42\",\"verified\":\"1\"}")
+        assert sent[2].headers.get("authorization") == .Some("Bearer oauth-token")
+
+        let clear = ApplicationRoleConnectionEdit { platform_name: .Some(""), platform_username: .None, metadata: .Some([]) }
+        let .Ok(clear_body) = ApplicationRoleConnectionEdit.build(clear) else { assert false; return }
+        assert clear_body == "{\"platform_name\":null,\"metadata\":{}}"
+
+        let bot = Rest.new("bot-token")
+        let before = http.ClientStubCtrl.request_count()
+        assert bot.current_user_role_connection("1").is_err()
+        assert bot.update_current_user_role_connection("1", ApplicationRoleConnectionEdit { platform_name: .Some("GitHub"), platform_username: .None, metadata: .None }).is_err()
+        assert bot.delete_current_user_role_connection("1").is_err()
+        assert oauth.current_user_role_connection("bad").is_err()
+        let bad_key = ApplicationRoleConnectionEdit { platform_name: .None, platform_username: .None, metadata: .Some([("Bad-Key", "1")]) }
+        let dup_key = ApplicationRoleConnectionEdit { platform_name: .None, platform_username: .None, metadata: .Some([("a", "1"), ("a", "2")]) }
+        let long_name = ApplicationRoleConnectionEdit { platform_name: .Some(std.text.repeat("p", 51u64)), platform_username: .None, metadata: .None }
+        let long_meta = ApplicationRoleConnectionEdit { platform_name: .None, platform_username: .None, metadata: .Some([("a", std.text.repeat("v", 101u64))]) }
+        let empty_edit = ApplicationRoleConnectionEdit.new()
+        assert oauth.update_current_user_role_connection("1", bad_key).is_err()
+        assert oauth.update_current_user_role_connection("1", dup_key).is_err()
+        assert oauth.update_current_user_role_connection("1", long_name).is_err()
+        assert oauth.update_current_user_role_connection("1", long_meta).is_err()
+        assert oauth.update_current_user_role_connection("1", empty_edit).is_err()
+        assert http.ClientStubCtrl.request_count() == before
+    }
+}

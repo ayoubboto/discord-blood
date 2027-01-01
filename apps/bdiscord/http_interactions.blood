@@ -1,0 +1,590 @@
+/// HTTP interaction endpoint support: Discord Ed25519 request verification, raw-body and
+/// timestamp validation, PING/PONG handling, and shared Gateway/HTTP dispatch through
+/// `event_from` + `Client.dispatch_at`.
+///
+/// No custom cryptography is implemented: signature verification delegates to
+/// `std.crypto.ed25519_verify_bytes` and public-key validation to
+/// `std.crypto.ed25519_public_key_valid`.
+namespace bdiscord;
+
+/// Discord requires the initial interaction response within 3 seconds; requests whose
+/// timestamp is outside this window are rejected before dispatch.
+pub const INTERACTION_HTTP_MAX_SKEW_MS: u64 = 300_000u64;
+/// Default upper bound for a raw interaction request body (1 MiB).
+pub const INTERACTION_HTTP_MAX_BODY_BYTES: u64 = 1_048_576u64;
+/// Default HTTP mount path used by [[InteractionHttpApp]].
+pub const INTERACTION_HTTP_PATH: str = "/interactions";
+/// Discord PING interaction response body (callback type 1).
+pub const INTERACTION_HTTP_PONG_BODY: str = "{\"type\":1}";
+/// Default bounded number of interaction ids remembered for HTTP duplicate suppression.
+pub const INTERACTION_HTTP_SEEN_CAP: u64 = 512u64;
+/// Maximum number of interaction ids configurable for HTTP duplicate suppression.
+pub const INTERACTION_HTTP_MAX_SEEN_CAP: u64 = 2_048u64;
+/// Duplicate responses with a retained body larger than this cannot be replayed from the bounded
+/// seen cache; later duplicates of such a response fail explicitly instead of acknowledging an
+/// undelivered callback.
+pub const INTERACTION_HTTP_DUPLICATE_RESPONSE_MAX_BYTES: u64 = 16_384u64;
+/// Discord's initial interaction response budget measured from local monotonic request receipt
+/// (never from the signed request timestamp, so accepted clock skew cannot extend it).
+pub const INTERACTION_HTTP_RESPONSE_DEADLINE_MS: u64 = 3_000u64;
+/// Explicit failure status when a duplicate cannot be safely waited for, replayed, cached or
+/// recorded (never an empty acknowledgement such as HTTP 202).
+pub const INTERACTION_HTTP_DUPLICATE_FAILURE_STATUS: u16 = 500u16;
+
+/// Verification, validation and dispatch errors for the HTTP interaction endpoint.
+@derive(Copy, std.Eq, std.Show)
+pub enum HttpInteractionError {
+    InvalidPublicKey,
+    InvalidConfig,
+    MissingSignature,
+    InvalidSignature,
+    MissingTimestamp,
+    InvalidTimestamp,
+    TimestampOutsideWindow,
+    BodyTooLarge,
+    MalformedBody,
+    InvalidInteraction,
+    UnhandledInteraction,
+    AsyncReplyUnsupported,
+}
+
+/// HTTP status appropriate for an [[HttpInteractionError]]. Invalid signatures are 401,
+/// oversized bodies are 413, malformed/unhandled interactions are 400/404, and server
+/// configuration/reply errors fail closed with 500.
+pub fn http_interaction_error_status(e: HttpInteractionError) -> u16 {
+    match e {
+        HttpInteractionError.InvalidPublicKey => 500u16,
+        HttpInteractionError.InvalidConfig => 500u16,
+        HttpInteractionError.MissingSignature => 401u16,
+        HttpInteractionError.InvalidSignature => 401u16,
+        HttpInteractionError.MissingTimestamp => 401u16,
+        HttpInteractionError.InvalidTimestamp => 401u16,
+        HttpInteractionError.TimestampOutsideWindow => 401u16,
+        HttpInteractionError.BodyTooLarge => 413u16,
+        HttpInteractionError.MalformedBody => 400u16,
+        HttpInteractionError.InvalidInteraction => 400u16,
+        HttpInteractionError.UnhandledInteraction => 404u16,
+        HttpInteractionError.AsyncReplyUnsupported => 500u16,
+    }
+}
+
+/// Stable diagnostic code for an [[HttpInteractionError]] (safe to log; never contains
+/// request signatures, bodies or interaction tokens).
+pub fn http_interaction_error_code(e: HttpInteractionError) -> str {
+    match e {
+        HttpInteractionError.InvalidPublicKey => "invalid_public_key",
+        HttpInteractionError.InvalidConfig => "invalid_config",
+        HttpInteractionError.MissingSignature => "missing_signature",
+        HttpInteractionError.InvalidSignature => "invalid_signature",
+        HttpInteractionError.MissingTimestamp => "missing_timestamp",
+        HttpInteractionError.InvalidTimestamp => "invalid_timestamp",
+        HttpInteractionError.TimestampOutsideWindow => "timestamp_outside_window",
+        HttpInteractionError.BodyTooLarge => "body_too_large",
+        HttpInteractionError.MalformedBody => "malformed_body",
+        HttpInteractionError.InvalidInteraction => "invalid_interaction",
+        HttpInteractionError.UnhandledInteraction => "unhandled_interaction",
+        HttpInteractionError.AsyncReplyUnsupported => "async_reply_unsupported",
+    }
+}
+
+/// Validated configuration for an HTTP interaction endpoint.
+@derive(std.Eq, std.Show)
+pub struct InteractionEndpointConfig {
+    /// Application public key from the Discord Developer Portal, 64 hex characters.
+    pub public_key_hex: str = "",
+    /// Maximum accepted absolute difference between the request timestamp and `now_ms`.
+    pub max_timestamp_skew_ms: u64 = INTERACTION_HTTP_MAX_SKEW_MS,
+    /// Maximum accepted raw request body size in bytes.
+    pub max_body_bytes: u64 = INTERACTION_HTTP_MAX_BODY_BYTES,
+    /// Bounded number of HTTP interaction ids retained for duplicate suppression.
+    pub max_seen_interactions: u64 = INTERACTION_HTTP_SEEN_CAP,
+}
+
+/// Build an endpoint configuration for `public_key_hex`, validating the Ed25519 public key.
+pub fn InteractionEndpointConfig.new(public_key_hex: str) -> Result<InteractionEndpointConfig, HttpInteractionError> {
+    let out = InteractionEndpointConfig { public_key_hex: public_key_hex.clone() }
+    match InteractionEndpointConfig.validate(out) {
+        .Ok(_) => .Ok(out),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn InteractionEndpointConfig.with_max_timestamp_skew_ms(c: InteractionEndpointConfig, ms: u64) -> InteractionEndpointConfig {
+    let out = c.clone()
+    out.max_timestamp_skew_ms = ms
+    out
+}
+
+pub fn InteractionEndpointConfig.with_max_body_bytes(c: InteractionEndpointConfig, bytes: u64) -> InteractionEndpointConfig {
+    let out = c.clone()
+    out.max_body_bytes = bytes
+    out
+}
+
+pub fn InteractionEndpointConfig.with_max_seen_interactions(c: InteractionEndpointConfig, count: u64) -> InteractionEndpointConfig {
+    let out = c.clone()
+    out.max_seen_interactions = count
+    out
+}
+
+/// Validate the configured public key and bounds. Called before verification and dispatch.
+pub fn InteractionEndpointConfig.validate(c: InteractionEndpointConfig) -> Result<(), HttpInteractionError> {
+    if interaction_decode_public_key(c.public_key_hex) is .None { return .Err(HttpInteractionError.InvalidPublicKey) }
+    if c.max_timestamp_skew_ms == 0u64 || c.max_timestamp_skew_ms > 3_600_000u64 { return .Err(HttpInteractionError.InvalidConfig) }
+    if c.max_body_bytes == 0u64 || c.max_body_bytes > 4_194_304u64 { return .Err(HttpInteractionError.InvalidConfig) }
+    if c.max_seen_interactions == 0u64 || c.max_seen_interactions > INTERACTION_HTTP_MAX_SEEN_CAP { return .Err(HttpInteractionError.InvalidConfig) }
+    .Ok(())
+}
+
+/// Raw HTTP interaction request fields used for verification. `body` retains the exact bytes
+/// received from the transport so signature verification never operates on normalized JSON.
+@derive(std.Eq, std.Show)
+pub struct InteractionHttpRequest {
+    pub signature: str = "",
+    pub timestamp: str = "",
+    pub body: Vec<u8> = [],
+}
+
+/// Construct a request from a UTF-8 text body (preserving its exact bytes).
+pub fn InteractionHttpRequest.from_text(signature: str, timestamp: str, body: str) -> InteractionHttpRequest {
+    let raw: [u8] = body
+    let bytes: Vec<u8> = Vec.with_capacity(raw.len)
+    for i in 0..raw.len { bytes.push(raw[i]) }
+    InteractionHttpRequest { signature: signature.clone(), timestamp: timestamp.clone(), body: bytes }
+}
+
+/// Construct a request from arbitrary raw body bytes.
+pub fn InteractionHttpRequest.from_bytes(signature: str, timestamp: str, body: [u8]) -> InteractionHttpRequest {
+    let bytes: Vec<u8> = Vec.with_capacity(body.len)
+    for i in 0..body.len { bytes.push(body[i]) }
+    InteractionHttpRequest { signature: signature.clone(), timestamp: timestamp.clone(), body: bytes }
+}
+
+/// Result of an HTTP interaction endpoint call. `status == 200` with `content_type ==
+/// "application/json"` is a Discord interaction callback response; non-2xx responses carry
+/// no sensitive details.
+@derive(std.Eq, std.Show)
+pub struct HttpInteractionResponse {
+    pub status: u16 = 200u16,
+    pub content_type: str = "application/json",
+    pub body: str = "",
+}
+
+pub fn HttpInteractionResponse.ok(body: str) -> HttpInteractionResponse {
+    HttpInteractionResponse { status: 200u16, content_type: "application/json", body: body.clone() }
+}
+
+pub fn HttpInteractionResponse.status(status: u16) -> HttpInteractionResponse {
+    HttpInteractionResponse { status: status, content_type: "", body: "" }
+}
+
+pub fn HttpInteractionResponse.is_ok(r: HttpInteractionResponse) -> bool {
+    r.status == 200u16
+}
+
+priv fn interaction_decode_public_key(hex: str) -> Option<[u8; 32]> {
+    if hex.len() != 64u64 { return .None }
+    let bytes: Vec<u8> = match (try std.text.from_hex(hex)) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if bytes.len() != 32u64 { return .None }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { key[i] = bytes[i] }
+    if !std.crypto.ed25519_public_key_valid(key) { return .None }
+    .Some(key)
+}
+
+priv fn interaction_decode_signature(hex: str) -> Option<Vec<u8>> {
+    if hex.len() != 128u64 { return .None }
+    let bytes: Vec<u8> = match (try std.text.from_hex(hex)) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if bytes.len() != 64u64 { return .None }
+    .Some(bytes)
+}
+
+priv fn interaction_parse_timestamp_seconds(ts: str) -> Option<u64> {
+    if ts.len() == 0u64 || ts.len() > 12u64 { return .None }
+    let value: u64 = 0u64
+    for i in 0..ts.len() {
+        let c = ts.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        value = value * 10u64 + (c - 48u8).to_u64()
+    }
+    .Some(value)
+}
+
+/// Verify an Ed25519 signature over `timestamp || raw_body` using the official Blood
+/// `std.crypto` implementation. Timestamp freshness and body bounds are checked separately by
+/// [[verify_http_interaction_request]].
+pub fn verify_interaction_signature(public_key_hex: str, signature_hex: str, timestamp: str, raw_body: [u8]) -> bool {
+    let .Some(key) = interaction_decode_public_key(public_key_hex) else { return false }
+    let .Some(signature) = interaction_decode_signature(signature_hex) else { return false }
+    let msg = std.bytes.Bytes.with_capacity(timestamp.len() + raw_body.len)
+    msg.push_str(timestamp)
+    msg.push_bytes(raw_body)
+    std.crypto.ed25519_verify_bytes(key, msg.view_of(), signature.view_of()) is std.crypto.SignatureCheck.Valid
+}
+
+/// Verify a complete HTTP interaction request: bounded body, signature header, timestamp
+/// header format and freshness, then Ed25519 verification over the exact raw body bytes.
+pub fn verify_http_interaction_request(config: InteractionEndpointConfig, request: InteractionHttpRequest, now_ms: u64) -> Result<(), HttpInteractionError> {
+    match InteractionEndpointConfig.validate(config) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    if request.body.len() > config.max_body_bytes { return .Err(HttpInteractionError.BodyTooLarge) }
+    if request.signature.len() == 0u64 { return .Err(HttpInteractionError.MissingSignature) }
+    if interaction_decode_signature(request.signature) is .None { return .Err(HttpInteractionError.InvalidSignature) }
+    if request.timestamp.len() == 0u64 { return .Err(HttpInteractionError.MissingTimestamp) }
+    let .Some(seconds) = interaction_parse_timestamp_seconds(request.timestamp) else { return .Err(HttpInteractionError.InvalidTimestamp) }
+    if seconds > std.u64.MAX / 1000u64 { return .Err(HttpInteractionError.InvalidTimestamp) }
+    if !verify_interaction_signature(config.public_key_hex, request.signature, request.timestamp, request.body.view_of()) {
+        return .Err(HttpInteractionError.InvalidSignature)
+    }
+    let timestamp_ms = seconds * 1000u64
+    let delta = if timestamp_ms > now_ms { timestamp_ms - now_ms } else { now_ms - timestamp_ms }
+    if delta > config.max_timestamp_skew_ms { return .Err(HttpInteractionError.TimestampOutsideWindow) }
+    .Ok(())
+}
+
+/// Serialize a validated [[Reply]] as a Discord interaction callback response body.
+pub fn interaction_callback_json(r: Reply) -> str {
+    let out = std.text.with_capacity(r.data.len() + 32u64)
+    out.push("{\"type\":")
+    out.push_u64(r.kind)
+    if r.data.len() > 0u64 {
+        out.push(",\"data\":")
+        out.push(r.data)
+    }
+    out.push("}")
+    out
+}
+
+priv fn interaction_reply_needs_worker(r: Reply) -> bool {
+    r.followups.len() > 0u64 || r.edit_original is .Some(_) || r.delete_original || r.deferred_plan is .Some(_) || r.actions.len() > 0u64
+}
+
+priv enum HttpPreparedInteraction {
+    Pong,
+    Dispatch(Event),
+}
+
+priv enum HiReserveOutcome {
+    Reserved,
+    Pending,
+    Response(HttpInteractionResponse),
+    Failure,
+}
+
+/// Local response deadline (monotonic milliseconds) from the local receipt time plus the 3-second
+/// response budget. Saturates at `u64.MAX` instead of overflowing.
+pub fn http_response_deadline_ms(receipt_ms: u64) -> u64 {
+    if receipt_ms > std.u64.MAX - INTERACTION_HTTP_RESPONSE_DEADLINE_MS { return std.u64.MAX }
+    receipt_ms + INTERACTION_HTTP_RESPONSE_DEADLINE_MS
+}
+
+priv fn hi_encode_duplicate_response(r: HttpInteractionResponse) -> str {
+    if r.body.len() > INTERACTION_HTTP_DUPLICATE_RESPONSE_MAX_BYTES { return "oversize" }
+    "r:{\"status\":${r.status},\"content_type\":${json_string(r.content_type)},\"body\":${json_string(r.body)}}"
+}
+
+priv fn hi_duplicate_response(value: str) -> HttpInteractionResponse {
+    if value.len() < 2u64 || !value.starts_with("r:") {
+        return HttpInteractionResponse.status(INTERACTION_HTTP_DUPLICATE_FAILURE_STATUS)
+    }
+    let .Ok(v) = decode_json(value[2..value.len()].clone()) else {
+        return HttpInteractionResponse.status(INTERACTION_HTTP_DUPLICATE_FAILURE_STATUS)
+    }
+    let status_num = strict_decimal(json_number(v, "status"))
+    if status_num == 0u64 || status_num > 65535u64 {
+        return HttpInteractionResponse.status(INTERACTION_HTTP_DUPLICATE_FAILURE_STATUS)
+    }
+    HttpInteractionResponse {
+        status: status_num.to_u16(),
+        content_type: json_str(v, "content_type"),
+        body: json_str(v, "body"),
+    }
+}
+
+priv enum HiSeenState {
+    Absent,
+    Pending,
+    Cached(HttpInteractionResponse),
+}
+
+priv fn hi_lookup_seen(seen: InteractionSeen, id: str, now_ms: u64) -> HiSeenState {
+    let found: HiSeenState = HiSeenState.Absent
+    for i in 0u64..seen.ids.len() {
+        let prev: str = seen.ids.get(i) ?? ""
+        if prev != id { continue }
+        let stored: str = seen.values.get(i) ?? ""
+        let stamp: u64 = seen.stamps_ms.get(i) ?? 0u64
+        // Pending reservations are preserved until completed or released; never treat an
+        // in-flight handler as an evictable/expired entry.
+        if stored == "pending" { return HiSeenState.Pending }
+        let live = if now_ms < stamp { true } else { now_ms - stamp <= seen.ttl_ms }
+        if live { found = HiSeenState.Cached(hi_duplicate_response(stored)) }
+    }
+    found
+}
+
+priv fn hi_reserve_seen(mut seen: InteractionSeen, id: str, now_ms: u64) -> HiReserveOutcome {
+    match hi_lookup_seen(seen, id, now_ms) {
+        HiSeenState.Absent => {
+            if seen.add_preserving(id, now_ms, "pending", "pending") {
+                HiReserveOutcome.Reserved
+            } else {
+                HiReserveOutcome.Failure
+            }
+        },
+        HiSeenState.Pending => HiReserveOutcome.Pending,
+        HiSeenState.Cached(response) => HiReserveOutcome.Response(response),
+    }
+}
+
+/// Reserve `id` or wait (bounded by the remaining Discord response budget measured from local
+/// monotonic receipt) for an in-flight handler to publish its cached response. Clock readings are
+/// refreshed on every pass so validation, locking and waiting time consume the budget; expired
+/// budgets fail promptly, while already completed cached responses still replay. Pending
+/// reservations are never evicted; capacity exhaustion returns explicit `Failure`.
+priv fn hi_acquire_seen_wait(seen_store: std.sync.Shared<std.sync.Mutex<InteractionSeen>>, id: str, deadline_ms: u64) -> HiReserveOutcome needs { std.sys.Clock } {
+    let outcome: HiReserveOutcome = HiReserveOutcome.Failure
+    let done = false
+    while !done {
+        let now_ms = std.sys.Clock.now() / 1_000_000u64
+        if now_ms >= deadline_ms {
+            // Budget already exhausted: only an already-completed cached response may replay.
+            let lookup = std.sync.Shared.with_mutex<InteractionSeen, HiSeenState>(seen_store, |mut seen: InteractionSeen| -> HiSeenState {
+                hi_lookup_seen(seen, id.clone(), now_ms)
+            })
+            match lookup {
+                HiSeenState.Cached(response) => {
+                    outcome = HiReserveOutcome.Response(response)
+                    done = true
+                },
+                _ => {
+                    outcome = HiReserveOutcome.Failure
+                    done = true
+                },
+            }
+        } else {
+            let next = std.sync.Shared.with_mutex<InteractionSeen, HiReserveOutcome>(seen_store, |mut seen: InteractionSeen| -> HiReserveOutcome {
+                hi_reserve_seen(mut seen, id.clone(), now_ms)
+            })
+            match next {
+                HiReserveOutcome.Reserved => {
+                    let after_ms = std.sys.Clock.now() / 1_000_000u64
+                    if after_ms >= deadline_ms {
+                        let _ = std.sync.Shared.with_mutex<InteractionSeen, bool>(seen_store, |mut seen: InteractionSeen| -> bool {
+                            seen.remove(id.clone())
+                        })
+                        outcome = HiReserveOutcome.Failure
+                    } else {
+                        outcome = HiReserveOutcome.Reserved
+                    }
+                    done = true
+                },
+                HiReserveOutcome.Response(response) => {
+                    outcome = HiReserveOutcome.Response(response)
+                    done = true
+                },
+                HiReserveOutcome.Failure => {
+                    outcome = HiReserveOutcome.Failure
+                    done = true
+                },
+                HiReserveOutcome.Pending => {
+                    let after_ms = std.sys.Clock.now() / 1_000_000u64
+                    if after_ms >= deadline_ms {
+                        outcome = HiReserveOutcome.Failure
+                        done = true
+                    } else {
+                        let remaining_ms = deadline_ms - after_ms
+                        let slice = if remaining_ms > 5u64 { 5u64 } else { remaining_ms }
+                        std.time.sleep(std.time.millis(slice.to_i64()))
+                    }
+                },
+            }
+        }
+    }
+    outcome
+}
+
+priv fn hi_complete_seen(mut seen: InteractionSeen, id: str, now_ms: u64, response: HttpInteractionResponse) -> bool {
+    let encoded = hi_encode_duplicate_response(response)
+    if seen.update_value(id, now_ms, encoded.clone()) { return true }
+    // The reservation was missing or expired; try to record completion without evicting
+    // protected pending entries. Callers treat false as an explicit failure.
+    seen.add_preserving(id, now_ms, encoded, "pending")
+}
+
+priv fn hi_prepare(bot: Client, config: InteractionEndpointConfig, request: InteractionHttpRequest, now_ms: u64) -> Result<HttpPreparedInteraction, HttpInteractionResponse> {
+    match verify_http_interaction_request(config, request, now_ms) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(HttpInteractionResponse.status(http_interaction_error_status(e))),
+    }
+    let text_body = std.text.from_utf8_slice(request.body.view_of()) ?? ""
+    let .Ok(value) = decode_json(text_body) else { return .Err(HttpInteractionResponse.status(400u16)) }
+    if !(value is .Object) { return .Err(HttpInteractionResponse.status(400u16)) }
+    let type_text = json_number(value, "type")
+    let interaction_type = strict_decimal(type_text)
+    if "${interaction_type}" != type_text { return .Err(HttpInteractionResponse.status(400u16)) }
+    if interaction_type == 1u64 { return .Ok(HttpPreparedInteraction.Pong) }
+    if interaction_type != 2u64 && interaction_type != 3u64 && interaction_type != 4u64 && interaction_type != 5u64 {
+        return .Err(HttpInteractionResponse.status(400u16))
+    }
+    let .Some(e) = event_from("INTERACTION_CREATE", value, bot.prefix) else { return .Err(HttpInteractionResponse.status(400u16)) }
+    if !valid_id(e.id) { return .Err(HttpInteractionResponse.status(400u16)) }
+    .Ok(HttpPreparedInteraction.Dispatch(e))
+}
+
+priv fn hi_dispatch_event(bot: Client, mut state: DispatchState, e: Event, now_ms: u64) -> HttpInteractionResponse {
+    let reply = match bot.dispatch_at(mut state, e, now_ms) {
+        .Some(r) => r,
+        .None => return HttpInteractionResponse.status(http_interaction_error_status(HttpInteractionError.UnhandledInteraction)),
+    }
+    if interaction_reply_needs_worker(reply) {
+        return HttpInteractionResponse.status(http_interaction_error_status(HttpInteractionError.AsyncReplyUnsupported))
+    }
+    HttpInteractionResponse.ok(interaction_callback_json(reply))
+}
+
+priv fn hi_wire_response(move response: HttpInteractionResponse) -> http.Response {
+    if response.body.len() == 0u64 { return http.Response.empty(response.status) }
+    let wire = http.Response.text(response.status, move response.body)
+    if response.content_type.len() > 0u64 { return wire.with_content_type(response.content_type) }
+    wire
+}
+
+priv fn hi_new_seen_store(config: InteractionEndpointConfig) -> std.sync.Shared<std.sync.Mutex<InteractionSeen>> {
+    std.sync.Shared.new_mutex<InteractionSeen>(InteractionSeen {
+        cap: config.max_seen_interactions,
+        ttl_ms: config.max_timestamp_skew_ms,
+    })
+}
+
+/// Handle one verified HTTP interaction using the same `event_from` and `Client.dispatch_at`
+/// path as Gateway interactions. PING (`type: 1`) returns `{"type":1}` without dispatch.
+/// Slash commands, context menus, components, autocomplete and modals all share route policies,
+/// middleware, guards, cooldowns and typed contexts with Gateway delivery.
+///
+/// Non-PING interactions are deduplicated by interaction id within the configured timestamp skew
+/// window: a completed duplicate replays the cached callback response (status/body within the
+/// response cache bound). An in-flight or uncached oversized duplicate is never silently
+/// acknowledged: this single-state entry point fails explicitly with HTTP `500` (the HTTP layer
+/// waits for an in-flight duplicate within the remaining response deadline when another request
+/// owns it). Pending reservations are preserved at capacity and completion recording failures also
+/// fail explicitly.
+pub fn Client.handle_http_interaction(bot: Client, mut state: DispatchState, config: InteractionEndpointConfig, request: InteractionHttpRequest, now_ms: u64) -> HttpInteractionResponse {
+    let prepared = match hi_prepare(bot, config, request, now_ms) {
+        .Ok(p) => p,
+        .Err(response) => return response,
+    }
+    let e = match prepared {
+        HttpPreparedInteraction.Pong => return HttpInteractionResponse.ok(INTERACTION_HTTP_PONG_BODY),
+        HttpPreparedInteraction.Dispatch(ev) => ev,
+    }
+    state.http_seen.cap = config.max_seen_interactions
+    state.http_seen.ttl_ms = config.max_timestamp_skew_ms
+    let seen = state.http_seen.clone()
+    let outcome = hi_reserve_seen(mut seen, e.id, now_ms)
+    state.http_seen = seen
+    match outcome {
+        HiReserveOutcome.Reserved => (),
+        HiReserveOutcome.Pending => return HttpInteractionResponse.status(INTERACTION_HTTP_DUPLICATE_FAILURE_STATUS),
+        HiReserveOutcome.Response(response) => return response,
+        HiReserveOutcome.Failure => return HttpInteractionResponse.status(INTERACTION_HTTP_DUPLICATE_FAILURE_STATUS),
+    }
+    let response = hi_dispatch_event(bot, mut state, e, now_ms)
+    let done_seen = state.http_seen.clone()
+    let recorded = hi_complete_seen(mut done_seen, e.id, now_ms, response)
+    if !recorded {
+        let _ = done_seen.remove(e.id)
+        state.http_seen = done_seen
+        return HttpInteractionResponse.status(INTERACTION_HTTP_DUPLICATE_FAILURE_STATUS)
+    }
+    state.http_seen = done_seen
+    response
+}
+
+/// `pkg/http` application layer exposing `POST /interactions` with Discord signature
+/// verification and shared dispatch. Provide it alongside `std.sys.Host`/`http.serve`:
+///
+/// ```
+/// provide { std.sys.Host, InteractionHttpApp(bot, config) } {
+///     http.serve(8080)?
+/// }
+/// ```
+///
+/// The layer uses `std.sys.Clock` for timestamp freshness. Request validation, parse, PING and
+/// duplicate replay occur before the shared dispatch-state lock; duplicate ids are reserved under a
+/// separate bounded seen lock so concurrent duplicates wait (bounded by the remaining Discord
+/// response deadline) for the owning handler's cached callback response without repeating handler
+/// side effects, or fail explicitly if no response is available in time. Distinct accepted
+/// interactions still share the dispatch-state mutex for cooldown and dispatch-state correctness
+/// (slow handlers therefore serialize on that state). Body limits are checked before copying
+/// request bytes into a verification request.
+pub layer InteractionHttpApp(bot: Client, config: InteractionEndpointConfig): http.App needs { std.sys.Clock } {
+    let store: std.sync.Shared<std.sync.Mutex<DispatchState>> = std.sync.Shared.new_mutex<DispatchState>(DispatchState.new())
+    let seen_store: std.sync.Shared<std.sync.Mutex<InteractionSeen>> = hi_new_seen_store(config)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, INTERACTION_HTTP_PATH, 0u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        // Local monotonic receipt time is the only response-budget origin; the signed timestamp
+        // below is used exclusively for signature verification and freshness validation.
+        let receipt_ms = std.sys.Clock.now() / 1_000_000u64
+        if http.unmatched_response(req) is .Some(res) { return res }
+        if req.route_id() != 0u32 { return http.Response.status(404u16) }
+        let head = req.head()
+        match InteractionEndpointConfig.validate(config) {
+            .Ok(_) => (),
+            .Err(e) => return hi_wire_response(HttpInteractionResponse.status(http_interaction_error_status(e))),
+        }
+        if head.content_length > config.max_body_bytes || req.body_bytes().len() > config.max_body_bytes {
+            return hi_wire_response(HttpInteractionResponse.status(http_interaction_error_status(HttpInteractionError.BodyTooLarge)))
+        }
+        let signature = req.header("x-signature-ed25519") ?? ""
+        let timestamp = req.header("x-signature-timestamp") ?? ""
+        let raw = req.body_bytes()
+        let request = InteractionHttpRequest.from_bytes(signature, timestamp, raw)
+        let prepared = match hi_prepare(bot, config, request, receipt_ms) {
+            .Ok(p) => p,
+            .Err(response) => return hi_wire_response(response),
+        }
+        let e = match prepared {
+            HttpPreparedInteraction.Pong => return hi_wire_response(HttpInteractionResponse.ok(INTERACTION_HTTP_PONG_BODY)),
+            HttpPreparedInteraction.Dispatch(ev) => ev,
+        }
+        let deadline_ms = http_response_deadline_ms(receipt_ms)
+        let eid = e.id.clone()
+        let outcome = hi_acquire_seen_wait(seen_store, eid, deadline_ms)
+        match outcome {
+            HiReserveOutcome.Reserved => (),
+            HiReserveOutcome.Response(response) => return hi_wire_response(response),
+            HiReserveOutcome.Pending => return hi_wire_response(HttpInteractionResponse.status(INTERACTION_HTTP_DUPLICATE_FAILURE_STATUS)),
+            HiReserveOutcome.Failure => return hi_wire_response(HttpInteractionResponse.status(INTERACTION_HTTP_DUPLICATE_FAILURE_STATUS)),
+        }
+        let dispatch_ms = std.sys.Clock.now() / 1_000_000u64
+        if dispatch_ms >= deadline_ms {
+            let _ = std.sync.Shared.with_mutex<InteractionSeen, bool>(seen_store, |mut seen: InteractionSeen| -> bool {
+                seen.remove(eid)
+            })
+            return hi_wire_response(HttpInteractionResponse.status(INTERACTION_HTTP_DUPLICATE_FAILURE_STATUS))
+        }
+        let response = std.sync.Shared.with_mutex<DispatchState, HttpInteractionResponse>(store, |mut state: DispatchState| -> HttpInteractionResponse {
+            hi_dispatch_event(bot, mut state, e, dispatch_ms)
+        })
+        let recorded = std.sync.Shared.with_mutex<InteractionSeen, bool>(seen_store, |mut seen: InteractionSeen| -> bool {
+            if hi_complete_seen(mut seen, eid, dispatch_ms, response) { return true }
+            let _ = seen.remove(eid)
+            false
+        })
+        if !recorded { return hi_wire_response(HttpInteractionResponse.status(INTERACTION_HTTP_DUPLICATE_FAILURE_STATUS)) }
+        hi_wire_response(response)
+    }
+}

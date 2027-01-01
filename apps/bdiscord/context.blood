@@ -181,7 +181,129 @@ pub fn CommandOptions.role(o: CommandOptions, key: str) -> Result<Role, CommandE
     if !option_present(o.event, key) { return .Err(CommandError.validation(key, "Missing option: ${key}")) }
     let raw = o.event.option(key)
     if !valid_id(raw) { return .Err(CommandError.validation(key, "Option must be a role id: ${key}")) }
+    if o.event.resolved_role(raw) is .Some(r) { return .Ok(r) }
     .Ok(Role { id: raw, name: "", bits: 0u64, position: "0" })
+}
+
+priv fn command_option_resolved_id(o: CommandOptions, key: str, noun: str) -> Result<str, CommandError> {
+    if !option_present(o.event, key) { return .Err(CommandError.validation(key, "Missing option: ${key}")) }
+    let raw = o.event.option(key)
+    if !valid_id(raw) { return .Err(CommandError.validation(key, "Option must be a ${noun} id: ${key}")) }
+    .Ok(raw)
+}
+
+/// Decode a USER option and return the resolved `User` snapshot from `data.resolved.users`.
+/// Fails with a validation error when Discord did not include the resolved user.
+pub fn CommandOptions.resolved_user(o: CommandOptions, key: str) -> Result<User, CommandError> {
+    let raw = command_option_resolved_id(o, key, "user")?
+    match o.event.resolved_user(raw) {
+        .Some(u) => .Ok(u),
+        .None => .Err(CommandError.validation(key, "User is not resolved: ${key}")),
+    }
+}
+
+/// Decode an optional USER option and return its resolved `User` snapshot when present.
+/// A present option without resolved data fails validation rather than silently returning None.
+pub fn CommandOptions.optional_resolved_user(o: CommandOptions, key: str) -> Result<Option<User>, CommandError> {
+    if !option_present(o.event, key) { return .Ok(.None) }
+    match o.resolved_user(key) {
+        .Ok(v) => .Ok(.Some(v)),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Decode a USER option and return the resolved `Member` snapshot from `data.resolved.members`.
+pub fn CommandOptions.resolved_member(o: CommandOptions, key: str) -> Result<Member, CommandError> {
+    let raw = command_option_resolved_id(o, key, "user")?
+    match o.event.resolved_member(raw) {
+        .Some(m) => .Ok(m),
+        .None => .Err(CommandError.validation(key, "Member is not resolved: ${key}")),
+    }
+}
+
+/// Decode an optional USER option and return its resolved `Member` snapshot when present.
+pub fn CommandOptions.optional_resolved_member(o: CommandOptions, key: str) -> Result<Option<Member>, CommandError> {
+    if !option_present(o.event, key) { return .Ok(.None) }
+    match o.resolved_member(key) {
+        .Ok(v) => .Ok(.Some(v)),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Decode a CHANNEL option and return the resolved `Channel` snapshot from
+/// `data.resolved.channels`.
+pub fn CommandOptions.resolved_channel(o: CommandOptions, key: str) -> Result<Channel, CommandError> {
+    let raw = command_option_resolved_id(o, key, "channel")?
+    match o.event.resolved_channel(raw) {
+        .Some(c) => .Ok(c),
+        .None => .Err(CommandError.validation(key, "Channel is not resolved: ${key}")),
+    }
+}
+
+/// Decode an optional CHANNEL option and return its resolved `Channel` snapshot when present.
+pub fn CommandOptions.optional_resolved_channel(o: CommandOptions, key: str) -> Result<Option<Channel>, CommandError> {
+    if !option_present(o.event, key) { return .Ok(.None) }
+    match o.resolved_channel(key) {
+        .Ok(v) => .Ok(.Some(v)),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Decode a ROLE option and return the resolved `Role` snapshot from `data.resolved.roles`.
+/// Fails when the role id is present but Discord omitted the resolved role.
+pub fn CommandOptions.resolved_role(o: CommandOptions, key: str) -> Result<Role, CommandError> {
+    let raw = command_option_resolved_id(o, key, "role")?
+    match o.event.resolved_role(raw) {
+        .Some(r) => .Ok(r),
+        .None => .Err(CommandError.validation(key, "Role is not resolved: ${key}")),
+    }
+}
+
+/// Decode an optional ROLE option and return its resolved `Role` snapshot when present.
+pub fn CommandOptions.optional_resolved_role(o: CommandOptions, key: str) -> Result<Option<Role>, CommandError> {
+    if !option_present(o.event, key) { return .Ok(.None) }
+    match o.resolved_role(key) {
+        .Ok(v) => .Ok(.Some(v)),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Decode an option id and return the resolved `Message` snapshot from
+/// `data.resolved.messages`.
+pub fn CommandOptions.resolved_message(o: CommandOptions, key: str) -> Result<Message, CommandError> {
+    let raw = command_option_resolved_id(o, key, "message")?
+    match o.event.resolved_message(raw) {
+        .Some(m) => .Ok(m),
+        .None => .Err(CommandError.validation(key, "Message is not resolved: ${key}")),
+    }
+}
+
+/// Decode an optional option id and return its resolved `Message` snapshot when present.
+pub fn CommandOptions.optional_resolved_message(o: CommandOptions, key: str) -> Result<Option<Message>, CommandError> {
+    if !option_present(o.event, key) { return .Ok(.None) }
+    match o.resolved_message(key) {
+        .Ok(v) => .Ok(.Some(v)),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Decode an ATTACHMENT option and return the resolved `Attachment` snapshot from
+/// `data.resolved.attachments`.
+pub fn CommandOptions.resolved_attachment(o: CommandOptions, key: str) -> Result<Attachment, CommandError> {
+    let raw = command_option_resolved_id(o, key, "attachment")?
+    match o.event.resolved_attachment(raw) {
+        .Some(a) => .Ok(a),
+        .None => .Err(CommandError.validation(key, "Attachment is not resolved: ${key}")),
+    }
+}
+
+/// Decode an optional ATTACHMENT option and return its resolved `Attachment` snapshot when present.
+pub fn CommandOptions.optional_resolved_attachment(o: CommandOptions, key: str) -> Result<Option<Attachment>, CommandError> {
+    if !option_present(o.event, key) { return .Ok(.None) }
+    match o.resolved_attachment(key) {
+        .Ok(v) => .Ok(.Some(v)),
+        .Err(e) => .Err(e),
+    }
 }
 
 pub fn CommandOptions.attachment(o: CommandOptions, key: str) -> Result<Attachment, CommandError> {
@@ -210,6 +332,9 @@ pub struct CommandContext {
     pub subcommand: str = "",
     pub options: CommandOptions,
     pub now_ms: u64 = 0u64,
+    /// Declared `autocomplete: true` option names for derived autocomplete routes; empty for
+    /// manual (`Client.autocomplete_typed`) routes and non-autocomplete contexts.
+    pub autocomplete_options: Vec<str> = [],
     /// Cooperative cancellation token supplied by the effectful runtime; `.None` for pure handlers.
     pub cancel: Option<std.tasks.CancelToken> = .None,
     /// Absolute deadline in milliseconds for effectful handlers; 0 means no deadline.
@@ -245,6 +370,80 @@ pub fn ContextMenuContext.target_message(c: ContextMenuContext) -> Option<Messag
     c.target_message.clone()
 }
 
+/// Typed resolved `User` snapshot for a USER context-menu target when Discord sent
+/// `data.resolved.users`; `.None` for MESSAGE menus or when the snapshot is absent.
+pub fn ContextMenuContext.target_user_snapshot(c: ContextMenuContext) -> Option<User> {
+    if c.event.kind != "user_command" || !valid_id(c.event.target_id) { return .None }
+    c.event.resolved_user(c.event.target_id)
+}
+
+/// Typed resolved `Member` snapshot for a USER context-menu target when Discord sent
+/// `data.resolved.members`; `.None` when absent or for MESSAGE menus.
+pub fn ContextMenuContext.target_member(c: ContextMenuContext) -> Option<Member> {
+    if c.event.kind != "user_command" || !valid_id(c.event.target_id) { return .None }
+    c.event.resolved_member(c.event.target_id)
+}
+
+/// Raw target id of the context-menu interaction, or "" when absent.
+pub fn ContextMenuContext.target_id(c: ContextMenuContext) -> str {
+    c.event.target_id.clone()
+}
+
+priv fn command_subcommand_tokens(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let text = path.trim()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= text.len() {
+        if i == text.len() || text.byte(i) <= 32u8 {
+            if i > start { out.push(text[start..i].clone()) }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Decoded subcommand path tokens (`["group", "leaf"]` or `["leaf"]`); empty when not a
+/// subcommand. Whitespace-tolerant and allocation-bounded to the interaction payload.
+pub fn CommandContext.subcommand_path(ctx: CommandContext) -> Vec<str> {
+    command_subcommand_tokens(ctx.subcommand)
+}
+
+/// Subcommand group name when the interaction path has a group and leaf; `.None` for a direct
+/// subcommand or when no subcommand is present.
+pub fn CommandContext.subcommand_group(ctx: CommandContext) -> Option<str> {
+    let tokens = command_subcommand_tokens(ctx.subcommand)
+    if tokens.len() >= 2u64 { return .Some(tokens[0].clone()) }
+    .None
+}
+
+/// Leaf subcommand name (last path token), or "" when no subcommand is present.
+pub fn CommandContext.subcommand_leaf(ctx: CommandContext) -> str {
+    let tokens = command_subcommand_tokens(ctx.subcommand)
+    if tokens.len() == 0u64 { return "" }
+    tokens[tokens.len() - 1u64].clone()
+}
+
+/// Whether the interaction path is inside subcommand group `group`. Direct subcommands do not
+/// count as belonging to a group.
+pub fn CommandContext.in_subcommand_group(ctx: CommandContext, group: str) -> bool {
+    let tokens = command_subcommand_tokens(ctx.subcommand)
+    if tokens.len() < 2u64 { return false }
+    tokens[0] == group
+}
+
+/// Compare the normalized subcommand path (for example `"role add"`) exactly against `path`.
+pub fn CommandContext.subcommand_is(ctx: CommandContext, path: str) -> bool {
+    let actual = command_subcommand_tokens(ctx.subcommand)
+    let expected = command_subcommand_tokens(path)
+    if actual.len() != expected.len() { return false }
+    for i in 0..actual.len() {
+        if actual[i] != expected[i] { return false }
+    }
+    true
+}
+
 pub fn Event.context(e: Event) -> CommandContext {
     CommandContext {
         event: e.clone(),
@@ -277,13 +476,71 @@ pub fn CommandContext.focused_is(ctx: CommandContext, name: str) -> bool {
     ctx.event.focused == name
 }
 
+/// Declared `autocomplete: true` option names for this derived route, or an empty list for
+/// manual routes without declared metadata.
+pub fn CommandContext.autocomplete_option_names(ctx: CommandContext) -> Vec<str> {
+    ctx.autocomplete_options.clone()
+}
+
+/// Whether the focused option is one of the declared `autocomplete: true` options for a derived
+/// route. Manual routes without metadata report false (they have no declared option list).
+pub fn CommandContext.focused_option_declared(ctx: CommandContext) -> bool {
+    if ctx.event.focused.len() == 0u64 { return false }
+    for i in 0..ctx.autocomplete_options.len() {
+        if ctx.autocomplete_options[i] == ctx.event.focused { return true }
+    }
+    false
+}
+
+priv fn autocomplete_route_options_valid(options: Vec<str>) -> bool {
+    for i in 0..options.len() {
+        if !valid_key(options[i]) { return false }
+        for j in 0..i { if options[i] == options[j] { return false } }
+    }
+    true
+}
+
 /// Register a typed autocomplete route for `command` on a client. Existing manual
 /// `Client.on("autocomplete", command, fn(Event) -> Reply)` routes remain supported; if both
-/// exist, the first registered matching route handles the event.
+/// exist, the first registered matching route handles the event. This overload accepts any
+/// focused option (no declared metadata).
 pub fn Client.autocomplete_typed(mut bot: Client, command: str, handler: fn(CommandContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    bot.autocomplete_typed_options(command, [], handler)
+}
+
+priv fn autocomplete_scopes_valid(scopes: Vec<AutocompleteScope>) -> bool {
+    for i in 0..scopes.len() {
+        let path = scopes[i].path.clone()
+        if path != autocomplete_normalize_path(path) { return false }
+        if !autocomplete_route_options_valid(scopes[i].options) { return false }
+        if path.len() > 0u64 {
+            let tokens = path.split(" ")
+            for j in 0..tokens.len() {
+                if !valid_key(tokens[j]) { return false }
+            }
+        }
+        for j in 0..i {
+            if scopes[i].path == scopes[j].path { return false }
+        }
+    }
+    true
+}
+
+/// Register a typed autocomplete route with declared autocomplete option names. Focused options
+/// outside `options` are rejected with an empty choice list before invoking the handler.
+pub fn Client.autocomplete_typed_options(mut bot: Client, command: str, options: Vec<str>, handler: fn(CommandContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    bot.autocomplete_typed_scopes(command, options, [], handler)
+}
+
+/// Register a typed autocomplete route with both flat option names and subcommand/group-scoped
+/// metadata. Scoped metadata takes precedence during dispatch; `options` remains the compatibility
+/// flat list and must still be non-empty valid names when provided.
+pub fn Client.autocomplete_typed_scopes(mut bot: Client, command: str, options: Vec<str>, scopes: Vec<AutocompleteScope>, handler: fn(CommandContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
     if std.text.char_count(command) == 0u64 || std.text.char_count(command) > 100u64 {
         return .Err("invalid autocomplete route")
     }
+    if !autocomplete_route_options_valid(options) { return .Err("invalid autocomplete options") }
+    if !autocomplete_scopes_valid(scopes) { return .Err("invalid autocomplete scopes") }
     for r in bot.routes.view_of() {
         if r.kind == "autocomplete" && r.key == command && r.typed_auto is .Some(_) {
             return .Err("duplicate autocomplete route")
@@ -294,16 +551,36 @@ pub fn Client.autocomplete_typed(mut bot: Client, command: str, handler: fn(Comm
         key: command.clone(),
         handle: unavailable_event,
         typed_auto: .Some(handler),
+        autocomplete_options: options.clone(),
+        autocomplete_scopes: scopes.clone(),
     })
     .Ok(())
 }
 
 /// Register a typed autocomplete route on a module. Duplicate autocomplete routes invalidate the
-/// module, matching duplicate command validation.
+/// module, matching duplicate command validation. This overload accepts any focused option.
 pub fn CommandModule.autocomplete_typed(mut m: CommandModule, command: str, handler: fn(CommandContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    m.autocomplete_typed_options(command, [], handler)
+}
+
+/// Register a typed autocomplete route with declared autocomplete option names on a module.
+pub fn CommandModule.autocomplete_typed_options(mut m: CommandModule, command: str, options: Vec<str>, handler: fn(CommandContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    m.autocomplete_typed_scopes(command, options, [], handler)
+}
+
+/// Register a typed autocomplete route with scoped subcommand/group metadata on a module.
+pub fn CommandModule.autocomplete_typed_scopes(mut m: CommandModule, command: str, options: Vec<str>, scopes: Vec<AutocompleteScope>, handler: fn(CommandContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
     if std.text.char_count(command) == 0u64 || std.text.char_count(command) > 100u64 {
         m.invalid = true
         return .Err("invalid autocomplete route")
+    }
+    if !autocomplete_route_options_valid(options) {
+        m.invalid = true
+        return .Err("invalid autocomplete options")
+    }
+    if !autocomplete_scopes_valid(scopes) {
+        m.invalid = true
+        return .Err("invalid autocomplete scopes")
     }
     for r in m.routes.view_of() {
         if r.kind == "autocomplete" && r.key == command {
@@ -316,6 +593,8 @@ pub fn CommandModule.autocomplete_typed(mut m: CommandModule, command: str, hand
         key: command.clone(),
         handle: unavailable_event,
         typed_auto: .Some(handler),
+        autocomplete_options: options.clone(),
+        autocomplete_scopes: scopes.clone(),
     })
     .Ok(())
 }
@@ -416,14 +695,20 @@ pub fn Client.command_typed(mut bot: Client, name: str, description: str, handle
     })
 }
 
-/// Register a typed USER or MESSAGE context menu command directly on a client. Route-level
-/// policy and cooldowns are available through [[CommandModule.context_menu_typed]].
-pub fn Client.context_menu_typed(mut bot: Client, spec: ContextMenuBuilder, handler: fn(ContextMenuContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+/// Register a typed USER or MESSAGE context menu spec directly on a client with route-level
+/// policy (cooldown, checks, middleware and acknowledgement), matching [[Client.command_spec_typed]].
+pub fn Client.context_menu_spec_typed(mut bot: Client, spec: ApplicationCommandSpec, policy: CommandPolicy, handler: fn(ContextMenuContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    if spec.kind != COMMAND_TYPE_USER && spec.kind != COMMAND_TYPE_MESSAGE {
+        return .Err("context_menu_spec_typed requires USER or MESSAGE")
+    }
+    if policy.cooldown.ms > 86_400_000u64 || (policy.cooldown.scope != "user" && policy.cooldown.scope != "channel" && policy.cooldown.scope != "guild") {
+        return .Err("invalid cooldown")
+    }
     let schema = match spec.build() {
         .Ok(data) => data,
         .Err(reason) => return .Err(reason),
     }
-    let kind = if spec.kind == "user" { "user_command" } else { "message_command" }
+    let kind = if spec.kind == COMMAND_TYPE_USER { "user_command" } else { "message_command" }
     let count: u64 = 0u64
     for route in bot.routes.view_of() {
         if route.kind == kind {
@@ -435,12 +720,34 @@ pub fn Client.context_menu_typed(mut bot: Client, spec: ContextMenuBuilder, hand
     bot.routes.push(Route {
         kind: kind,
         key: spec.name.clone(),
-        permission: spec.permission,
+        permission: strict_decimal(spec.default_member_permissions),
         schema: schema,
+        spec: .Some(spec.clone()),
         handle: unavailable_event,
         typed_menu: .Some(handler),
+        checks: policy.checks.clone(),
+        middleware: policy.middleware.clone(),
+        cooldown: policy.cooldown.clone(),
+        ack: policy.ack,
+        defer_ephemeral: policy.defer_ephemeral,
     })
     .Ok(())
+}
+
+/// Register a typed USER or MESSAGE context menu command directly on a client with route-level
+/// policy. Existing [[Client.context_menu_typed]] callers keep the default policy.
+pub fn Client.context_menu_typed_policy(mut bot: Client, spec: ContextMenuBuilder, policy: CommandPolicy, handler: fn(ContextMenuContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    let app_spec = match ApplicationCommandSpec.from_context_menu(spec) {
+        .Ok(v) => v,
+        .Err(reason) => return .Err(reason),
+    }
+    bot.context_menu_spec_typed(app_spec, policy, handler)
+}
+
+/// Register a typed USER or MESSAGE context menu command directly on a client with the default
+/// policy.
+pub fn Client.context_menu_typed(mut bot: Client, spec: ContextMenuBuilder, handler: fn(ContextMenuContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    bot.context_menu_typed_policy(spec, CommandPolicy {}, handler)
 }
 
 /// Composable permission/context check. Checks are evaluated before module guards and

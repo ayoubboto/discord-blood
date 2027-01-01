@@ -1,0 +1,70 @@
+/// Binary REST responses such as guild widget PNG images. Existing text-oriented `RestReply`
+/// APIs remain unchanged; binary endpoints preserve raw bytes and content type.
+namespace bdiscord;
+
+/// Upper bound for a fetched guild widget image (5 MiB).
+pub const MAX_WIDGET_IMAGE_BYTES: u64 = 5_242_880u64;
+
+/// A binary HTTP reply with its status, content type and raw body bytes. `Show` never prints
+/// the body bytes.
+@derive(std.Eq)
+pub struct BinaryReply {
+    pub status: u16 = 0u16,
+    pub content_type: str = "",
+    pub bytes: Vec<u8> = [],
+}
+
+impl std.Show for BinaryReply {
+    fn show(x: BinaryReply, mut s: str) {
+        s.push("BinaryReply { status: ${x.status}, content_type: ")
+        s.push(sanitize_terminal(x.content_type))
+        s.push(", bytes: ${x.bytes.len()} }")
+    }
+}
+
+/// Whether `b` starts with the PNG 8-byte signature.
+pub fn BinaryReply.is_png(b: BinaryReply) -> bool {
+    if b.bytes.len() < 8u64 { return false }
+    b.bytes[0] == 0x89u8 && b.bytes[1] == 0x50u8 && b.bytes[2] == 0x4Eu8 && b.bytes[3] == 0x47u8
+        && b.bytes[4] == 0x0Du8 && b.bytes[5] == 0x0Au8 && b.bytes[6] == 0x1Au8 && b.bytes[7] == 0x0Au8
+}
+
+/// GET the public guild widget PNG at `https://discord.com/api/guilds/{guild}/widget.png?style=...`.
+/// This endpoint requires no authentication or permissions; bytes are bounded by
+/// [[MAX_WIDGET_IMAGE_BYTES]] and non-2xx responses become structured `ApiError` values without
+/// retaining the body.
+pub fn fetch_widget_image(guild: str, style: str) -> Result<BinaryReply, ApiError> needs { http.Client } {
+    let url = match widget_image_url(guild, style) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(ApiError { kind: "validation" }),
+    }
+    let req = http.ClientRequest.get(url).with_timeout(rest_timeout()).with_max_response_bytes(MAX_WIDGET_IMAGE_BYTES)
+    let sent: Result<http.ClientResponse, str> = try {
+        .Ok(http.Client.execute(req)?)
+    } catch {
+        err => .Err("transport: ${transport_stage(err)}"),
+    }
+    let resp = match sent {
+        .Ok(r) => r,
+        .Err(stage) => return .Err(ApiError { kind: stage }),
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let text = std.text.from_utf8_lossy(resp.body.view_of())
+        return .Err(api_error_from_reply(RestReply { status: resp.status, body: text }))
+    }
+    let raw = resp.body.view_of()
+    let bytes: Vec<u8> = Vec.with_capacity(raw.len)
+    for i in 0..raw.len { bytes.push(raw[i]) }
+    let content_type = match resp.header("content-type") {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+    .Ok(BinaryReply { status: resp.status, content_type: content_type, bytes: bytes })
+}
+
+/// REST-associated convenience wrapper for [[fetch_widget_image]]. The public widget endpoint
+/// does not use the REST token, so this works with any `Rest` instance.
+pub fn Rest.widget_image(mut api: Rest, guild: str, style: str) -> Result<BinaryReply, ApiError> needs { http.Client } {
+    let _ = api.is_bearer()
+    fetch_widget_image(guild, style)
+}
