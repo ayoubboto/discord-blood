@@ -1022,6 +1022,12 @@ priv fn Client.dispatch_inner(bot: Client,mut state: DispatchState,e: Event,now_
             if !c.evaluate(e) { return rejected_with(bot,r.failure_handler,e,"guard","",0) }
         }
         if !permitted(r,e) { return rejected_with(bot,r.failure_handler,e,"guard","",0) }
+        if e.kind == "autocomplete" && r.autocomplete_options.len() > 0u64 {
+            let declared = for i in 0..r.autocomplete_options.len() {
+                if r.autocomplete_options[i] == e.focused { break true }
+            } else { false }
+            if !declared { return .Some(suggestions([])) }
+        }
         for mw in r.middleware.view_of() {
             let ctx = CommandContext {
                 event: e.clone(),
@@ -1062,6 +1068,7 @@ priv fn Client.dispatch_inner(bot: Client,mut state: DispatchState,e: Event,now_
                 subcommand: input.subcommand.clone(),
                 options: CommandOptions { event: input.clone() },
                 now_ms: now_ms,
+                autocomplete_options: r.autocomplete_options.clone(),
             }
             match handler(ctx, state.state) {
                 .Ok(answer) => answer.clone(),
@@ -1276,7 +1283,7 @@ pub fn prepare_effectful(bot: Client, mut state: DispatchState, e: Event, now_ms
         if auto is .Some(a) {
             let ap = effect_policy(bot, mut state, e, now_ms, a.permission, a.checks, a.guards, a.middleware, a.failure_handler, a.cooldown, "", "")
             if !ap.allowed { return PreparedEffect { allowed: false, reason: ap.reason, reply: ap.reply } }
-            return PreparedEffect { allowed: true, route_kind: "autocomplete", cooldown_key: ap.cooldown_key, ack: AckStrategy.Autocomplete }
+            return PreparedEffect { allowed: true, route_kind: "autocomplete", cooldown_key: ap.cooldown_key, autocomplete_options: a.autocomplete_options.clone(), ack: AckStrategy.Autocomplete }
         }
         return PreparedEffect { allowed: true, route_kind: "autocomplete", ack: AckStrategy.Autocomplete }
     }

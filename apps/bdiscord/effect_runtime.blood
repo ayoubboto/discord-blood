@@ -327,6 +327,7 @@ pub struct PreparedEffect {
     pub params: Vec<(str, str)> = [],
     pub owner_param: str = "",
     pub cooldown_key: str = "",
+    pub autocomplete_options: Vec<str> = [],
     pub ack: AckStrategy = AckStrategy.Defer,
     pub defer_ephemeral: bool = false,
 }
@@ -341,6 +342,7 @@ pub struct EffectJob {
     pub owner_param: str = "",
     pub delivery: Delivery = Delivery {},
     pub cooldown_key: str = "",
+    pub autocomplete_options: Vec<str> = [],
     pub ack: AckStrategy = AckStrategy.Defer,
     pub defer_ephemeral: bool = false,
 }
@@ -595,6 +597,7 @@ priv fn enqueue_effectful(bot: Client, token: str, t: str, d: std.json.Value, ap
         owner_param: prepared.owner_param.clone(),
         delivery: delivery.clone(),
         cooldown_key: prepared.cooldown_key.clone(),
+        autocomplete_options: prepared.autocomplete_options.clone(),
         ack: strategy,
         defer_ephemeral: prepared.defer_ephemeral,
     }
@@ -665,11 +668,17 @@ priv fn call_app_handler(job: EffectJob, token: std.tasks.CancelToken) -> Result
             subcommand: job.event.subcommand.clone(),
             options: CommandOptions { event: job.event.clone() },
             now_ms: job.now_ms,
+            autocomplete_options: job.autocomplete_options.clone(),
             cancel: .Some(token),
             deadline_ms: job.deadline_ms,
         }
         if job.route_kind == "modal" { return AppHandlers.modal(ctx) }
-        if job.route_kind == "autocomplete" { return AppHandlers.autocomplete(ctx) }
+        if job.route_kind == "autocomplete" {
+            if ctx.autocomplete_options.len() > 0u64 && !ctx.focused_option_declared() {
+                return .Ok(suggestions([]))
+            }
+            return AppHandlers.autocomplete(ctx)
+        }
         return AppHandlers.slash(ctx)
     }
     if job.route_kind == "context_menu" {

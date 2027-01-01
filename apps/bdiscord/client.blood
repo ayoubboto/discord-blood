@@ -529,6 +529,9 @@ pub struct Route {
     pub typed_menu: Option<fn(ContextMenuContext, StateStore) -> Result<Reply, CommandError>> = .None,
     /// Typed autocomplete handler registered with [[Client.autocomplete_typed]].
     pub typed_auto: Option<fn(CommandContext, StateStore) -> Result<Reply, CommandError>> = .None,
+    /// Declared autocomplete option names for a derived autocomplete route; empty for manual
+    /// routes that accept any focused option.
+    pub autocomplete_options: Vec<str> = [],
     pub failure_handler: Option<fn(CommandFailure) -> str> = .None,
     pub kind: str,
     pub key: str,

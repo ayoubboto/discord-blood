@@ -1,0 +1,183 @@
+namespace bdiscord;
+
+// v0.19.0: declared autocomplete option metadata, focus validation and offline simulator support.
+
+/// Pick from autocomplete options.
+@derive(Command)
+@Command(name: "auto-pick")
+pub struct AutoPick {
+    /// Query to complete.
+    @Command(autocomplete: true)
+    pub query: str,
+    /// Tag to complete.
+    @Command(autocomplete: true)
+    pub tag: str,
+    /// Plain limit.
+    pub limit: Option<u64>,
+}
+
+/// Grouped autocomplete declaration.
+@derive(Command)
+@Command(name: "auto-group")
+pub enum AutoGroup {
+    /// Search records.
+    Search {
+        /// Search text.
+        @Command(autocomplete: true)
+        query: str,
+    },
+    /// Filter records.
+    Filter {
+        /// Filter tag.
+        @Command(autocomplete: true)
+        tag: str,
+    },
+}
+
+/// Command without autocomplete options.
+@derive(Command)
+@Command(name: "auto-none")
+pub struct AutoNone {
+    /// Plain text.
+    pub text: str,
+}
+
+priv fn ar_pick_slash(ctx: CommandContext, state: StateStore) -> Result<Reply, CommandError> {
+    let _ = ctx
+    let _ = state.len()
+    .Ok(reply("ok"))
+}
+
+priv fn ar_pick_complete(ctx: CommandContext, state: StateStore) -> Result<Reply, CommandError> {
+    let _ = state.len()
+    if !ctx.focused_option_declared() {
+        return .Ok(suggestions(["handler-called"]))
+    }
+    if ctx.focused_is("query") {
+        return .Ok(suggestions(["query-${ctx.focused_value()}"]))
+    }
+    if ctx.focused_is("tag") {
+        return .Ok(suggestions(["tag-${ctx.focused_value()}"]))
+    }
+    .Ok(suggestions([]))
+}
+
+priv fn ar_manual_complete(ctx: CommandContext, state: StateStore) -> Result<Reply, CommandError> {
+    let _ = state.len()
+    let declared = ctx.focused_option_declared()
+    let names = ctx.autocomplete_option_names()
+    if names.len() == 0u64 && !declared {
+        return .Ok(suggestions(["manual-${ctx.event.focused}"]))
+    }
+    .Ok(suggestions(["unexpected-metadata"]))
+}
+
+priv fn ar_event(name: str, focused: str, value: str) -> Event {
+    Event {
+        kind: "autocomplete",
+        name: name.clone(),
+        focused: focused.clone(),
+        interaction_type: 4u64,
+        command_type: 1u64,
+        user_id: "100",
+        guild: "1",
+        channel: "2",
+        keys: [focused.clone()],
+        values: [value.clone()],
+    }
+}
+
+test "v019 derived autocomplete exposes declared option metadata and validates focused options" {
+    let .Ok(pick_spec) = AutoPick.command_spec() else { assert false; return }
+    assert AutoPick.autocomplete_option_names() == ["query", "tag"]
+    assert command_autocomplete_option_names(pick_spec) == ["query", "tag"]
+
+    let .Ok(group_spec) = AutoGroup.command_spec() else { assert false; return }
+    let group_names = AutoGroup.autocomplete_option_names()
+    assert group_names.len() == 2u64
+    assert group_names.contains("query") && group_names.contains("tag")
+    assert command_autocomplete_option_names(group_spec) == group_names
+
+    let bot = Client {}
+    assert bot.command_decl_autocomplete<AutoPick>(ar_pick_slash, ar_pick_complete).is_ok()
+    let route = bot.routes.view_of()[0].clone()
+    assert route.kind == "slash"
+    let auto_route = bot.routes.view_of()[1].clone()
+    assert auto_route.kind == "autocomplete" && auto_route.key == "auto-pick"
+    assert auto_route.autocomplete_options == ["query", "tag"]
+
+    let .Some(query) = bot.dispatch(ar_event("auto-pick", "query", "al")) else { assert false; return }
+    assert query.kind == 8u64 && query.data.contains("\"value\":\"query-al\"")
+    let .Some(tag) = bot.dispatch(ar_event("auto-pick", "tag", "ne")) else { assert false; return }
+    assert tag.kind == 8u64 && tag.data.contains("\"value\":\"tag-ne\"")
+    let .Some(undeclared) = bot.dispatch(ar_event("auto-pick", "limit", "5")) else { assert false; return }
+    assert undeclared.kind == 8u64 && undeclared.data == "{\"choices\":[]}"
+    assert !undeclared.data.contains("handler-called")
+    let .Some(empty_focus) = bot.dispatch(ar_event("auto-pick", "", "")) else { assert false; return }
+    assert empty_focus.kind == 8u64 && empty_focus.data == "{\"choices\":[]}"
+
+    let ctx = ar_event("auto-pick", "query", "al").context()
+    assert ctx.autocomplete_option_names().len() == 0u64
+    assert !ctx.focused_option_declared()
+
+    let manual = Client {}
+    assert manual.autocomplete_typed("manual-auto", ar_manual_complete).is_ok()
+    let .Some(manual_reply) = manual.dispatch(ar_event("manual-auto", "anything", "x")) else { assert false; return }
+    assert manual_reply.kind == 8u64 && manual_reply.data.contains("\"value\":\"manual-anything\"")
+}
+
+test "v019 autocomplete option registration validates lists and modules" {
+    let bot = Client {}
+    assert bot.autocomplete_typed_options("picked", ["query", "tag"], ar_pick_complete).is_ok()
+    let .Some(ok) = bot.dispatch(ar_event("picked", "tag", "ne")) else { assert false; return }
+    assert ok.kind == 8u64 && ok.data.contains("\"value\":\"tag-ne\"")
+    let .Some(rejected) = bot.dispatch(ar_event("picked", "other", "x")) else { assert false; return }
+    assert rejected.kind == 8u64 && rejected.data == "{\"choices\":[]}"
+    assert bot.autocomplete_typed_options("picked", ["query"], ar_pick_complete).is_err()
+    assert bot.autocomplete_typed_options("picked", ["query", "query"], ar_pick_complete).is_err()
+    assert bot.autocomplete_typed_options("picked", [""], ar_pick_complete).is_err()
+
+    let module = CommandModule.new("auto-mod")
+    assert module.autocomplete_typed_options("picked", ["query"], ar_pick_complete).is_ok()
+    let mounted = Client {}
+    assert mounted.mount(module).is_ok()
+    let .Some(mounted_reply) = mounted.dispatch(ar_event("picked", "query", "al")) else { assert false; return }
+    assert mounted_reply.data.contains("\"value\":\"query-al\"")
+
+    let invalid_module = CommandModule.new("auto-bad")
+    assert invalid_module.autocomplete_typed_options("picked", ["query", "query"], ar_pick_complete).is_err()
+    let bad_mount = Client {}
+    assert bad_mount.mount(invalid_module).is_err()
+
+    let empty = Client {}
+    assert empty.command_decl_autocomplete<AutoNone>(ar_pick_slash, ar_pick_complete).is_err()
+    assert empty.routes.len() == 0u64
+}
+
+priv fn ar_sim_app() -> Client {
+    let bot = Client {}
+    let _ = bot.command_decl_autocomplete<AutoPick>(ar_pick_slash, ar_pick_complete)
+    bot
+}
+
+test "v019 autocomplete simulator supports direct script and CLI flows" {
+    let bot = ar_sim_app()
+    let opts = SimulatorOptions.new()
+
+    let direct = simulate_autocomplete(bot, "auto-pick", "query", "al", opts)
+    assert direct.ok && direct.status == "ok" && direct.kind == "autocomplete"
+    assert direct.reply_kind == 8u64 && direct.reply_data.contains("\"value\":\"query-al\"")
+    let undeclared = simulate_autocomplete(bot, "auto-pick", "limit", "5", opts)
+    assert undeclared.ok && undeclared.reply_kind == 8u64 && undeclared.reply_data == "{\"choices\":[]}"
+
+    let script = r#"[{"kind":"autocomplete","name":"auto-pick","focused":"tag","value":"ne"}]"#
+    let report = simulate_script(bot, script, SimulatorOptions.new())
+    assert report.ok && report.results.len() == 1u64
+    assert report.results[0].kind == "autocomplete" && report.results[0].reply_data.contains("\"value\":\"tag-ne\"")
+
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.Fs.Empty } {
+        assert simulator_exec_words(["try", "auto-pick", "--autocomplete", "--focused", "query", "--value", "al", "--json"], ar_sim_app) == 0u8
+        assert simulator_exec_words(["try", "auto-pick", "--autocomplete", "--focused"], ar_sim_app) == 2u8
+    }
+}
