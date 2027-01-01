@@ -253,6 +253,10 @@ pub enum Cmd {
         remote: Option<str>,
         @cli.Command(long: "remote-file", value_name: "PATH", help: "Read-only offline remote fixture file")
         remote_file: Option<str>,
+        @cli.Command(long: "commands", value_name: "JSON", help: "Consumer-defined command JSON array (defaults to built-in CLI commands)")
+        commands: Option<str>,
+        @cli.Command(long: "commands-file", value_name: "PATH", help: "Read consumer-defined command JSON array from a file")
+        commands_file: Option<str>,
     },
 }
 
@@ -928,7 +932,7 @@ pub fn exec_words(words: Vec<str>) -> u8 needs {
             }
             scaffold_exec_words(args)
         },
-        Cmd.Deploy { guild, app, dry_run, apply, mode, prune, bulk_replace, json, remote, remote_file } => {
+        Cmd.Deploy { guild, app, dry_run, apply, mode, prune, bulk_replace, json, remote, remote_file, commands, commands_file } => {
             // Normally handled before the token check in `exec_words`; keep this arm functional
             // for callers that parse `Cmd` directly.
             let args: Vec<str> = ["deploy"]
@@ -942,6 +946,8 @@ pub fn exec_words(words: Vec<str>) -> u8 needs {
             if json { args.push("--json") }
             match remote { Option.Some(v) => { args.push("--remote"); args.push(v) }, Option.None => () }
             match remote_file { Option.Some(v) => { args.push("--remote-file"); args.push(v) }, Option.None => () }
+            match commands { Option.Some(v) => { args.push("--commands"); args.push(v) }, Option.None => () }
+            match commands_file { Option.Some(v) => { args.push("--commands-file"); args.push(v) }, Option.None => () }
             deploy_exec_words(args)
         },
     }

@@ -41,6 +41,15 @@ test "v018 deploy parse config and local client safety" {
     let .Ok(bulk_cfg) = deploy_config(bulk) else { assert false; return }
     assert bulk_cfg.bulk_replace && bulk_cfg.mode is .Replace && !bulk_cfg.apply
 
+    let .Ok(custom) = deploy_parse_args(["deploy", "--commands", v018_deploy_local_json()]) else { assert false; return }
+    assert deploy_commands_source(custom) == "inline"
+    let .Ok(custom_file) = deploy_parse_args(["deploy", "--commands-file", "commands.json", "--apply", "--json"]) else { assert false; return }
+    assert deploy_commands_source(custom_file) == "file" && custom_file.apply && custom_file.json
+    assert deploy_parse_args(["deploy", "--commands", v018_deploy_local_json(), "--commands-file", "commands.json"]).is_err()
+    assert deploy_parse_args(["deploy", "--commands"]).is_err()
+    assert deploy_parse_args(["deploy", "--commands-file"]).is_err()
+    assert deploy_parse_args(["deploy", "--commands", ""]).is_err()
+
     assert deploy_parse_args(["deploy", "--apply", "--dry-run"]).is_err()
     assert deploy_parse_args(["deploy", "--apply", "--mode", "plan"]).is_err()
     assert deploy_parse_args(["deploy", "--apply", "--remote", "[]"]).is_err()
@@ -80,6 +89,8 @@ test "v018 deploy CLI offline preview fixtures and validation" {
         assert deploy_exec_words(["deploy", "--app", "abc", "--guild", "10", "--remote", "[]"]) == 2u8
         assert deploy_exec_words(["deploy", "--app", "1", "--guild", "10", "--remote-file"]) == 2u8
         assert deploy_exec_words(["deploy", "--app", "1", "--guild", "10", "--remote-file", "missing.json"]) == 2u8
+        assert deploy_exec_words(["deploy", "--app", "1", "--guild", "10", "--commands-file", "missing.json", "--remote", "[]"]) == 2u8
+        assert deploy_exec_words(["deploy", "--app", "1", "--guild", "10", "--commands", "not json", "--remote", "[]"]) == 2u8
         assert deploy_exec_words(["deploy", "--app", "1", "--guild", "10", "--remote", "not json"]) == 2u8
         assert deploy_exec_words(["deploy", "--app", "1", "--guild", "10", "--apply", "--remote", "[]"]) == 2u8
 
@@ -111,6 +122,17 @@ test "v018 deploy CLI offline preview fixtures and validation" {
         let bulk = std.sys.Stdio.Capture.stdout_text()?
         assert bulk.contains("\"mode\":\"replace\"") && bulk.contains("\"bulk_replace\":true") && bulk.contains("\"bulk_replaced\":false")
         assert bulk.contains("\"planned_operations\":14") && bulk.contains("\"created_count\":14") && bulk.contains("\"planned\":true")
+        assert bulk.contains("\"commands_source\":\"built-in\"")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert deploy_exec_words(["deploy", "--app", "1", "--guild", "10", "--commands", v018_deploy_local_json(), "--remote", "[]", "--json"]) == 0u8
+        let custom = std.sys.Stdio.Capture.stdout_text()?
+        assert custom.contains("\"commands_source\":\"inline\"") && custom.contains("\"created_count\":2")
+        assert custom.contains("\"name\":\"keep\"") && custom.contains("\"name\":\"new\"") && !custom.contains("\"name\":\"ping\"")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert deploy_exec_words(["deploy", "--app", "1", "--guild", "10", "--commands", v018_deploy_local_json(), "--remote", "[]"]) == 0u8
+        let custom_text = std.sys.Stdio.Capture.stdout_text()?
+        assert custom_text.contains("commands=inline") && custom_text.contains("created=2")
 
         let empty_env = std.sys.EnvMap.from_in(.Exact, [])?
         std.sys.Stdio.Capture.clear_stdout()
@@ -228,6 +250,18 @@ test "v018 deploy CLI real path respects token apply and failure status" {
         assert http.ClientStubCtrl.request_count() == 15u64
         let sent = http.ClientStubCtrl.requests()
         assert sent[0].headers.get("authorization") == .Some("Bot synthetic-token")
+
+        // Consumer-defined command schemas can be previewed/applied from an exported JSON array.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api/v10/applications/1/guilds/10/commands?with_localizations=true" }, 200, "[]")
+        http.ClientStubCtrl.on_post("/api/v10/applications/1/guilds/10/commands", 201, r#"{"id":"501","application_id":"1","name":"keep","description":"Keep","type":1}"#)
+        std.sys.Stdio.Capture.clear_stdout()
+        assert deploy_exec_words(["deploy", "--apply", "--mode", "create-only", "--commands", v018_deploy_local_json(), "--json"]) == 0u8
+        let custom_applied = std.sys.Stdio.Capture.stdout_text()?
+        assert custom_applied.contains("\"commands_source\":\"inline\"") && custom_applied.contains("\"created_count\":2")
+        assert custom_applied.contains("\"written\":2") && custom_applied.contains("\"confirmed\":2")
+        assert http.ClientStubCtrl.request_count() == 3u64
 
         http.ClientStubCtrl.clear_routes()
         http.ClientStubCtrl.clear_requests()
