@@ -1,5 +1,17 @@
 # Migration guide
 
+## Migrating to Blood 0.0.30 (unreleased development tree)
+
+The unreleased `main` compatibility tree requires **Blood 0.0.30** and preserves the published
+**`v0.17.0-preview`** pre-release on Blood 0.0.29 unchanged. Full assessment and verification:
+[MIGRATION-0.0.30.md](MIGRATION-0.0.30.md).
+
+- **Toolchain:** use verified official Blood 0.0.30 (Windows x86-64 SHA-256 `cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec`; Linux x86-64 SHA-256 `634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab`). There are no public `std/`/`pkg/` API changes and no automatic symbol rewrites.
+- **Lockfile:** `BLOOD_TOOLCHAIN=local blood pkg update` moves the six official `.Blood` packages (`html`, `http`, `schedule`, `tls`, `tls.io`, `verify`) from `e81cbcb1b714` (`v0.0.29`) to `c28f09053cb2` (`v0.0.30`) with unchanged content hashes.
+- **Source compatibility:** stricter ownership/borrowing rules (`lent` local rebind and `view_escapes`) and the checkout-pin floor required no source changes in this tree. Non-Windows AArch64 requires Clang 18+ / Apple Clang 17+; Windows x86-64 is unchanged.
+- **Preflight/CI:** production preflight now requires Blood 0.0.30 and rejects older compilers; CI pins 0.0.30 archives and checksums. Hosted GitHub Actions remains affected by the existing billing restriction.
+- **Verification:** full 36-package check ok, 0 lint findings, main pure/offline **910/910**, explicit music-bot-core **10/10** (**920** pure/offline), production pure **27/27**. Strict native, standalone bot/consumers, benchmarks and soak were not rerun in this migration pass. No live Discord operation occurred under Blood 0.0.30; historical live evidence and deferred M7-C Phase D / M7-D remain unchanged.
+
 ## Migrating to Blood 0.0.29 (v0.17.0-preview published)
 
 Blood 0.0.29 migration is verified for the published **v0.17.0-preview** pre-release

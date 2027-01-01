@@ -1,5 +1,8 @@
 # Install Discord Blood in an independent project
 
+> [!IMPORTANT]
+> **Unreleased Blood 0.0.30 compatibility:** the current development tree adds compiler compatibility work for Blood 0.0.30 and is not published. The published `v0.17.0-preview` instructions below remain on **Blood 0.0.29** and are accurate for that release. For the unreleased tree use Blood 0.0.30; see [MIGRATION-0.0.30.md](MIGRATION-0.0.30.md).
+
 Discord Blood has two separate installation paths:
 
 - **Published `v0.17.0-preview` release (Blood 0.0.29):** the current public pre-release requires **Blood 0.0.29**, explicit `tls.Tls` provider wiring and `source:` on root `Grant` entries. Core SDK, CLI, showcase and optional voice/audio/music packages are version `0.17.0`. Install from the published `v0.17.0-preview` tag. The previous `v0.16.0-preview` release remains on Blood 0.0.26 and is not compatible with Blood 0.0.28/0.0.29.

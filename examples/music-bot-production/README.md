@@ -57,16 +57,18 @@ No Discord connection or real network traffic is made.
 ## Non-authenticated offline preflight
 
 `preflight` never reads `DISCORD_BOT_TOKEN` or other credentials and makes no Discord network
-request. It checks Blood 0.0.29 compatibility, SDK package versions (`bdiscord` 0.17.0,
-voice/production 0.17.0), an explicitly supplied expected commit (`M7_EXPECTED_SDK_COMMIT`),
-`blood check examples/music-bot-production`, required config schema using synthetic fixtures,
-generated synthetic audio, diagnostic redaction, emergency shutdown support, manifest format, and
-official libopus 1.6.1/libdave 1.3.0 availability and integrity:
+request. It checks Blood 0.0.30 compatibility on the unreleased development tree, SDK package
+versions (`bdiscord` 0.17.0, voice/production 0.17.0), an explicitly supplied expected commit
+(`M7_EXPECTED_SDK_COMMIT`), `blood check examples/music-bot-production`, required config schema
+using synthetic fixtures, generated synthetic audio, diagnostic redaction, emergency shutdown
+support, manifest format, and official libopus 1.6.1/libdave 1.3.0 availability and integrity:
 
 ```sh
-M7_BLOOD_EXE=<path-to-blood-0.0.29> M7_EXPECTED_SDK_COMMIT=<candidate-commit> \
+M7_BLOOD_EXE=<path-to-blood-0.0.30> M7_EXPECTED_SDK_COMMIT=<candidate-commit> \
   blood run examples/music-bot-production -- preflight
 ```
+
+The published `v0.17.0-preview` release remains built with Blood 0.0.29.
 
 It prints one `PREFLIGHT <name> ok|FAILED: <actionable detail>` line per check and a
 `PREFLIGHT_RESULT {...}` JSON summary; exit 0 only when all checks pass.
@@ -305,6 +307,7 @@ the accepted M7-C Phase C short encrypted playback smoke test at `3709e5f` under
 **no live operation has been performed under Blood 0.0.29**, M7-C Phase D is paused and broader
 controls are prepared but not executed/authorized, and Linux/macOS execution and GitHub Actions
 execution are not claimed. Production live/CLI use the explicit pure-Blood `tls.Unaudited`
-provider at root (optional official `tls.awslc` remains opt-in); preflight now requires Blood
-0.0.29. See [`docs/MUSIC.md`](../../docs/MUSIC.md), [`docs/VOICE.md`](../../docs/VOICE.md) and
-[`docs/TESTING.md`](../../docs/TESTING.md).
+provider at root (optional official `tls.awslc` remains opt-in); the unreleased development tree
+now requires Blood 0.0.30 (the 0.0.29 verification above remains the published
+`v0.17.0-preview` record). See [`docs/MUSIC.md`](../../docs/MUSIC.md),
+[`docs/VOICE.md`](../../docs/VOICE.md) and [`docs/TESTING.md`](../../docs/TESTING.md).

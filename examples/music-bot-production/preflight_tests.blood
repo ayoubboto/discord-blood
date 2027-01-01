@@ -3,7 +3,8 @@
 namespace music_bot_production;
 
 test "M7-A preflight checks validate versions commit compiler providers config audio redaction shutdown and manifest" {
-    assert production_preflight_blood_version_ok("blood 0.0.29 (#1d5852f2)\n")
+    assert production_preflight_blood_version_ok("blood 0.0.30 (#29ac5249)\n")
+    assert !production_preflight_blood_version_ok("blood 0.0.29")
     assert !production_preflight_blood_version_ok("blood 0.0.28")
     assert !production_preflight_blood_version_ok("blood 0.0.26")
     assert production_preflight_version_ok("version: \"0.17.0\"", "version: \"0.17.0\"", "version: \"0.17.0\"")

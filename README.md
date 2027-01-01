@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="docs/assets/badges/license-mit.svg" alt="License: MIT"></a>
-  <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.29"><img src="docs/assets/badges/blood-0.0.29.svg" alt="Blood 0.0.29"></a>
+  <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.30"><img src="docs/assets/badges/blood-0.0.30.svg" alt="Blood 0.0.30"></a>
   <a href="docs/release-notes-0.17.0-preview.md"><img src="docs/assets/badges/version-v0.17.0-preview.svg" alt="Version v0.17.0-preview"></a>
   <a href="docs/TESTING.md"><img src="docs/assets/badges/native-tests-942.svg" alt="942 tests passing (v0.17.0-preview offline verification)"></a>
   <a href="docs/PLATFORM-SUPPORT.md"><img src="docs/assets/badges/verified-windows-x86-64.svg" alt="Verified on Windows x86-64"></a>
@@ -27,6 +27,9 @@
   <a href="#documentation">Documentation</a> ·
   <a href="#contributing-and-community">Contributing</a>
 </p>
+
+> [!IMPORTANT]
+> **Unreleased compiler compatibility:** this development tree adds Blood 0.0.30 compatibility on top of `v0.17.0-preview`. It is not published and creates no release or tag. The published **`v0.17.0-preview` pre-release remains built with Blood 0.0.29**; the published-tag install instructions, release notes and historical live evidence remain accurate for that release. For this tree, use Blood 0.0.30 and see [docs/MIGRATION-0.0.30.md](docs/MIGRATION-0.0.30.md).
 
 > [!NOTE]
 > **Preview release:** `v0.17.0-preview` is a published pre-release built with Blood 0.0.29. Core and voice features are verified offline on Windows x86-64; no live Discord operation has been performed under Blood 0.0.29. See [Performance and verification](#performance-and-verification) and the [release notes](docs/release-notes-0.17.0-preview.md).

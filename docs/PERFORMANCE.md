@@ -2,6 +2,15 @@
 
 This document records reproducible native Blood measurements for the SDK hot paths. It is a baseline, not a cross-machine comparison. Re-run on the same machine and compiler before comparing changes.
 
+## Unreleased Blood 0.0.30 compatibility note
+
+The Blood 0.0.30 migration changes only compiler/toolchain pins, lockfile refs, preflight and
+documentation; no runtime, audio or playback scheduling code changed. Per the accelerated
+development testing policy, the 87-benchmark suite and workload/soak runners were **not rerun**
+in this migration pass. The published **87-benchmark** Blood 0.0.29 baseline below remains the
+reference record; strict native/benchmark/workload verification is deferred to the consolidated
+v1.0 stabilization checklist. See [MIGRATION-0.0.30.md](MIGRATION-0.0.30.md).
+
 ## 0.17.0 Blood 0.0.29 migration verification (published v0.17.0-preview)
 
 Windows x86-64, Blood 0.0.29, offline. All **87** benchmarks remain present and pass (`ok=true`;

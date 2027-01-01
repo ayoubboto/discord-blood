@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased Blood 0.0.30 compatibility
+
+- **Toolchain:** verified official Blood 0.0.30 Windows x86-64 archive (SHA-256 `cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec`; `blood 0.0.30 (#29ac5249, store vintage #0a10e4f8)`), `UPGRADE.md`, `api-diff.txt` and migration rules; preserved Blood 0.0.29 locally for baseline/rollback.
+- **Lockfile/CI/preflight:** `package.lock` moves the six official `.Blood` packages from `e81cbcb1b714` (`v0.0.29`) to `c28f09053cb2` (`v0.0.30`) with unchanged content hashes; CI pins Blood 0.0.30 Linux/Windows archives and checksums; production preflight requires `blood 0.0.30` and rejects older versions; badge regenerated with the approved red for-the-badge template (`blood-0.0.30.svg`).
+- **Verification:** Windows x86-64 offline under Blood 0.0.30: full 36-package check ok, 0 lint findings, main pure/offline lane **910/910**, explicit music-bot-core **10/10** (**920** pure/offline), production pure **27/27**, badge guard passes. Strict native, standalone bot/consumer verification, benchmarks and soak were not rerun in this migration pass and are recorded for v1.0 stabilization. No live Discord operation was performed under Blood 0.0.30.
+- **Documentation:** added [docs/MIGRATION-0.0.30.md](docs/MIGRATION-0.0.30.md) and updated README, INSTALL, TESTING, COMPATIBILITY, PERFORMANCE, PLATFORM-SUPPORT, MIGRATION, CONTRIBUTING, index and production example README. Published `v0.17.0-preview` remains built with Blood 0.0.29 and is unchanged.
+
 ## 0.17.0-preview (published GitHub pre-release)
 
 - **Release scope:** optional voice, DAVE, audio-playback and music-control stack plus the Blood 0.0.29 migration, documented in [docs/release-notes-0.17.0-preview.md](docs/release-notes-0.17.0-preview.md). `v0.17.0-preview` is published as the current GitHub pre-release on Blood 0.0.29; the previous `v0.16.0-preview` release remains on Blood 0.0.26.

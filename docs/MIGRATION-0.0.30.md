@@ -1,0 +1,96 @@
+# Blood 0.0.30 compiler compatibility and migration assessment
+
+> **Status:** unreleased compatibility work based on current `main` at
+> `e02ec7fcd4c935296b53878762d1a69f5c0d4540` (2027-01-01).
+> **Published `v0.17.0-preview` remains unchanged on Blood 0.0.29**; no release or tag was created
+> by this work. Historical Blood 0.0.29 release documentation and live evidence remain accurate
+> and are not rewritten.
+
+## 1. Official release and toolchain verification
+
+- Official release: <https://github.com/anomalyco/blood/releases/tag/v0.0.30> — stable
+  (`prerelease: false`, `draft: false`), published **2027-01-01T02:42:17Z**, target commit
+  `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`.
+- Downloaded and verified the official Windows x86-64 archive
+  `blood-0.0.30-windows-x86_64.zip` (SHA-256
+  `cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec`, matching the release
+  asset checksum).
+- Verified `UPGRADE.md` (SHA-256
+  `6856a35c6454c07ebebc0080cb8b4a4d9e1be6e2612dde4388dda893c6404ce6`), `api-diff.txt`
+  (`473cb3baf2f74785f944a80adedfd0ad52503e3d3a95dcf73db1f6bf545d41ae`) and migration rules
+  `releases/migrations/to-0.0.30.blood` (SHA-256
+  `74b9d7021b0f95c5890b75a5ee76389ba496213364624467300b8de640a4aebc`).
+- Extracted locally only; no system-wide install, PATH change or global toolchain switch.
+  `blood --version` reports `blood 0.0.30 (#29ac5249, store vintage #0a10e4f8)`.
+- Preserved the local Blood 0.0.29 toolchain for baseline comparison and rollback. Linux x86-64
+  archive checksum pinned in CI (not executed locally):
+  `634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab`.
+
+## 2. Upstream changes relevant to Discord Blood
+
+Blood 0.0.30 is a focused point release on top of 0.0.29. The official API diff reports
+**0 removed, 0 changed, 0 added** public `std/`/`pkg/` signatures.
+
+- **Ownership/borrowing:** rebinding a borrowed (lent) local while an inline slot borrow derived
+  from it is live is now rejected (including sibling call arguments); returning or storing a
+  `view buf<T>` formed from a lent local is rejected with `view_escapes`. Existing Discord Blood
+  code passed full check/lint and the pure test lane without source changes; no workaround or
+  unrelated rewrite was needed.
+- **Checkout pins:** `OLDEST_CHECKOUT_PIN` raised from `0.0.29` to `0.0.30`. This workspace has no
+  root `toolchain:` pin, so no manifest rewrite was required. `blood rewrite` has no automatic
+  symbol rules for 0.0.30 and is unavailable on Windows; the migration rules were reviewed
+  manually.
+- **Toolchain:** non-Windows AArch64 now requires upstream Clang 18+ / Apple Clang 17+; Windows
+  x86-64 and non-AArch64 targets keep Clang 16+. Local Windows verification is unaffected.
+- **Other fixes:** compiler constants/staged builds, ownership borrows, Mach-O linking, AArch64
+  Clang floor, `pkg/grpc` outbound buffer compaction, `pkg/tar` `PathIndex`, `pkg/walk` linear-time
+  scanning and `pkg/grammar` cumulative limits. Discord Blood does not reference `pkg/grpc`,
+  `pkg/tar`, `pkg/walk` or `pkg/grammar`; no direct HTTP/WebSocket/TLS/crypto/UDP/FFI/audio/voice
+  API changes are present in this release.
+
+## 3. Changes implemented
+
+- **Lockfile:** `BLOOD_TOOLCHAIN=local blood pkg update` updated the six official `.Blood`
+  packages (`html`, `http`, `schedule`, `tls`, `tls.io`, `verify`) from `e81cbcb1b714`
+  (`v0.0.29`) to `c28f09053cb2` (`v0.0.30`). Content hashes are unchanged; `verify` remains
+  test-only. No manifest rewrite was needed.
+- **Preflight/tests:** `examples/music-bot-production/preflight.blood` now requires
+  `blood 0.0.30` and rejects `0.0.29`/older; `preflight_tests.blood` updated accordingly.
+- **CI:** `.github/workflows/ci.yml` pins the official Blood 0.0.30 Linux and Windows archives
+  and verified checksums in all jobs.
+- **Badge:** regenerated `docs/assets/badges/blood-0.0.30.svg` with
+  `node scripts/blood-badge.mjs 0.0.30` using the approved red for-the-badge template
+  (`#555555` label / `#c4122f` value, 23px, square corners). Logo, README design, other badges
+  and the responsive layout are unchanged; `node scripts/blood-badge.mjs --check` passes.
+- **Documentation:** added this migration report and updated README, INSTALL, TESTING,
+  COMPATIBILITY, PERFORMANCE, PLATFORM-SUPPORT, index, MIGRATION, CONTRIBUTING, production
+  example README and CHANGELOG to distinguish unreleased 0.0.30 work from the unchanged
+  published `v0.17.0-preview` release on Blood 0.0.29.
+
+## 4. Verification (Windows x86-64, Blood 0.0.30, offline)
+
+| Check | Result |
+| --- | --- |
+| Workspace check / lint | `ok: check` / **0 lint findings** across all 36 CI packages |
+| Main pure/offline lane | **910/910** passed (`--engine native --skip-tag native`) |
+| Explicit `examples/music-bot-core` pure | **10/10** passed |
+| Production example pure tests | **27/27** passed explicitly; preflight unit test accepts `blood 0.0.30` and rejects `0.0.29` |
+| Distinct pure/offline tests run | **920** (910 + 10); no source changes were needed |
+| Badge guard | `node scripts/blood-badge.mjs --check` passes for `BLOOD | 0.0.30` |
+| Strict native lane (22 tests) | Not rerun in this migration pass; optional native libraries are not installed in the fresh worktree. Source and provider boundaries are unchanged from the 0.0.29 baseline. |
+| Standalone 76-test bot / isolated consumers | Not rerun in this migration pass; deferred under the accelerated development testing policy. Existing 0.0.29 baseline remains recorded in [TESTING.md](TESTING.md). |
+| Benchmarks (87) / workload | Not rerun in this migration pass; no runtime, audio or playback scheduling code changed. Existing 87-benchmark baseline remains in [PERFORMANCE.md](PERFORMANCE.md). |
+| Soak / live Discord | Not rerun. No live Discord operation was performed under Blood 0.0.30; historical M7-B (Blood 0.0.26) and M7-C Phase C (Blood 0.0.28) records remain the only live evidence. |
+
+These deferred checks are tracked for the consolidated v1.0 stabilization checklist. Linux and
+macOS were not executed; hosted GitHub Actions remains blocked by the existing repository billing
+restriction.
+
+## 5. Rollback and release status
+
+- Based on `origin/main` `e02ec7f`; no tag or release was created by this migration work.
+- Rollback: restore `package.lock` to `e81cbcb1b714` (`v0.0.29`) and use the preserved local
+  Blood 0.0.29 toolchain; revert the migration changes. Published `v0.17.0-preview` artifacts,
+  tags and release notes are untouched.
+- No authenticated Discord operation, billing/security setting change, system-wide install or
+  unrelated feature work was performed.
