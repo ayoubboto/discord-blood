@@ -115,6 +115,27 @@ pub fn gate_generation(gate: std.sync.Channel<StartGate>) -> Option<u64> {
     .Some(gen)
 }
 
+/// Identifier-free snapshot of the shared IDENTIFY gate at `now_ms`.
+pub fn StartGate.snapshot(g: StartGate, index: u64, now_ms: u64) -> IdentifyBudgetSnapshot {
+    let width = g.slots.len()
+    let next_slot = if width == 0u64 { now_ms } else { g.slots[index % width] }
+    IdentifyBudgetSnapshot {
+        remaining: g.remaining,
+        max_concurrency: if width == 0u64 { 1u64 } else { width },
+        generation: g.generation,
+        next_slot_ms: next_slot,
+        exhausted: width == 0u64 || g.remaining == 0u64,
+    }
+}
+
+/// Reads the current IDENTIFY budget snapshot from a shared gate channel.
+pub fn gate_identify_snapshot(gate: std.sync.Channel<StartGate>, index: u64, now_ms: u64) -> Option<IdentifyBudgetSnapshot> {
+    let state = try { gate.recv()? } catch { std.sync.ChannelClosed {} => return .None }
+    let snap = state.snapshot(index, now_ms)
+    if gate.send(move state).is_err() { return .None }
+    .Some(snap)
+}
+
 
 /// Whether a launcher should try a shard again: the delayed launch was not cancelled (`ready`),
 /// the run report is retryable (not ok, not a fatal Gateway close, not an invalid local
@@ -142,6 +163,9 @@ pub struct ShardSupervisorConfig {
     pub shard_count: u64 = 0u64,
     pub max_restarts: u64 = 1u64,
     pub restart_backoff_ms: u64 = 0u64,
+    /// Percentage (0-100) of `restart_backoff_ms` subtractively jittered per retry. Zero keeps
+    /// the historical fixed backoff.
+    pub restart_jitter_pct: u64 = 0u64,
     pub stop_on_fatal: bool = true,
     pub presence: Option<PresenceUpdate> = .None,
 }
@@ -153,10 +177,22 @@ pub fn ShardSupervisorConfig.validate(c: ShardSupervisorConfig) -> Result<(), st
     if c.shard_count > c.max_shards || c.shard_count > 64u64 { return .Err("shard_count exceeds max_shards") }
     if c.max_restarts > 10u64 { return .Err("max_restarts out of range") }
     if c.restart_backoff_ms > 60_000u64 { return .Err("restart_backoff_ms out of range") }
+    if c.restart_jitter_pct > 100u64 { return .Err("restart_jitter_pct out of range") }
     if c.presence is .Some(p) {
         if presence_payload(p) is .Err(reason) { return .Err(reason) }
     }
     .Ok(())
+}
+
+/// Deterministic per-shard restart wait with optional percentage jitter. Zero backoff returns
+/// zero; a positive backoff always yields at least 1 ms and never exceeds `restart_backoff_ms`.
+pub fn restart_backoff_wait_ms(c: ShardSupervisorConfig, attempts: u64, seed: u64) -> u64 {
+    if c.restart_backoff_ms == 0u64 { return 0u64 }
+    let pct = if c.restart_jitter_pct > 100u64 { 100u64 } else { c.restart_jitter_pct }
+    let span = c.restart_backoff_ms * pct / 100u64
+    let jitter = jitter_offset(span, seed + attempts * 7_919u64)
+    let wait = c.restart_backoff_ms - jitter
+    if wait == 0u64 { 1u64 } else { wait }
 }
 
 /// Resolved shard count and session-start budget for one supervisor launch.
@@ -230,6 +266,10 @@ pub struct ShardSupervisorReport {
     pub background: BackgroundJobMetrics = BackgroundJobMetrics {},
     pub presence: PresenceMetrics = PresenceMetrics {},
     pub ack_latency: AckLatencyMetrics = AckLatencyMetrics {},
+    /// Per-shard lifecycle/health snapshot derived from final reports.
+    pub health: Vec<ShardHealth> = [],
+    /// Final shared IDENTIFY budget snapshot, when the supervisor consumed a gate.
+    pub identify_budget: IdentifyBudgetSnapshot = IdentifyBudgetSnapshot {},
     pub transcript: str = "",
 }
 
@@ -247,6 +287,13 @@ pub fn ShardSupervisorReport.diagnostics_json(r: ShardSupervisorReport) -> str {
     out.push(",\"background\":{\"scheduled\":${r.background.scheduled},\"started\":${r.background.started},\"completed\":${r.background.completed},\"skipped\":${r.background.skipped},\"failed\":${r.background.failed},\"ambiguous\":${r.background.ambiguous},\"cancelled\":${r.background.cancelled},\"timed_out\":${r.background.timed_out},\"saturated\":${r.background.saturated},\"coalesced\":${r.background.coalesced},\"persist_failed\":${r.background.persist_failed},\"restored\":${r.background.restored}}")
     out.push(",\"presence\":${r.presence.json()}")
     out.push(",\"ack_latency\":${r.ack_latency.json()}")
+    out.push(",\"identify_budget\":${r.identify_budget.json()}")
+    out.push(",\"health\":[")
+    for i in 0..r.health.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(r.health[i].json())
+    }
+    out.push("]")
     out.push(",\"shards\":[")
     for i in 0..r.shards.len() {
         if i > 0u64 { out.push(",") }

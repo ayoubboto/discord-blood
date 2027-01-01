@@ -1,0 +1,280 @@
+/// Advanced sharding lifecycle, health snapshots and deterministic rolling-restart planning.
+namespace bdiscord;
+
+/// Lifecycle state for one shard. The supervisor emits final report-derived states and the
+/// pure tracker supports explicit transition tests for custom launchers.
+@derive(Copy, std.Eq, std.Show)
+pub enum ShardLifecycleState {
+    Pending,
+    Starting,
+    Identifying,
+    Ready,
+    Resumed,
+    Restarting,
+    Stopping,
+    Stopped,
+    Failed,
+}
+
+pub fn shard_state_label(s: ShardLifecycleState) -> str {
+    if s is .Pending { return "pending" }
+    if s is .Starting { return "starting" }
+    if s is .Identifying { return "identifying" }
+    if s is .Ready { return "ready" }
+    if s is .Resumed { return "resumed" }
+    if s is .Restarting { return "restarting" }
+    if s is .Stopping { return "stopping" }
+    if s is .Stopped { return "stopped" }
+    "failed"
+}
+
+/// Identifier-free health snapshot for one shard. Contains stable state labels and counters only.
+@derive(std.Eq, std.Show)
+pub struct ShardHealth {
+    pub shard_id: u64 = 0u64,
+    pub state: ShardLifecycleState = ShardLifecycleState.Pending,
+    pub healthy: bool = false,
+    pub established: bool = false,
+    pub attempts: u64 = 0u64,
+    pub restarts: u64 = 0u64,
+    pub failure_class: str = "",
+    pub completion: str = "",
+}
+
+/// Derives a final health snapshot from a shard report. Fatal and invalid outcomes are never
+/// healthy; a successful run that resumed is reported as `resumed`, otherwise `ready`.
+pub fn shard_health_from_report(shard_id: u64, attempts: u64, report: RunReport) -> ShardHealth {
+    let restarts = if attempts > 1u64 { attempts - 1u64 } else { 0u64 }
+    let state = if report.ok {
+        if report.metrics.resumed > 0u64 { ShardLifecycleState.Resumed } else { ShardLifecycleState.Ready }
+    } else if report.fatal {
+        ShardLifecycleState.Failed
+    } else if report.invalid {
+        ShardLifecycleState.Failed
+    } else if report.completion == RUN_STOPPED {
+        ShardLifecycleState.Stopped
+    } else {
+        ShardLifecycleState.Failed
+    }
+    let failure_class = if report.fatal {
+        "fatal"
+    } else if report.invalid {
+        "invalid"
+    } else if report.completion == RUN_STOPPED {
+        "stopped"
+    } else if report.completion == RUN_TRANSPORT_EXHAUSTED {
+        "transport_exhausted"
+    } else if report.completion == RUN_STARTUP_FAILED {
+        "startup_failed"
+    } else if report.completion == RUN_CANCELLED {
+        "cancelled"
+    } else if !report.ok {
+        "failed"
+    } else {
+        ""
+    }
+    ShardHealth {
+        shard_id: shard_id,
+        state: state,
+        healthy: report.ok && !report.fatal && !report.invalid,
+        established: report.established,
+        attempts: attempts,
+        restarts: restarts,
+        failure_class: failure_class,
+        completion: report.completion.clone(),
+    }
+}
+
+pub fn ShardHealth.json(h: ShardHealth) -> str {
+    let out: str = std.text.with_capacity(192u64)
+    out.push("{\"shard_id\":${h.shard_id},\"state\":${json_string(shard_state_label(h.state))}")
+    out.push(",\"healthy\":${if h.healthy { "true" } else { "false" }},\"established\":${if h.established { "true" } else { "false" }}")
+    out.push(",\"attempts\":${h.attempts},\"restarts\":${h.restarts},\"failure_class\":${json_string(h.failure_class)},\"completion\":${json_string(h.completion)}}")
+    out
+}
+
+/// Bounded mutable health tracker for custom shard lifecycles. All updates are pure and
+/// deterministic; diagnostics never include shard tokens or session identifiers.
+pub struct ShardHealthTracker {
+    pub shards: Vec<ShardHealth> = [],
+}
+
+pub fn ShardHealthTracker.new(count: u64) -> ShardHealthTracker {
+    let out: Vec<ShardHealth> = []
+    for i in 0..count { out.push(ShardHealth { shard_id: i }) }
+    ShardHealthTracker { shards: out }
+}
+
+/// Validates a lifecycle transition for one shard and applies it. Fatal failure and stopped are
+/// terminal unless the caller explicitly starts a restart (`Restarting` from `Ready`/`Resumed`/
+/// `Failed`/`Stopped`). Returns false for invalid ids or transitions.
+pub fn ShardHealthTracker.transition(mut t: ShardHealthTracker, shard_id: u64, next: ShardLifecycleState, reason: str) -> bool {
+    if shard_id >= t.shards.len() { return false }
+    let cur = t.shards[shard_id].state
+    let allowed = if next is .Pending {
+        cur is .Pending
+    } else if next is .Starting {
+        cur is .Pending || cur is .Restarting || cur is .Stopped || cur is .Failed
+    } else if next is .Identifying {
+        cur is .Starting
+    } else if next is .Ready || next is .Resumed {
+        cur is .Starting || cur is .Identifying || cur is .Ready || cur is .Resumed
+    } else if next is .Restarting {
+        cur is .Ready || cur is .Resumed || cur is .Failed || cur is .Stopped
+    } else if next is .Stopping {
+        cur is .Starting || cur is .Identifying || cur is .Ready || cur is .Resumed || cur is .Restarting
+    } else if next is .Stopped {
+        cur is .Stopping || cur is .Pending
+    } else {
+        cur is .Starting || cur is .Identifying || cur is .Ready || cur is .Resumed || cur is .Restarting || cur is .Stopping
+    }
+    if !allowed { return false }
+    let h = t.shards[shard_id].clone()
+    t.shards[shard_id] = ShardHealth {
+        shard_id: h.shard_id,
+        state: next,
+        healthy: next is .Ready || next is .Resumed,
+        established: h.established || next is .Ready || next is .Resumed,
+        attempts: h.attempts,
+        restarts: if next is .Restarting { h.restarts + 1u64 } else { h.restarts },
+        failure_class: if next is .Failed { reason.clone() } else { "" },
+        completion: h.completion.clone(),
+    }
+    true
+}
+
+/// Records a finalized shard report in the tracker.
+pub fn ShardHealthTracker.record_report(mut t: ShardHealthTracker, shard_id: u64, attempts: u64, report: RunReport) -> bool {
+    if shard_id >= t.shards.len() { return false }
+    t.shards[shard_id] = shard_health_from_report(shard_id, attempts, report)
+    true
+}
+
+pub fn ShardHealthTracker.healthy_count(t: ShardHealthTracker) -> u64 {
+    let n: u64 = 0u64
+    for h in t.shards.view_of() { if h.healthy { n += 1u64 } }
+    n
+}
+
+pub fn ShardHealthTracker.json(t: ShardHealthTracker) -> str {
+    let out: str = std.text.with_capacity(256u64 + t.shards.len() * 96u64)
+    out.push("{\"total\":${t.shards.len()},\"healthy\":${t.healthy_count()},\"shards\":[")
+    for i in 0..t.shards.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(t.shards[i].json())
+    }
+    out.push("]}")
+    out
+}
+
+/// Identifier-free snapshot of the shared IDENTIFY session-start budget.
+@derive(Copy, std.Eq, std.Show)
+pub struct IdentifyBudgetSnapshot {
+    pub remaining: u64 = 0u64,
+    pub max_concurrency: u64 = 1u64,
+    pub generation: u64 = 0u64,
+    pub next_slot_ms: u64 = 0u64,
+    pub exhausted: bool = false,
+}
+
+pub fn IdentifyBudgetSnapshot.json(b: IdentifyBudgetSnapshot) -> str {
+    "{\"remaining\":${b.remaining},\"max_concurrency\":${b.max_concurrency},\"generation\":${b.generation},\"next_slot_ms\":${b.next_slot_ms},\"exhausted\":${if b.exhausted { "true" } else { "false" }}}"
+}
+
+/// Rolling restart configuration for shards. Batches restart at most `batch_size` shards at a
+/// time and wait `stagger_ms` between batches; `drain_ms` is the bounded drain window the caller
+/// should allow before starting the next batch.
+@derive(Copy, std.Eq, std.Show)
+pub struct RollingRestartPolicy {
+    pub batch_size: u64 = 1u64,
+    pub stagger_ms: u64 = 0u64,
+    pub drain_ms: u64 = 0u64,
+}
+
+pub fn RollingRestartPolicy.default() -> RollingRestartPolicy { RollingRestartPolicy {} }
+
+pub fn RollingRestartPolicy.validate(p: RollingRestartPolicy, shard_count: u64) -> Result<(), str> {
+    if shard_count == 0u64 || shard_count > 64u64 { return .Err("shard count out of range") }
+    if p.batch_size == 0u64 || p.batch_size > shard_count { return .Err("batch_size out of range") }
+    if p.stagger_ms > 60_000u64 { return .Err("stagger_ms out of range") }
+    if p.drain_ms > 60_000u64 { return .Err("drain_ms out of range") }
+    .Ok(())
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ShardRestartWindow {
+    pub shard_id: u64 = 0u64,
+    pub batch: u64 = 0u64,
+    pub at_ms: u64 = 0u64,
+}
+
+/// Deterministic rolling restart schedule: preserves shard order, groups shards into bounded
+/// batches and spaces batch start times by `max(stagger_ms, drain_ms)`.
+pub fn rolling_restart_schedule(shard_count: u64, policy: RollingRestartPolicy, now_ms: u64) -> Vec<ShardRestartWindow> {
+    let out: Vec<ShardRestartWindow> = []
+    if RollingRestartPolicy.validate(policy, shard_count).is_err() { return out }
+    let gap = if policy.drain_ms > policy.stagger_ms { policy.drain_ms } else { policy.stagger_ms }
+    for i in 0..shard_count {
+        let batch = i / policy.batch_size
+        let offset = if batch > std.u64.MAX / 1_000_000u64 { std.u64.MAX } else { batch * gap }
+        let at = if now_ms > std.u64.MAX - offset { std.u64.MAX } else { now_ms + offset }
+        out.push(ShardRestartWindow { shard_id: i, batch: batch, at_ms: at })
+    }
+    out
+}
+
+/// Stateful rolling restart coordinator. `due` returns each shard in a batch whose start time
+/// has arrived exactly once, in shard order, and never more than `batch_size` at once.
+pub struct RollingRestartState {
+    pub shard_count: u64 = 0u64,
+    pub policy: RollingRestartPolicy = RollingRestartPolicy {},
+    pub started_ms: u64 = 0u64,
+    pub next_batch: u64 = 0u64,
+    pub issued: u64 = 0u64,
+    /// Current lifecycle phase label (`pending`, `rolling`, `done`) for diagnostics.
+    pub phase: str = "pending",
+}
+
+pub fn RollingRestartState.new(shard_count: u64, policy: RollingRestartPolicy, now_ms: u64) -> Result<RollingRestartState, str> {
+    if RollingRestartPolicy.validate(policy, shard_count) is .Err(reason) { return .Err(reason) }
+    .Ok(RollingRestartState { shard_count: shard_count, policy: policy, started_ms: now_ms })
+}
+
+pub fn RollingRestartState.batches(s: RollingRestartState) -> u64 {
+    if s.shard_count == 0u64 || s.policy.batch_size == 0u64 { return 0u64 }
+    (s.shard_count + s.policy.batch_size - 1u64) / s.policy.batch_size
+}
+
+pub fn RollingRestartState.gap_ms(s: RollingRestartState) -> u64 {
+    if s.policy.drain_ms > s.policy.stagger_ms { s.policy.drain_ms } else { s.policy.stagger_ms }
+}
+
+/// Returns the shard ids that become due at `now_ms` (bounded to one batch per call).
+pub fn RollingRestartState.due(mut s: RollingRestartState, now_ms: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.issued >= s.shard_count { return out }
+    let batch = s.next_batch
+    let gap = s.gap_ms()
+    let offset = if batch > std.u64.MAX / 1_000_000u64 { std.u64.MAX } else { batch * gap }
+    let due_at = if s.started_ms > std.u64.MAX - offset { std.u64.MAX } else { s.started_ms + offset }
+    if now_ms < due_at { return out }
+    let start = batch * s.policy.batch_size
+    let end = if start + s.policy.batch_size > s.shard_count { s.shard_count } else { start + s.policy.batch_size }
+    for id in start..end { out.push(id) }
+    s.issued = end
+    s.next_batch = batch + 1u64
+    s.phase = if s.issued >= s.shard_count { "done" } else { "rolling" }
+    out
+}
+
+pub fn RollingRestartState.done(s: RollingRestartState) -> bool {
+    s.issued >= s.shard_count
+}
+
+pub fn RollingRestartState.remaining(s: RollingRestartState) -> u64 {
+    if s.issued >= s.shard_count { 0u64 } else { s.shard_count - s.issued }
+}
+
+pub fn RollingRestartState.json(s: RollingRestartState) -> str {
+    "{\"shard_count\":${s.shard_count},\"batch_size\":${s.policy.batch_size},\"stagger_ms\":${s.policy.stagger_ms},\"drain_ms\":${s.policy.drain_ms},\"batches\":${s.batches()},\"issued\":${s.issued},\"remaining\":${s.remaining()},\"done\":${if s.done() { "true" } else { "false" }}}"
+}

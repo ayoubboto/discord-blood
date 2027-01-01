@@ -107,14 +107,22 @@ pub fn Client.try_new(config: ClientConfig) -> Result<Client, ConfigReport> {
     .Ok(Client.new(config))
 }
 
-/// Cooperative stop request. `stop` is safe to call from another task; the Gateway loop checks
-/// it between socket operations and during bounded sleep slices.
+/// Cooperative stop request with optional bounded shutdown grace. `stop` is safe to call from
+/// another task; the Gateway loop checks it between socket operations and during bounded sleep
+/// slices. Once stopping, the first observed caller arms an absolute deadline from the configured
+/// grace so draining workers and pending tasks can stop within a bounded window.
 pub struct RunControl {
     priv flag: std.sync.Atomic<u64>,
+    priv grace_ms: std.sync.Atomic<u64>,
+    priv deadline_ns: std.sync.Atomic<u64>,
 }
 
 pub fn RunControl.new() -> RunControl {
-    RunControl { flag: std.sync.Atomic.new<u64>(0u64) }
+    RunControl {
+        flag: std.sync.Atomic.new<u64>(0u64),
+        grace_ms: std.sync.Atomic.new<u64>(5_000u64),
+        deadline_ns: std.sync.Atomic.new<u64>(0u64),
+    }
 }
 
 /// Request a graceful stop. Returns true only for the first request.
@@ -123,8 +131,68 @@ pub fn RunControl.stop(c: RunControl) -> bool {
     old == 0u64
 }
 
+/// Request a graceful stop with an explicit bounded deadline starting at `now_ns`.
+pub fn RunControl.stop_with_deadline(c: RunControl, now_ns: u64, grace_ms: u64) -> bool {
+    let ms = if grace_ms > 60_000u64 { 60_000u64 } else { grace_ms }
+    let (old, _) = c.flag.compare_exchange(0u64, 1u64, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+    c.grace_ms.store(ms, std.sync.Ordering.Release)
+    let delta = ms * 1_000_000u64
+    let deadline = if now_ns > std.u64.MAX - delta { std.u64.MAX } else { now_ns + delta }
+    let _ = c.deadline_ns.compare_exchange(0u64, deadline, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+    old == 0u64
+}
+
+/// Sets the default shutdown grace used when a later `stop` is observed. Values above the
+/// 60-second SDK bound are clamped; values of zero mean immediate expiry once stopping.
+pub fn RunControl.configure_shutdown_grace(c: RunControl, grace_ms: u64) {
+    let ms = if grace_ms > 60_000u64 { 60_000u64 } else { grace_ms }
+    c.grace_ms.store(ms, std.sync.Ordering.Release)
+}
+
+pub fn RunControl.grace_ms(c: RunControl) -> u64 {
+    c.grace_ms.load(std.sync.Ordering.Acquire)
+}
+
+pub fn RunControl.deadline_ns(c: RunControl) -> u64 {
+    c.deadline_ns.load(std.sync.Ordering.Acquire)
+}
+
+/// Arms the shutdown deadline at `now_ns` the first time a stopping control is observed.
+pub fn RunControl.arm_shutdown(c: RunControl, now_ns: u64) -> u64 {
+    let existing = c.deadline_ns.load(std.sync.Ordering.Acquire)
+    if existing != 0u64 { return existing }
+    let ms = c.grace_ms.load(std.sync.Ordering.Acquire)
+    let delta = ms * 1_000_000u64
+    let deadline = if now_ns > std.u64.MAX - delta { std.u64.MAX } else { now_ns + delta }
+    let _ = c.deadline_ns.compare_exchange(0u64, deadline, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+    c.deadline_ns.load(std.sync.Ordering.Acquire)
+}
+
 pub fn RunControl.is_stopping(c: RunControl) -> bool {
     c.flag.load(std.sync.Ordering.Acquire) != 0u64
+}
+
+/// True when the armed shutdown deadline has elapsed at `now_ns`.
+pub fn RunControl.is_expired(c: RunControl, now_ns: u64) -> bool {
+    let deadline = c.deadline_ns.load(std.sync.Ordering.Acquire)
+    deadline != 0u64 && now_ns >= deadline
+}
+
+/// True while stopping or after the bounded grace expires. Arms the deadline on first check;
+/// cooperative loops stop immediately on a stop request, while the armed deadline bounds any
+/// remaining drain/cleanup work.
+pub fn RunControl.is_stopping_or_expired(c: RunControl, now_ns: u64) -> bool {
+    if !c.is_stopping() { return false }
+    let _ = c.arm_shutdown(now_ns)
+    true
+}
+
+/// Remaining shutdown grace in milliseconds, or 0 when not stopping/expired.
+pub fn RunControl.remaining_ms(c: RunControl, now_ns: u64) -> u64 {
+    if !c.is_stopping() { return 0u64 }
+    let deadline = c.arm_shutdown(now_ns)
+    if now_ns >= deadline { return 0u64 }
+    (deadline - now_ns) / 1_000_000u64
 }
 
 @derive(Copy, std.Eq, std.Show)

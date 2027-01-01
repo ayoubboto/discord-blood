@@ -1,0 +1,202 @@
+namespace bdiscord;
+
+// v0.20.0: sharding lifecycle/health, IDENTIFY budget snapshots, rolling restart planning,
+// bounded shutdown deadlines and shutdown diagnostics.
+
+test "v020 identify gate snapshot reports bounds generation and exhaustion" {
+    let g = StartGate.new(SessionStartLimit { remaining: 2u64, max_concurrency: 2u64 })
+    let before = g.snapshot(1u64, 1_000u64)
+    assert before.remaining == 2u64 && before.max_concurrency == 2u64 && before.generation == 0u64
+    assert !before.exhausted && before.next_slot_ms == 0u64
+    assert g.reserve(0u64, 1_000u64) == .Some(1_000u64)
+    let mid = g.snapshot(0u64, 1_000u64)
+    assert mid.remaining == 1u64 && mid.generation == 1u64 && mid.next_slot_ms == 6_100u64
+    assert g.reserve(1u64, 1_000u64) == .Some(1_000u64)
+    let done = g.snapshot(0u64, 1_000u64)
+    assert done.remaining == 0u64 && done.exhausted && done.generation == 2u64
+    let json = done.json()
+    let .Ok(v) = decode_json(json) else { assert false; return }
+    assert json_number(v, "remaining") == "0" && json_number(v, "max_concurrency") == "2"
+    assert json_number(v, "generation") == "2" && json_bool(v, "exhausted")
+    assert !json.contains("token") && !json.contains("session")
+    let gate = std.sync.Channel.new<StartGate>(1)
+    let _ = gate.send(StartGate.new(SessionStartLimit { remaining: 4u64, max_concurrency: 2u64 }))
+    let .Some(snap) = gate_identify_snapshot(gate, 0u64, 500u64) else { assert false; return }
+    assert snap.remaining == 4u64 && snap.max_concurrency == 2u64
+    let state = try { gate.recv()? } catch { std.sync.ChannelClosed {} => StartGate { remaining: 0u64 } }
+    assert state.remaining == 4u64 && state.generation == 0u64
+    let _ = gate.send(move state)
+    let _ = std.sync.Channel.into_vec(move gate)
+}
+
+test "v020 shard lifecycle tracker validates transitions and derives health from reports" {
+    let t = ShardHealthTracker.new(2u64)
+    assert t.shards.len() == 2u64 && t.healthy_count() == 0u64
+    assert !t.transition(0u64, ShardLifecycleState.Ready, "") && t.shards[0].state is ShardLifecycleState.Pending
+    assert t.transition(0u64, ShardLifecycleState.Starting, "")
+    assert t.transition(0u64, ShardLifecycleState.Identifying, "")
+    assert t.transition(0u64, ShardLifecycleState.Ready, "")
+    assert t.shards[0].healthy && t.healthy_count() == 1u64
+    assert t.transition(0u64, ShardLifecycleState.Restarting, "") && t.shards[0].restarts == 1u64
+    assert !t.shards[0].healthy && t.shards[0].state is ShardLifecycleState.Restarting
+    assert t.transition(0u64, ShardLifecycleState.Failed, "transport") && t.shards[0].failure_class == "transport"
+    assert t.transition(0u64, ShardLifecycleState.Starting, "") && t.shards[0].failure_class == ""
+    assert !t.transition(9u64, ShardLifecycleState.Starting, "")
+    assert t.record_report(1u64, 2u64, RunReport { ok: true, established: true, completion: RUN_COMPLETED, metrics: GatewayMetrics { resumed: 1u64 } })
+    assert t.shards[1].healthy && t.shards[1].state is ShardLifecycleState.Resumed && t.shards[1].restarts == 1u64
+    let hjson = t.json()
+    let .Ok(v) = decode_json(hjson) else { assert false; return }
+    assert json_number(v, "total") == "2" && json_number(v, "healthy") == "1"
+    let fatal = shard_health_from_report(3u64, 2u64, RunReport { fatal: true, fatal_code: 4014u16, completion: RUN_FATAL })
+    assert !fatal.healthy && fatal.state is ShardLifecycleState.Failed && fatal.failure_class == "fatal" && fatal.restarts == 1u64
+    let invalid = shard_health_from_report(4u64, 1u64, RunReport { invalid: true })
+    assert !invalid.healthy && invalid.failure_class == "invalid"
+    let stopped = shard_health_from_report(5u64, 1u64, RunReport { completion: RUN_STOPPED })
+    assert !stopped.healthy && stopped.state is ShardLifecycleState.Stopped && stopped.failure_class == "stopped"
+    let exhausted = shard_health_from_report(6u64, 1u64, RunReport { completion: RUN_TRANSPORT_EXHAUSTED })
+    assert !exhausted.healthy && exhausted.failure_class == "transport_exhausted"
+    assert !hjson.contains("transcript") && !fatal.json().contains("token")
+}
+
+test "v020 rolling restart batches are bounded ordered and deterministic" {
+    let bad = RollingRestartPolicy { batch_size: 0u64 }
+    assert RollingRestartPolicy.validate(bad, 4u64).is_err()
+    assert RollingRestartPolicy.validate(RollingRestartPolicy { batch_size: 5u64 }, 4u64).is_err()
+    assert RollingRestartPolicy.validate(RollingRestartPolicy { stagger_ms: 60_001u64 }, 4u64).is_err()
+    assert RollingRestartPolicy.validate(RollingRestartPolicy { drain_ms: 60_001u64 }, 4u64).is_err()
+    assert RollingRestartPolicy.validate(RollingRestartPolicy.default(), 0u64).is_err()
+    let p = RollingRestartPolicy { batch_size: 2u64, stagger_ms: 1_000u64 }
+    let windows = rolling_restart_schedule(5u64, p, 10_000u64)
+    assert windows.len() == 5u64
+    assert windows[0].shard_id == 0u64 && windows[1].batch == 0u64 && windows[1].at_ms == 10_000u64
+    assert windows[2].batch == 1u64 && windows[3].batch == 1u64 && windows[2].at_ms == 11_000u64
+    assert windows[4].shard_id == 4u64 && windows[4].batch == 2u64 && windows[4].at_ms == 12_000u64
+    let drained = rolling_restart_schedule(3u64, RollingRestartPolicy { batch_size: 2u64, stagger_ms: 100u64, drain_ms: 2_000u64 }, 0u64)
+    assert drained[2].at_ms == 2_000u64
+    assert rolling_restart_schedule(0u64, p, 0u64).len() == 0u64
+    let .Ok(start) = RollingRestartState.new(5u64, p, 10_000u64) else { assert false; return }
+    assert start.batches() == 3u64 && !start.done() && start.remaining() == 5u64
+    let first = start.due(10_000u64)
+    assert first.len() == 2u64 && first[0] == 0u64 && first[1] == 1u64 && start.issued == 2u64
+    let early = start.due(10_999u64)
+    assert early.len() == 0u64 && start.issued == 2u64
+    let second = start.due(11_000u64)
+    assert second.len() == 2u64 && second[0] == 2u64 && second[1] == 3u64
+    let third = start.due(20_000u64)
+    assert third.len() == 1u64 && third[0] == 4u64 && start.done() && start.remaining() == 0u64
+    assert start.due(30_000u64).len() == 0u64
+    let sj = start.json()
+    let .Ok(v) = decode_json(sj) else { assert false; return }
+    assert json_bool(v, "done") && json_number(v, "batches") == "3" && json_number(v, "issued") == "5"
+    assert !sj.contains("token")
+}
+
+test "v020 restart backoff jitter is bounded and respects zero backoff" {
+    let cfg = ShardSupervisorConfig.default()
+    assert ShardSupervisorConfig.validate(cfg).is_ok()
+    assert ShardSupervisorConfig.validate(ShardSupervisorConfig { restart_jitter_pct: 101u64 }).is_err()
+    assert restart_backoff_wait_ms(ShardSupervisorConfig {}, 1u64, 7u64) == 0u64
+    let fixed = ShardSupervisorConfig { restart_backoff_ms: 750u64 }
+    assert restart_backoff_wait_ms(fixed, 1u64, 0u64) == 750u64
+    let jittered = ShardSupervisorConfig { restart_backoff_ms: 1_000u64, restart_jitter_pct: 50u64 }
+    for seed in [0u64, 1u64, 17u64, 999u64] {
+        for attempt in 1u64..5u64 {
+            let wait = restart_backoff_wait_ms(jittered, attempt, seed)
+            assert wait >= 500u64 && wait <= 1_000u64
+            let again = restart_backoff_wait_ms(jittered, attempt, seed)
+            assert wait == again
+        }
+    }
+    let tiny = restart_backoff_wait_ms(ShardSupervisorConfig { restart_backoff_ms: 1u64, restart_jitter_pct: 100u64 }, 1u64, 0u64)
+    assert tiny == 1u64
+}
+
+test "v020 run control bounded shutdown deadlines expire and clamp grace" {
+    let c = RunControl.new()
+    assert !c.is_stopping() && !c.is_stopping_or_expired(0u64)
+    assert c.grace_ms() == 5_000u64
+    c.configure_shutdown_grace(250u64)
+    assert c.grace_ms() == 250u64
+    assert c.stop() && c.is_stopping() && !c.stop()
+    let now = 1_000_000u64
+    assert c.is_stopping_or_expired(now) && !c.is_expired(now)
+    let deadline = c.arm_shutdown(now)
+    assert deadline == now + 250_000_000u64 && c.deadline_ns() == deadline
+    assert !c.is_expired(deadline - 1u64) && c.is_expired(deadline)
+    assert c.remaining_ms(now) == 250u64 && c.remaining_ms(deadline) == 0u64
+    assert c.is_stopping_or_expired(deadline)
+    let immediate = RunControl.new()
+    immediate.configure_shutdown_grace(0u64)
+    assert immediate.stop_with_deadline(50u64, 0u64)
+    assert immediate.is_stopping_or_expired(50u64) && immediate.is_expired(50u64)
+    let clamp = RunControl.new()
+    clamp.configure_shutdown_grace(120_000u64)
+    assert clamp.grace_ms() == 60_000u64
+    assert clamp.stop_with_deadline(10u64, 120_000u64)
+    assert clamp.deadline_ns() == 60_000_000_010u64
+    let fresh = RunControl.new()
+    assert !fresh.is_stopping() && fresh.deadline_ns() == 0u64
+}
+
+test "v020 shutdown tracker and report account for unfinished pending work" {
+    assert ShutdownPolicy.validate(ShutdownPolicy { grace_ms: 60_001u64 }).is_err()
+    assert ShutdownPolicy.validate(ShutdownPolicy { grace_ms: 60_000u64 }).is_ok()
+    let .Ok(t) = ShutdownTracker.new(ShutdownPolicy { grace_ms: 500u64 }) else { assert false; return }
+    assert t.begin(1_000_000_000u64) && !t.begin(2_000_000_000u64)
+    assert t.deadline_ns == 1_500_000_000u64 && !t.is_expired(1_499_000_000u64)
+    assert t.remaining_ms(1_000_000_000u64) == 500u64
+    let unfinished = ShutdownReport { unfinished_acks: 1u64, unfinished_jobs: 2u64 }
+    let late = t.finish(2_000_000_000u64, unfinished)
+    assert late.requested && late.expired && !late.cleanup_complete
+    assert late.unfinished_acks == 1u64 && late.unfinished_jobs == 2u64
+    let .Ok(t2) = ShutdownTracker.new(ShutdownPolicy { grace_ms: 500u64 }) else { assert false; return }
+    let _ = t2.begin(1_000_000_000u64)
+    let clean = t2.finish(1_100_000_000u64, ShutdownReport {})
+    assert clean.requested && !clean.expired && clean.cleanup_complete && clean.unfinished_acks == 0u64
+    let j = ShutdownReport.json(late)
+    let .Ok(v) = decode_json(j) else { assert false; return }
+    assert json_bool(v, "expired") && !json_bool(v, "cleanup_complete")
+    let .Some(u) = json_field(v, "unfinished") else { assert false; return }
+    assert json_number(u, "jobs") == "2" && !j.contains("token")
+    assert shutdown_deadline_ns(std.u64.MAX - 10u64, 1_000u64) == std.u64.MAX
+    assert shutdown_remaining_ms(0u64, 5u64) == 0u64
+    assert shutdown_elapsed_ms(100u64, 50u64) == 0u64 && shutdown_elapsed_ms(0u64, 3_000_000u64) == 3u64
+    let c = RunControl.new()
+    c.configure_shutdown_grace(100u64)
+    let _ = c.stop_with_deadline(1_000_000u64, 100u64)
+    let rep = shutdown_report_from_run(c, RunReport { unfinished_jobs: 1u64, unfinished_effect_jobs: 2u64 }, 1_000_000u64)
+    assert rep.requested && !rep.expired && !rep.cleanup_complete && rep.unfinished_jobs == 1u64 && rep.unfinished_effect_jobs == 2u64
+    assert !ShutdownReport.json(rep).contains("transcript")
+}
+
+test "v020 supervisor report includes shard health and identify budget diagnostics" {
+    let scripts: Vec<Vec<ScriptStep>> = [
+        m5v15_with_timeouts([m5v15_ready(0u64)], 20u64),
+        m5v15_with_timeouts([m5v15_ready(1u64)], 20u64),
+    ]
+    let positions = m5_positions(scripts.len())
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    provide { std.sim.SimClockStore, std.sim.SimClock, M5Gateway(move scripts, move positions, 10_000_000u64, 41250u64), http.Client.Stub(move cfg), std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
+        http.ClientStubCtrl.on_get("/api/v10/gateway/bot", 200, m5v15_discovery(2u64, 2u64, 2u64))
+        std.sim.ClockCtrl.advance(10_000_000_000u64)
+        let bot = Client { intents: 1u64 }
+        let control = RunControl.new()
+        let report = bot.run_shards_controlled_with_transport("token", 1u64, ShardSupervisorConfig { max_restarts: 1u64, restart_jitter_pct: 25u64 }, control)
+        assert report.ok && report.shard_count == 2u64
+        assert report.health.len() == 2u64
+        assert report.health[0].shard_id == 0u64 && report.health[1].shard_id == 1u64
+        assert report.health[0].healthy && report.health[1].healthy
+        assert report.health[0].state is ShardLifecycleState.Ready && report.health[1].state is ShardLifecycleState.Ready
+        assert report.identify_budget.remaining == 0u64 && report.identify_budget.max_concurrency == 2u64
+        assert report.identify_budget.exhausted && report.identify_budget.generation == 2u64
+        let diag = report.diagnostics_json()
+        let .Ok(v) = decode_json(diag) else { assert false; return }
+        let .Some(health) = json_field(v, "health") else { assert false; return }
+        let .List { items } = health else { assert false; return }
+        assert items.len() == 2u64
+        let .Some(budget) = json_field(v, "identify_budget") else { assert false; return }
+        assert json_bool(budget, "exhausted") && json_number(budget, "generation") == "2"
+        assert !diag.contains("transcript") && !diag.contains("token")
+    }
+}
