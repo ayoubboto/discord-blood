@@ -60,8 +60,17 @@ layer.
 process only (a deterministic simulation of multiple logical workers). It is **not** actual
 cross-process coordination. A real deployment needs an external provider package implementing
 `SharedStateProvider` with durable/network shared storage; core `bdiscord` does not require or
-bundle such a package. Shared rate-limit adapter work remains deferred until contributor PR #21
-accounting semantics are reconciled.
+bundle such a package. Shared rate-limit provider/adapter work remains deferred; its semantics
+and failure defaults are derived from our own SDK (`rate_limits.blood`, `limits.blood`,
+`ratelimit.blood`) in
+[V020-SHARED-STATE-PROPOSAL.md](V020-SHARED-STATE-PROPOSAL.md).
+
+**Known foundation gaps to close in later work:** `identify_reserve`/`identify_refresh` do
+not yet carry or verify a lease owner/fence, `identify_configure` is not lease-gated, there is
+no coordinator-fenced rolling-restart issuance operation, lease-loss socket abort/session-clear
+behavior is not wired into the supervisor/Gateway paths, and the in-memory store does not
+enforce clock-skew bounds beyond caller-supplied `now_ms`. See the proposal's "Relationship to
+the implemented second-batch foundation" section for the required semantics.
 
 ## Deterministic contract tests
 
