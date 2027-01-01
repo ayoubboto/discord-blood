@@ -14,6 +14,25 @@ cd mybot
 
 The generated manifest pins the published tag and includes the required Blood 0.0.29 `tls`/`http` dependencies and `source:` grants. After scaffolding, run `blood pkg lock`, `blood check` and `blood run -- try ping`, then follow the steps below for live credentials.
 
+## 0.1 Preview or apply slash command deployment safely (CLI)
+
+`bdiscord deploy` compares the built-in CLI slash commands with a guild's remote commands and is read-only by default:
+
+```sh
+# Offline diff with a deterministic remote fixture (no token or network)
+./bdiscord deploy --app 1 --guild 10 --remote "[]" --json
+
+# Live preview using DISCORD_BOT_TOKEN, DISCORD_APPLICATION_ID and DISCORD_GUILD_ID
+./bdiscord deploy --json
+
+# Export your project's commands, then explicitly write with the consumer schema
+./bdiscord deploy --commands-file commands.json --apply --mode create-only --json
+./bdiscord deploy --commands-file commands.json --apply --mode replace --prune legacy --json
+./bdiscord deploy --commands-file commands.json --apply --mode replace --bulk-replace --json
+```
+
+Preview never writes. Writes require `--apply`; live `--apply` requires `--commands`/`--commands-file` with your schema (the built-in demonstration registry needs explicit `--allow-built-in`). `--prune NAMES` and `--bulk-replace` are explicit opt-ins, and `--bulk-replace` requires `--mode replace` and cannot be combined with `--prune`. Modes are `plan`, `create-only`, `update-only` and `replace` (default for `--apply` and `--bulk-replace`). `--remote`/`--remote-file` fixtures are read-only and never combined with `--apply`. Consumer schemas can be exported directly with `deploy_export_commands_file(app(), "commands.json")` (or `deploy_export_commands_json`) and are fully validated/bounded (1 MiB, 130 commands; malformed/duplicate/invalid input fails exit 2 before writes). The CLI does not dynamically introspect a compiled Blood project. Reports are human-readable or `--json` (including `commands_source`); exit codes are `0` success/help, `1` deployment/API failure and `2` usage/input/validation error. See [DEPLOY-CLI.md](DEPLOY-CLI.md) for flags, safety defaults, report fields and library helpers.
+
 This guide shows the smallest useful Discord Blood bot and the main 0.14/0.15 developer-experience features plus the 0.16.0 M5.2/M6/M7-A/M7-B additions. Install the package first with [INSTALL.md](INSTALL.md). The published **v0.17.0-preview** pre-release requires **Blood 0.0.29** and explicit `tls.Tls` provider wiring (`tls.Unaudited` in the snippet below); the published `v0.16.0-preview` release remains on Blood 0.0.26 and `v0.15.0-preview` used Blood 0.0.25. See [release-notes-0.17.0-preview.md](release-notes-0.17.0-preview.md), [release-notes-0.16.0-preview.md](release-notes-0.16.0-preview.md), [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md), [LIVE-VERIFICATION-0.16.0.md](LIVE-VERIFICATION-0.16.0.md), [THREAT-MODEL.md](THREAT-MODEL.md) and [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md).
 
 ## 1. Minimal bot

@@ -231,6 +231,35 @@ pub enum Cmd {
         @cli.Command(long: "dry-run", help: "Print generated files without writing them")
         dry_run: bool,
     },
+    @cli.Command(help: "Preview or apply slash command deployment safely (preview default)")
+    Deploy {
+        @cli.Command(long: "guild", value_name: "ID", help: "Guild id (or DISCORD_GUILD_ID)")
+        guild: Option<str>,
+        @cli.Command(long: "app", value_name: "ID", help: "Application id (or DISCORD_APPLICATION_ID)")
+        app: Option<str>,
+        @cli.Command(long: "dry-run", help: "Read-only preview (default)")
+        dry_run: bool,
+        @cli.Command(long: "apply", help: "Apply planned writes (explicit opt-in)")
+        apply: bool,
+        @cli.Command(long: "mode", value_name: "MODE", help: "plan, create-only, update-only or replace")
+        mode: Option<str>,
+        @cli.Command(long: "prune", value_name: "NAMES", help: "Comma-separated remote command names to delete")
+        prune: Option<str>,
+        @cli.Command(long: "bulk-replace", help: "Use bulk overwrite (requires --mode replace)")
+        bulk_replace: bool,
+        @cli.Command(long: "json", help: "Print a structured JSON report")
+        json: bool,
+        @cli.Command(long: "remote", value_name: "JSON", help: "Read-only offline remote command fixture")
+        remote: Option<str>,
+        @cli.Command(long: "remote-file", value_name: "PATH", help: "Read-only offline remote fixture file")
+        remote_file: Option<str>,
+        @cli.Command(long: "commands", value_name: "JSON", help: "Consumer-defined command JSON array (defaults to built-in CLI commands)")
+        commands: Option<str>,
+        @cli.Command(long: "commands-file", value_name: "PATH", help: "Read consumer-defined command JSON array from a file")
+        commands_file: Option<str>,
+        @cli.Command(long: "allow-built-in", help: "Explicitly allow applying the built-in demonstration commands")
+        allow_built_in: bool,
+    },
 }
 
 /// Parses `bdiscord` argv words (excluding `argv[0]`).
@@ -289,6 +318,9 @@ pub fn exec_words(words: Vec<str>) -> u8 needs {
     }
     if words.len() > 0u64 && words[0] == "new" {
         return scaffold_exec_words(words)
+    }
+    if words.len() > 0u64 && words[0] == "deploy" {
+        return deploy_exec_words(words)
     }
     let cmd: Cmd = try { parse_args(words)? } catch {
         u => return match u.kind {
@@ -901,6 +933,25 @@ pub fn exec_words(words: Vec<str>) -> u8 needs {
                 Option.None => (),
             }
             scaffold_exec_words(args)
+        },
+        Cmd.Deploy { guild, app, dry_run, apply, mode, prune, bulk_replace, json, remote, remote_file, commands, commands_file, allow_built_in } => {
+            // Normally handled before the token check in `exec_words`; keep this arm functional
+            // for callers that parse `Cmd` directly.
+            let args: Vec<str> = ["deploy"]
+            match guild { Option.Some(v) => { args.push("--guild"); args.push(v) }, Option.None => () }
+            match app { Option.Some(v) => { args.push("--app"); args.push(v) }, Option.None => () }
+            if dry_run { args.push("--dry-run") }
+            if apply { args.push("--apply") }
+            match mode { Option.Some(v) => { args.push("--mode"); args.push(v) }, Option.None => () }
+            match prune { Option.Some(v) => { args.push("--prune"); args.push(v) }, Option.None => () }
+            if bulk_replace { args.push("--bulk-replace") }
+            if json { args.push("--json") }
+            match remote { Option.Some(v) => { args.push("--remote"); args.push(v) }, Option.None => () }
+            match remote_file { Option.Some(v) => { args.push("--remote-file"); args.push(v) }, Option.None => () }
+            match commands { Option.Some(v) => { args.push("--commands"); args.push(v) }, Option.None => () }
+            match commands_file { Option.Some(v) => { args.push("--commands-file"); args.push(v) }, Option.None => () }
+            if allow_built_in { args.push("--allow-built-in") }
+            deploy_exec_words(args)
         },
     }
 }

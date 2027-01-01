@@ -1,0 +1,556 @@
+﻿/// Safe CLI command deployment/diff for the built-in bdiscord slash commands.
+///
+/// Preview is the default and always read-only. Writes require explicit `--apply`; pruning and
+/// bulk replacement require explicit `--prune` / `--bulk-replace` opt-ins. `--remote` /
+/// `--remote-file` supply deterministic read-only remote fixtures for offline diffing.
+namespace bdiscord;
+
+/// Maximum accepted consumer command-schema JSON size (1 MiB) for CLI input and exported files.
+pub const DEPLOY_COMMANDS_MAX_BYTES: u64 = 1_048_576u64;
+/// Maximum accepted command entries (100 chat-input + 15 user + 15 message commands).
+pub const DEPLOY_COMMANDS_MAX_ITEMS: u64 = 130u64;
+
+@derive(std.Eq, std.Show)
+pub struct DeployCliOptions {
+    pub app: str = "",
+    pub guild: str = "",
+    pub apply: bool = false,
+    pub dry_run: bool = false,
+    pub mode: str = "",
+    pub prune_names: Vec<str> = [],
+    pub bulk_replace: bool = false,
+    pub json: bool = false,
+    pub remote: str = "",
+    pub remote_file: str = "",
+    pub commands: str = "",
+    pub commands_file: str = "",
+    pub allow_built_in: bool = false,
+}
+
+pub fn DeployCliOptions.new() -> DeployCliOptions { DeployCliOptions {} }
+
+/// Canonical deployment mode name, or empty for an unsupported value.
+pub fn deploy_mode_name(raw: str) -> str {
+    let text = std.text.lower(raw.trim()).replace("_", "-")
+    if text == "plan" { return "plan" }
+    if text == "create-only" || text == "createonly" { return "create-only" }
+    if text == "update-only" || text == "updateonly" { return "update-only" }
+    if text == "replace" { return "replace" }
+    ""
+}
+
+/// Effective deployment mode. Preview defaults to `plan`; `--apply` and `--bulk-replace` default
+/// to `replace` unless an explicit `--mode` was supplied.
+pub fn deploy_effective_mode(options: DeployCliOptions) -> str {
+    if options.mode.len() > 0u64 { return deploy_mode_name(options.mode) }
+    if options.apply || options.bulk_replace { return "replace" }
+    "plan"
+}
+
+/// Parse `bdiscord deploy ...` words (including the leading `deploy`). Returns a usage/input error
+/// string instead of exiting so the same parser is reusable by tests and library callers.
+pub fn deploy_parse_args(words: Vec<str>) -> Result<DeployCliOptions, str> {
+    if words.len() == 0u64 || words[0] != "deploy" { return .Err("missing deploy command") }
+    let out = DeployCliOptions.new()
+    let app_set = false
+    let guild_set = false
+    let mode_set = false
+    let remote_set = false
+    let remote_file_set = false
+    let commands_set = false
+    let commands_file_set = false
+    let i = 1u64
+    while i < words.len() {
+        let w = words[i].clone()
+        if w == "--dry-run" { out.dry_run = true; i += 1u64; continue }
+        if w == "--apply" { out.apply = true; i += 1u64; continue }
+        if w == "--bulk-replace" { out.bulk_replace = true; i += 1u64; continue }
+        if w == "--allow-built-in" { out.allow_built_in = true; i += 1u64; continue }
+        if w == "--json" { out.json = true; i += 1u64; continue }
+        if w == "--app" {
+            if i + 1u64 >= words.len() { return .Err("--app requires a value") }
+            if app_set { return .Err("--app specified more than once") }
+            let value = words[i + 1u64].clone()
+            if value.len() == 0u64 { return .Err("--app requires a value") }
+            out.app = value
+            app_set = true
+            i += 2u64
+            continue
+        }
+        if w == "--guild" {
+            if i + 1u64 >= words.len() { return .Err("--guild requires a value") }
+            if guild_set { return .Err("--guild specified more than once") }
+            let value = words[i + 1u64].clone()
+            if value.len() == 0u64 { return .Err("--guild requires a value") }
+            out.guild = value
+            guild_set = true
+            i += 2u64
+            continue
+        }
+        if w == "--mode" {
+            if i + 1u64 >= words.len() { return .Err("--mode requires plan, create-only, update-only or replace") }
+            if mode_set { return .Err("--mode specified more than once") }
+            let normalized = deploy_mode_name(words[i + 1u64].clone())
+            if normalized.len() == 0u64 { return .Err("--mode must be plan, create-only, update-only or replace") }
+            out.mode = normalized
+            mode_set = true
+            i += 2u64
+            continue
+        }
+        if w == "--prune" {
+            if i + 1u64 >= words.len() { return .Err("--prune requires at least one command name") }
+            let raw = words[i + 1u64].clone()
+            if raw.trim().len() == 0u64 { return .Err("--prune requires at least one command name") }
+            for part in raw.split(",") {
+                let name = part.trim()
+                if name.len() == 0u64 { return .Err("--prune contains an empty command name") }
+                if !valid_key(name) { return .Err("--prune contains an invalid command name: ${name}") }
+                out.prune_names.push(name.clone())
+            }
+            i += 2u64
+            continue
+        }
+        if w == "--remote" {
+            if i + 1u64 >= words.len() { return .Err("--remote requires a JSON value") }
+            if remote_set { return .Err("--remote specified more than once") }
+            let value = words[i + 1u64].clone()
+            if value.len() == 0u64 { return .Err("--remote requires a JSON value") }
+            out.remote = value
+            remote_set = true
+            i += 2u64
+            continue
+        }
+        if w == "--remote-file" {
+            if i + 1u64 >= words.len() { return .Err("--remote-file requires a value") }
+            if remote_file_set { return .Err("--remote-file specified more than once") }
+            let value = words[i + 1u64].clone()
+            if value.len() == 0u64 { return .Err("--remote-file requires a value") }
+            out.remote_file = value
+            remote_file_set = true
+            i += 2u64
+            continue
+        }
+        if w == "--commands" {
+            if i + 1u64 >= words.len() { return .Err("--commands requires a JSON value") }
+            if commands_set { return .Err("--commands specified more than once") }
+            let value = words[i + 1u64].clone()
+            if value.len() == 0u64 { return .Err("--commands requires a JSON value") }
+            if value.len() > DEPLOY_COMMANDS_MAX_BYTES { return .Err("--commands JSON exceeds size limit") }
+            out.commands = value
+            commands_set = true
+            i += 2u64
+            continue
+        }
+        if w == "--commands-file" {
+            if i + 1u64 >= words.len() { return .Err("--commands-file requires a value") }
+            if commands_file_set { return .Err("--commands-file specified more than once") }
+            let value = words[i + 1u64].clone()
+            if value.len() == 0u64 { return .Err("--commands-file requires a value") }
+            out.commands_file = value
+            commands_file_set = true
+            i += 2u64
+            continue
+        }
+        if w.starts_with("-") { return .Err("unknown deploy option: ${w}") }
+        return .Err("unexpected deploy argument: ${w}")
+    }
+    if commands_set && commands_file_set { return .Err("--commands and --commands-file cannot be combined") }
+    if out.apply && out.dry_run { return .Err("--apply cannot be combined with --dry-run") }
+    if remote_set && remote_file_set { return .Err("--remote and --remote-file cannot be combined") }
+    if out.apply && (remote_set || remote_file_set) {
+        return .Err("--remote/--remote-file fixtures are read-only and cannot be combined with --apply")
+    }
+    if out.apply && !commands_set && !commands_file_set && !out.allow_built_in {
+        return .Err("--apply requires --commands or --commands-file with your application's command schema (or explicit --allow-built-in)")
+    }
+    if out.apply && out.mode == "plan" { return .Err("--mode plan is read-only and cannot be combined with --apply") }
+    if out.bulk_replace && out.mode.len() > 0u64 && out.mode != "replace" {
+        return .Err("--bulk-replace requires --mode replace")
+    }
+    if out.bulk_replace && out.prune_names.len() > 0u64 {
+        return .Err("--prune cannot be combined with --bulk-replace")
+    }
+    .Ok(out)
+}
+
+/// Build the safe SDK deployment configuration from parsed CLI options.
+pub fn deploy_config(options: DeployCliOptions) -> Result<CommandDeploymentConfig, str> {
+    if options.apply && options.dry_run { return .Err("--apply cannot be combined with --dry-run") }
+    if options.apply && (options.remote.len() > 0u64 || options.remote_file.len() > 0u64) {
+        return .Err("--remote/--remote-file fixtures are read-only and cannot be combined with --apply")
+    }
+    let mode_name = deploy_effective_mode(options)
+    if mode_name.len() == 0u64 { return .Err("--mode must be plan, create-only, update-only or replace") }
+    if options.apply && mode_name == "plan" { return .Err("--mode plan is read-only and cannot be combined with --apply") }
+    let mode = if mode_name == "plan" {
+        CommandDeploymentMode.Plan
+    } else if mode_name == "create-only" {
+        CommandDeploymentMode.CreateOnly
+    } else if mode_name == "update-only" {
+        CommandDeploymentMode.UpdateOnly
+    } else {
+        CommandDeploymentMode.Replace
+    }
+    if options.bulk_replace && !(mode is .Replace) { return .Err("--bulk-replace requires --mode replace") }
+    if options.bulk_replace && options.prune_names.len() > 0u64 { return .Err("--prune cannot be combined with --bulk-replace") }
+    for i in 0..options.prune_names.len() {
+        let name = options.prune_names[i].clone()
+        if !valid_key(name) { return .Err("--prune contains an invalid command name") }
+    }
+    .Ok(CommandDeploymentConfig {
+        mode: mode,
+        apply: options.apply,
+        prune: options.prune_names.len() > 0u64,
+        prune_names: options.prune_names.clone(),
+        bulk_replace: options.bulk_replace,
+    })
+}
+
+priv fn deploy_noop_handler(e: Event) -> Reply {
+    let _ = e
+    Reply {}
+}
+
+/// Build a local client from a command JSON array (the same format as `Client.commands()` or
+/// `slash_commands_json()`). Handlers are inert placeholders; only schemas are used for planning.
+/// The entire array is validated (size/item bounds, schema validity, per-type duplicate names and
+/// Discord per-type limits) before returning; no partial client is exposed on failure.
+pub fn deploy_client_from_commands_json(commands_json: str) -> Result<Client, str> {
+    if commands_json.len() > DEPLOY_COMMANDS_MAX_BYTES { return .Err("commands JSON exceeds size limit") }
+    let .Ok(root) = decode_json(commands_json) else { return .Err("invalid commands JSON") }
+    let .List { items } = root else { return .Err("commands JSON must be an array") }
+    if items.len() > DEPLOY_COMMANDS_MAX_ITEMS { return .Err("too many commands") }
+    let bot = Client {}
+    let chat_names: Vec<str> = []
+    let user_names: Vec<str> = []
+    let message_names: Vec<str> = []
+    for i in 0..items.len() {
+        let .Some(spec) = ApplicationCommandSpec.parse(items.get(i).clone()) else {
+            return .Err("invalid command schema")
+        }
+        if spec.kind == COMMAND_TYPE_CHAT_INPUT {
+            if chat_names.len() >= COMMAND_LIMIT_CHAT_INPUT { return .Err("too many chat input commands") }
+            for prev in chat_names.view_of() { if prev == spec.name { return .Err("duplicate command: ${spec.name}") } }
+            if bot.command_spec(spec.clone(), deploy_noop_handler).is_err() { return .Err("invalid command schema") }
+            chat_names.push(spec.name.clone())
+        } else if spec.kind == COMMAND_TYPE_USER {
+            if user_names.len() >= COMMAND_LIMIT_USER { return .Err("too many user commands") }
+            for prev in user_names.view_of() { if prev == spec.name { return .Err("duplicate command: ${spec.name}") } }
+            if bot.context_menu_spec(spec.clone(), deploy_noop_handler).is_err() { return .Err("invalid command schema") }
+            user_names.push(spec.name.clone())
+        } else if spec.kind == COMMAND_TYPE_MESSAGE {
+            if message_names.len() >= COMMAND_LIMIT_MESSAGE { return .Err("too many message commands") }
+            for prev in message_names.view_of() { if prev == spec.name { return .Err("duplicate command: ${spec.name}") } }
+            if bot.context_menu_spec(spec.clone(), deploy_noop_handler).is_err() { return .Err("invalid command schema") }
+            message_names.push(spec.name.clone())
+        } else {
+            return .Err("unsupported command schema")
+        }
+    }
+    if bot.commands().is_err() { return .Err("invalid command schema") }
+    .Ok(bot)
+}
+
+/// Export a consumer application's registered command schemas as validated deployment JSON.
+/// This is the direct way for a Blood application to produce `commands.json` for
+/// `bdiscord deploy --commands-file`.
+pub fn deploy_export_commands_json(bot: Client) -> Result<str, str> {
+    let json = match bot.commands() {
+        .Ok(v) => v,
+        .Err(reason) => return .Err(reason),
+    }
+    if json.len() > DEPLOY_COMMANDS_MAX_BYTES { return .Err("commands JSON exceeds size limit") }
+    if deploy_client_from_commands_json(json).is_err() { return .Err("invalid command schema") }
+    .Ok(json)
+}
+
+/// Write a consumer application's registered command schemas to `path` for use with
+/// `bdiscord deploy --commands-file`. Uses an atomic write and returns a safe error on failure.
+pub fn deploy_export_commands_file(bot: Client, path: str) -> Result<(), str> needs { std.sys.Fs } {
+    if path.trim().len() == 0u64 { return .Err("commands file path must not be empty") }
+    let json = deploy_export_commands_json(bot)?
+    let ok = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(json))?; true } catch { std.sys.IoError { .. } => false }
+    if !ok { return .Err("cannot write commands file") }
+    .Ok(())
+}
+
+/// The built-in CLI command set as a planning client, built from `slash_commands_json()`.
+pub fn deploy_local_client() -> Result<Client, str> {
+    deploy_client_from_commands_json(slash_commands_json())
+}
+
+/// Source of the local desired-command set used by a report: `built-in`, `inline` or `file`.
+pub fn deploy_commands_source(options: DeployCliOptions) -> str {
+    if options.commands_file.len() > 0u64 { return "file" }
+    if options.commands.len() > 0u64 { return "inline" }
+    "built-in"
+}
+
+/// Plan (default) or deploy against a REST client using the safe SDK planner/deployer.
+pub fn deploy_run_commands(bot: Client, mut api: Rest, app: str, guild: str, options: DeployCliOptions) -> Result<CommandDeploymentReport, ApiError> needs { http.Client, std.sys.Clock } {
+    let config = match deploy_config(options) {
+        .Ok(c) => c,
+        .Err(_) => return .Err(ApiError { kind: "validation" }),
+    }
+    if config.apply { return bot.deploy_commands(mut api, app, guild, config) }
+    bot.plan_commands(mut api, app, guild, config)
+}
+
+priv fn deploy_item_json(item: CommandDeploymentItem) -> str {
+    "{\"name\":${json_string(item.name)},\"kind\":${json_string(item.kind)},\"remote_id\":${json_string(item.remote_id)},\"action\":${json_string(item.action)},\"status\":${json_string(item.status)}}"
+}
+
+priv fn deploy_items_json(items: Vec<CommandDeploymentItem>) -> str {
+    let out = std.text.with_capacity(items.len() * 96u64 + 2u64)
+    out.push("[")
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(deploy_item_json(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn deploy_collision_json(c: CommandCollision) -> str {
+    "{\"name\":${json_string(c.name)},\"kind\":${json_string(c.kind)},\"reason\":${json_string(c.reason)},\"remote_id\":${json_string(c.remote_id)}}"
+}
+
+priv fn deploy_collisions_json(items: Vec<CommandCollision>) -> str {
+    let out = std.text.with_capacity(items.len() * 80u64 + 2u64)
+    out.push("[")
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(deploy_collision_json(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+/// Structured deployment report JSON. Contains only safe command metadata and counts.
+pub fn deploy_report_json(report: CommandDeploymentReport, app: str, guild: str, options: DeployCliOptions) -> str {
+    let fixture = options.remote.len() > 0u64 || options.remote_file.len() > 0u64
+    let scope = if guild.len() > 0u64 { "guild" } else { "global" }
+    let out = std.text.with_capacity(1024u64 + report.created.len() * 96u64)
+    out.push("{\"ok\":${if report.ok() { "true" } else { "false" }}")
+    out.push(",\"planned\":${if report.planned { "true" } else { "false" }}")
+    out.push(",\"apply\":${if options.apply { "true" } else { "false" }}")
+    out.push(",\"dry_run\":${if options.dry_run { "true" } else { "false" }}")
+    out.push(",\"mode\":${json_string(deploy_effective_mode(options))}")
+    out.push(",\"scope\":${json_string(scope)}")
+    out.push(",\"application_id\":${json_string(app)}")
+    out.push(",\"guild_id\":${json_string(guild)}")
+    out.push(",\"fixture\":${if fixture { "true" } else { "false" }}")
+    out.push(",\"commands_source\":${json_string(deploy_commands_source(options))}")
+    out.push(",\"bulk_replace\":${if report.bulk_replace { "true" } else { "false" }}")
+    out.push(",\"bulk_replaced\":${if report.bulk_replaced { "true" } else { "false" }}")
+    out.push(",\"planned_operations\":${report.planned_operations}")
+    out.push(",\"created_count\":${report.created_count}")
+    out.push(",\"updated_count\":${report.updated_count}")
+    out.push(",\"unchanged_count\":${report.unchanged_count}")
+    out.push(",\"deleted_count\":${report.deleted_count}")
+    out.push(",\"concurrent_upserts\":${report.concurrent_upserts}")
+    out.push(",\"written\":${report.written}")
+    out.push(",\"attempted\":${report.attempted}")
+    out.push(",\"confirmed\":${report.confirmed}")
+    out.push(",\"failed\":${report.failed}")
+    out.push(",\"ambiguous\":${report.ambiguous}")
+    out.push(",\"unattempted\":${report.unattempted}")
+    out.push(",\"error\":${json_string(report.error)}")
+    out.push(",\"created\":${deploy_items_json(report.created)}")
+    out.push(",\"updated\":${deploy_items_json(report.updated)}")
+    out.push(",\"unchanged\":${deploy_items_json(report.unchanged)}")
+    out.push(",\"deleted\":${deploy_items_json(report.deleted)}")
+    out.push(",\"preserved\":${deploy_items_json(report.preserved)}")
+    out.push(",\"replaced\":${deploy_items_json(report.replaced)}")
+    out.push(",\"collisions\":${deploy_collisions_json(report.collisions)}}")
+    out
+}
+
+priv fn deploy_append_items(mut out: str, title: str, items: Vec<CommandDeploymentItem>) {
+    if items.len() == 0u64 { return }
+    out.push("${title}:\n")
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        out.push("  ${sanitize_terminal(item.name)} [${sanitize_terminal(item.kind)}] ${sanitize_terminal(item.action)} ${sanitize_terminal(item.status)}")
+        if item.remote_id.len() > 0u64 { out.push(" remote_id=${sanitize_terminal(item.remote_id)}") }
+        out.push("\n")
+    }
+}
+
+/// Human-readable deployment preview/apply report.
+pub fn deploy_report_text(report: CommandDeploymentReport, app: str, guild: str, options: DeployCliOptions) -> str {
+    let fixture = options.remote.len() > 0u64 || options.remote_file.len() > 0u64
+    let action = if options.apply { "apply" } else { "preview" }
+    let out = std.text.with_capacity(768u64 + report.created.len() * 96u64)
+    out.push("deploy ${action}: scope=guild application=${sanitize_terminal(app)} guild=${sanitize_terminal(guild)} mode=${sanitize_terminal(deploy_effective_mode(options))} fixture=${if fixture { "true" } else { "false" }} commands=${sanitize_terminal(deploy_commands_source(options))}\n")
+    out.push("ok=${if report.ok() { "true" } else { "false" }} planned=${if report.planned { "true" } else { "false" }} bulk_replace=${if report.bulk_replace { "true" } else { "false" }} bulk_replaced=${if report.bulk_replaced { "true" } else { "false" }}\n")
+    out.push("summary: created=${report.created_count} updated=${report.updated_count} unchanged=${report.unchanged_count} deleted=${report.deleted_count} collisions=${report.collisions.len()} preserved=${report.preserved.len()} replaced=${report.replaced.len()} planned_operations=${report.planned_operations}\n")
+    out.push("execution: written=${report.written} attempted=${report.attempted} confirmed=${report.confirmed} failed=${report.failed} ambiguous=${report.ambiguous} unattempted=${report.unattempted} concurrent_upserts=${report.concurrent_upserts}\n")
+    if report.error.len() > 0u64 { out.push("error: ${sanitize_terminal(report.error)}\n") }
+    deploy_append_items(mut out, "created", report.created)
+    deploy_append_items(mut out, "updated", report.updated)
+    deploy_append_items(mut out, "unchanged", report.unchanged)
+    deploy_append_items(mut out, "deleted", report.deleted)
+    deploy_append_items(mut out, "preserved", report.preserved)
+    deploy_append_items(mut out, "replaced", report.replaced)
+    if report.collisions.len() > 0u64 {
+        out.push("collisions:\n")
+        for i in 0..report.collisions.len() {
+            let c = report.collisions[i].clone()
+            out.push("  ${sanitize_terminal(c.name)} [${sanitize_terminal(c.kind)}] ${sanitize_terminal(c.reason)}")
+            if c.remote_id.len() > 0u64 { out.push(" remote_id=${sanitize_terminal(c.remote_id)}") }
+            out.push("\n")
+        }
+    }
+    out
+}
+
+pub fn deploy_usage() -> str {
+    "usage: bdiscord deploy [--guild ID] [--app ID] [--dry-run] [--apply] [--mode MODE] [--prune NAMES] [--bulk-replace] [--json] [--remote JSON|--remote-file PATH] [--commands JSON|--commands-file PATH] [--allow-built-in]\n\nPreview is the default and never writes. --apply enables writes. Modes: plan (preview default), create-only, update-only, replace (apply and --bulk-replace default). --prune NAMES (comma-separated, repeatable) and --bulk-replace are explicit opt-ins; --bulk-replace requires --mode replace and cannot be combined with --prune. --remote/--remote-file are read-only remote list fixtures. --commands/--commands-file replace the built-in CLI demonstration registry with a consumer-defined command JSON array (the same format as Client.commands() or deploy_export_commands_file()); the default for preview is the built-in slash_commands_json() set. Live --apply requires --commands/--commands-file; --allow-built-in is a separate explicit opt-in to deploy the demonstration command set. Application and guild ids fall back to DISCORD_APPLICATION_ID and DISCORD_GUILD_ID. Application/guild deployment is guild-scoped."
+}
+
+priv fn deploy_read_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return .Err("cannot read file") }
+    if st.len > DEPLOY_COMMANDS_MAX_BYTES { return .Err("file exceeds size limit") }
+    let text: Result<str, str> = try {
+        let raw = std.sys.Fs.read_text(path)?
+        let clean = if raw.len() >= 3u64 && raw.byte(0u64) == 239u8 && raw.byte(1u64) == 187u8 && raw.byte(2u64) == 191u8 {
+            raw[3u64..raw.len()].clone()
+        } else { raw }
+        if clean.len() > DEPLOY_COMMANDS_MAX_BYTES { .Err("file exceeds size limit") } else { .Ok(clean) }
+    } catch {
+        std.sys.IoError { .. } => .Err("cannot read file"),
+        _ => .Err("cannot read file"),
+    }
+    text
+}
+
+priv fn deploy_env_or(flag_value: str, env_name: str) -> str needs { std.sys.Env } {
+    if flag_value.len() > 0u64 { return flag_value.clone() }
+    match std.sys.Env.var_non_empty(env_name) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+priv fn deploy_api_error_text(e: ApiError) -> str {
+    if e.kind == "http" { return "http ${e.status}" }
+    e.kind.clone()
+}
+
+priv fn deploy_api_error_exit(e: ApiError) -> u8 {
+    if e.kind == "validation" || e.kind == "parse" { return 2u8 }
+    1u8
+}
+
+/// Execute `bdiscord deploy ...`. Returns 0 on a successful preview/apply, 1 on deployment/API
+/// failure, and 2 on usage/input/validation errors.
+pub fn deploy_exec_words(words: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } {
+    if words.len() > 1u64 && (words[1] == "--help" || words[1] == "-h" || words[1] == "help") {
+        std.sys.Stdio.write_out_or_broken_pipe("${deploy_usage()}\n") ?? false
+        return 0u8
+    }
+    let options = match deploy_parse_args(words) {
+        .Ok(v) => v,
+        .Err(reason) => {
+            std.sys.Stdio.eprintln("bdiscord: ${sanitize_terminal(reason)}")
+            return 2u8
+        },
+    }
+    let app = deploy_env_or(options.app, "DISCORD_APPLICATION_ID")
+    let guild = deploy_env_or(options.guild, "DISCORD_GUILD_ID")
+    if app.len() == 0u64 {
+        std.sys.Stdio.eprintln("bdiscord: missing application id: pass --app or set DISCORD_APPLICATION_ID")
+        return 2u8
+    }
+    if !valid_id(app) {
+        std.sys.Stdio.eprintln("bdiscord: invalid application id: ${sanitize_terminal(app)}")
+        return 2u8
+    }
+    if guild.len() == 0u64 {
+        std.sys.Stdio.eprintln("bdiscord: missing guild id: pass --guild or set DISCORD_GUILD_ID")
+        return 2u8
+    }
+    if !valid_id(guild) {
+        std.sys.Stdio.eprintln("bdiscord: invalid guild id: ${sanitize_terminal(guild)}")
+        return 2u8
+    }
+    let config = match deploy_config(options) {
+        .Ok(v) => v,
+        .Err(reason) => {
+            std.sys.Stdio.eprintln("bdiscord: ${sanitize_terminal(reason)}")
+            return 2u8
+        },
+    }
+    let bot = if options.commands_file.len() > 0u64 || options.commands.len() > 0u64 {
+        let commands_json = if options.commands_file.len() > 0u64 {
+            match deploy_read_file(options.commands_file) {
+                .Ok(v) => v,
+                .Err(reason) => {
+                    std.sys.Stdio.eprintln("bdiscord: ${sanitize_terminal(reason)}")
+                    return 2u8
+                },
+            }
+        } else {
+            options.commands.clone()
+        }
+        match deploy_client_from_commands_json(commands_json) {
+            .Ok(v) => v,
+            .Err(reason) => {
+                std.sys.Stdio.eprintln("bdiscord: ${sanitize_terminal(reason)}")
+                return 2u8
+            },
+        }
+    } else {
+        match deploy_local_client() {
+            .Ok(v) => v,
+            .Err(reason) => {
+                std.sys.Stdio.eprintln("bdiscord: ${sanitize_terminal(reason)}")
+                return 1u8
+            },
+        }
+    }
+    let fixture = options.remote.len() > 0u64 || options.remote_file.len() > 0u64
+    let report = if fixture {
+        let remote = if options.remote_file.len() > 0u64 {
+            match deploy_read_file(options.remote_file) {
+                .Ok(v) => v,
+                .Err(reason) => {
+                    std.sys.Stdio.eprintln("bdiscord: ${sanitize_terminal(reason)}")
+                    return 2u8
+                },
+            }
+        } else {
+            options.remote.clone()
+        }
+        match simulate_plan(bot, app.clone(), guild.clone(), config, remote) {
+            .Ok(v) => v,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bdiscord: deploy: ${sanitize_terminal(deploy_api_error_text(e))}")
+                return deploy_api_error_exit(e)
+            },
+        }
+    } else {
+        let token = match bot_token() {
+            Option.Some(t) => t,
+            Option.None => {
+                std.sys.Stdio.eprintln("bdiscord: DISCORD_BOT_TOKEN is not set")
+                return 2u8
+            },
+        }
+        let api = Rest.new(token)
+        match deploy_run_commands(bot, mut api, app.clone(), guild.clone(), options) {
+            .Ok(v) => v,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bdiscord: deploy: ${sanitize_terminal(deploy_api_error_text(e))}")
+                return deploy_api_error_exit(e)
+            },
+        }
+    }
+    if options.json {
+        std.sys.Stdio.write_out_or_broken_pipe("${deploy_report_json(report, app, guild, options)}\n") ?? false
+    } else {
+        std.sys.Stdio.write_out_or_broken_pipe(deploy_report_text(report, app, guild, options)) ?? false
+    }
+    if report.ok() { 0u8 } else { 1u8 }
+}
