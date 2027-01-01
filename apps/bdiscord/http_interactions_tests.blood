@@ -90,8 +90,17 @@ priv fn hi_ping_body() -> str {
     "{\"type\":1}"
 }
 
+priv fn hi_slash_body_id(id: str, name: str, text: str, permissions: str) -> str {
+    "{\"id\":\"${id}\",\"application_id\":\"200\",\"type\":2,\"token\":\"tok\",\"guild_id\":\"1\",\"channel_id\":\"2\",\"member\":{\"user\":{\"id\":\"6\",\"username\":\"alice\"},\"permissions\":\"${permissions}\"},\"data\":{\"id\":\"300\",\"name\":\"${name}\",\"type\":1,\"options\":[{\"name\":\"text\",\"type\":3,\"value\":\"${text}\"}]}}"
+}
+
 priv fn hi_slash_body(name: str, text: str, permissions: str) -> str {
-    "{\"id\":\"100\",\"application_id\":\"200\",\"type\":2,\"token\":\"tok\",\"guild_id\":\"1\",\"channel_id\":\"2\",\"member\":{\"user\":{\"id\":\"6\",\"username\":\"alice\"},\"permissions\":\"${permissions}\"},\"data\":{\"id\":\"300\",\"name\":\"${name}\",\"type\":1,\"options\":[{\"name\":\"text\",\"type\":3,\"value\":\"${text}\"}]}}"
+    hi_slash_body_id("100", name, text, permissions)
+}
+
+priv fn hi_count_handler(ctx: CommandContext, state: StateStore) -> Result<Reply, CommandError> {
+    let calls = state.increment("calls", ctx.now_ms, 1u64, 0u64) ?? 0u64
+    .Ok(reply("calls:${calls}"))
 }
 
 test "v019 http interaction config validates public keys and bounds" {
@@ -110,6 +119,9 @@ test "v019 http interaction config validates public keys and bounds" {
     assert InteractionEndpointConfig.validate(bad.with_max_timestamp_skew_ms(3_600_001u64)).is_err()
     assert InteractionEndpointConfig.validate(bad.with_max_body_bytes(0u64)).is_err()
     assert InteractionEndpointConfig.validate(bad.with_max_body_bytes(4_194_305u64)).is_err()
+    assert InteractionEndpointConfig.validate(bad.with_max_seen_interactions(0u64)).is_err()
+    assert InteractionEndpointConfig.validate(bad.with_max_seen_interactions(INTERACTION_HTTP_MAX_SEEN_CAP + 1u64)).is_err()
+    assert InteractionEndpointConfig.validate(bad.with_max_seen_interactions(1u64)).is_ok()
     let tight = bad.with_max_timestamp_skew_ms(1u64)
     let tight = tight.with_max_body_bytes(1u64)
     assert InteractionEndpointConfig.validate(tight).is_ok()
@@ -210,9 +222,9 @@ test "v019 http interaction dispatches slash components autocomplete modals and 
     assert slash.body.contains("\"content\":\"echo:hello\"")
 
     // Shared permission policy: denied uses the same ephemeral failure path as Gateway dispatch.
-    let denied = bot.handle_http_interaction(mut state, cfg, hi_request(hi_slash_body("secret", "x", "0")), HI_NOW_MS)
+    let denied = bot.handle_http_interaction(mut state, cfg, hi_request(hi_slash_body_id("110", "secret", "x", "0")), HI_NOW_MS)
     assert denied.status == 200u16 && denied.body.contains("Missing permission.") && denied.body.contains("\"flags\":64")
-    let allowed = bot.handle_http_interaction(mut state, cfg, hi_request(hi_slash_body("secret", "x", "8192")), HI_NOW_MS)
+    let allowed = bot.handle_http_interaction(mut state, cfg, hi_request(hi_slash_body_id("111", "secret", "x", "8192")), HI_NOW_MS)
     assert allowed.status == 200u16 && allowed.body.contains("\"content\":\"secret-ok\"")
 
     // Component interaction.
@@ -255,9 +267,9 @@ test "v019 http interaction rejects malformed unsupported scoped and async repli
     assert bad_type.status == 400u16
     let unsupported_type = bot.handle_http_interaction(mut state, cfg, hi_request(r#"{"id":"100","type":9}"#), HI_NOW_MS)
     assert unsupported_type.status == 400u16
-    let unknown = bot.handle_http_interaction(mut state, cfg, hi_request(hi_slash_body("missing", "x", "0")), HI_NOW_MS)
+    let unknown = bot.handle_http_interaction(mut state, cfg, hi_request(hi_slash_body_id("100", "missing", "x", "0")), HI_NOW_MS)
     assert unknown.status == 404u16 && unknown.body == ""
-    let async_reply = bot.handle_http_interaction(mut state, cfg, hi_request(hi_slash_body("later", "x", "0")), HI_NOW_MS)
+    let async_reply = bot.handle_http_interaction(mut state, cfg, hi_request(hi_slash_body_id("101", "later", "x", "0")), HI_NOW_MS)
     assert async_reply.status == 500u16 && async_reply.body == ""
     assert http_interaction_error_code(HttpInteractionError.AsyncReplyUnsupported) == "async_reply_unsupported"
 
@@ -290,5 +302,107 @@ test "v019 http app layer verifies served requests and returns pong or callback"
         assert bad_resp.status == 401u16
         assert http.call(http.Method.Get, "/interactions").status == 405u16
         assert http.call(http.Method.Post, "/missing", "", ping_body).status == 404u16
+    }
+}
+
+test "v019 http interaction deduplicates replays and bounds replay retention" {
+    let cfg = hi_config()
+    let bot = Client {}
+    bot.command_typed("count", "Count", hi_count_handler)
+    let state = DispatchState.new()
+    let body = hi_slash_body_id("150", "count", "x", "0")
+    let first = bot.handle_http_interaction(mut state, cfg, hi_request(body.clone()), HI_NOW_MS)
+    assert first.status == 200u16 && first.body.contains("calls:1")
+    // Exact replay within the configured window returns the cached response without invoking the handler.
+    let replay = bot.handle_http_interaction(mut state, cfg, hi_request(body.clone()), HI_NOW_MS + 1_000u64)
+    assert replay.status == 200u16 && replay.body == first.body && replay.body.contains("calls:1")
+    let boundary = bot.handle_http_interaction(mut state, cfg, hi_request(body.clone()), HI_NOW_MS + INTERACTION_HTTP_MAX_SKEW_MS)
+    assert boundary.status == 200u16 && boundary.body == first.body
+    // Past the accepted timestamp window the request is rejected before duplicate lookup.
+    let expired = bot.handle_http_interaction(mut state, cfg, hi_request(body.clone()), HI_NOW_MS + INTERACTION_HTTP_MAX_SKEW_MS + 1_000u64)
+    assert expired.status == 401u16 && expired.body == ""
+
+    // A distinct interaction id still dispatches and observes the single previous side effect.
+    let other_body = hi_slash_body_id("151", "count", "x", "0")
+    let other = bot.handle_http_interaction(mut state, cfg, hi_request(other_body), HI_NOW_MS)
+    assert other.status == 200u16 && other.body.contains("calls:2")
+
+    // An in-flight reservation returns the explicit safe duplicate response (202, empty body).
+    let pending_body = hi_slash_body_id("152", "count", "x", "0")
+    state.http_seen.add_with_value("152", HI_NOW_MS, "pending")
+    let pending = bot.handle_http_interaction(mut state, cfg, hi_request(pending_body), HI_NOW_MS)
+    assert pending.status == INTERACTION_HTTP_DUPLICATE_PENDING_STATUS && pending.body == ""
+    let after_pending = bot.handle_http_interaction(mut state, cfg, hi_request(hi_slash_body_id("153", "count", "x", "0")), HI_NOW_MS)
+    assert after_pending.status == 200u16 && after_pending.body.contains("calls:3")
+
+    // A shorter configured skew window keeps suppression aligned with the accepted replay window.
+    let tight = cfg.with_max_timestamp_skew_ms(1_000u64).with_max_seen_interactions(4u64)
+    let tight_state = DispatchState.new()
+    let tight_body = hi_slash_body_id("160", "count", "x", "0")
+    let tight_first = bot.handle_http_interaction(mut tight_state, tight, hi_request(tight_body.clone()), HI_NOW_MS)
+    assert tight_first.status == 200u16 && tight_first.body.contains("calls:1")
+    let tight_replay = bot.handle_http_interaction(mut tight_state, tight, hi_request(tight_body.clone()), HI_NOW_MS + 1_000u64)
+    assert tight_replay.status == 200u16 && tight_replay.body == tight_first.body
+    let tight_expired = bot.handle_http_interaction(mut tight_state, tight, hi_request(tight_body.clone()), HI_NOW_MS + 1_001u64)
+    assert tight_expired.status == 401u16
+    assert tight_state.http_seen.ids.len() <= 4u64
+}
+
+test "v019 http app layer suppresses sequential and concurrent duplicate requests" {
+    let cfg = hi_config()
+    let bot = Client {}
+    bot.command_typed("count", "Count", hi_count_handler)
+    let body = hi_slash_body_id("170", "count", "x", "0")
+    let req = hi_request_at("0", body)
+    let headers = "X-Signature-Ed25519: ${req.signature}\r\nX-Signature-Timestamp: ${req.timestamp}\r\n"
+    provide { InteractionHttpApp(bot, cfg), std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let first = http.call(http.Method.Post, "/interactions", headers, body)
+        assert first.status == 200u16 && std.text.from_utf8_lossy(first.body.as_bytes()).contains("calls:1")
+        let second = http.call(http.Method.Post, "/interactions", headers, body)
+        let second_text = std.text.from_utf8_lossy(second.body.as_bytes())
+        assert second.status == 200u16 && second_text.contains("calls:1") && !second_text.contains("calls:2")
+
+        // Two worker threads competing to reserve the same interaction id must not both proceed.
+        let shared_seen = std.sync.Shared.new_mutex<InteractionSeen>(InteractionSeen { cap: 8u64, ttl_ms: 5_000u64 })
+        let results = std.sync.Channel.new<bool>(2u64)
+        scope {
+            let t1 = fork {
+                let won = std.sync.Shared.with_mutex<InteractionSeen, bool>(shared_seen, |mut seen: InteractionSeen| -> bool {
+                    if seen.has("190", HI_NOW_MS) { return false }
+                    seen.add_with_value("190", HI_NOW_MS, "pending")
+                    true
+                })
+                let _ = results.try_send(won)
+            }
+            let t2 = fork {
+                let won = std.sync.Shared.with_mutex<InteractionSeen, bool>(shared_seen, |mut seen: InteractionSeen| -> bool {
+                    if seen.has("190", HI_NOW_MS) { return false }
+                    seen.add_with_value("190", HI_NOW_MS, "pending")
+                    true
+                })
+                let _ = results.try_send(won)
+            }
+            let _ = std.tasks.Task.join(move t1)
+            let _ = std.tasks.Task.join(move t2)
+        }
+        let got = std.sync.Channel.into_vec(move results)
+        assert got.len() == 2u64 && (got[0] != got[1])
+        let reserved = std.sync.Shared.with_mutex<InteractionSeen, str>(shared_seen, |mut seen: InteractionSeen| -> str {
+            seen.value("190", HI_NOW_MS) ?? ""
+        })
+        assert reserved == "pending"
+        std.sync.Shared.release_mutex<InteractionSeen>(move shared_seen)
+    }
+}
+
+test "v019 http app layer rejects oversized bodies before request copying" {
+    let cfg = hi_config().with_max_body_bytes(8u64)
+    let bot = Client {}
+    let body = hi_slash_body_id("200", "echo", "x", "0")
+    let req = hi_request_at("0", body)
+    let headers = "X-Signature-Ed25519: ${req.signature}\r\nX-Signature-Timestamp: ${req.timestamp}\r\n"
+    provide { InteractionHttpApp(bot, cfg), std.sys.Clock.Fixed } {
+        let resp = http.call(http.Method.Post, "/interactions", headers, body)
+        assert resp.status == 413u16
     }
 }
