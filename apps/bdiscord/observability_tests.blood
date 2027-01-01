@@ -1,0 +1,155 @@
+namespace bdiscord;
+
+// v0.20.0 second batch: unified runtime observability combines gateway, shard, queue, cache,
+// handler, shutdown and identify-budget diagnostics in bounded secret-free JSON.
+
+test "v020 unified observability combines run metrics cache queue shutdown and handler timing" {
+    let report = RunReport {
+        ok: true,
+        established: true,
+        completion: RUN_COMPLETED,
+        transcript: "gateway ready as secret-user (id 123)\n",
+        metrics: GatewayMetrics { connections: 2u64, ready: 1u64, acks: 3u64, resume_sent: 1u64, resumed: 1u64 },
+        reliability: GatewayReliabilityMetrics {
+            heartbeats_sent: 4u64,
+            heartbeat_acks: 3u64,
+            missed_acks: 1u64,
+            heartbeat_rtt_samples: 3u64,
+            heartbeat_rtt_total_ns: 900u64,
+            heartbeat_rtt_max_ns: 400u64,
+            last_heartbeat_rtt_ns: 200u64,
+            reconnects: 1u64,
+            failures_transport: 1u64,
+        },
+        delivery: DeliveryMetrics { queue_saturated: 2u64, acknowledgements_succeeded: 5u64 },
+        tasks: TaskMetrics { saturated: 1u64, enqueued: 4u64 },
+        effect: EffectMetrics {
+            queue_saturated: 3u64,
+            jobs_enqueued: 6u64,
+            jobs_completed: 5u64,
+            event_queue_dropped: 2u64,
+            event_queue_evicted: 1u64,
+            event_queue_rejected: 1u64,
+            handler_samples: 5u64,
+            handlers_slow: 1u64,
+            handler_total_ms: 80u64,
+            handler_max_ms: 55u64,
+        },
+        background: BackgroundJobMetrics { saturated: 1u64, completed: 2u64 },
+        presence: PresenceMetrics { application: 3u64, outbound_blocked: 1u64, critical: 2u64 },
+        unfinished_jobs: 2u64,
+        unfinished_effect_jobs: 1u64,
+    }
+    let control = RunControl.new()
+    control.configure_shutdown_grace(100u64)
+    let _ = control.stop_with_deadline(1_000_000u64, 100u64)
+    let o = RuntimeObservability.from_run(report, control, 1_050_000u64)
+    let state = StreamState {}
+    let _ = state.configure_cache(GatewayCacheConfig { messages: CachePolicy { cap: 2u64, ttl_ms: 0u64, eviction: .Oldest } })
+    let _ = state.configure_event_queue(EventQueueConfig { cap: 3u64, overflow: .DropNewest })
+    let .Ok(msg) = decode_json(r#"{"id":"10","channel_id":"20","guild_id":"30","author":{"id":"40"},"content":"secret-body-value","timestamp":"2026"}"#) else { assert false; return }
+    let _ = state.ingest("MESSAGE_CREATE", msg, "!", 1u64)
+    let _ = state.events.push(.Event, "MESSAGE_CREATE", "10", 1u64)
+    let _ = state.events.push(.Event, "MESSAGE_CREATE", "11", 2u64)
+    let o = o.attach_stream(state)
+    let text = o.json()
+    let .Ok(v) = decode_json(text) else { assert false; return }
+    assert json_str(v, "schema") == "discord-blood-runtime-diagnostics-v1"
+    let .Some(gw) = json_field(v, "gateway") else { assert false; return }
+    assert json_number(gw, "connections") == "2" && json_number(gw, "acks") == "3"
+    let .Some(rel) = json_field(v, "reliability") else { assert false; return }
+    assert json_number(rel, "reconnects") == "1" && json_number(rel, "heartbeat_rtt_max_ns") == "400"
+    let .Some(hb) = json_field(v, "heartbeat") else { assert false; return }
+    assert json_number(hb, "sent") == "4" && json_number(hb, "rtt_avg_ns") == "300" && json_number(hb, "rtt_max_ns") == "400"
+    let .Some(q) = json_field(v, "queues") else { assert false; return }
+    assert json_number(q, "delivery_saturated") == "2" && json_number(q, "effect_saturated") == "3"
+    let .Some(hq) = json_field(q, "handler_queue") else { assert false; return }
+    assert json_number(hq, "dropped") == "2" && json_number(hq, "evicted") == "1" && json_number(hq, "rejected") == "1"
+    let .Some(sq) = json_field(q, "stream_queue") else { assert false; return }
+    assert json_number(sq, "capacity") == "3" && json_number(sq, "depth") == "2" && json_number(sq, "high_water") == "2"
+    let .Some(handler) = json_field(v, "handler") else { assert false; return }
+    assert json_number(handler, "samples") == "5" && json_number(handler, "slow") == "1" && json_number(handler, "max_ms") == "55"
+    let .Some(cache) = json_field(v, "cache") else { assert false; return }
+    assert json_bool(cache, "available")
+    let .Some(stats) = json_field(cache, "stats") else { assert false; return }
+    let .Some(caches) = json_field(stats, "caches") else { assert false; return }
+    let .Some(messages) = json_field(caches, "messages") else { assert false; return }
+    assert json_number(messages, "entries") == "1" && json_number(messages, "cap") == "2"
+    let .Some(shutdown) = json_field(v, "shutdown") else { assert false; return }
+    assert json_bool(shutdown, "requested") && !json_bool(shutdown, "expired")
+    let .Some(unfinished) = json_field(shutdown, "unfinished") else { assert false; return }
+    assert json_number(unfinished, "jobs") == "2" && json_number(unfinished, "effect_jobs") == "1"
+    assert !text.contains("secret-user") && !text.contains("secret-body-value") && !text.contains("transcript") && !text.contains("token")
+    assert text.len() < 8_192u64
+}
+
+test "v020 unified observability aggregates supervisor health rolling budget and reliability" {
+    let r0 = RunReport {
+        ok: true,
+        established: true,
+        completion: RUN_COMPLETED,
+        metrics: GatewayMetrics { connections: 2u64, ready: 2u64 },
+        reliability: GatewayReliabilityMetrics { heartbeats_sent: 2u64, heartbeat_acks: 2u64, duplicate_events: 1u64 },
+        unfinished_jobs: 1u64,
+    }
+    let r1 = RunReport {
+        ok: true,
+        established: true,
+        completion: RUN_COMPLETED,
+        metrics: GatewayMetrics { connections: 1u64, ready: 1u64, resumed: 1u64 },
+        reliability: GatewayReliabilityMetrics { heartbeats_sent: 1u64, heartbeat_acks: 1u64, reconnects: 1u64, heartbeat_rtt_samples: 1u64, heartbeat_rtt_total_ns: 100u64, heartbeat_rtt_max_ns: 100u64 },
+        unfinished_effect_jobs: 2u64,
+    }
+    let shards: Vec<ShardReport> = [
+        ShardReport { shard_id: 0u64, attempts: 1u64, report: r0 },
+        ShardReport { shard_id: 1u64, attempts: 2u64, report: r1 },
+    ]
+    let summary = aggregate_shard_reports(mut shards)
+    summary.rolling = RollingRestartExecutionReport { enabled: true, ok: true, shard_count: 2u64, batches_planned: 2u64, batches_completed: 2u64, restarts_requested: 2u64, restarts_ready: 2u64 }
+    summary.identify_budget = IdentifyBudgetSnapshot { remaining: 1u64, max_concurrency: 2u64, generation: 6u64, next_slot_ms: 5100u64 }
+    summary.effect = EffectMetrics { queue_saturated: 4u64, event_queue_dropped: 2u64, handler_samples: 3u64, handlers_slow: 1u64, handler_total_ms: 30u64, handler_max_ms: 20u64 }
+    let control = RunControl.new()
+    let _ = control.stop()
+    let o = RuntimeObservability.from_supervisor(summary, control, 500u64)
+    let text = o.json()
+    let .Ok(v) = decode_json(text) else { assert false; return }
+    let .Some(rel) = json_field(v, "reliability") else { assert false; return }
+    assert json_number(rel, "heartbeats_sent") == "3" && json_number(rel, "heartbeat_acks") == "3"
+    assert json_number(rel, "duplicate_events") == "1" && json_number(rel, "reconnects") == "1"
+    let .Some(health) = json_field(v, "health") else { assert false; return }
+    let .List { items } = health else { assert false; return }
+    assert items.len() == 2u64 && json_number(v, "health_count") == "2"
+    let .Some(rolling) = json_field(v, "rolling") else { assert false; return }
+    assert json_bool(rolling, "enabled") && json_bool(rolling, "ok") && json_number(rolling, "batches_completed") == "2"
+    let .Some(budget) = json_field(v, "identify_budget") else { assert false; return }
+    assert json_number(budget, "remaining") == "1" && json_number(budget, "generation") == "6"
+    let .Some(queues) = json_field(v, "queues") else { assert false; return }
+    assert json_number(queues, "effect_saturated") == "4"
+    let .Some(handler) = json_field(v, "handler") else { assert false; return }
+    assert json_number(handler, "samples") == "3" && json_number(handler, "slow") == "1"
+    let .Some(shutdown) = json_field(v, "shutdown") else { assert false; return }
+    assert json_bool(shutdown, "requested")
+    let .Some(unfinished) = json_field(shutdown, "unfinished") else { assert false; return }
+    assert json_number(unfinished, "jobs") == "1" && json_number(unfinished, "effect_jobs") == "2"
+    let .Some(cache) = json_field(v, "cache") else { assert false; return }
+    assert !json_bool(cache, "available")
+    assert !text.contains("transcript") && !text.contains("token") && !text.contains("session_id")
+}
+
+test "v020 unified observability JSON is bounded and secret-free for maximum shards" {
+    let health: Vec<ShardHealth> = []
+    for i in 0..64u64 {
+        health.push(ShardHealth { shard_id: i, state: .Ready, healthy: true, established: true, attempts: 2u64, restarts: 1u64, failure_class: "", completion: RUN_COMPLETED })
+    }
+    let o = RuntimeObservability.new()
+    o.health = health
+    let cache = GatewayCache {}
+    o.cache = .Some(cache.stats())
+    let text = o.json()
+    let .Ok(v) = decode_json(text) else { assert false; return }
+    let .Some(list) = json_field(v, "health") else { assert false; return }
+    let .List { items } = list else { assert false; return }
+    assert items.len() == 64u64 && json_number(v, "health_count") == "64"
+    assert text.len() < 32_768u64
+    assert !text.contains("token") && !text.contains("transcript") && !text.contains("secret")
+}
