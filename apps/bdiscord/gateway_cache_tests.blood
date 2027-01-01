@@ -99,6 +99,50 @@ test "v019 gateway cache deletion and member removal clean scoped state across g
     assert state.cached_guild("1") is .None && state.cached_message("4", "11") is .None
 }
 
+test "v019 gateway cache deletes scoped messages after channel and thread eviction" {
+    let state = StreamState {}
+    let _ = state.gcc_ingest_json("GUILD_CREATE", r#"{"id":"1","name":"One","owner_id":"9","channels":[{"id":"2","guild_id":"1","name":"parent","type":0},{"id":"4","guild_id":"1","name":"other","type":0}],"roles":[],"members":[]}"#, 1u64)
+    let _ = state.gcc_ingest_json("GUILD_CREATE", r#"{"id":"5","name":"Two","owner_id":"9","channels":[{"id":"6","guild_id":"5","name":"second","type":0}],"roles":[],"members":[]}"#, 1u64)
+    let _ = state.gcc_ingest_json("THREAD_CREATE", r#"{"id":"20","guild_id":"1","parent_id":"2","name":"child","type":11}"#, 2u64)
+    let _ = state.gcc_ingest_json("MESSAGE_CREATE", r#"{"id":"10","channel_id":"2","guild_id":"1","author":{"id":"3"},"content":"parent","timestamp":"2026"}"#, 2u64)
+    let _ = state.gcc_ingest_json("MESSAGE_CREATE", r#"{"id":"11","channel_id":"4","guild_id":"1","author":{"id":"3"},"content":"sibling","timestamp":"2026"}"#, 2u64)
+    let _ = state.gcc_ingest_json("MESSAGE_CREATE", r#"{"id":"21","channel_id":"20","guild_id":"1","author":{"id":"3"},"content":"thread","timestamp":"2026"}"#, 2u64)
+    let _ = state.gcc_ingest_json("MESSAGE_CREATE", r#"{"id":"12","channel_id":"6","guild_id":"5","author":{"id":"3"},"content":"other guild","timestamp":"2026"}"#, 2u64)
+
+    // Evict the original thread and channel snapshots while messages remain cached.
+    for i in 0..520u64 {
+        let thread_raw = "{\"id\":\"${3000u64 + i}\",\"guild_id\":\"1\",\"parent_id\":\"9\",\"name\":\"flood\",\"type\":11}"
+        let .Ok(td) = decode_json(thread_raw) else { assert false; return }
+        let _ = state.ingest("THREAD_CREATE", td, "!", 10u64)
+        let chan_raw = "{\"id\":\"${4000u64 + i}\",\"guild_id\":\"1\",\"name\":\"flood\",\"type\":0}"
+        let .Ok(cd) = decode_json(chan_raw) else { assert false; return }
+        let _ = state.ingest("CHANNEL_CREATE", cd, "!", 10u64)
+    }
+    assert state.cached_thread("1", "20") is .None
+    assert state.cached_channel("1", "2") is .None && state.cached_channel("1", "4") is .None
+    assert state.cached_message("2", "10") is .Some(_)
+    assert state.cached_message("4", "11") is .Some(_)
+    assert state.cached_message("20", "21") is .Some(_)
+    assert state.cached_message("6", "12") is .Some(_)
+
+    // Parent channel deletion removes its messages and evicted child-thread messages without
+    // touching a sibling channel in the same guild or another guild.
+    let _ = state.gcc_ingest_json("CHANNEL_DELETE", r#"{"id":"2","guild_id":"1"}"#, 20u64)
+    assert state.cached_message("2", "10") is .None
+    assert state.cached_message("20", "21") is .None
+    assert state.cached_message("4", "11") is .Some(_)
+    assert state.cached_message("6", "12") is .Some(_)
+
+    // Guild deletion removes cached messages even when their channel snapshot was evicted,
+    // while preserving another guild's messages and bounded cache sizes.
+    let _ = state.gcc_ingest_json("GUILD_DELETE", r#"{"id":"1"}"#, 21u64)
+    assert state.cached_message("4", "11") is .None
+    assert state.cached_message("6", "12") is .Some(_)
+    assert state.cached_guild("5") is .Some(_)
+    assert state.cache.messages.entries.len() <= 512u64
+    assert state.cache.channels.entries.len() <= 512u64 && state.cache.threads.entries.len() <= 512u64
+}
+
 test "v019 gateway cache stays bounded and unknown payload retention is bounded" {
     let state = StreamState {}
     assert state.cache.guilds.cap == 128u64 && state.cache.channels.cap == 512u64 && state.cache.roles.cap == 512u64

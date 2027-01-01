@@ -651,6 +651,62 @@ priv fn ge_remove_threads_for_parent(mut c: GatewayCache, guild: str, parent: st
     }
 }
 
+/// Attach internal guild/parent scope to cached message JSON so scoped deletion still works
+/// after channel or thread snapshots have been evicted independently.
+priv fn ge_scoped_message_json(d: std.json.Value, guild: str, parent: str) -> str {
+    let encoded = d.encode()
+    if encoded.len() < 2u64 || encoded.byte(encoded.len() - 1u64) != '}' { return encoded }
+    let out = std.text.with_capacity(encoded.len() + 96u64)
+    out.push(encoded[0..encoded.len() - 1u64].clone())
+    out.push(",\"__bd_guild\":${json_string(guild)},\"__bd_parent\":${json_string(parent)}}")
+    out
+}
+
+priv fn ge_message_parent(c: GatewayCache, now: u64, guild: str, channel: str) -> str {
+    if valid_id(guild) && valid_id(channel) {
+        if c.threads.get(ge_key("t", guild, channel), now) is .Some(body) {
+            let .Ok(v) = decode_json(body) else { return channel.clone() }
+            let parent = json_str(v, "parent_id")
+            if valid_id(parent) { return parent }
+        }
+    }
+    channel.clone()
+}
+
+priv fn ge_message_guild(body: str) -> str {
+    let .Ok(v) = decode_json(body) else { return "" }
+    let scoped = json_str(v, "__bd_guild")
+    if scoped.len() > 0u64 { return scoped }
+    json_str(v, "guild_id")
+}
+
+priv fn ge_remove_messages_for_parent(mut c: GatewayCache, guild: str, parent: str) {
+    let kept: Vec<CacheEntry> = []
+    for item in c.messages.entries.view_of() {
+        let .Ok(v) = decode_json(item.value) else {
+            kept.push(item.clone())
+            continue
+        }
+        let msg_guild = ge_message_guild(item.value)
+        let in_guild = msg_guild == guild || msg_guild.len() == 0u64
+        let msg_channel = json_str(v, "channel_id")
+        let msg_parent = json_str(v, "__bd_parent")
+        let belongs = msg_channel == parent || (msg_parent.len() > 0u64 && msg_parent == parent)
+        if in_guild && belongs { continue }
+        kept.push(item.clone())
+    }
+    c.messages.entries = kept
+}
+
+priv fn ge_remove_messages_for_guild(mut cache: Cache, guild: str) {
+    let kept: Vec<CacheEntry> = []
+    for item in cache.entries.view_of() {
+        if ge_message_guild(item.value) == guild { continue }
+        kept.push(item.clone())
+    }
+    cache.entries = kept
+}
+
 priv fn ge_remove_voice_states_for_channel(mut cache: Cache, channel: str) {
     let kept: Vec<CacheEntry> = []
     for item in cache.entries.view_of() {
@@ -673,6 +729,9 @@ priv fn ge_remove_guild(mut c: GatewayCache, guild: str) {
     for i in 0..channel_ids.len() {
         ge_cache_remove_prefix(mut c.messages, "msg:${channel_ids[i]}:")
     }
+    // Also scan message scope values so evicted channel/thread snapshots cannot leave stale
+    // messages for the deleted guild behind.
+    ge_remove_messages_for_guild(mut c.messages, guild)
     let _ = c.guilds.remove(ge_key("g", "", guild))
     ge_cache_remove_scope(mut c.channels, guild)
     ge_cache_remove_scope(mut c.threads, guild)
@@ -758,6 +817,7 @@ pub fn GatewayCache.apply(mut c: GatewayCache, t: str, d: std.json.Value, e: Eve
             let _ = c.channels.remove(ge_key("c", e.guild, e.channel))
             ge_cache_remove_prefix(mut c.messages, "msg:${e.channel}:")
             ge_remove_threads_for_parent(mut c, e.guild, e.channel)
+            ge_remove_messages_for_parent(mut c, e.guild, e.channel)
             ge_remove_voice_states_for_channel(mut c.voice_states, e.channel)
         }
         return
@@ -846,12 +906,21 @@ pub fn GatewayCache.apply(mut c: GatewayCache, t: str, d: std.json.Value, e: Eve
         return
     }
     if t == "MESSAGE_CREATE" {
-        if valid_id(e.channel) && valid_id(e.id) { c.messages.put(ge_key("msg", e.channel, e.id), d.encode(), now) }
+        if valid_id(e.channel) && valid_id(e.id) {
+            let parent = ge_message_parent(c, now, e.guild, e.channel)
+            c.messages.put(ge_key("msg", e.channel, e.id), ge_scoped_message_json(d, e.guild, parent), now)
+        }
         return
     }
     if t == "MESSAGE_UPDATE" {
         if valid_id(e.channel) && valid_id(e.id) {
-            ge_put_merged(mut c.messages, ge_key("msg", e.channel, e.id), d, now)
+            let key = ge_key("msg", e.channel, e.id)
+            if c.messages.get(key.clone(), now) is .Some(_) {
+                ge_put_merged(mut c.messages, key, d, now)
+            } else {
+                let parent = ge_message_parent(c, now, e.guild, e.channel)
+                c.messages.put(key, ge_scoped_message_json(d, e.guild, parent), now)
+            }
         }
         return
     }
