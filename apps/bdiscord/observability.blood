@@ -13,20 +13,23 @@ pub struct RuntimeQueueMetrics {
     pub handler_dropped: u64 = 0u64,
     pub handler_evicted: u64 = 0u64,
     pub handler_rejected: u64 = 0u64,
+    pub handler_cancelled: u64 = 0u64,
+    pub handler_discarded: u64 = 0u64,
     pub stream_capacity: u64 = 0u64,
     pub stream_depth: u64 = 0u64,
     pub stream_high_water: u64 = 0u64,
     pub stream_saturated: bool = false,
     pub stream_dropped: u64 = 0u64,
     pub stream_evicted: u64 = 0u64,
+    pub stream_evicted_control: u64 = 0u64,
     pub stream_rejected: u64 = 0u64,
 }
 
 pub fn RuntimeQueueMetrics.json(q: RuntimeQueueMetrics) -> str {
-    let out: str = std.text.with_capacity(320u64)
+    let out: str = std.text.with_capacity(384u64)
     out.push("{\"delivery_saturated\":${q.delivery_saturated},\"effect_saturated\":${q.effect_saturated},\"task_saturated\":${q.task_saturated},\"background_saturated\":${q.background_saturated}")
-    out.push(",\"handler_queue\":{\"dropped\":${q.handler_dropped},\"evicted\":${q.handler_evicted},\"rejected\":${q.handler_rejected}}")
-    out.push(",\"stream_queue\":{\"capacity\":${q.stream_capacity},\"depth\":${q.stream_depth},\"high_water\":${q.stream_high_water},\"saturated\":${if q.stream_saturated { "true" } else { "false" }},\"dropped\":${q.stream_dropped},\"evicted\":${q.stream_evicted},\"rejected\":${q.stream_rejected}}")
+    out.push(",\"handler_queue\":{\"dropped\":${q.handler_dropped},\"evicted\":${q.handler_evicted},\"rejected\":${q.handler_rejected},\"cancelled\":${q.handler_cancelled},\"discarded\":${q.handler_discarded}}")
+    out.push(",\"stream_queue\":{\"capacity\":${q.stream_capacity},\"depth\":${q.stream_depth},\"high_water\":${q.stream_high_water},\"saturated\":${if q.stream_saturated { "true" } else { "false" }},\"dropped\":${q.stream_dropped},\"evicted\":${q.stream_evicted},\"evicted_control\":${q.stream_evicted_control},\"rejected\":${q.stream_rejected}}")
     out.push("}")
     out
 }
@@ -75,6 +78,8 @@ priv fn obs_queue_from_metrics(d: DeliveryMetrics, e: EffectMetrics, t: TaskMetr
         handler_dropped: e.event_queue_dropped,
         handler_evicted: e.event_queue_evicted,
         handler_rejected: e.event_queue_rejected,
+        handler_cancelled: e.event_queue_cancelled,
+        handler_discarded: e.event_queue_discarded,
     }
 }
 
@@ -86,6 +91,7 @@ pub fn RuntimeObservability.from_run(report: RunReport, control: RunControl, now
         unfinished_acks: report.unfinished_acks,
         unfinished_effect_jobs: report.unfinished_effect_jobs,
         unfinished_background_jobs: report.unfinished_background_jobs,
+        worker_failed: report.worker_failed,
     }, now_ns)
     RuntimeObservability {
         gateway_metrics: report.metrics,
@@ -108,6 +114,7 @@ pub fn RuntimeObservability.from_supervisor(report: ShardSupervisorReport, contr
     let unfinished_acks = 0u64
     let unfinished_effect = 0u64
     let unfinished_background = 0u64
+    let worker_failed = false
     for i in 0..report.shards.len() {
         let sr = report.shards[i].clone()
         reliability = reliability.merge(sr.report.reliability.clone())
@@ -115,12 +122,14 @@ pub fn RuntimeObservability.from_supervisor(report: ShardSupervisorReport, contr
         unfinished_acks += sr.report.unfinished_acks
         unfinished_effect += sr.report.unfinished_effect_jobs
         unfinished_background += sr.report.unfinished_background_jobs
+        if sr.report.worker_failed { worker_failed = true }
     }
     let shutdown = shutdown_report_from_run(control, RunReport {
         unfinished_jobs: unfinished_jobs,
         unfinished_acks: unfinished_acks,
         unfinished_effect_jobs: unfinished_effect,
         unfinished_background_jobs: unfinished_background,
+        worker_failed: worker_failed,
     }, now_ns)
     let q = obs_queue_from_metrics(report.delivery, report.effect.clone(), report.tasks, report.background.clone())
     RuntimeObservability {
@@ -148,6 +157,7 @@ pub fn RuntimeObservability.attach_event_queue(mut o: RuntimeObservability, q: B
     o.queues.stream_saturated = q.items.len() >= q.config.cap && q.config.cap > 0u64
     o.queues.stream_dropped = q.dropped_newest
     o.queues.stream_evicted = q.evicted_oldest + q.evicted_priority
+    o.queues.stream_evicted_control = q.evicted_control
     o.queues.stream_rejected = q.rejected
     o.clone()
 }
@@ -177,7 +187,7 @@ pub fn RuntimeObservability.json(o: RuntimeObservability) -> str {
     out.push(",\"heartbeat\":{\"sent\":${o.gateway.heartbeats_sent},\"acks\":${o.gateway.heartbeat_acks},\"missed\":${o.gateway.missed_acks},\"rtt_samples\":${o.gateway.heartbeat_rtt_samples},\"rtt_avg_ns\":${hb_avg},\"rtt_max_ns\":${o.gateway.heartbeat_rtt_max_ns},\"rtt_last_ns\":${o.gateway.last_heartbeat_rtt_ns}}")
     out.push(",\"delivery\":{\"acknowledgements_succeeded\":${o.delivery.acknowledgements_succeeded},\"acknowledgements_failed\":${o.delivery.acknowledgements_failed},\"deliveries_succeeded\":${o.delivery.deliveries_succeeded},\"deliveries_failed\":${o.delivery.deliveries_failed},\"rate_limited\":${o.delivery.rate_limited},\"queue_saturated\":${o.delivery.queue_saturated},\"expired_jobs\":${o.delivery.expired_jobs},\"duplicate_interactions\":${o.delivery.duplicate_interactions}}")
     out.push(",\"tasks\":{\"due\":${o.tasks.due},\"enqueued\":${o.tasks.enqueued},\"skipped\":${o.tasks.skipped},\"saturated\":${o.tasks.saturated},\"cancelled\":${o.tasks.cancelled},\"finished\":${o.tasks.finished},\"timed_out\":${o.tasks.timed_out}}")
-    out.push(",\"effect\":{\"jobs_enqueued\":${o.effect.jobs_enqueued},\"jobs_completed\":${o.effect.jobs_completed},\"jobs_failed\":${o.effect.jobs_failed},\"jobs_timed_out\":${o.effect.jobs_timed_out},\"jobs_cancelled\":${o.effect.jobs_cancelled},\"queue_saturated\":${o.effect.queue_saturated},\"ack_deferred\":${o.effect.ack_deferred},\"ack_immediate\":${o.effect.ack_immediate},\"ack_failed\":${o.effect.ack_failed},\"authorization_denied\":${o.effect.authorization_denied},\"cooldown_denied\":${o.effect.cooldown_denied},\"ownership_denied\":${o.effect.ownership_denied},\"middleware_denied\":${o.effect.middleware_denied},\"rest_confirmed_success\":${o.effect.rest_confirmed_success},\"rest_confirmed_failure\":${o.effect.rest_confirmed_failure},\"rest_ambiguous\":${o.effect.rest_ambiguous},\"rest_not_sent\":${o.effect.rest_not_sent},\"event_queue_dropped\":${o.effect.event_queue_dropped},\"event_queue_evicted\":${o.effect.event_queue_evicted},\"event_queue_rejected\":${o.effect.event_queue_rejected}}")
+    out.push(",\"effect\":{\"jobs_enqueued\":${o.effect.jobs_enqueued},\"jobs_completed\":${o.effect.jobs_completed},\"jobs_failed\":${o.effect.jobs_failed},\"jobs_timed_out\":${o.effect.jobs_timed_out},\"jobs_cancelled\":${o.effect.jobs_cancelled},\"queue_saturated\":${o.effect.queue_saturated},\"ack_deferred\":${o.effect.ack_deferred},\"ack_immediate\":${o.effect.ack_immediate},\"ack_failed\":${o.effect.ack_failed},\"authorization_denied\":${o.effect.authorization_denied},\"cooldown_denied\":${o.effect.cooldown_denied},\"ownership_denied\":${o.effect.ownership_denied},\"middleware_denied\":${o.effect.middleware_denied},\"rest_confirmed_success\":${o.effect.rest_confirmed_success},\"rest_confirmed_failure\":${o.effect.rest_confirmed_failure},\"rest_ambiguous\":${o.effect.rest_ambiguous},\"rest_not_sent\":${o.effect.rest_not_sent},\"event_queue_dropped\":${o.effect.event_queue_dropped},\"event_queue_evicted\":${o.effect.event_queue_evicted},\"event_queue_rejected\":${o.effect.event_queue_rejected},\"event_queue_cancelled\":${o.effect.event_queue_cancelled},\"event_queue_discarded\":${o.effect.event_queue_discarded}}")
     out.push(",\"handler\":{\"samples\":${o.effect.handler_samples},\"slow\":${o.effect.handlers_slow},\"total_ms\":${o.effect.handler_total_ms},\"max_ms\":${o.effect.handler_max_ms}}")
     out.push(",\"background\":{\"scheduled\":${o.background.scheduled},\"started\":${o.background.started},\"completed\":${o.background.completed},\"skipped\":${o.background.skipped},\"failed\":${o.background.failed},\"ambiguous\":${o.background.ambiguous},\"cancelled\":${o.background.cancelled},\"timed_out\":${o.background.timed_out},\"saturated\":${o.background.saturated},\"coalesced\":${o.background.coalesced},\"persist_failed\":${o.background.persist_failed},\"restored\":${o.background.restored}}")
     out.push(",\"presence\":${o.presence.json()}")
