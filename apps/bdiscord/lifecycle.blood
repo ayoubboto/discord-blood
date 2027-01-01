@@ -115,6 +115,10 @@ pub struct RunControl {
     priv flag: std.sync.Atomic<u64>,
     priv grace_ms: std.sync.Atomic<u64>,
     priv deadline_ns: std.sync.Atomic<u64>,
+    /// Monotonic time captured by the first shutdown request (stop_with_deadline or arming).
+    priv started_ns: std.sync.Atomic<u64>,
+    /// Short critical-section lock serializing stop/grace/deadline accounting transitions.
+    priv transition_lock: std.sync.Atomic<u64>,
 }
 
 pub fn RunControl.new() -> RunControl {
@@ -122,31 +126,62 @@ pub fn RunControl.new() -> RunControl {
         flag: std.sync.Atomic.new<u64>(0u64),
         grace_ms: std.sync.Atomic.new<u64>(5_000u64),
         deadline_ns: std.sync.Atomic.new<u64>(0u64),
+        started_ns: std.sync.Atomic.new<u64>(0u64),
+        transition_lock: std.sync.Atomic.new<u64>(0u64),
     }
+}
+
+priv fn rc_lock(c: RunControl) {
+    while true {
+        let (old, _) = c.transition_lock.compare_exchange(0u64, 1u64, std.sync.Ordering.Acquire, std.sync.Ordering.Acquire)
+        if old == 0u64 { return }
+    }
+}
+
+priv fn rc_unlock(c: RunControl) {
+    c.transition_lock.store(0u64, std.sync.Ordering.Release)
 }
 
 /// Request a graceful stop. Returns true only for the first request.
 pub fn RunControl.stop(c: RunControl) -> bool {
-    let (old, _) = c.flag.compare_exchange(0u64, 1u64, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
-    old == 0u64
+    rc_lock(c)
+    let first = c.flag.load(std.sync.Ordering.Acquire) == 0u64
+    if first { c.flag.store(1u64, std.sync.Ordering.Release) }
+    rc_unlock(c)
+    first
 }
 
-/// Request a graceful stop with an explicit bounded deadline starting at `now_ns`.
+/// Request a graceful stop with an explicit bounded deadline starting at `now_ns`. The first
+/// shutdown request captures grace and start time atomically; later calls cannot overwrite the
+/// armed deadline/grace or the recorded start time.
 pub fn RunControl.stop_with_deadline(c: RunControl, now_ns: u64, grace_ms: u64) -> bool {
     let ms = if grace_ms > 60_000u64 { 60_000u64 } else { grace_ms }
-    let (old, _) = c.flag.compare_exchange(0u64, 1u64, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
-    c.grace_ms.store(ms, std.sync.Ordering.Release)
-    let delta = ms * 1_000_000u64
-    let deadline = if now_ns > std.u64.MAX - delta { std.u64.MAX } else { now_ns + delta }
-    let _ = c.deadline_ns.compare_exchange(0u64, deadline, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
-    old == 0u64
+    rc_lock(c)
+    let first = c.flag.load(std.sync.Ordering.Acquire) == 0u64
+    if first { c.flag.store(1u64, std.sync.Ordering.Release) }
+    if c.deadline_ns.load(std.sync.Ordering.Acquire) == 0u64 {
+        c.grace_ms.store(ms, std.sync.Ordering.Release)
+        if c.started_ns.load(std.sync.Ordering.Acquire) == 0u64 {
+            c.started_ns.store(now_ns, std.sync.Ordering.Release)
+        }
+        let delta = ms * 1_000_000u64
+        let deadline = if now_ns > std.u64.MAX - delta { std.u64.MAX } else { now_ns + delta }
+        c.deadline_ns.store(deadline, std.sync.Ordering.Release)
+    }
+    rc_unlock(c)
+    first
 }
 
 /// Sets the default shutdown grace used when a later `stop` is observed. Values above the
-/// 60-second SDK bound are clamped; values of zero mean immediate expiry once stopping.
+/// 60-second SDK bound are clamped; values of zero mean immediate expiry once stopping. Once a
+/// stop/deadline has been recorded, grace is immutable so accounting cannot drift.
 pub fn RunControl.configure_shutdown_grace(c: RunControl, grace_ms: u64) {
     let ms = if grace_ms > 60_000u64 { 60_000u64 } else { grace_ms }
-    c.grace_ms.store(ms, std.sync.Ordering.Release)
+    rc_lock(c)
+    if c.flag.load(std.sync.Ordering.Acquire) == 0u64 && c.deadline_ns.load(std.sync.Ordering.Acquire) == 0u64 && c.started_ns.load(std.sync.Ordering.Acquire) == 0u64 {
+        c.grace_ms.store(ms, std.sync.Ordering.Release)
+    }
+    rc_unlock(c)
 }
 
 pub fn RunControl.grace_ms(c: RunControl) -> u64 {
@@ -157,15 +192,30 @@ pub fn RunControl.deadline_ns(c: RunControl) -> u64 {
     c.deadline_ns.load(std.sync.Ordering.Acquire)
 }
 
-/// Arms the shutdown deadline at `now_ns` the first time a stopping control is observed.
+/// Monotonic start time of the first shutdown request/deadline arm, or 0 before stopping.
+pub fn RunControl.started_ns(c: RunControl) -> u64 {
+    c.started_ns.load(std.sync.Ordering.Acquire)
+}
+
+/// Arms the shutdown deadline at `now_ns` the first time a stopping control is observed. The
+/// recorded grace at arm time determines the deadline and start time; repeated arm calls keep
+/// the first deadline unchanged.
 pub fn RunControl.arm_shutdown(c: RunControl, now_ns: u64) -> u64 {
+    rc_lock(c)
     let existing = c.deadline_ns.load(std.sync.Ordering.Acquire)
-    if existing != 0u64 { return existing }
+    if existing != 0u64 {
+        rc_unlock(c)
+        return existing
+    }
     let ms = c.grace_ms.load(std.sync.Ordering.Acquire)
+    if c.started_ns.load(std.sync.Ordering.Acquire) == 0u64 {
+        c.started_ns.store(now_ns, std.sync.Ordering.Release)
+    }
     let delta = ms * 1_000_000u64
     let deadline = if now_ns > std.u64.MAX - delta { std.u64.MAX } else { now_ns + delta }
-    let _ = c.deadline_ns.compare_exchange(0u64, deadline, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
-    c.deadline_ns.load(std.sync.Ordering.Acquire)
+    c.deadline_ns.store(deadline, std.sync.Ordering.Release)
+    rc_unlock(c)
+    deadline
 }
 
 pub fn RunControl.is_stopping(c: RunControl) -> bool {

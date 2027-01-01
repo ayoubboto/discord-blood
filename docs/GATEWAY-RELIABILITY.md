@@ -21,8 +21,19 @@ Existing public entry points and `RunReport` fields remain compatible.
 | `Graceful` | Intentional cooperative shutdown close | No |
 
 `classify_close_failure`, `classify_transport_failure` and `classify_disconnect_reason`
-are pure and deterministic. `GatewaySession.note_disconnect` records the class in the
-run's reliability snapshot without storing peer text, URLs, tokens or identifiers.
+are pure and deterministic and are wired into the live Gateway paths:
+
+- The socket loop calls `classify_transport_failure` for every non-timeout transport error.
+  Protocol errors set the protocol disconnect path and increment `failures_protocol`; fatal
+  errors set fatal state; other transport/closed-socket errors increment transport failure
+  counters. Ordinary read timeouts continue without counting a disconnect.
+- Close frames are classified through `classify_close_failure` when disconnect counters are
+  recorded: fatal codes increment `failures_fatal`, protocol close codes 4001/4002/4003/4005
+  use the protocol disconnect path and increment `failures_protocol`, and fresh-session
+  closes (4007/4009/1000/1001) increment `failures_invalid_session`. Existing close-reason and
+  session-clearing behavior is preserved.
+- `GatewaySession.note_disconnect` records the class in the run's reliability snapshot
+  without storing peer text, URLs, tokens or identifiers.
 
 ## Heartbeat scheduling and acknowledgements
 
@@ -38,6 +49,17 @@ When the loop detects that a due heartbeat was not acknowledged, it calls
 abnormal-close reconnect path resumes the session where Discord permits. A failed dial
 increments `connect_failures` and the transport failure counter.
 
+`heartbeats_sent` counts heartbeat send attempts (including a send that later fails in the
+transport), and RTT samples pair an ACK with the most recently sent outstanding heartbeat. A
+server-requested immediate opcode-1 heartbeat while another ACK is outstanding updates the
+pending send time; `heartbeat_acks` still counts every received ACK, while RTT reflects the
+latest send/ACK pair rather than a queue of concurrent sends.
+
+`GatewayReliabilityMetrics.merge` adds counters and takes maxima for peak values, but only
+replaces `last_heartbeat_rtt_ns` / `last_ready_latency_ns` when the incoming snapshot has at
+least one heartbeat RTT / ready-latency sample, so aggregating an empty shard does not erase a
+valid last value from another shard.
+
 ## Reconnection backoff with jitter
 
 `ReconnectBackoffPolicy` provides bounded exponential backoff (`base_ms` 1 s, cap 10 s by
@@ -49,10 +71,16 @@ default) with deterministic caller-seeded jitter modes:
 - `None`: deterministic raw delay
 
 `reconnect_wait_ms(backoff_ms, seed)` preserves the historical loop timing while exposing
-it as a tested pure function. The Gateway loop records every scheduled retry in
-`reconnects`, `backoff_sleeps` and `backoff_total_ms`. `GatewaySession.clear_session` and
-the existing close-code table continue to drop resumable state only for 4007/4009 and
-1000/1001.
+it as a tested pure function.
+
+**Runtime integration note:** the live Gateway loop uses the historical `next_backoff`
+curve (1 s -> 2 s -> 4 s -> 8 s -> 10 s cap) and `reconnect_wait_ms` (25% subtractive
+jitter, equivalent to `ReconnectBackoffPolicy` `Quarter`). `ReconnectBackoffPolicy` modes
+(`None`/`Equal`/`Full`) are pure opt-in helpers for custom launchers and are not currently
+selectable through `ClientConfig`; the loop does not silently switch policies. The loop
+records every scheduled retry in `reconnects`, `backoff_sleeps` and `backoff_total_ms`.
+`GatewaySession.clear_session` and the existing close-code table continue to drop resumable
+state only for 4007/4009 and 1000/1001.
 
 ## Session lifecycle and duplicates
 
