@@ -84,6 +84,8 @@ priv struct GatewayBridgeState {
     outbound: Vec<str> = [],
     voice_events: Vec<GatewayVoiceEvent> = [],
     dropped_outbound: u64 = 0u64,
+    ambiguous_outbound: u64 = 0u64,
+    requeued_outbound: u64 = 0u64,
     dropped_voice_events: u64 = 0u64,
     enqueued_outbound: u64 = 0u64,
     delivered_voice_events: u64 = 0u64,
@@ -180,6 +182,53 @@ pub fn GatewayBridge.take_outbound_limited(b: GatewayBridge, max: u64) -> Vec<st
     })
 }
 
+/// Requeues never-attempted frames at the front of the bounded outbound queue in their original
+/// order. Frames already queued stay behind them; if concurrent traffic filled the queue, the
+/// oldest requeued frames are kept and dropped newer frames are counted in `dropped_outbound`.
+/// Returns how many of `frames` were requeued.
+pub fn GatewayBridge.requeue_outbound_front(b: GatewayBridge, frames: Vec<str>) -> u64 {
+    if frames.len() == 0u64 { return 0u64 }
+    std.sync.Shared.with_mutex<GatewayBridgeState, u64>(b.state, |mut s: GatewayBridgeState| -> u64 {
+        let combined: Vec<str> = []
+        let requeued: u64 = 0u64
+        for f in frames.view_of() {
+            if combined.len() < GATEWAY_BRIDGE_MAX_OUTBOUND {
+                combined.push(f.clone())
+                requeued += 1u64
+            } else {
+                s.dropped_outbound += 1u64
+            }
+        }
+        for f in s.outbound.view_of() {
+            if combined.len() < GATEWAY_BRIDGE_MAX_OUTBOUND {
+                combined.push(f.clone())
+            } else {
+                s.dropped_outbound += 1u64
+            }
+        }
+        s.outbound = combined
+        s.requeued_outbound += requeued
+        requeued
+    })
+}
+
+/// Explicit accounting for a frame whose send failed after an attempt and whose delivery is
+/// therefore uncertain. The frame is not retried automatically.
+pub fn GatewayBridge.note_outbound_ambiguous(b: GatewayBridge) {
+    std.sync.Shared.with_mutex<GatewayBridgeState, ()>(b.state, |mut s: GatewayBridgeState| {
+        s.ambiguous_outbound += 1u64
+    })
+}
+
+/// Explicit accounting for frames dropped without an uncertain send attempt (for example when a
+/// custom bridge cannot requeue them).
+pub fn GatewayBridge.note_outbound_dropped(b: GatewayBridge, count: u64) {
+    if count == 0u64 { return }
+    std.sync.Shared.with_mutex<GatewayBridgeState, ()>(b.state, |mut s: GatewayBridgeState| {
+        s.dropped_outbound += count
+    })
+}
+
 pub fn GatewayBridge.has_outbound(b: GatewayBridge) -> bool {
     std.sync.Shared.with_mutex<GatewayBridgeState, bool>(b.state, |mut s: GatewayBridgeState| -> bool {
         s.outbound.len() > 0u64
@@ -192,6 +241,14 @@ pub fn GatewayBridge.pending_outbound(b: GatewayBridge) -> u64 {
 
 pub fn GatewayBridge.dropped_outbound(b: GatewayBridge) -> u64 {
     std.sync.Shared.with_mutex<GatewayBridgeState, u64>(b.state, |mut s: GatewayBridgeState| -> u64 { s.dropped_outbound })
+}
+
+pub fn GatewayBridge.ambiguous_outbound(b: GatewayBridge) -> u64 {
+    std.sync.Shared.with_mutex<GatewayBridgeState, u64>(b.state, |mut s: GatewayBridgeState| -> u64 { s.ambiguous_outbound })
+}
+
+pub fn GatewayBridge.requeued_outbound(b: GatewayBridge) -> u64 {
+    std.sync.Shared.with_mutex<GatewayBridgeState, u64>(b.state, |mut s: GatewayBridgeState| -> u64 { s.requeued_outbound })
 }
 
 pub fn GatewayBridge.dropped_voice_events(b: GatewayBridge) -> u64 {
@@ -212,6 +269,9 @@ pub service GatewayBridgeService {
     fn on_voice_event(event: GatewayVoiceEvent);
     fn take_outbound() -> Vec<str>;
     fn take_outbound_limited(max: u64) -> Vec<str>;
+    fn requeue_outbound_front(frames: Vec<str>) -> u64;
+    fn note_outbound_ambiguous();
+    fn note_outbound_dropped(count: u64);
     fn has_outbound() -> bool;
     fn active() -> bool;
 }
@@ -220,6 +280,9 @@ pub layer GatewayBridgeService.None: GatewayBridgeService {
     fn on_voice_event(_event: GatewayVoiceEvent) {}
     fn take_outbound() -> Vec<str> { [] }
     fn take_outbound_limited(_max: u64) -> Vec<str> { [] }
+    fn requeue_outbound_front(_frames: Vec<str>) -> u64 { 0u64 }
+    fn note_outbound_ambiguous() {}
+    fn note_outbound_dropped(_count: u64) {}
     fn has_outbound() -> bool { false }
     fn active() -> bool { false }
 }
@@ -231,6 +294,9 @@ pub layer GatewayBridgeService.Shared(move bridge: GatewayBridge): GatewayBridge
     fn on_voice_event(event: GatewayVoiceEvent) { GatewayBridge.push_voice_event(bridge, event) }
     fn take_outbound() -> Vec<str> { GatewayBridge.take_outbound(bridge) }
     fn take_outbound_limited(max: u64) -> Vec<str> { GatewayBridge.take_outbound_limited(bridge, max) }
+    fn requeue_outbound_front(frames: Vec<str>) -> u64 { GatewayBridge.requeue_outbound_front(bridge, frames) }
+    fn note_outbound_ambiguous() { GatewayBridge.note_outbound_ambiguous(bridge) }
+    fn note_outbound_dropped(count: u64) { GatewayBridge.note_outbound_dropped(bridge, count) }
     fn has_outbound() -> bool { GatewayBridge.has_outbound(bridge) }
     fn active() -> bool { true }
 }
