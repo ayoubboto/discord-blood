@@ -455,6 +455,65 @@ pub struct CommandPolicy {
     pub defer_ephemeral: bool = false,
 }
 
+/// Start a route policy with defaults. Chain [[CommandPolicy.cooldown]],
+/// [[CommandPolicy.check]], [[CommandPolicy.middleware]] and [[CommandPolicy.ack]].
+pub fn CommandPolicy.new() -> CommandPolicy { CommandPolicy {} }
+
+pub fn CommandPolicy.cooldown(p: CommandPolicy, ms: u64, scope: str) -> CommandPolicy {
+    CommandPolicy {
+        cooldown: Cooldown { ms: ms, scope: scope.clone() },
+        checks: p.checks.clone(),
+        middleware: p.middleware.clone(),
+        ack: p.ack,
+        defer_ephemeral: p.defer_ephemeral,
+    }
+}
+
+pub fn CommandPolicy.check(p: CommandPolicy, check: Check) -> CommandPolicy {
+    let checks = p.checks.clone()
+    checks.push(check.clone())
+    CommandPolicy {
+        cooldown: p.cooldown.clone(),
+        checks: checks,
+        middleware: p.middleware.clone(),
+        ack: p.ack,
+        defer_ephemeral: p.defer_ephemeral,
+    }
+}
+
+pub fn CommandPolicy.middleware(p: CommandPolicy, middleware: Middleware) -> CommandPolicy {
+    let middleware_list = p.middleware.clone()
+    middleware_list.push(middleware.clone())
+    CommandPolicy {
+        cooldown: p.cooldown.clone(),
+        checks: p.checks.clone(),
+        middleware: middleware_list,
+        ack: p.ack,
+        defer_ephemeral: p.defer_ephemeral,
+    }
+}
+
+pub fn CommandPolicy.ack(p: CommandPolicy, strategy: AckStrategy) -> CommandPolicy {
+    CommandPolicy {
+        cooldown: p.cooldown.clone(),
+        checks: p.checks.clone(),
+        middleware: p.middleware.clone(),
+        ack: strategy,
+        defer_ephemeral: p.defer_ephemeral,
+    }
+}
+
+/// Request a private deferred acknowledgement for this policy.
+pub fn CommandPolicy.defer_ephemeral(p: CommandPolicy) -> CommandPolicy {
+    CommandPolicy {
+        cooldown: p.cooldown.clone(),
+        checks: p.checks.clone(),
+        middleware: p.middleware.clone(),
+        ack: p.ack,
+        defer_ephemeral: true,
+    }
+}
+
 /// Parameterized persistent component route. `pattern` is colon-delimited; `{name}` captures
 /// one segment and a final `*` captures the remainder. Ownership and authorization are checked
 /// server-side before the handler runs; custom-id parameters never replace those checks.

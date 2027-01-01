@@ -12,6 +12,25 @@ pub struct GuildRef { pub id: str }
 @derive(std.Eq, std.Show)
 pub struct ChannelRef { pub id: str }
 
+/// A mentionable command option. Discord sends one snowflake id for a user or role; when
+/// `resolved` data is present, `user` and/or `role` carry the resolved object for that id.
+@derive(std.Eq, std.Show)
+pub struct Mentionable {
+    pub id: str,
+    pub user: Option<UserRef> = .None,
+    pub role: Option<Role> = .None,
+}
+
+/// Whether the resolved mentionable is a user.
+pub fn Mentionable.is_user(m: Mentionable) -> bool {
+    m.user is .Some(_)
+}
+
+/// Whether the resolved mentionable is a role.
+pub fn Mentionable.is_role(m: Mentionable) -> bool {
+    m.role is .Some(_)
+}
+
 /// A message reference carries only the Discord snowflake.
 @derive(std.Eq, std.Show)
 pub struct MessageRef { pub id: str }

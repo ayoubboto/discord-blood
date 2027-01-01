@@ -9,8 +9,10 @@
 namespace bdiscord;
 
 /// Attributes accepted by `@derive(bdiscord.Command)` on declarations, fields and variants.
-/// Type-level keys: `name`, `description`, `permission`, `nsfw`, `dm_permission`, `contexts`,
-/// `integration_types`, `name_localizations`, `description_localizations`.
+/// Type-level keys: `name`, `description`, `permission` (integer bitfield), `permissions`
+/// (comma-separated permission names such as `"manage_messages,ban_members"`), `nsfw`,
+/// `dm_permission`, `contexts`, `integration_types`, `name_localizations`,
+/// `description_localizations`.
 /// Field/variant keys: `name`, `description`, `choices`, `min`, `max`, `min_length`,
 /// `max_length`, `channel_types`, `autocomplete`, `name_localizations`,
 /// `description_localizations`.
@@ -18,6 +20,7 @@ pub struct CommandAttrs {
     pub name: str = "",
     pub description: str = "",
     pub permission: i64 = 0,
+    pub permissions: str = "",
     pub nsfw: bool = false,
     pub dm_permission: bool = true,
     pub contexts: str = "",
@@ -161,6 +164,30 @@ pub fn command_option_attachment(ctx: CommandContext, name: str) -> Result<Attac
 pub fn command_option_opt_attachment(ctx: CommandContext, name: str) -> Result<Option<Attachment>, CommandError> {
     if !ctx.options.has(name) { return .Ok(.None) }
     match ctx.options.attachment(name) {
+        .Ok(v) => .Ok(.Some(v)),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Decode a required MENTIONABLE option without requiring resolved data. The id is validated as
+/// a snowflake; when `resolved.users` or `resolved.roles` contains the id, the matching snapshot
+/// is attached to the returned `Mentionable`.
+pub fn command_option_mentionable(ctx: CommandContext, name: str) -> Result<Mentionable, CommandError> {
+    if !ctx.options.has(name) { return .Err(CommandError.validation(name, "Missing option: ${name}")) }
+    let raw = ctx.options.raw(name) ?? ""
+    if !valid_id(raw) { return .Err(CommandError.validation(name, "Option must be a user or role id: ${name}")) }
+    let user: Option<UserRef> = match ctx.event.resolved_user(raw) {
+        .Some(u) => Option.Some(UserRef { id: u.id }),
+        .None => Option.None,
+    }
+    let role = ctx.event.resolved_role(raw)
+    .Ok(Mentionable { id: raw, user: user, role: role })
+}
+
+/// Decode an optional MENTIONABLE option.
+pub fn command_option_opt_mentionable(ctx: CommandContext, name: str) -> Result<Option<Mentionable>, CommandError> {
+    if !ctx.options.has(name) { return .Ok(.None) }
+    match command_option_mentionable(ctx, name) {
         .Ok(v) => .Ok(.Some(v)),
         .Err(e) => .Err(e),
     }
@@ -342,6 +369,7 @@ pub fn command_unknown_subcommand(ctx: CommandContext) -> CommandError {
         command_option_channel, command_option_opt_channel,
         command_option_role, command_option_opt_role,
         command_option_attachment, command_option_opt_attachment,
+        command_option_mentionable, command_option_opt_mentionable,
         command_unknown_subcommand,
     ],
 )
@@ -580,6 +608,8 @@ priv fn decl_type_of(s: std.meta.Schema, ty: std.meta.Ty) -> Option<DeclType> fa
                 .Some(DeclType { kind: COMMAND_OPTION_ROLE, base: "role", optional: false })
             } else if path == "bdiscord.Attachment" {
                 .Some(DeclType { kind: COMMAND_OPTION_ATTACHMENT, base: "attachment", optional: false })
+            } else if path == "bdiscord.Mentionable" {
+                .Some(DeclType { kind: COMMAND_OPTION_MENTIONABLE, base: "mentionable", optional: false })
             } else {
                 .None
             }
@@ -594,7 +624,7 @@ priv fn decl_helper_path(t: DeclType) -> str {
 
 priv fn decl_option_json(s: std.meta.Schema, f: std.meta.Field) -> str fails { std.meta.Refused } {
     let .Some(t) = decl_type_of(s, f.ty)? else {
-        fail std.meta.Refused { field: f.name.clone(), reason: "unsupported option type for `${f.name}`; use str, bool, i64, u64, f64, UserRef, ChannelRef, Role, Attachment or Option<T>" }
+        fail std.meta.Refused { field: f.name.clone(), reason: "unsupported option type for `${f.name}`; use str, bool, i64, u64, f64, UserRef, ChannelRef, Role, Attachment, Mentionable or Option<T>" }
     }
     let name = std.meta.attr_str(f.attrs, "name", f.name)?
     if name.len() == 0u64 {
@@ -670,13 +700,101 @@ priv fn decl_options_json(s: std.meta.Schema, fields: Vec<std.meta.Field>) -> st
     out
 }
 
+priv fn decl_permission_bit(name: str) -> Option<i64> {
+    if name == "create_instant_invite" { return .Some(1i64 << 0) }
+    if name == "kick_members" { return .Some(1i64 << 1) }
+    if name == "ban_members" { return .Some(1i64 << 2) }
+    if name == "administrator" { return .Some(1i64 << 3) }
+    if name == "manage_channels" { return .Some(1i64 << 4) }
+    if name == "manage_guild" { return .Some(1i64 << 5) }
+    if name == "add_reactions" { return .Some(1i64 << 6) }
+    if name == "view_audit_log" { return .Some(1i64 << 7) }
+    if name == "priority_speaker" { return .Some(1i64 << 8) }
+    if name == "stream" { return .Some(1i64 << 9) }
+    if name == "view_channel" { return .Some(1i64 << 10) }
+    if name == "send_messages" { return .Some(1i64 << 11) }
+    if name == "send_tts_messages" { return .Some(1i64 << 12) }
+    if name == "manage_messages" { return .Some(1i64 << 13) }
+    if name == "embed_links" { return .Some(1i64 << 14) }
+    if name == "attach_files" { return .Some(1i64 << 15) }
+    if name == "read_message_history" { return .Some(1i64 << 16) }
+    if name == "mention_everyone" { return .Some(1i64 << 17) }
+    if name == "use_external_emojis" { return .Some(1i64 << 18) }
+    if name == "view_guild_insights" { return .Some(1i64 << 19) }
+    if name == "connect" { return .Some(1i64 << 20) }
+    if name == "speak" { return .Some(1i64 << 21) }
+    if name == "mute_members" { return .Some(1i64 << 22) }
+    if name == "deafen_members" { return .Some(1i64 << 23) }
+    if name == "move_members" { return .Some(1i64 << 24) }
+    if name == "use_vad" { return .Some(1i64 << 25) }
+    if name == "change_nickname" { return .Some(1i64 << 26) }
+    if name == "manage_nicknames" { return .Some(1i64 << 27) }
+    if name == "manage_roles" { return .Some(1i64 << 28) }
+    if name == "manage_webhooks" { return .Some(1i64 << 29) }
+    if name == "manage_guild_expressions" { return .Some(1i64 << 30) }
+    if name == "use_application_commands" { return .Some(1i64 << 31) }
+    if name == "request_to_speak" { return .Some(1i64 << 32) }
+    if name == "manage_events" { return .Some(1i64 << 33) }
+    if name == "manage_threads" { return .Some(1i64 << 34) }
+    if name == "create_public_threads" { return .Some(1i64 << 35) }
+    if name == "create_private_threads" { return .Some(1i64 << 36) }
+    if name == "use_external_stickers" { return .Some(1i64 << 37) }
+    if name == "send_messages_in_threads" { return .Some(1i64 << 38) }
+    if name == "use_embedded_activities" { return .Some(1i64 << 39) }
+    if name == "moderate_members" { return .Some(1i64 << 40) }
+    if name == "view_creator_monetization_analytics" { return .Some(1i64 << 41) }
+    if name == "use_soundboard" { return .Some(1i64 << 42) }
+    if name == "create_guild_expressions" { return .Some(1i64 << 43) }
+    if name == "create_events" { return .Some(1i64 << 44) }
+    if name == "use_external_sounds" { return .Some(1i64 << 45) }
+    if name == "send_voice_messages" { return .Some(1i64 << 46) }
+    if name == "set_voice_channel_status" { return .Some(1i64 << 47) }
+    if name == "send_polls" { return .Some(1i64 << 48) }
+    if name == "use_external_apps" { return .Some(1i64 << 49) }
+    if name == "pin_messages" { return .Some(1i64 << 50) }
+    if name == "bypass_slowmode" { return .Some(1i64 << 51) }
+    .None
+}
+
+priv fn decl_permission_names(raw: str, field: str) -> i64 fails { std.meta.Refused } {
+    if raw.trim().len() == 0u64 {
+        fail std.meta.Refused { field: field.clone(), reason: "permission name list must not be empty" }
+    }
+    let bits: i64 = 0i64
+    for part in raw.split(",") {
+        let cleaned = std.text.lower(part.trim())
+        let normalized = std.text.replace_ascii_byte(std.text.replace(cleaned, "perm_", ""), '-', '_')
+        if normalized.len() == 0u64 {
+            fail std.meta.Refused { field: field.clone(), reason: "permission name must not be empty" }
+        }
+        let bit = match decl_permission_bit(normalized) {
+            .Some(v) => v,
+            .None => fail std.meta.Refused { field: field.clone(), reason: "unknown permission name `${normalized}`; use a Discord permission name such as manage_messages or an integer bitfield" },
+        }
+        bits = bits | bit
+    }
+    bits
+}
+
+priv fn decl_permission_attr(attrs: Vec<std.meta.AttrArg>, field: str) -> i64 fails { std.meta.Refused } {
+    let numeric = std.meta.attr_int(attrs, "permission", 0i64)?
+    let named = std.meta.attr_str(attrs, "permissions", "")?
+    if named.trim().len() > 0u64 {
+        if numeric != 0i64 {
+            fail std.meta.Refused { field: field.clone(), reason: "set either `permission` (integer bitfield) or `permissions` (names), not both" }
+        }
+        return decl_permission_names(named, field)?
+    }
+    numeric
+}
+
 priv fn decl_header_json(s: std.meta.Schema, info: std.meta.DefInfo, attrs: Vec<std.meta.AttrArg>) -> str fails { std.meta.Refused } {
     let raw_name = std.meta.attr_str(attrs, "name", "")?
     let name = if raw_name.len() > 0u64 { raw_name } else { decl_kebab_name(info.name) }
     let desc = decl_description(info.doc, attrs, info.name, "command")?
     let out = std.text.with_capacity(192u64 + desc.len())
     out.push("{\"type\":1,\"name\":${decl_escape(name)},\"description\":${decl_escape(desc)}")
-    let permission = std.meta.attr_int(attrs, "permission", 0i64)?
+    let permission = decl_permission_attr(attrs, info.name)?
     if permission < 0i64 { fail std.meta.Refused { field: info.name.clone(), reason: "command permission must not be negative" } }
     if permission > 0i64 { out.push(",\"default_member_permissions\":\"${permission}\"") }
     if std.meta.attr_bool(attrs, "nsfw")? { out.push(",\"nsfw\":true") }
@@ -777,7 +895,7 @@ priv fn decl_field_inits(mut b: std.meta.Builder, s: std.meta.Schema, fields: Ve
     let inits: Vec<std.meta.FieldInit> = Vec.with_capacity(fields.len())
     for f in fields {
         let .Some(t) = decl_type_of(s, f.ty)? else {
-            fail std.meta.Refused { field: f.name.clone(), reason: "unsupported option type for `${f.name}`; use str, bool, i64, u64, f64, UserRef, ChannelRef, Role, Attachment or Option<T>" }
+            fail std.meta.Refused { field: f.name.clone(), reason: "unsupported option type for `${f.name}`; use str, bool, i64, u64, f64, UserRef, ChannelRef, Role, Attachment, Mentionable or Option<T>" }
         }
         let checked = t.kind == COMMAND_OPTION_STRING || t.kind == COMMAND_OPTION_INTEGER || t.kind == COMMAND_OPTION_NUMBER
         let helper_name = if checked {

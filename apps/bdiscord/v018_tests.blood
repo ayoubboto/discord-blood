@@ -1,0 +1,115 @@
+namespace bdiscord;
+
+// v0.18.0: Mentionable option support in derived commands.
+
+/// Mention a user or role.
+@derive(Command)
+@Command(name: "mention")
+pub struct MentionDecl {
+    /// User or role to mention.
+    pub target: Mentionable,
+    /// Optional second mentionable.
+    pub other: Option<Mentionable>,
+}
+
+priv fn v018_mention_handler(ctx: CommandContext, state: StateStore) -> Result<Reply, CommandError> {
+    let _ = state.len()
+    let args = MentionDecl.from_context(ctx)?
+    let kind = if args.target.is_user() {
+        "user"
+    } else if args.target.is_role() {
+        "role"
+    } else {
+        "mentionable"
+    }
+    .Ok(reply("Mention ${kind} ${args.target.id}"))
+}
+
+test "v018 derived mentionable options map to MENTIONABLE and decode ids" {
+    let .Ok(spec) = MentionDecl.command_spec() else { assert false; return }
+    assert spec.name == "mention" && spec.description == "Mention a user or role."
+    assert spec.options.len() == 2u64
+    let target = spec.options[0]
+    assert target.name == "target" && target.kind == COMMAND_OPTION_MENTIONABLE && target.required
+    assert target.description == "User or role to mention."
+    let other = spec.options[1]
+    assert other.name == "other" && other.kind == COMMAND_OPTION_MENTIONABLE && !other.required
+
+    let user_event = Event {
+        kind: "slash", name: "mention", keys: ["target"], values: ["123"],
+        resolved_data: r#"{"users":{"123":{"id":"123","username":"alice"}}}"#,
+    }
+    let .Ok(user_args) = MentionDecl.from_context(user_event.context()) else { assert false; return }
+    assert user_args.target.id == "123" && user_args.target.is_user() && !user_args.target.is_role()
+    let .Some(user) = user_args.target.user else { assert false; return }
+    assert user.id == "123"
+    assert user_args.other is .None
+
+    let role_event = Event {
+        kind: "slash", name: "mention", keys: ["target", "other"], values: ["456", "789"],
+        resolved_data: r#"{"roles":{"456":{"id":"456","name":"Mod","permissions":"8192","position":1}}}"#,
+    }
+    let .Ok(role_args) = MentionDecl.from_context(role_event.context()) else { assert false; return }
+    assert role_args.target.id == "456" && role_args.target.is_role() && !role_args.target.is_user()
+    let .Some(role) = role_args.target.role else { assert false; return }
+    assert role.id == "456" && role.name == "Mod" && role.bits == 8192u64
+    let .Some(other) = role_args.other else { assert false; return }
+    assert other.id == "789" && !other.is_user() && !other.is_role()
+
+    let missing = Event { kind: "slash", name: "mention", keys: [], values: [] }
+    assert MentionDecl.from_context(missing.context()).is_err()
+    let invalid = Event { kind: "slash", name: "mention", keys: ["target"], values: ["not-an-id"] }
+    assert MentionDecl.from_context(invalid.context()).is_err()
+}
+
+/// Restrict a command with named permissions.
+@derive(Copy, Command)
+@Command(name: "v018-lock", permissions: "MANAGE_MESSAGES, perm_kick_members")
+pub struct NamedPermissionDecl {
+}
+
+priv fn v018_named_permission_handler(ctx: CommandContext, state: StateStore) -> Result<Reply, CommandError> {
+    let _ = ctx
+    let _ = state.len()
+    .Ok(reply("locked"))
+}
+
+priv fn v018_noop_middleware(ctx: CommandContext, state: StateStore) -> Result<(), CommandError> {
+    let _ = ctx
+    let _ = state.len()
+    .Ok(())
+}
+
+test "v018 derived named permissions and command policy helpers compose" {
+    let .Ok(spec) = NamedPermissionDecl.command_spec() else { assert false; return }
+    assert spec.default_member_permissions == "8194"
+
+    let policy = CommandPolicy.new()
+        .cooldown(1500u64, "channel")
+        .check(Check.guild_only())
+        .check(Check.permission_all(PERM_MANAGE_MESSAGES))
+        .middleware(Middleware { name: "v018-noop", run: v018_noop_middleware })
+        .defer_ephemeral()
+    assert policy.cooldown.ms == 1500u64 && policy.cooldown.scope == "channel"
+    assert policy.checks.len() == 2u64 && policy.middleware.len() == 1u64
+    assert policy.middleware[0].name == "v018-noop"
+    assert policy.defer_ephemeral
+    assert policy.ack is AckStrategy.Defer
+
+    let bot = Client {}
+    assert bot.command_decl_policy<NamedPermissionDecl>(policy, v018_named_permission_handler).is_ok()
+    assert bot.help_text().contains("/v018-lock - Restrict a command with named permissions. [permission 8194]")
+    let inferred = CommandPolicy.new().ack(AckStrategy.DeferUpdate)
+    assert inferred.ack is AckStrategy.DeferUpdate
+}
+
+test "v018 derived mentionable works through command registration and simulator" {
+    let bot = Client {}
+    assert bot.command_decl<MentionDecl>(v018_mention_handler).is_ok()
+    let .Ok(commands) = bot.commands() else { assert false; return }
+    assert commands.contains("\"name\":\"mention\"") && commands.contains("\"type\":9")
+    let simulated = simulate_slash(bot, "mention", [("target", "123")], SimulatorOptions.new())
+    assert simulated.ok && simulated.reply_data.contains("Mention mentionable 123")
+    let invalid = simulate_slash(bot, "mention", [("target", "bad")], SimulatorOptions.new())
+    assert invalid.reply_data.contains("Option must be a user or role id")
+}
