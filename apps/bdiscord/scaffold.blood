@@ -13,8 +13,26 @@ pub struct ScaffoldFile {
     pub content: str = "",
 }
 
+priv fn scaffold_reserved_keyword(word: str) -> bool {
+    let reserved: Vec<str> = [
+        "namespace", "priv", "fn", "struct", "enum", "const", "test", "requires", "ensures",
+        "view", "mut", "move", "let", "if", "else", "match", "loop", "for", "recur",
+        "continue", "while", "return", "break", "region", "self", "true", "false",
+        "assert", "fail", "try", "provide", "scope", "fork", "all", "race", "quote",
+        "race_ok", "with_timeout", "dyn", "buf", "simd", "string", "substring",
+        "is", "as", "in", "where", "from", "needs", "fails", "catch", "extern", "service",
+        "layer", "bundle", "default", "trait", "impl", "type", "linear", "defer", "copy",
+        "errdefer", "shareable", "pub", "prop",
+    ]
+    for i in 0..reserved.len() {
+        if reserved[i] == word { return true }
+    }
+    false
+}
+
 /// Validate a project directory name and return the normalized Blood namespace.
 /// Names must start with an ASCII letter and contain only letters, digits, `-` or `_`.
+/// Names that normalize to a reserved Blood keyword are rejected.
 pub fn scaffold_validate_project_name(name: str) -> Result<str, str> {
     if name.len() == 0u64 || name.len() > 48u64 {
         return .Err("project name must be 1-48 characters")
@@ -36,22 +54,39 @@ pub fn scaffold_validate_project_name(name: str) -> Result<str, str> {
             return .Err("project name may contain only ASCII letters, digits, '-' and '_'")
         }
     }
+    if scaffold_reserved_keyword(ns) {
+        return .Err("project name must not be a reserved Blood keyword")
+    }
     .Ok(ns)
 }
 
-/// Validate a Git tag used in the generated manifest.
+/// Validate a Git tag used in the generated manifest. Rejects leading/trailing whitespace,
+/// unsupported characters and invalid Git ref forms (leading `-`, empty/`.`/`.lock` components,
+/// `..`, `@{`, trailing `.`, `refs/` prefix and non-`+`/`_`/`-`/`.` punctuation).
 pub fn scaffold_validate_tag(tag: str) -> Result<str, str> {
-    let t = tag.trim()
-    if t.len() == 0u64 || t.len() > 64u64 {
-        return .Err("tag must be 1-64 characters")
+    if tag != tag.trim() || tag.len() == 0u64 || tag.len() > 64u64 {
+        return .Err("tag must be 1-64 characters without surrounding whitespace")
     }
-    for i in 0..t.len() {
-        let c = t.byte(i)
+    if tag.starts_with("-") || tag == "@" || tag.starts_with("refs/") {
+        return .Err("tag is not a valid Git tag name")
+    }
+    if tag.ends_with("/") || tag.ends_with(".") || tag.contains("..") || tag.contains("//") || tag.contains("@{") {
+        return .Err("tag is not a valid Git tag name")
+    }
+    for i in 0..tag.len() {
+        let c = tag.byte(i)
         let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
             || c == '.' || c == '_' || c == '-' || c == '/' || c == '+'
         if !ok { return .Err("tag contains unsupported characters") }
     }
-    .Ok(t)
+    let parts = tag.split("/")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.len() == 0u64 || part.starts_with(".") || part.ends_with(".lock") {
+            return .Err("tag is not a valid Git tag name")
+        }
+    }
+    .Ok(tag.clone())
 }
 
 priv fn scaffold_package_manifest(ns: str, tag: str) -> str {
@@ -124,9 +159,9 @@ priv fn scaffold_main_source(ns: str) -> str {
 priv fn scaffold_readme(ns: str, tag: str) -> str {
     let out = std.text.with_capacity(1000u64)
     out.push("# ${ns}\n\n")
-    out.push("Minimal Discord Blood bot generated with `bdiscord new` and pinned to `v0.17.0-preview`.\n\n")
+    out.push("Minimal Discord Blood bot generated with `bdiscord new` and pinned to the `${tag}` tag.\n\n")
     out.push("## Requirements\n\n")
-    out.push("Blood 0.0.29, Git and a native linker toolchain (MSVC on Windows, Clang/lld on Linux).\n\n")
+    out.push("Blood 0.0.29 or newer, Git and a native linker toolchain (MSVC on Windows, Clang/lld on Linux).\n\n")
     out.push("## Try it offline\n\n")
     out.push("```sh\n")
     out.push("blood pkg lock\n")
@@ -143,7 +178,7 @@ priv fn scaffold_readme(ns: str, tag: str) -> str {
     out.push("On Windows run `.\\${ns}.exe`. To register `/ping` once in a development guild, set\n")
     out.push("`DISCORD_APPLICATION_ID` and `DISCORD_GUILD_ID`, change `client.start(86_400, false)` to `true`,\n")
     out.push("run once, then switch back to `false`.\n\n")
-    out.push("The generated manifest pins the published tag `${tag}`.\n")
+    out.push("The generated manifest pins the requested Git tag `${tag}`.\n")
     out
 }
 
@@ -163,15 +198,54 @@ priv fn scaffold_exists(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => true }
 }
 
-/// Write scaffold files under `base_dir`. The directory must not already exist.
+priv fn scaffold_remove_tree(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn scaffold_file_path_valid(path: str) -> bool {
+    if path.len() == 0u64 || path.starts_with("/") || path.starts_with("\\") || path.contains(":") { return false }
+    let normalized = path.replace("\\", "/")
+    for part in normalized.split("/") {
+        if part == "" || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+/// Write scaffold files under `base_dir`. The directory must not already exist and existing files
+/// are never overwritten. Files are written to a sibling staging directory and renamed into place
+/// only after every file succeeds; any failure removes the staging directory and leaves no partial
+/// project behind.
 pub fn scaffold_write_files(base_dir: str, files: Vec<ScaffoldFile>) -> Result<(), str> needs { std.sys.Fs } {
+    if base_dir.trim().len() == 0u64 { return .Err("project directory must not be empty") }
     if scaffold_exists(base_dir) { return .Err("project directory already exists: ${base_dir}") }
-    let made = try { std.sys.Fs.make_dir_all(base_dir)?; true } catch { std.sys.IoError { .. } => false }
+    for i in 0..files.len() {
+        if !scaffold_file_path_valid(files[i].path) { return .Err("invalid scaffold file path: ${files[i].path}") }
+    }
+    let staging = "${base_dir}.bdiscord-tmp"
+    let suffix = 1u64
+    while scaffold_exists(staging) && suffix < 1000u64 {
+        staging = "${base_dir}.bdiscord-tmp${suffix}"
+        suffix += 1u64
+    }
+    if scaffold_exists(staging) { return .Err("cannot choose temporary project directory") }
+    let made = try { std.sys.Fs.make_dir_all(staging)?; true } catch { std.sys.IoError { .. } => false }
     if !made { return .Err("cannot create project directory: ${base_dir}") }
     for f in files.view_of() {
-        let path = "${base_dir}/${f.path}"
+        let path = "${staging}/${f.path}"
         let ok = try { std.sys.Fs.write(path, std.bytes.of_str(f.content))?; true } catch { std.sys.IoError { .. } => false }
-        if !ok { return .Err("cannot write ${path}") }
+        if !ok {
+            scaffold_remove_tree(staging)
+            return .Err("cannot write ${base_dir}/${f.path}")
+        }
+    }
+    if scaffold_exists(base_dir) {
+        scaffold_remove_tree(staging)
+        return .Err("project directory already exists: ${base_dir}")
+    }
+    let renamed = try { std.sys.Fs.rename(staging, base_dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !renamed {
+        scaffold_remove_tree(staging)
+        return .Err("cannot finalize project directory: ${base_dir}")
     }
     .Ok(())
 }

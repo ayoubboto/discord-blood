@@ -10,7 +10,7 @@ blood build --dev apps/bdiscord-cli -o bdiscord
 cd mybot
 ```
 
-`bdiscord new mybot` writes `package.blood`, `main.blood` (an offline-testable `/ping` command) and a short `README.md`. Names may contain ASCII letters, digits, `-` and `_` (the package namespace replaces `-` with `_`). Use `bdiscord new mybot --dry-run` to print the files without writing them, or `--tag <TAG>` to choose a different published Discord Blood tag; the default is `v0.17.0-preview`. The command refuses to overwrite an existing directory and exits 2 on invalid names or usage errors.
+`bdiscord new mybot` writes `package.blood`, `main.blood` (an offline-testable `/ping` command) and a short `README.md`. Names may contain ASCII letters, digits, `-` and `_` (the package namespace replaces `-` with `_`) and must not normalize to a reserved Blood keyword. Use `bdiscord new mybot --dry-run` to print the files without writing them, or `--tag <TAG>` to choose another valid Git tag; the default is the published `v0.17.0-preview` tag, generated package/README text uses the requested tag, and tag validation rejects invalid Git ref forms and surrounding whitespace. Files are staged in a sibling directory and renamed into place only after every write succeeds; failed writes clean up the staging directory and never create a partial project. The command never overwrites existing directories or files and exits 2 on invalid names, tags or usage errors.
 
 The generated manifest pins the published tag and includes the required Blood 0.0.29 `tls`/`http` dependencies and `source:` grants. After scaffolding, run `blood pkg lock`, `blood check` and `blood run -- try ping`, then follow the steps below for live credentials.
 
