@@ -316,6 +316,53 @@ pub fn CommandModule.context_menu_typed(mut m: CommandModule, spec: ContextMenuB
     .Ok(())
 }
 
+/// Register a typed USER or MESSAGE context menu spec on this module with route-level policy.
+/// Duplicate names, invalid specs and invalid cooldowns invalidate the module.
+pub fn CommandModule.context_menu_spec_typed(mut m: CommandModule, spec: ApplicationCommandSpec, policy: CommandPolicy, handler: fn(ContextMenuContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
+    if spec.kind != COMMAND_TYPE_USER && spec.kind != COMMAND_TYPE_MESSAGE {
+        m.invalid = true
+        return .Err("context_menu_spec_typed requires USER or MESSAGE")
+    }
+    if policy.cooldown.ms > 86_400_000u64 || (policy.cooldown.scope != "user" && policy.cooldown.scope != "channel" && policy.cooldown.scope != "guild") {
+        m.invalid = true
+        return .Err("invalid cooldown")
+    }
+    let schema = match spec.build() {
+        .Ok(data) => data,
+        .Err(reason) => { m.invalid = true; return .Err(reason) },
+    }
+    let kind = if spec.kind == COMMAND_TYPE_USER { "user_command" } else { "message_command" }
+    let count: u64 = 0u64
+    for existing in m.routes.view_of() {
+        if existing.kind == kind {
+            if existing.key == spec.name {
+                m.invalid = true
+                return .Err("duplicate context menu command")
+            }
+            count += 1u64
+        }
+    }
+    if count >= 15u64 {
+        m.invalid = true
+        return .Err(if kind == "user_command" { "too many user commands" } else { "too many message commands" })
+    }
+    m.routes.push(Route {
+        kind: kind,
+        key: spec.name.clone(),
+        permission: strict_decimal(spec.default_member_permissions),
+        schema: schema,
+        spec: .Some(spec.clone()),
+        handle: unavailable_event,
+        typed_menu: .Some(handler),
+        checks: policy.checks.clone(),
+        middleware: policy.middleware.clone(),
+        cooldown: policy.cooldown.clone(),
+        ack: policy.ack,
+        defer_ephemeral: policy.defer_ephemeral,
+    })
+    .Ok(())
+}
+
 /// Apply route-level checks, middleware and cooldown to an existing context menu route.
 /// `kind` accepts `user`/`user_command` or `message`/`message_command`.
 pub fn CommandModule.context_menu_policy(mut m: CommandModule, name: str, kind: str, policy: CommandPolicy) -> Result<(), str> {
