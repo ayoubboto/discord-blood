@@ -31,11 +31,11 @@ pub struct FieldError {
 impl std.Show for FieldError {
     fn show(x: FieldError, mut s: str) {
         s.push("FieldError { path: ")
-        s.push(redact_error_text(sanitize_terminal(x.path)))
+        s.push(safe_field_path(x.path))
         s.push(", code: ")
-        s.push(redact_error_text(sanitize_terminal(x.code)))
+        s.push(safe_field_code(x.code))
         s.push(", message: ")
-        s.push(redact_error_text(sanitize_terminal(x.message)))
+        s.push(safe_error_text(x.message))
         s.push(" }")
     }
 }
@@ -43,9 +43,9 @@ impl std.Show for FieldError {
 impl std.Show for ApiError {
     fn show(x: ApiError, mut s: str) {
         s.push("ApiError { kind: ")
-        s.push(sanitize_terminal(x.kind))
+        s.push(safe_error_kind(x.kind))
         s.push(", status: ${x.status}, code: ${x.code}, retry_ms: ${x.retry_ms}, message: ")
-        s.push(redact_error_text(sanitize_terminal(x.message)))
+        s.push(safe_error_text(x.message))
         s.push(", errors: ${x.errors.len()}, truncated: ${if x.truncated { "true" } else { "false" }} }")
     }
 }
@@ -73,7 +73,19 @@ priv fn safe_field_path(path: str) -> str {
 }
 
 priv fn safe_field_code(code: str) -> str {
-    truncate_error_chars(sanitize_terminal(code), ERROR_CODE_MAX_CHARS)
+    truncate_error_chars(redact_sensitive_text(sanitize_terminal(code)), ERROR_CODE_MAX_CHARS)
+}
+
+priv fn safe_error_kind(kind: str) -> str {
+    truncate_error_chars(redact_sensitive_text(sanitize_terminal(kind)), ERROR_CODE_MAX_CHARS)
+}
+
+priv fn error_text_exceeds_limit(s: str, max: u64) -> bool {
+    std.text.char_count(redact_sensitive_text(sanitize_terminal(s))) > max
+}
+
+priv fn field_error_exceeds_limits(e: FieldError) -> bool {
+    error_text_exceeds_limit(e.path, ERROR_PATH_MAX_CHARS) || error_text_exceeds_limit(e.code, ERROR_CODE_MAX_CHARS) || error_text_exceeds_limit(e.message, ERROR_MESSAGE_MAX_CHARS)
 }
 
 /// Bounded, redacted JSON for one field error. Safe for logs and CLI diagnostics.
@@ -82,11 +94,18 @@ pub fn FieldError.json(e: FieldError) -> str {
 }
 
 /// Bounded, redacted JSON for a structured [[ApiError]]. Includes the stable code name for
-/// Discord codes and never emits a raw response body or credentials.
+/// Discord codes and never emits a raw response body or credentials. Manually constructed
+/// errors are serialized through the same field-count and text bounds as parsed errors; the
+/// public `errors` vector itself is not modified.
 pub fn ApiError.json(e: ApiError) -> str {
-    let out = std.text.with_capacity(256u64 + e.errors.len() * 160u64)
-    out.push("{\"kind\":${json_string(sanitize_terminal(e.kind))},\"status\":${e.status},\"code\":${e.code},\"code_name\":${json_string(error_code_name(e.code))},\"retry_ms\":${e.retry_ms},\"message\":${json_string(safe_error_text(e.message))},\"truncated\":${if e.truncated { "true" } else { "false" }},\"errors\":[")
-    for i in 0..e.errors.len() {
+    let displayed_errors = if e.errors.len() > ERROR_MAX_FIELDS { ERROR_MAX_FIELDS } else { e.errors.len() }
+    let truncated = e.truncated || e.errors.len() > ERROR_MAX_FIELDS || error_text_exceeds_limit(e.kind, ERROR_CODE_MAX_CHARS) || error_text_exceeds_limit(e.message, ERROR_MESSAGE_MAX_CHARS)
+    for i in 0..displayed_errors {
+        if field_error_exceeds_limits(e.errors[i].clone()) { truncated = true }
+    }
+    let out = std.text.with_capacity(256u64 + displayed_errors * 768u64)
+    out.push("{\"kind\":${json_string(safe_error_kind(e.kind))},\"status\":${e.status},\"code\":${e.code},\"code_name\":${json_string(error_code_name(e.code))},\"retry_ms\":${e.retry_ms},\"message\":${json_string(safe_error_text(e.message))},\"truncated\":${if truncated { "true" } else { "false" }},\"errors\":[")
+    for i in 0..displayed_errors {
         if i > 0u64 { out.push(",") }
         out.push(FieldError.json(e.errors[i].clone()))
     }
@@ -373,7 +392,7 @@ pub fn redact_sensitive_text(s: str) -> str {
 }
 
 priv fn safe_error_code(s: str) -> str {
-    truncate_error_chars(sanitize_terminal(s), ERROR_CODE_MAX_CHARS)
+    truncate_error_chars(redact_sensitive_text(sanitize_terminal(s)), ERROR_CODE_MAX_CHARS)
 }
 
 priv fn error_scalar_text(v: std.json.Value, key: str) -> str {
@@ -387,12 +406,12 @@ priv fn push_field_error(mut out: ErrorCollector, path: str, code: str, message:
         out.truncated = true
         return
     }
-    let clean_path = sanitize_terminal(path)
-    let clean_code = sanitize_terminal(code)
-    let clean_message = sanitize_terminal(message)
+    let clean_path = redact_sensitive_text(sanitize_terminal(path))
+    let clean_code = redact_sensitive_text(sanitize_terminal(code))
+    let clean_message = redact_sensitive_text(sanitize_terminal(message))
     let safe_path = truncate_error_chars(clean_path, ERROR_PATH_MAX_CHARS)
     let safe_code = truncate_error_chars(clean_code, ERROR_CODE_MAX_CHARS)
-    let safe_message = truncate_error_chars(redact_error_text(clean_message), ERROR_MESSAGE_MAX_CHARS)
+    let safe_message = truncate_error_chars(clean_message, ERROR_MESSAGE_MAX_CHARS)
     if std.text.char_count(clean_path) > ERROR_PATH_MAX_CHARS || std.text.char_count(clean_code) > ERROR_CODE_MAX_CHARS || std.text.char_count(clean_message) > ERROR_MESSAGE_MAX_CHARS {
         out.truncated = true
     }
@@ -490,7 +509,7 @@ pub fn parse_api_error_body(status: u16, body: str, retry_ms: u64) -> ApiError {
     }
     let raw_message = json_str(root, "message")
     let safe_message = safe_error_text(raw_message)
-    if std.text.char_count(raw_message) > ERROR_MESSAGE_MAX_CHARS {
+    if error_text_exceeds_limit(raw_message, ERROR_MESSAGE_MAX_CHARS) {
         err.truncated = true
     }
     err.message = safe_message

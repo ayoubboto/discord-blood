@@ -32,6 +32,50 @@ test "v019 api errors serialize bounded redacted json diagnostics" {
     assert decode_json(mj).is_ok()
 }
 
+test "v019 structured error redaction bounds and truncation stay consistent" {
+    // Field paths, codes and kinds use the same credential redaction as messages.
+    let parsed = parse_api_error_body(400u16, r#"{"message":"Invalid Form Body","errors":{"token=path-secret":{"_errors":[{"code":"Bearer code-secret","message":"Bearer msg-secret"}]}}}"#, 0u64)
+    assert parsed.errors.len() == 1u64
+    let f = parsed.errors[0].clone()
+    assert !f.path.contains("path-secret") && f.path.contains("[redacted]")
+    assert !f.code.contains("code-secret") && f.code.contains("[redacted]")
+    assert !f.message.contains("msg-secret") && f.message.contains("[redacted]")
+    assert !parsed.json().contains("path-secret") && !parsed.json().contains("code-secret")
+
+    let manual_kind = ApiError { kind: "Bearer kind-secret", message: "ok", errors: [FieldError { path: "p", code: "token=field-code-secret", message: "m" }] }
+    let mk = manual_kind.json()
+    assert mk.contains("\"kind\":\"Bearer [redacted]\"") && !mk.contains("kind-secret") && !mk.contains("field-code-secret")
+    let mk_show = "${manual_kind}"
+    assert !mk_show.contains("kind-secret") && mk_show.contains("[redacted]")
+    let f_code_json = FieldError { code: "Bearer field-secret" }.json()
+    assert !f_code_json.contains("field-secret") && f_code_json.contains("[redacted]")
+
+    // Truncation is measured after redaction, both when redaction expands and shrinks text.
+    let expanded = parse_api_error_body(400u16, "{\"message\":\"${std.text.repeat("x", 500u64)} token=a\"}", 0u64)
+    assert expanded.truncated && std.text.char_count(expanded.message) == 512u64
+    let long_secret = std.text.repeat("s", 600u64)
+    let shrunk = parse_api_error_body(400u16, "{\"message\":\"Bearer ${long_secret}\"}", 0u64)
+    assert !shrunk.truncated && shrunk.message == "Bearer [redacted]"
+    let expanded_code = parse_api_error_body(400u16, "{\"message\":\"m\",\"errors\":{\"_errors\":[{\"code\":\"${std.text.repeat("c", 55u64)} token=a\",\"message\":\"m\"}]}}", 0u64)
+    assert expanded_code.truncated && std.text.char_count(expanded_code.errors[0].code) == 64u64
+    let shrunk_path = parse_api_error_body(400u16, "{\"message\":\"m\",\"errors\":{\"Bearer ${long_secret}\":{\"_errors\":[{\"code\":\"C\",\"message\":\"m\"}]}}}", 0u64)
+    assert !shrunk_path.truncated && shrunk_path.errors[0].path == "Bearer [redacted]"
+
+    // Manually constructed errors serialize within the same bounds without mutating fields.
+    let many: Vec<FieldError> = []
+    for i in 0..100u64 {
+        many.push(FieldError { path: "f${i}", code: "C", message: "m" })
+    }
+    let bounded = ApiError { kind: "http", status: 400u16, message: std.text.repeat("z", 600u64), errors: many }
+    assert bounded.errors.len() == 100u64
+    let bj = bounded.json()
+    assert bj.contains("\"truncated\":true") && bj.contains("\"path\":\"f63\"") && !bj.contains("\"path\":\"f64\"")
+    let zrun = std.text.repeat("z", 513u64)
+    assert !bj.contains(zrun) && decode_json(bj).is_ok()
+    let shown = "${bounded}"
+    assert !shown.contains(zrun)
+}
+
 test "v019 api error user messages classify structured categories safely" {
     let validation = parse_api_error_body(400u16, r#"{"message":"Invalid Form Body","code":50035,"errors":{"name":{"_errors":[{"code":"BASE_TYPE_MAX_LENGTH","message":"Must be 100 or fewer in length. token=abcdef"}]}}}"#, 0u64)
     let vm = validation.user_message()
