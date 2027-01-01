@@ -1,5 +1,19 @@
 # Quickstart (published v0.17.0-preview; previous v0.16.0-preview; Blood 0.0.29)
 
+## 0. Scaffold a project offline (CLI)
+
+The repository-built `bdiscord` CLI can generate a minimal published-tag project without a token or network connection:
+
+```sh
+blood build --dev apps/bdiscord-cli -o bdiscord
+./bdiscord new mybot
+cd mybot
+```
+
+`bdiscord new mybot` writes `package.blood`, `main.blood` (an offline-testable `/ping` command) and a short `README.md`. Names may contain ASCII letters, digits, `-` and `_` (the package namespace replaces `-` with `_`) and must not normalize to a reserved Blood keyword. Use `bdiscord new mybot --dry-run` to print the files without writing them, or `--tag <TAG>` to choose another valid Git tag; the default is the published `v0.17.0-preview` tag, generated package/README text uses the requested tag, and tag validation rejects invalid Git ref forms and surrounding whitespace. Files are staged in a sibling directory and renamed into place only after every write succeeds; failed writes clean up the staging directory and never create a partial project. The command never overwrites existing directories or files and exits 2 on invalid names, tags or usage errors.
+
+The generated manifest pins the published tag and includes the required Blood 0.0.29 `tls`/`http` dependencies and `source:` grants. After scaffolding, run `blood pkg lock`, `blood check` and `blood run -- try ping`, then follow the steps below for live credentials.
+
 This guide shows the smallest useful Discord Blood bot and the main 0.14/0.15 developer-experience features plus the 0.16.0 M5.2/M6/M7-A/M7-B additions. Install the package first with [INSTALL.md](INSTALL.md). The published **v0.17.0-preview** pre-release requires **Blood 0.0.29** and explicit `tls.Tls` provider wiring (`tls.Unaudited` in the snippet below); the published `v0.16.0-preview` release remains on Blood 0.0.26 and `v0.15.0-preview` used Blood 0.0.25. See [release-notes-0.17.0-preview.md](release-notes-0.17.0-preview.md), [release-notes-0.16.0-preview.md](release-notes-0.16.0-preview.md), [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md), [LIVE-VERIFICATION-0.16.0.md](LIVE-VERIFICATION-0.16.0.md), [THREAT-MODEL.md](THREAT-MODEL.md) and [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md).
 
 ## 1. Minimal bot

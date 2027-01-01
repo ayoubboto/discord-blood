@@ -283,6 +283,10 @@ All additions are additive; existing APIs and literals remain source-compatible.
 - **Version:** SDK/CLI/showcase/benchmark package versions and `VERSION_TRIPLE` are `0.16.0` in the published `v0.16.0-preview`.
 - **M6 tests/benchmarks:** 9 additional tests (727 total) and the existing 57 benchmarks preserved. Final baseline: `docs/performance-baseline-0.16.0-m6.json`.
 
+## 0.18.0 additions (unreleased)
+
+- **Offline project scaffolding:** `bdiscord new <NAME> [--tag TAG] [--dry-run]` creates a minimal Blood 0.0.29 project pinned to the published `v0.17.0-preview` tag by default, with `package.blood`, an offline-testable derived `/ping` command in `main.blood`, and `README.md`. Use `--dry-run` to preview files, `--tag` to select another valid Git tag (generated package/README text uses the requested tag, never a hardcoded default), and note existing directories are never overwritten. Project names that normalize to reserved Blood keywords are rejected; tag validation rejects surrounding whitespace, invalid Git ref forms (`..`, `@{`, `//`, leading/trailing `/`, leading `-`, `refs/`, `.`/`.lock` components, trailing `.`) and unsupported characters. Files are written to a sibling staging directory and renamed into place only after all writes succeed; failures remove the staging directory and leave no partial project, while existing directories/files (including sibling staging-like paths) are preserved. Public helper functions: `scaffold_files`, `scaffold_write_files`, `scaffold_validate_project_name`, `scaffold_validate_tag`, `scaffold_exec_words`, `ScaffoldFile` and `SCAFFOLD_DEFAULT_TAG`. No token, network request or Discord connection is used.
+
 ## 0.16.0 M5.2 additions (0.16.0 checkpoint)
 
 All additions are additive; existing command APIs remain unchanged. See [M5.2-COMMAND-DECLARATIONS.md](M5.2-COMMAND-DECLARATIONS.md) for the full guide and examples.
