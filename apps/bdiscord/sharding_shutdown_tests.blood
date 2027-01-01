@@ -169,6 +169,97 @@ test "v020 shutdown tracker and report account for unfinished pending work" {
     assert !ShutdownReport.json(rep).contains("transcript")
 }
 
+test "v020 shutdown accounting locks grace after stop and handles saturated deadlines" {
+    let c = RunControl.new()
+    c.configure_shutdown_grace(250u64)
+    assert c.stop_with_deadline(1_000_000u64, 250u64)
+    assert c.started_ns() == 1_000_000u64
+    assert c.grace_ms() == 250u64 && c.deadline_ns() == 251_000_000u64
+    // Later grace configuration and concurrent/later stop deadlines cannot move the armed deadline.
+    c.configure_shutdown_grace(9_999u64)
+    assert c.grace_ms() == 250u64
+    assert !c.stop_with_deadline(5_000_000u64, 9_999u64) && !c.stop()
+    assert c.started_ns() == 1_000_000u64 && c.deadline_ns() == 251_000_000u64 && c.grace_ms() == 250u64
+    let rep = shutdown_report_from_run(c, RunReport {}, 1_200_000u64)
+    assert rep.requested && rep.grace_ms == 250u64 && rep.started_ns == 1_000_000u64
+    assert rep.deadline_ns == 251_000_000u64 && !rep.expired && rep.cleanup_complete
+
+    let near_max = std.u64.MAX - 10u64
+    let s = RunControl.new()
+    s.configure_shutdown_grace(60_000u64)
+    assert s.stop_with_deadline(near_max, 60_000u64)
+    assert s.started_ns() == near_max && s.deadline_ns() == std.u64.MAX && s.grace_ms() == 60_000u64
+    let sat = shutdown_report_from_run(s, RunReport {}, near_max)
+    assert sat.started_ns == near_max && sat.deadline_ns == std.u64.MAX && !sat.expired
+    let at_max = shutdown_report_from_run(s, RunReport {}, std.u64.MAX)
+    assert at_max.started_ns == near_max && at_max.expired
+    assert !s.stop_with_deadline(0u64, 0u64) && s.started_ns() == near_max && s.deadline_ns() == std.u64.MAX
+
+    let armed = RunControl.new()
+    let _ = armed.stop()
+    let deadline = armed.arm_shutdown(std.u64.MAX - 1u64)
+    assert deadline == std.u64.MAX && armed.started_ns() == std.u64.MAX - 1u64
+    let armed_report = shutdown_report_from_run(armed, RunReport {}, std.u64.MAX - 1u64)
+    assert armed_report.started_ns == std.u64.MAX - 1u64 && armed_report.deadline_ns == std.u64.MAX
+}
+
+test "v020 shutdown reports worker failures without claiming task termination" {
+    let failed = merge_worker_failure(RunReport { ok: true, established: true, completion: RUN_COMPLETED, unfinished_jobs: 1u64 }, WorkerStatus { sends_failed: true })
+    assert failed.worker_failed && !failed.ok && failed.completion == RUN_WORKER_FAILED
+    assert failed.diagnostics_json().contains("\"worker_failed\":true")
+    let .Ok(t) = ShutdownTracker.new(ShutdownPolicy { grace_ms: 1_000u64 }) else { assert false; return }
+    let _ = t.begin(0u64)
+    let from_tracker = t.finish(1_000_000u64, ShutdownReport { worker_failed: true })
+    assert from_tracker.worker_failed && !from_tracker.cleanup_complete && !from_tracker.task_termination_guaranteed
+    let .Ok(v) = decode_json(ShutdownReport.json(from_tracker)) else { assert false; return }
+    assert json_bool(v, "worker_failed") && !json_bool(v, "task_termination_guaranteed") && !json_bool(v, "cleanup_complete")
+
+    let c = RunControl.new()
+    c.configure_shutdown_grace(1_000u64)
+    let _ = c.stop_with_deadline(0u64, 1_000u64)
+    let from_run = shutdown_report_from_run(c, failed, 1_000_000u64)
+    assert from_run.worker_failed && !from_run.expired && !from_run.cleanup_complete && !from_run.task_termination_guaranteed
+    assert from_run.unfinished_jobs == 1u64
+
+    let clean_control = RunControl.new()
+    clean_control.configure_shutdown_grace(1_000u64)
+    let _ = clean_control.stop_with_deadline(0u64, 1_000u64)
+    let clean = shutdown_report_from_run(clean_control, RunReport {}, 1_000_000u64)
+    assert !clean.worker_failed && clean.cleanup_complete && !clean.task_termination_guaranteed
+}
+
+test "v020 effectful supervisor retries with deterministic restart jitter" {
+    let steps: Vec<ScriptStep> = [
+        ScriptStep.Error { detail: "gateway transport error", kind: GatewayTransportErrorKind.Transport },
+        script_hello(),
+        script_ready(),
+    ]
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    let state_cfg = StateBackendConfig { max_entries: 32u64, max_key_bytes: 32u64, max_value_bytes: 256u64, max_total_bytes: 4096u64 }
+    provide { std.sim.SimClockStore, std.sim.SimClock, ScriptedGateway(move steps, 500_000_000u64), RateLimits.Local, http.Client.Stub(move cfg), http.LiteralLookup, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, std.tasks.Tasks = std.tasks.PoolTasks, M5v15App, HandlerRuntime.Live("fixture", m5v15_runtime_config(1u64, 8u64, 8u64, 1u64)), StateBackend.Memory(state_cfg), std.Log.Null } {
+        http.ClientStubCtrl.on_get("/api/v10/gateway/bot", 200, m5v15_discovery(1u64, 1u64, 1u64))
+        std.sim.ClockCtrl.advance(10_000_000_000u64)
+        let start = std.sim.ClockCtrl.now_ns()
+        let sleeps_before = std.sim.ClockCtrl.sleeps()
+        let bot = Client { intents: 1u64 }
+        let control = RunControl.new()
+        let config = ShardSupervisorConfig { max_restarts: 1u64, restart_backoff_ms: 1_000u64, restart_jitter_pct: 100u64 }
+        let report = bot.run_shards_controlled_effectful_with_transport("fixture", 1u64, config, control)
+        assert report.ok && report.shards.len() == 1u64
+        assert report.shards[0].attempts == 2u64 && report.restarts == 1u64
+        // The first scripted attempt consumes 500 ms before failing; the supervisor then waits
+        // the same deterministic jittered backoff as the non-effectful path.
+        let expected_wait = restart_backoff_wait_ms(config, 1u64, start + 500_000_000u64)
+        assert expected_wait > 0u64 && expected_wait < 1_000u64
+        let expected_sleeps = (expected_wait + 49u64) / 50u64
+        let sleeps = std.sim.ClockCtrl.sleeps() - sleeps_before
+        assert sleeps == expected_sleeps
+        let elapsed = std.sim.ClockCtrl.now_ns() - start
+        assert elapsed == 500_000_000u64 + expected_wait * 1_000_000u64 + 1_000_000_000u64
+    }
+}
+
 test "v020 supervisor report includes shard health and identify budget diagnostics" {
     let scripts: Vec<Vec<ScriptStep>> = [
         m5v15_with_timeouts([m5v15_ready(0u64)], 20u64),
