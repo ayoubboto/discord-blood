@@ -19,8 +19,15 @@ test "v018 scaffold validates inputs and generates a published-tag project" {
     assert main.content.contains("client.start(86_400, false)")
     assert main.content.contains("bdiscord.simulator_exec_words(words, app)")
     assert readme.content.contains("bdiscord new")
-    assert readme.content.contains("v0.17.0-preview")
+    assert readme.content.contains("pinned to the `v0.17.0-preview` tag")
+    assert readme.content.contains("requested Git tag `v0.17.0-preview`")
     assert readme.content.contains("blood run -- try ping")
+
+    let .Ok(custom) = scaffold_files("my-bot", "v0.18.0-rc.1") else { assert false; return }
+    assert custom[0].content.contains("tag: \"v0.18.0-rc.1\"")
+    assert custom[2].content.contains("pinned to the `v0.18.0-rc.1` tag")
+    assert custom[2].content.contains("requested Git tag `v0.18.0-rc.1`")
+    assert !custom[2].content.contains("v0.17.0-preview") && !custom[2].content.contains("published tag")
 
     assert scaffold_validate_project_name("my-bot") is .Ok("my_bot")
     assert scaffold_validate_project_name("") is .Err(_)
@@ -28,10 +35,40 @@ test "v018 scaffold validates inputs and generates a published-tag project" {
     assert scaffold_validate_project_name("../escape") is .Err(_)
     assert scaffold_validate_project_name("my bot") is .Err(_)
     assert scaffold_validate_project_name("a/b") is .Err(_)
+    assert scaffold_validate_project_name("fn") is .Err(_)
+    assert scaffold_validate_project_name("IF") is .Err(_)
+    assert scaffold_validate_project_name("match") is .Err(_)
+    assert scaffold_validate_project_name("string") is .Err(_)
+    assert scaffold_validate_project_name("pub") is .Err(_)
+    assert scaffold_validate_project_name("try") is .Err(_)
+    assert scaffold_validate_project_name("fn-bot") is .Ok("fn_bot")
     assert scaffold_validate_tag("v0.18.0-preview") is .Ok("v0.18.0-preview")
+    assert scaffold_validate_tag("release/v0.18.0-rc.1+build.4") is .Ok("release/v0.18.0-rc.1+build.4")
     assert scaffold_validate_tag("") is .Err(_)
+    assert scaffold_validate_tag(" v0.18.0") is .Err(_)
+    assert scaffold_validate_tag("v0.18.0 ") is .Err(_)
     assert scaffold_validate_tag("bad\"tag") is .Err(_)
     assert scaffold_validate_tag("bad tag") is .Err(_)
+    assert scaffold_validate_tag("-bad") is .Err(_)
+    assert scaffold_validate_tag("@") is .Err(_)
+    assert scaffold_validate_tag(".bad") is .Err(_)
+    assert scaffold_validate_tag("bad.") is .Err(_)
+    assert scaffold_validate_tag("bad..tag") is .Err(_)
+    assert scaffold_validate_tag("bad//tag") is .Err(_)
+    assert scaffold_validate_tag("bad/") is .Err(_)
+    assert scaffold_validate_tag("/bad") is .Err(_)
+    assert scaffold_validate_tag("bad/.tag") is .Err(_)
+    assert scaffold_validate_tag("bad.lock") is .Err(_)
+    assert scaffold_validate_tag("bad/.lock") is .Err(_)
+    assert scaffold_validate_tag("bad@{tag") is .Err(_)
+    assert scaffold_validate_tag("refs/tags/v1") is .Err(_)
+    assert scaffold_validate_tag("bad~1") is .Err(_)
+    assert scaffold_validate_tag("bad^1") is .Err(_)
+    assert scaffold_validate_tag("bad:tag") is .Err(_)
+    assert scaffold_validate_tag("bad?tag") is .Err(_)
+    assert scaffold_validate_tag("bad*tag") is .Err(_)
+    assert scaffold_validate_tag("bad[tag") is .Err(_)
+    assert scaffold_validate_tag("bad\\tag") is .Err(_)
     assert scaffold_files("bad/name", "v0.17.0-preview").is_err()
     assert scaffold_files("mybot", "bad\"tag").is_err()
 }
@@ -59,11 +96,14 @@ test "v018 scaffold CLI dry-run parses without token and help lists new" {
         assert out.contains("--- demo-bot/package.blood ---")
         assert out.contains("name: \"demo_bot\"")
         assert out.contains("tag: \"v0.18.0-preview\"")
+        assert out.contains("pinned to the `v0.18.0-preview` tag")
         assert out.contains("--- demo-bot/main.blood ---")
         assert out.contains("--- demo-bot/README.md ---")
         std.sys.Stdio.Capture.clear_stdout()
         assert scaffold_exec_words(["new"]) == 2u8
         assert scaffold_exec_words(["new", "1bad"]) == 2u8
+        assert scaffold_exec_words(["new", "fn"]) == 2u8
+        assert scaffold_exec_words(["new", "ok", "--tag", "bad..tag"]) == 2u8
         assert scaffold_exec_words(["new", "ok", "--unknown"]) == 2u8
     }
 }
@@ -82,5 +122,45 @@ test "v018 scaffold writes files and refuses an existing directory" {
         let .Ok(again) = scaffold_files("demo-bot", "v0.17.0-preview") else { assert false; return }
         assert scaffold_write_files(base, again).is_err()
         let _ = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "v018 scaffold recovers from write failure and preserves user files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = "${std.sys.temp_dir()}/bdiscord-scaffold-v018-recovery"
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all(root)?
+        let existing = "${root}/existing"
+        std.sys.Fs.make_dir_all(existing)?
+        std.sys.Fs.write("${existing}/keep.txt", std.bytes.of_str("user-content"))?
+        let .Ok(files) = scaffold_files("demo-bot", "v0.17.0-preview") else { assert false; return }
+        assert scaffold_write_files(existing, files).is_err()
+        assert std.sys.Fs.exists("${existing}/keep.txt")?
+        assert std.sys.Fs.read_text("${existing}/keep.txt")? == "user-content"
+        assert !std.sys.Fs.exists("${existing}/package.blood")?
+
+        let fresh = "${root}/fresh"
+        let bad: Vec<ScaffoldFile> = [
+            ScaffoldFile { path: "package.blood", content: "ok" },
+            ScaffoldFile { path: "missing/nested.txt", content: "fail" },
+        ]
+        assert scaffold_write_files(fresh, bad).is_err()
+        assert !std.sys.Fs.exists(fresh)?
+        assert !std.sys.Fs.exists("${fresh}.bdiscord-tmp")?
+
+        let evil: Vec<ScaffoldFile> = [ScaffoldFile { path: "../escape.txt", content: "bad" }]
+        let unsafe = "${root}/unsafe"
+        assert scaffold_write_files(unsafe, evil).is_err()
+        assert !std.sys.Fs.exists(unsafe)?
+        assert !std.sys.Fs.exists("${root}/escape.txt")?
+
+        let sibling = "${root}/sibling.bdiscord-tmp"
+        std.sys.Fs.make_dir_all(sibling)?
+        std.sys.Fs.write("${sibling}/keep.txt", std.bytes.of_str("sibling-user"))?
+        let final_base = "${root}/sibling"
+        assert scaffold_write_files(final_base, files).is_ok()
+        assert std.sys.Fs.exists("${final_base}/package.blood")?
+        assert std.sys.Fs.read_text("${sibling}/keep.txt")? == "sibling-user"
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
     }
 }
