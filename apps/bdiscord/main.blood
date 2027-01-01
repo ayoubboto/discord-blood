@@ -257,6 +257,8 @@ pub enum Cmd {
         commands: Option<str>,
         @cli.Command(long: "commands-file", value_name: "PATH", help: "Read consumer-defined command JSON array from a file")
         commands_file: Option<str>,
+        @cli.Command(long: "allow-built-in", help: "Explicitly allow applying the built-in demonstration commands")
+        allow_built_in: bool,
     },
 }
 
@@ -932,7 +934,7 @@ pub fn exec_words(words: Vec<str>) -> u8 needs {
             }
             scaffold_exec_words(args)
         },
-        Cmd.Deploy { guild, app, dry_run, apply, mode, prune, bulk_replace, json, remote, remote_file, commands, commands_file } => {
+        Cmd.Deploy { guild, app, dry_run, apply, mode, prune, bulk_replace, json, remote, remote_file, commands, commands_file, allow_built_in } => {
             // Normally handled before the token check in `exec_words`; keep this arm functional
             // for callers that parse `Cmd` directly.
             let args: Vec<str> = ["deploy"]
@@ -948,6 +950,7 @@ pub fn exec_words(words: Vec<str>) -> u8 needs {
             match remote_file { Option.Some(v) => { args.push("--remote-file"); args.push(v) }, Option.None => () }
             match commands { Option.Some(v) => { args.push("--commands"); args.push(v) }, Option.None => () }
             match commands_file { Option.Some(v) => { args.push("--commands-file"); args.push(v) }, Option.None => () }
+            if allow_built_in { args.push("--allow-built-in") }
             deploy_exec_words(args)
         },
     }

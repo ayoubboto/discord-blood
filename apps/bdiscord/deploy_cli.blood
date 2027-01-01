@@ -5,6 +5,11 @@
 /// `--remote-file` supply deterministic read-only remote fixtures for offline diffing.
 namespace bdiscord;
 
+/// Maximum accepted consumer command-schema JSON size (1 MiB) for CLI input and exported files.
+pub const DEPLOY_COMMANDS_MAX_BYTES: u64 = 1_048_576u64;
+/// Maximum accepted command entries (100 chat-input + 15 user + 15 message commands).
+pub const DEPLOY_COMMANDS_MAX_ITEMS: u64 = 130u64;
+
 @derive(std.Eq, std.Show)
 pub struct DeployCliOptions {
     pub app: str = "",
@@ -19,6 +24,7 @@ pub struct DeployCliOptions {
     pub remote_file: str = "",
     pub commands: str = "",
     pub commands_file: str = "",
+    pub allow_built_in: bool = false,
 }
 
 pub fn DeployCliOptions.new() -> DeployCliOptions { DeployCliOptions {} }
@@ -59,6 +65,7 @@ pub fn deploy_parse_args(words: Vec<str>) -> Result<DeployCliOptions, str> {
         if w == "--dry-run" { out.dry_run = true; i += 1u64; continue }
         if w == "--apply" { out.apply = true; i += 1u64; continue }
         if w == "--bulk-replace" { out.bulk_replace = true; i += 1u64; continue }
+        if w == "--allow-built-in" { out.allow_built_in = true; i += 1u64; continue }
         if w == "--json" { out.json = true; i += 1u64; continue }
         if w == "--app" {
             if i + 1u64 >= words.len() { return .Err("--app requires a value") }
@@ -128,6 +135,7 @@ pub fn deploy_parse_args(words: Vec<str>) -> Result<DeployCliOptions, str> {
             if commands_set { return .Err("--commands specified more than once") }
             let value = words[i + 1u64].clone()
             if value.len() == 0u64 { return .Err("--commands requires a JSON value") }
+            if value.len() > DEPLOY_COMMANDS_MAX_BYTES { return .Err("--commands JSON exceeds size limit") }
             out.commands = value
             commands_set = true
             i += 2u64
@@ -151,6 +159,9 @@ pub fn deploy_parse_args(words: Vec<str>) -> Result<DeployCliOptions, str> {
     if remote_set && remote_file_set { return .Err("--remote and --remote-file cannot be combined") }
     if out.apply && (remote_set || remote_file_set) {
         return .Err("--remote/--remote-file fixtures are read-only and cannot be combined with --apply")
+    }
+    if out.apply && !commands_set && !commands_file_set && !out.allow_built_in {
+        return .Err("--apply requires --commands or --commands-file with your application's command schema (or explicit --allow-built-in)")
     }
     if out.apply && out.mode == "plan" { return .Err("--mode plan is read-only and cannot be combined with --apply") }
     if out.bulk_replace && out.mode.len() > 0u64 && out.mode != "replace" {
@@ -202,23 +213,65 @@ priv fn deploy_noop_handler(e: Event) -> Reply {
 
 /// Build a local client from a command JSON array (the same format as `Client.commands()` or
 /// `slash_commands_json()`). Handlers are inert placeholders; only schemas are used for planning.
+/// The entire array is validated (size/item bounds, schema validity, per-type duplicate names and
+/// Discord per-type limits) before returning; no partial client is exposed on failure.
 pub fn deploy_client_from_commands_json(commands_json: str) -> Result<Client, str> {
+    if commands_json.len() > DEPLOY_COMMANDS_MAX_BYTES { return .Err("commands JSON exceeds size limit") }
     let .Ok(root) = decode_json(commands_json) else { return .Err("invalid commands JSON") }
     let .List { items } = root else { return .Err("commands JSON must be an array") }
+    if items.len() > DEPLOY_COMMANDS_MAX_ITEMS { return .Err("too many commands") }
     let bot = Client {}
+    let chat_names: Vec<str> = []
+    let user_names: Vec<str> = []
+    let message_names: Vec<str> = []
     for i in 0..items.len() {
         let .Some(spec) = ApplicationCommandSpec.parse(items.get(i).clone()) else {
             return .Err("invalid command schema")
         }
         if spec.kind == COMMAND_TYPE_CHAT_INPUT {
-            if bot.command_spec(spec, deploy_noop_handler).is_err() { return .Err("invalid command schema") }
-        } else if spec.kind == COMMAND_TYPE_USER || spec.kind == COMMAND_TYPE_MESSAGE {
-            if bot.context_menu_spec(spec, deploy_noop_handler).is_err() { return .Err("invalid command schema") }
+            if chat_names.len() >= COMMAND_LIMIT_CHAT_INPUT { return .Err("too many chat input commands") }
+            for prev in chat_names.view_of() { if prev == spec.name { return .Err("duplicate command: ${spec.name}") } }
+            if bot.command_spec(spec.clone(), deploy_noop_handler).is_err() { return .Err("invalid command schema") }
+            chat_names.push(spec.name.clone())
+        } else if spec.kind == COMMAND_TYPE_USER {
+            if user_names.len() >= COMMAND_LIMIT_USER { return .Err("too many user commands") }
+            for prev in user_names.view_of() { if prev == spec.name { return .Err("duplicate command: ${spec.name}") } }
+            if bot.context_menu_spec(spec.clone(), deploy_noop_handler).is_err() { return .Err("invalid command schema") }
+            user_names.push(spec.name.clone())
+        } else if spec.kind == COMMAND_TYPE_MESSAGE {
+            if message_names.len() >= COMMAND_LIMIT_MESSAGE { return .Err("too many message commands") }
+            for prev in message_names.view_of() { if prev == spec.name { return .Err("duplicate command: ${spec.name}") } }
+            if bot.context_menu_spec(spec.clone(), deploy_noop_handler).is_err() { return .Err("invalid command schema") }
+            message_names.push(spec.name.clone())
         } else {
             return .Err("unsupported command schema")
         }
     }
+    if bot.commands().is_err() { return .Err("invalid command schema") }
     .Ok(bot)
+}
+
+/// Export a consumer application's registered command schemas as validated deployment JSON.
+/// This is the direct way for a Blood application to produce `commands.json` for
+/// `bdiscord deploy --commands-file`.
+pub fn deploy_export_commands_json(bot: Client) -> Result<str, str> {
+    let json = match bot.commands() {
+        .Ok(v) => v,
+        .Err(reason) => return .Err(reason),
+    }
+    if json.len() > DEPLOY_COMMANDS_MAX_BYTES { return .Err("commands JSON exceeds size limit") }
+    if deploy_client_from_commands_json(json).is_err() { return .Err("invalid command schema") }
+    .Ok(json)
+}
+
+/// Write a consumer application's registered command schemas to `path` for use with
+/// `bdiscord deploy --commands-file`. Uses an atomic write and returns a safe error on failure.
+pub fn deploy_export_commands_file(bot: Client, path: str) -> Result<(), str> needs { std.sys.Fs } {
+    if path.trim().len() == 0u64 { return .Err("commands file path must not be empty") }
+    let json = deploy_export_commands_json(bot)?
+    let ok = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(json))?; true } catch { std.sys.IoError { .. } => false }
+    if !ok { return .Err("cannot write commands file") }
+    .Ok(())
 }
 
 /// The built-in CLI command set as a planning client, built from `slash_commands_json()`.
@@ -353,16 +406,18 @@ pub fn deploy_report_text(report: CommandDeploymentReport, app: str, guild: str,
 }
 
 pub fn deploy_usage() -> str {
-    "usage: bdiscord deploy [--guild ID] [--app ID] [--dry-run] [--apply] [--mode MODE] [--prune NAMES] [--bulk-replace] [--json] [--remote JSON|--remote-file PATH] [--commands JSON|--commands-file PATH]\n\nPreview is the default and never writes. --apply enables writes. Modes: plan (preview default), create-only, update-only, replace (apply and --bulk-replace default). --prune NAMES (comma-separated, repeatable) and --bulk-replace are explicit opt-ins; --bulk-replace requires --mode replace and cannot be combined with --prune. --remote/--remote-file are read-only remote list fixtures. --commands/--commands-file replace the built-in CLI command registry with a consumer-defined command JSON array (the same format as Client.commands()); the default is the built-in slash_commands_json() set. Application and guild ids fall back to DISCORD_APPLICATION_ID and DISCORD_GUILD_ID. Application/guild deployment is guild-scoped."
+    "usage: bdiscord deploy [--guild ID] [--app ID] [--dry-run] [--apply] [--mode MODE] [--prune NAMES] [--bulk-replace] [--json] [--remote JSON|--remote-file PATH] [--commands JSON|--commands-file PATH] [--allow-built-in]\n\nPreview is the default and never writes. --apply enables writes. Modes: plan (preview default), create-only, update-only, replace (apply and --bulk-replace default). --prune NAMES (comma-separated, repeatable) and --bulk-replace are explicit opt-ins; --bulk-replace requires --mode replace and cannot be combined with --prune. --remote/--remote-file are read-only remote list fixtures. --commands/--commands-file replace the built-in CLI demonstration registry with a consumer-defined command JSON array (the same format as Client.commands() or deploy_export_commands_file()); the default for preview is the built-in slash_commands_json() set. Live --apply requires --commands/--commands-file; --allow-built-in is a separate explicit opt-in to deploy the demonstration command set. Application and guild ids fall back to DISCORD_APPLICATION_ID and DISCORD_GUILD_ID. Application/guild deployment is guild-scoped."
 }
 
 priv fn deploy_read_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return .Err("cannot read file") }
+    if st.len > DEPLOY_COMMANDS_MAX_BYTES { return .Err("file exceeds size limit") }
     let text: Result<str, str> = try {
         let raw = std.sys.Fs.read_text(path)?
         let clean = if raw.len() >= 3u64 && raw.byte(0u64) == 239u8 && raw.byte(1u64) == 187u8 && raw.byte(2u64) == 191u8 {
             raw[3u64..raw.len()].clone()
         } else { raw }
-        .Ok(clean)
+        if clean.len() > DEPLOY_COMMANDS_MAX_BYTES { .Err("file exceeds size limit") } else { .Ok(clean) }
     } catch {
         std.sys.IoError { .. } => .Err("cannot read file"),
         _ => .Err("cannot read file"),

@@ -1,13 +1,14 @@
 # Safe CLI command deployment and diff
 
-`bdiscord deploy` previews or applies the built-in CLI slash commands
-(`slash_commands_json()`) through the SDK safe deployment planner. It is guild-scoped and
-read-only by default.
+`bdiscord deploy` previews or applies Discord application commands through the SDK safe
+deployment planner. It is guild-scoped and read-only by default. The built-in CLI command registry
+(`slash_commands_json()`) is the default for previews; consumer applications supply their own
+command schemas for real deployment.
 
 ```sh
 bdiscord deploy [--guild ID] [--app ID] [--dry-run] [--apply] [--mode MODE] \
   [--prune NAMES] [--bulk-replace] [--json] [--remote JSON|--remote-file PATH] \
-  [--commands JSON|--commands-file PATH]
+  [--commands JSON|--commands-file PATH] [--allow-built-in]
 ```
 
 ## Safety defaults
@@ -15,7 +16,10 @@ bdiscord deploy [--guild ID] [--app ID] [--dry-run] [--apply] [--mode MODE] \
 - **Preview is the default.** Omitting `--apply` calls the read-only planner (`plan_commands`)
   and never writes. `--dry-run` is explicit preview and cannot be combined with `--apply`.
 - **Writes require `--apply`.** Apply uses the SDK deployment path with `apply = true` and a
-  non-plan mode. The SDK still validates every write, mode and opt-in.
+  non-plan mode. Live `--apply` requires `--commands`/`--commands-file` with the application's
+  schema so built-in demonstration commands cannot be deployed accidentally; passing
+  `--allow-built-in` is a separate explicit opt-in used only for deliberate demonstration
+  deployment. The SDK still validates every write, mode and opt-in.
 - **`--prune NAMES` is explicit.** `NAMES` is a comma-separated list of remote command names
   (repeat `--prune` to add more). Only listed remote commands that are not present locally are
   planned for deletion. Unlisted remote commands are preserved. Preview with `--prune` is
@@ -27,10 +31,17 @@ bdiscord deploy [--guild ID] [--app ID] [--dry-run] [--apply] [--mode MODE] \
   deterministic remote command list for offline diffing (with BOM stripping for files). They do
   not require a token, never perform HTTP, and cannot be combined with `--apply`.
 - **Your own command schemas:** `--commands JSON` and `--commands-file PATH` replace the default
-  built-in CLI command registry with a consumer-defined command JSON array (the same format as
-  `Client.commands()`). This works for preview and explicit apply; BOM is stripped from files.
+  built-in CLI demonstration registry with a consumer-defined command JSON array (the same format
+  as `Client.commands()`). This works for preview and explicit apply; BOM is stripped from files.
   `--commands` and `--commands-file` are mutually exclusive. Without either flag, the built-in
-  `slash_commands_json()` set is used.
+  `slash_commands_json()` set is used for preview only (or with explicit `--allow-built-in` when
+  applying). Invalid consumer input never falls back to demonstration commands.
+- **Complete validation and bounds:** consumer schemas are fully parsed and validated before any
+  HTTP write: malformed JSON, non-array roots, invalid command/option schemas, duplicate
+  same-type command names, unsupported command types and per-type Discord limits are rejected.
+  Input is bounded to **1 MiB** (`DEPLOY_COMMANDS_MAX_BYTES`) and **130** command entries
+  (`DEPLOY_COMMANDS_MAX_ITEMS`: 100 chat-input + 15 user + 15 message). File inputs are checked by
+  size before reading; oversized/invalid input exits `2` without network writes.
 - **Guild scope only.** The CLI requires valid application and guild ids (flags or
   `DISCORD_APPLICATION_ID` / `DISCORD_GUILD_ID`). Global deployment is not exposed here.
 - **Credentials stay in the environment.** Live preview/apply reads `DISCORD_BOT_TOKEN` only for
@@ -51,14 +62,14 @@ Mode names are case-insensitive; `_` is accepted in place of `-`.
 ## Using your own application commands and project
 
 `bdiscord deploy` supports arbitrary consumer-defined command schemas; the built-in CLI command
-registry is only the default. Export your project's local command array from `Client.commands()`
-(the same JSON used for Discord command registration) to a file, then preview and apply it:
+registry is only the preview/demonstration default. Export your project's local command array
+directly with `deploy_export_commands_file(app(), "commands.json")` (or
+`deploy_export_commands_json(app())` to get the validated JSON string). Both use
+`Client.commands()` and verify the exported schema is deployable:
 
 ```blood
-// Example export helper in your project (run once or as a build/deploy step).
-let bot = app()
-let .Ok(json) = bot.commands() else { ... }
-let _ = try { std.sys.Fs.write("commands.json", std.bytes.of_str(json))?; true } catch { std.sys.IoError { .. } => false }
+// Call from a small export main/test mode in your project.
+let .Ok(_) = bdiscord.deploy_export_commands_file(app(), "commands.json") else { return 1u8 }
 ```
 
 ```sh
@@ -105,17 +116,23 @@ Explicit apply:
 
 ```sh
 # Create only (existing changes become collisions)
-bdiscord deploy --apply --mode create-only --json
+bdiscord deploy --commands-file commands.json --apply --mode create-only --json
 
 # Update only
-bdiscord deploy --apply --mode update-only --json
+bdiscord deploy --commands-file commands.json --apply --mode update-only --json
 
 # Upsert creates/updates, then explicitly delete only named remote commands
-bdiscord deploy --apply --mode replace --prune legacy,old --json
+bdiscord deploy --commands-file commands.json --apply --mode replace --prune legacy,old --json
 
 # Explicit bulk overwrite (cannot be combined with --prune)
-bdiscord deploy --apply --mode replace --bulk-replace --json
+bdiscord deploy --commands-file commands.json --apply --mode replace --bulk-replace --json
+
+# Preview with --dry-run/--json (no writes)
+bdiscord deploy --commands-file commands.json --dry-run --json
 ```
+
+Applying the built-in demonstration registry without `--commands`/`--commands-file` is refused
+with exit `2`; `--allow-built-in` is required for that deliberate demonstration-only case.
 
 ## Output
 
@@ -145,7 +162,7 @@ raw response bodies are emitted.
 | --- | --- |
 | `0` | Help, successful preview, or report with no failures/ambiguous operations (`ok = true`). |
 | `1` | Deployment/API/runtime failure (for example HTTP failure, failed write, ambiguous write or report with safe `error`). |
-| `2` | Usage/input/validation error: bad flags or flag values, missing/invalid application or guild id, read-only fixture combined with `--apply`, unreadable fixture file, invalid mode/opt-in combination, or a missing token on the live path. |
+| `2` | Usage/input/validation error: bad flags or flag values, missing/invalid application or guild id, read-only fixture combined with `--apply`, unreadable/oversized fixture or command file, malformed/duplicate/invalid/oversized command schema, live `--apply` without consumer commands or `--allow-built-in`, invalid mode/opt-in combination, or a missing token on the live path. |
 
 ## Library helpers
 
@@ -155,8 +172,10 @@ The same behavior is available from `bdiscord`:
 - `deploy_mode_name(raw)`, `deploy_effective_mode(options)`
 - `deploy_parse_args(words) -> Result<DeployCliOptions, str>`
 - `deploy_config(options) -> Result<CommandDeploymentConfig, str>`
-- `deploy_client_from_commands_json(json) -> Result<Client, str>`, `deploy_local_client()` and
+- `deploy_client_from_commands_json(json) -> Result<Client, str>`, `deploy_local_client()`,
+  `deploy_export_commands_json(bot)`, `deploy_export_commands_file(bot, path)` and
   `deploy_commands_source(options)`
+- `DEPLOY_COMMANDS_MAX_BYTES` (1 MiB) and `DEPLOY_COMMANDS_MAX_ITEMS` (130)
 - `deploy_run_commands(bot, mut api, app, guild, options) -> Result<CommandDeploymentReport, ApiError>`
 - `deploy_report_json(report, app, guild, options)` and `deploy_report_text(report, app, guild, options)`
 - `deploy_exec_words(words) -> u8`, `deploy_usage()`
@@ -166,9 +185,11 @@ The same behavior is available from `bdiscord`:
 
 ## Limitations
 
-- The CLI deploys the built-in CLI command set by default; consumer-defined schemas must be
-  supplied through `--commands`/`--commands-file` (exported from `Client.commands()` or written as
-  standard command JSON). The CLI cannot dynamically load a compiled Blood project or binary.
+- The built-in CLI registry is preview/demonstration-only by default; real deployment requires
+  `--commands`/`--commands-file` (exported via `deploy_export_commands_file`/
+  `deploy_export_commands_json` or written as standard command JSON). `--allow-built-in` must be
+  passed explicitly to apply the demonstration registry. The CLI cannot dynamically load or
+  introspect a compiled Blood project or binary.
 - No manifest, rollback, cleanup plan or global deploy is provided by this CLI command; use the
   production example or SDK planners for those workflows.
 - Offline fixtures never apply writes and do not validate Discord-side permission overwrites.
