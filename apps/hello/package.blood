@@ -1,6 +1,6 @@
 Package {
     name: "hello"
-    version: "0.17.0"
+    version: "0.18.0"
     src: "."
     entry: "hello.main"
     deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

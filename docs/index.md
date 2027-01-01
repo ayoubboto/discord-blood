@@ -1,12 +1,10 @@
 # Discord Blood SDK
 
-**v0.17.0-preview - current published pre-release; v0.16.0-preview - previous published pre-release**
+**v0.18.0-preview current published pre-release; v0.17.0-preview previous published pre-release; v0.16.0-preview earlier published pre-release**
 
 [Overview](../README.md) · [Install](INSTALL.md) · [Quickstart](QUICKSTART.md) · [API](API.md) · [Architecture](ARCHITECTURE.md) · [Compatibility](COMPATIBILITY.md) · [Roadmap](ROADMAP.md) · [Upgrade](MIGRATION.md) · [Tests](TESTING.md) · [Performance](PERFORMANCE.md) · [Live verification](LIVE-VERIFICATION.md) · [History](history/README.md) · [Security](../SECURITY.md) · [Contributing](../CONTRIBUTING.md) · [Changelog](../CHANGELOG.md)
 
-> **Status:** **`v0.17.0-preview` is published as the current GitHub pre-release**, built with **Blood 0.0.29** (official lockfile `e81cbcb1b714`) and aligned to package/CLI version `0.17.0`. Offline verification on Windows x86-64: **942** distinct executions (**910** main pure lane + **10** explicit music-bot-core pure = **920** pure/offline + **22** strict native), **87** benchmarks preserved, 0 lint findings, fresh core/voice/Opus/DAVE/FFmpeg consumers and 76-test bot pass, workload/poll-budget `ok=true`; corrected 1800 s production-config soak remains historical Blood 0.0.28 evidence (`ok=true`, 0 underruns; synthetic in-process). **No live Discord operation was performed under Blood 0.0.29.** Historical live evidence remains M7-B minimal verification at `ac2734b` under Blood 0.0.26 and the accepted M7-C Phase C short encrypted playback smoke test at `3709e5f` under Blood 0.0.28 (DAVE protocol 1, audible synthetic Demo Tone, equal 938 frames played/encrypted/sent, bounded clean shutdown); broader controls, reconnect/RESUME, multi-user, moderator/DJ, multi-guild and extended live playback remain **UNVERIFIED**, and additional manual Discord testing is deferred. **`v0.16.0-preview` remains the previous published pre-release on Blood 0.0.26** (**736** tests, **57** benchmarks); Linux/macOS and hosted GitHub Actions remain unverified (existing billing restriction). See the [project overview](../README.md), [v0.17.0-preview release notes](release-notes-0.17.0-preview.md), [0.16.0 release notes](release-notes-0.16.0-preview.md), [0.16.0 live verification record](LIVE-VERIFICATION-0.16.0.md), [Blood 0.0.29 migration](MIGRATION-0.0.29.md), [Blood 0.0.28 migration](MIGRATION-0.0.28.md), [testing](TESTING.md), [M7-C checklist](M7C-OWNER-TESTING-CHECKLIST.md), [M7-D polling investigation plan](M7-D-INVESTIGATION-PLAN.md), [threat model](THREAT-MODEL.md) and [platform support](PLATFORM-SUPPORT.md).
-
-> **Unreleased Blood 0.0.30 compatibility:** the development tree adds local compiler compatibility work for Blood 0.0.30 and is not published. The published `v0.17.0-preview` release remains on Blood 0.0.29; see [MIGRATION-0.0.30.md](MIGRATION-0.0.30.md).
+> **Status:** **`v0.18.0-preview` is published as the current GitHub pre-release.** It requires **Blood 0.0.30** (official lockfile `c28f09053cb2`) and aligns release-facing `bdiscord`, CLI, showcase, core/voice benchmark packages, optional voice/audio/music packages and applicable release-facing examples (`examples/music-bot*`, `examples/voice-*`) to `0.18.0`; independent helper/demo/benchmark manifests retain `0.1.0`. Offline verification on Windows x86-64: full 36-package check ok, 0 lint findings, **955/955 unique tests passed** (**933/933 pure/offline** + **22/22 strict native**; **23** new regression tests, **0** baseline tests removed), **87/87 benchmark availability** (`ok=true`, single-sample availability run), CLI/showcase/scaffold/consumer/deploy fixtures, Opus/DAVE/FFmpeg consumers, production preflight **11/11 positive**, isolated 76-test bot copy, archive extraction/smoke, documentation and hygiene checks pass. Strict native tests and consumers used recovered, hash-verified official libdave 1.3.0 and libopus 1.6.1 in an isolated temporary environment plus FFmpeg 9.0.1 (providers not bundled). The historical published `v0.17.0-preview` baseline is **932 unique tests** (`v0.17.0-preview` historically reported 942 executions because 10 `examples/music-bot-core` tests were repeated; the redundant CI step is removed without losing coverage). **Previous published `v0.17.0-preview` remains on Blood 0.0.29**; **`v0.16.0-preview` remains on Blood 0.0.26** (**736** tests, **57** benchmarks). **No live Discord operation was performed under Blood 0.0.29 or Blood 0.0.30**; historical live evidence remains M7-B minimal verification under Blood 0.0.26 and M7-C Phase C under Blood 0.0.28. Linux/macOS and hosted GitHub Actions remain unverified (existing billing restriction). See the [project overview](../README.md), [v0.18.0-preview release notes](release-notes-0.18.0-preview.md), [v0.17.0-preview release notes](release-notes-0.17.0-preview.md), [Command help](COMMAND-HELP.md), [Deploy CLI](DEPLOY-CLI.md), [Simulator](SIMULATOR.md), [testing](TESTING.md), [Blood 0.0.30 migration](MIGRATION-0.0.30.md), [Blood 0.0.29 migration](MIGRATION-0.0.29.md), [threat model](THREAT-MODEL.md) and [platform support](PLATFORM-SUPPORT.md).
 
 ## Choose a starting point
 
@@ -22,10 +20,11 @@
 | Simulate commands and diagnose failures offline | [Simulator guide](SIMULATOR.md) |
 | Read the implementation | [Workshop source](../apps/hello/workshop.blood) |
 | Add commands and handlers | [Client package](../apps/bdiscord/README.md) |
-| Optional voice lifecycle/transport/DAVE provider (v0.17.0-preview) | [Voice guide](VOICE.md) |
+| Optional voice lifecycle/transport/DAVE provider (v0.17.0-preview published) | [Voice guide](VOICE.md) |
 | Understand the module layout | [Architecture](ARCHITECTURE.md) |
 | Upgrade an existing application | [Migration](MIGRATION.md) |
-| Review the 0.17.0-preview release | [0.17.0-preview release notes](release-notes-0.17.0-preview.md) |
+| Review the 0.18.0-preview release | [0.18.0-preview release notes](release-notes-0.18.0-preview.md) |
+| Review the 0.17.0-preview published release | [0.17.0-preview release notes](release-notes-0.17.0-preview.md) |
 | Review the 0.16.0 release | [0.16.0-preview release notes](release-notes-0.16.0-preview.md) |
 | Review the 0.13.0 release | [0.13.0-preview notes](release-notes-0.13.0-preview.md) |
 | Review the 0.15.0 release | [Changelog](../CHANGELOG.md) - [0.15.0-preview release notes](release-notes-0.15.0-preview.md) |
@@ -39,7 +38,7 @@
 
 ## Run your first example
 
-Install Blood 0.0.29 (for the published `v0.17.0-preview` pre-release; `v0.16.0-preview` remains the previous release on Blood 0.0.26) and a native linker. Extract the workspace to its own directory. Run these commands from the folder containing `workspace.blood`.
+Install Blood 0.0.30 (for the published `v0.18.0-preview` pre-release; the previous published `v0.17.0-preview` remains on Blood 0.0.29, and `v0.16.0-preview` remains on Blood 0.0.26) and a native linker. Extract the workspace to its own directory. Run these commands from the folder containing `workspace.blood`.
 
 ```sh
 blood build --dev apps/hello -o showcase

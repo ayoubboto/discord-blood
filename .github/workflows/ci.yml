@@ -38,8 +38,6 @@ jobs:
         run: sh scripts/install-libdave.sh
       - name: Test (native engine, pure/offline lane)
         run: blood test --engine native --skip-tag native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg apps/bdiscord-voice-interop apps/bdiscord-voice-workload examples/m52-help examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot-core examples/music-bot examples/music-bot-production
-      - name: Test (music-bot-core pure example, explicit coverage)
-        run: blood test --engine native --skip-tag native examples/music-bot-core
       - name: Native libdave measurement smoke test (trusted runs only)
         if: github.event_name != 'pull_request'
         shell: bash
@@ -76,7 +74,7 @@ jobs:
           git config user.name ci
           git add -A
           git commit -q -m "ci package snapshot"
-          git tag v0.17.0-preview-ci
+          git tag v0.18.0-preview-ci
           cd "$RUNNER_TEMP"
           blood new mybot
           cd mybot
@@ -92,7 +90,7 @@ jobs:
               ]
           }
           EOF
-          blood pkg add "file://$RUNNER_TEMP/pkg-src" --tag v0.17.0-preview-ci --path apps/bdiscord
+          blood pkg add "file://$RUNNER_TEMP/pkg-src" --tag v0.18.0-preview-ci --path apps/bdiscord
           cat > package.blood <<EOF
           Package {
               name: "mybot"
@@ -101,7 +99,7 @@ jobs:
               deps: [
                   Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
                   Dep { name: "tls", source: .Blood, caps: [.Fs] }
-                  Dep { name: "bdiscord", source: .Git { url: "file://$RUNNER_TEMP/pkg-src", tag: "v0.17.0-preview-ci", path: "apps/bdiscord" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+                  Dep { name: "bdiscord", source: .Git { url: "file://$RUNNER_TEMP/pkg-src", tag: "v0.18.0-preview-ci", path: "apps/bdiscord" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
               ]
               grants: [
                   Grant { source: .Blood, via: ["bdiscord", "http", "schedule"], caps: [.Clock] }
@@ -165,8 +163,6 @@ jobs:
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-libdave.ps1
       - name: Test (native engine, pure/offline lane)
         run: blood test --engine native --skip-tag native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg apps/bdiscord-voice-interop apps/bdiscord-voice-workload examples/m52-help examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot-core examples/music-bot examples/music-bot-production
-      - name: Test (music-bot-core pure example, explicit coverage)
-        run: blood test --engine native --skip-tag native examples/music-bot-core
       - name: Native libdave measurement smoke test (trusted runs only)
         if: github.event_name != 'pull_request'
         shell: pwsh
@@ -205,7 +201,7 @@ jobs:
           git config user.name ci
           git add -A
           git commit -q -m "ci package snapshot"
-          git tag v0.17.0-preview-ci
+          git tag v0.18.0-preview-ci
           Pop-Location
           $bot = Join-Path $env:RUNNER_TEMP "mybot"
           blood new $bot
@@ -223,7 +219,7 @@ jobs:
           }
           '@ | Set-Content package.blood -Encoding utf8
           $url = "file:///" + ($pkg -replace '\\', '/')
-          blood pkg add $url --tag v0.17.0-preview-ci --path apps/bdiscord
+          blood pkg add $url --tag v0.18.0-preview-ci --path apps/bdiscord
           @"
           Package {
               name: "mybot"
@@ -232,7 +228,7 @@ jobs:
               deps: [
                   Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
                   Dep { name: "tls", source: .Blood, caps: [.Fs] }
-                  Dep { name: "bdiscord", source: .Git { url: "$url", tag: "v0.17.0-preview-ci", path: "apps/bdiscord" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+                  Dep { name: "bdiscord", source: .Git { url: "$url", tag: "v0.18.0-preview-ci", path: "apps/bdiscord" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
               ]
               grants: [
                   Grant { source: .Blood, via: ["bdiscord", "http", "schedule"], caps: [.Clock] }

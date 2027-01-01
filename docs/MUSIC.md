@@ -13,6 +13,8 @@ that app/config with official `LibOpus.Live` and `LibDave.Live`, real voice/runt
 self-user resolution, periodic pumping, cooperative cancellation and graceful shutdown; the old
 demo `live` path now fails closed instead of using the demo encoder or `DaveProvider.Unavailable`.
 
+> **v0.18.0-preview published release note:** the music packages and applicable examples align to `0.18.0` on **Blood 0.0.30** (published as the current GitHub pre-release). Release offline verification passed **955/955 unique tests** (**933/933 pure/offline** + **22/22 strict native**), including music-bot **7/7**, music-bot-core **10/10**, production **27 pure + 1 strict native**, all 20 music simulator scenarios, and 30 voice/DAVE/audio/music benchmark availability in the **87/87** availability run; production preflight was **11/11 positive**. Strict native tests and Opus/DAVE/FFmpeg consumers used recovered, hash-verified official libdave 1.3.0 and libopus 1.6.1 in an isolated temporary environment plus FFmpeg 9.0.1 (providers not bundled); no live Discord operation was performed under Blood 0.0.29 or Blood 0.0.30. Previous `v0.17.0-preview` remains unchanged on Blood 0.0.29.
+
 **Live status:** M7-B minimal live verification passed at `ac2734b` on existing dedicated test
 resources: DAVE handshake/ready (`dave_required=true`, `dave_ready=true`, protocol 1),
 encrypted outbound generated-tone playback (`frames_played=250`, `frames_encrypted=250`,
@@ -65,7 +67,7 @@ ownership and keeps the music runtime/player/scheduling paths unchanged, so no n
 the corrected 1800 s production-config soak remains historical Blood 0.0.28 evidence. Offline
 verification under Blood 0.0.29: music-bot **7/7**, music-bot-core **10/10**, production **27 pure
 + 1 native**, main pure lane **910/910** + explicit core **10/10** + strict native **22/22**
-(**942** distinct), **87** benchmarks preserved, workload/poll-budget `ok=true`, fresh consumers
+(historical **942** executions; reconciled **932 unique tests** = 910 pure/offline + 22 strict native because the 10 core tests were repeated), **87** benchmarks preserved, workload/poll-budget `ok=true`, fresh consumers
 and 76-test bot pass, 0 lint findings. `examples/music-bot-production -- preflight` now requires
 Blood 0.0.29 and passed **11/11** positive with wrong-compiler fail-closed negative. **No live
 Discord operation was performed under Blood 0.0.29**; historical M7-B (0.0.26) and M7-C Phase C
@@ -150,7 +152,7 @@ See [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md) and [TESTING.md](TESTING.md).
 
 ### 1. Requirements
 
-- [Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29) for the published v0.17.0-preview release (previous `v0.16.0-preview` remains on Blood 0.0.26; see [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md))
+- [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) for the published v0.18.0-preview pre-release; the previous published v0.17.0-preview release used Blood 0.0.29 and the earlier `v0.16.0-preview` release used Blood 0.0.26 (see [MIGRATION-0.0.30.md](MIGRATION-0.0.30.md) and [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md))
 - A native linker toolchain (MSVC on Windows, Clang/lld on Linux)
 - For the bundled offline example: **no native codec library is required**. The example uses a
   small deterministic PCM demo encoder and synthetic/pre-encoded sources so it runs anywhere the

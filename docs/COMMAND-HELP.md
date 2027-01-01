@@ -79,4 +79,4 @@ Each option includes `type` (Discord option kind), `type_name`, `name`, `descrip
 
 - [Command declarations](M5.2-COMMAND-DECLARATIONS.md)
 - [API reference](API.md)
-- [Offline simulator and diagnostics](QUICKSTART.md)
+- [Offline simulator and diagnostics](SIMULATOR.md)

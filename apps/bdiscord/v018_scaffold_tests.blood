@@ -3,7 +3,7 @@ namespace bdiscord;
 // v0.18.0: offline CLI project scaffolding.
 
 test "v018 scaffold validates inputs and generates a published-tag project" {
-    let .Ok(files) = scaffold_files("my-bot", "v0.17.0-preview") else { assert false; return }
+    let .Ok(files) = scaffold_files("my-bot", "v0.18.0-preview") else { assert false; return }
     assert files.len() == 3u64
     let package = files[0]
     let main = files[1]
@@ -11,23 +11,51 @@ test "v018 scaffold validates inputs and generates a published-tag project" {
     assert package.path == "package.blood" && main.path == "main.blood" && readme.path == "README.md"
     assert package.content.contains("name: \"my_bot\"")
     assert package.content.contains("entry: \"my_bot.main\"")
-    assert package.content.contains("tag: \"v0.17.0-preview\"")
+    assert package.content.contains("tag: \"v0.18.0-preview\"")
     assert package.content.contains("via: [\"bdiscord\", \"http\", \"schedule\"]")
     assert package.content.contains("via: [\"bdiscord\", \"http\", \"tls.io\"]")
     assert main.content.contains("namespace my_bot;")
     assert main.content.contains("@derive(Copy, bdiscord.Command)")
+    assert main.content.contains("tls.Unaudited")
     assert main.content.contains("client.start(86_400, false)")
     assert main.content.contains("bdiscord.simulator_exec_words(words, app)")
+    assert package.content.contains("Dep { name: \"tls\", source: .Blood, caps: [.Fs] }")
     assert readme.content.contains("bdiscord new")
-    assert readme.content.contains("pinned to the `v0.17.0-preview` tag")
-    assert readme.content.contains("requested Git tag `v0.17.0-preview`")
+    assert readme.content.contains("pinned to the `v0.18.0-preview` tag")
+    assert readme.content.contains("requested Git tag `v0.18.0-preview`")
+    assert readme.content.contains("Blood 0.0.30 or newer")
+    assert !readme.content.contains("Blood 0.0.29 or newer")
     assert readme.content.contains("blood run -- try ping")
+
+    assert SCAFFOLD_DEFAULT_TAG == "v0.18.0-preview"
+    let .Ok(default_files) = scaffold_files("my-bot", SCAFFOLD_DEFAULT_TAG) else { assert false; return }
+    assert default_files[0].content.contains("tag: \"v0.18.0-preview\"")
+    assert default_files[2].content.contains("Blood 0.0.30 or newer")
+    assert !default_files[2].content.contains("Blood 0.0.29 or newer")
+
+    let .Ok(previous) = scaffold_files("my-bot", "v0.17.0-preview") else { assert false; return }
+    assert previous[0].content.contains("tag: \"v0.17.0-preview\"")
+    assert previous[2].content.contains("Blood 0.0.29")
+    assert !previous[2].content.contains("Blood 0.0.30")
+
+    let .Ok(historical) = scaffold_files("my-bot", "v0.16.0-preview") else { assert false; return }
+    assert historical[0].content.contains("tag: \"v0.16.0-preview\"")
+    assert historical[2].content.contains("Blood 0.0.26")
+    assert historical[2].content.contains("historical tag")
+    assert !historical[2].content.contains("Blood 0.0.30")
+
+    let .Ok(historical_25) = scaffold_files("my-bot", "v0.15.0-preview") else { assert false; return }
+    assert historical_25[2].content.contains("Blood 0.0.25")
+    let .Ok(historical_24) = scaffold_files("my-bot", "v0.13.1-preview") else { assert false; return }
+    assert historical_24[2].content.contains("Blood 0.0.24")
 
     let .Ok(custom) = scaffold_files("my-bot", "v0.18.0-rc.1") else { assert false; return }
     assert custom[0].content.contains("tag: \"v0.18.0-rc.1\"")
     assert custom[2].content.contains("pinned to the `v0.18.0-rc.1` tag")
     assert custom[2].content.contains("requested Git tag `v0.18.0-rc.1`")
-    assert !custom[2].content.contains("v0.17.0-preview") && !custom[2].content.contains("published tag")
+    assert custom[2].content.contains("Use the Blood compiler version documented in the release notes for the `v0.18.0-rc.1` tag.")
+    assert !custom[2].content.contains("Blood 0.0.30") && !custom[2].content.contains("Blood 0.0.29")
+    assert !custom[2].content.contains("v0.18.0-preview") && !custom[2].content.contains("published tag")
 
     assert scaffold_validate_project_name("my-bot") is .Ok("my_bot")
     assert scaffold_validate_project_name("") is .Err(_)
@@ -69,7 +97,7 @@ test "v018 scaffold validates inputs and generates a published-tag project" {
     assert scaffold_validate_tag("bad*tag") is .Err(_)
     assert scaffold_validate_tag("bad[tag") is .Err(_)
     assert scaffold_validate_tag("bad\\tag") is .Err(_)
-    assert scaffold_files("bad/name", "v0.17.0-preview").is_err()
+    assert scaffold_files("bad/name", "v0.18.0-preview").is_err()
     assert scaffold_files("mybot", "bad\"tag").is_err()
 }
 
@@ -112,14 +140,14 @@ test "v018 scaffold writes files and refuses an existing directory" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let base = "${std.sys.temp_dir()}/bdiscord-scaffold-v018-demo-bot"
         let _ = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
-        let .Ok(files) = scaffold_files("demo-bot", "v0.17.0-preview") else { assert false; return }
+        let .Ok(files) = scaffold_files("demo-bot", "v0.18.0-preview") else { assert false; return }
         assert scaffold_write_files(base, files).is_ok()
         assert std.sys.Fs.exists("${base}/package.blood")?
         assert std.sys.Fs.exists("${base}/main.blood")?
         assert std.sys.Fs.exists("${base}/README.md")?
         assert std.sys.Fs.read_text("${base}/package.blood")?.contains("name: \"demo_bot\"")
         assert std.sys.Fs.read_text("${base}/main.blood")?.contains("namespace demo_bot;")
-        let .Ok(again) = scaffold_files("demo-bot", "v0.17.0-preview") else { assert false; return }
+        let .Ok(again) = scaffold_files("demo-bot", "v0.18.0-preview") else { assert false; return }
         assert scaffold_write_files(base, again).is_err()
         let _ = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
     }
@@ -133,7 +161,7 @@ test "v018 scaffold recovers from write failure and preserves user files" {
         let existing = "${root}/existing"
         std.sys.Fs.make_dir_all(existing)?
         std.sys.Fs.write("${existing}/keep.txt", std.bytes.of_str("user-content"))?
-        let .Ok(files) = scaffold_files("demo-bot", "v0.17.0-preview") else { assert false; return }
+        let .Ok(files) = scaffold_files("demo-bot", "v0.18.0-preview") else { assert false; return }
         assert scaffold_write_files(existing, files).is_err()
         assert std.sys.Fs.exists("${existing}/keep.txt")?
         assert std.sys.Fs.read_text("${existing}/keep.txt")? == "user-content"

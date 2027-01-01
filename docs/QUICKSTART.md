@@ -1,4 +1,4 @@
-# Quickstart (published v0.17.0-preview; previous v0.16.0-preview; Blood 0.0.29)
+# Quickstart (v0.18.0-preview published pre-release; previous published v0.17.0-preview; Blood 0.0.30)
 
 ## 0. Scaffold a project offline (CLI)
 
@@ -10,13 +10,13 @@ blood build --dev apps/bdiscord-cli -o bdiscord
 cd mybot
 ```
 
-`bdiscord new mybot` writes `package.blood`, `main.blood` (an offline-testable `/ping` command) and a short `README.md`. Names may contain ASCII letters, digits, `-` and `_` (the package namespace replaces `-` with `_`) and must not normalize to a reserved Blood keyword. Use `bdiscord new mybot --dry-run` to print the files without writing them, or `--tag <TAG>` to choose another valid Git tag; the default is the published `v0.17.0-preview` tag, generated package/README text uses the requested tag, and tag validation rejects invalid Git ref forms and surrounding whitespace. Files are staged in a sibling directory and renamed into place only after every write succeeds; failed writes clean up the staging directory and never create a partial project. The command never overwrites existing directories or files and exits 2 on invalid names, tags or usage errors.
+`bdiscord new mybot` writes `package.blood`, `main.blood` (an offline-testable `/ping` command) and a short `README.md`. Names may contain ASCII letters, digits, `-` and `_` (the package namespace replaces `-` with `_`) and must not normalize to a reserved Blood keyword. Use `bdiscord new mybot --dry-run` to print the files without writing them, or `--tag <TAG>` to choose another valid Git tag; the default is the published `v0.18.0-preview` release tag (use `--tag v0.17.0-preview` with Blood 0.0.29 for the previous release), generated package/README text uses the requested tag, and tag validation rejects invalid Git ref forms and surrounding whitespace. The generated README records Blood 0.0.30 or newer for the default release, documented compiler requirements for known historical tags and tag-release-notes guidance for custom tags. Files are staged in a sibling directory and renamed into place only after every write succeeds; failed writes clean up the staging directory and never create a partial project. The command never overwrites existing directories or files and exits 2 on invalid names, tags or usage errors.
 
-The generated manifest pins the published tag and includes the required Blood 0.0.29 `tls`/`http` dependencies and `source:` grants. After scaffolding, run `blood pkg lock`, `blood check` and `blood run -- try ping`, then follow the steps below for live credentials.
+The generated manifest pins the `v0.18.0-preview` release tag and includes the required Blood 0.0.30 `tls`/`http` dependencies and `source:` grants. After scaffolding, run `blood pkg lock`, `blood check` and `blood run -- try ping`, then follow the steps below for live credentials.
 
 ## 0.1 Preview or apply slash command deployment safely (CLI)
 
-`bdiscord deploy` compares the built-in CLI slash commands with a guild's remote commands and is read-only by default:
+`bdiscord deploy` compares local command schemas with a guild's remote commands and is read-only by default; use `--commands`/`--commands-file` (or `deploy_export_commands_file(app(), "commands.json")`) to supply your own application's commands. The built-in CLI registry is only the preview/demonstration default:
 
 ```sh
 # Offline diff with a deterministic remote fixture (no token or network)
@@ -33,7 +33,7 @@ The generated manifest pins the published tag and includes the required Blood 0.
 
 Preview never writes. Writes require `--apply`; live `--apply` requires `--commands`/`--commands-file` with your schema (the built-in demonstration registry needs explicit `--allow-built-in`). `--prune NAMES` and `--bulk-replace` are explicit opt-ins, and `--bulk-replace` requires `--mode replace` and cannot be combined with `--prune`. Modes are `plan`, `create-only`, `update-only` and `replace` (default for `--apply` and `--bulk-replace`). `--remote`/`--remote-file` fixtures are read-only and never combined with `--apply`. Consumer schemas can be exported directly with `deploy_export_commands_file(app(), "commands.json")` (or `deploy_export_commands_json`) and are fully validated/bounded (1 MiB, 130 commands; malformed/duplicate/invalid input fails exit 2 before writes). The CLI does not dynamically introspect a compiled Blood project. Reports are human-readable or `--json` (including `commands_source`); exit codes are `0` success/help, `1` deployment/API failure and `2` usage/input/validation error. See [DEPLOY-CLI.md](DEPLOY-CLI.md) for flags, safety defaults, report fields and library helpers.
 
-This guide shows the smallest useful Discord Blood bot and the main 0.14/0.15 developer-experience features plus the 0.16.0 M5.2/M6/M7-A/M7-B additions. Install the package first with [INSTALL.md](INSTALL.md). The published **v0.17.0-preview** pre-release requires **Blood 0.0.29** and explicit `tls.Tls` provider wiring (`tls.Unaudited` in the snippet below); the published `v0.16.0-preview` release remains on Blood 0.0.26 and `v0.15.0-preview` used Blood 0.0.25. See [release-notes-0.17.0-preview.md](release-notes-0.17.0-preview.md), [release-notes-0.16.0-preview.md](release-notes-0.16.0-preview.md), [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md), [LIVE-VERIFICATION-0.16.0.md](LIVE-VERIFICATION-0.16.0.md), [THREAT-MODEL.md](THREAT-MODEL.md) and [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md).
+This guide shows the smallest useful Discord Blood bot and the main developer-experience features through 0.18.0-preview. Install the package first with [INSTALL.md](INSTALL.md). The published **v0.18.0-preview** pre-release requires **Blood 0.0.30** and explicit `tls.Tls` provider wiring (`tls.Unaudited` in the snippet below); the previous published **v0.17.0-preview** pre-release requires **Blood 0.0.29**, the published `v0.16.0-preview` release remains on Blood 0.0.26 and `v0.15.0-preview` used Blood 0.0.25. See [release-notes-0.18.0-preview.md](release-notes-0.18.0-preview.md), [release-notes-0.17.0-preview.md](release-notes-0.17.0-preview.md), [MIGRATION-0.0.30.md](MIGRATION-0.0.30.md), [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md), [THREAT-MODEL.md](THREAT-MODEL.md) and [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md).
 
 ## 1. Minimal bot
 
@@ -58,7 +58,7 @@ pub fn main() -> u8 {
 }
 ```
 
-On Blood 0.0.29 the package manifest also needs `Dep { name: "tls", source: .Blood, caps: [.Fs] }` when the source names `tls.Unaudited` (and `source:` on root `Grant` entries); see [INSTALL.md](INSTALL.md). `ClientConfig.default()` requests only the `GUILDS` intent. `ClientConfig.guild_bot()` adds guild messages and the privileged message-content intent.
+On Blood 0.0.30 the package manifest also needs `Dep { name: "tls", source: .Blood, caps: [.Fs] }` when the source names `tls.Unaudited` (and `source:` on root `Grant` entries); see [INSTALL.md](INSTALL.md). `ClientConfig.default()` requests only the `GUILDS` intent. `ClientConfig.guild_bot()` adds guild messages and the privileged message-content intent.
 
 ## 1b. Simplified command declarations (M5.2)
 
@@ -189,6 +189,52 @@ let _ = bot.component_route(route)
 ```
 
 Existing `ComponentRoute.owner_param`, `require_permission`, `check`, `cooldown` and direct field assignments remain supported. Denied component interactions stay private (ephemeral) and do not run the handler. Mounting a module preserves the route's policy fields (ownership, permission, cooldown, acknowledgement and private deferred behavior) and prepends module guards/middleware before route guards/middleware.
+
+## 4b. Mentionable options, named permissions, help and typed autocomplete
+
+Named `permissions` replace manual bitfields in command attributes, and `Mentionable` maps a user-or-role option to Discord `MENTIONABLE` with optional resolved snapshots:
+
+```blood
+/// Assign a role or member.
+@derive(bdiscord.Command)
+@bdiscord.Command(name: "assign", permissions: "manage_roles, mention_everyone")
+pub struct Assign {
+    /// Member or role to assign.
+    pub target: bdiscord.Mentionable,
+}
+```
+
+Help is generated from the registered schema and policy:
+
+```blood
+let .Some(text) = bot.command_help("/assign")
+let json = bot.command_help_json("assign")
+let all = bot.help_json()
+```
+
+Typed autocomplete uses a derived command declaring an autocomplete option and a callback with the standard handler signature:
+
+```blood
+@derive(bdiscord.Command)
+@bdiscord.Command(name: "search")
+pub struct Search {
+    /// Query to complete.
+    @bdiscord.Command(autocomplete: true)
+    pub query: str,
+}
+
+priv fn search_autocomplete(ctx: bdiscord.CommandContext, state: bdiscord.StateStore) -> Result<bdiscord.Reply, bdiscord.CommandError> {
+    let _ = state.len()
+    if ctx.focused_is("query") {
+        return .Ok(bdiscord.suggestions(["alpha", "amber"]))
+    }
+    .Ok(bdiscord.suggestions([]))
+}
+
+let _ = bot.command_decl_autocomplete<Search>(search, search_autocomplete)
+```
+
+Duplicate typed routes are rejected before mutation, and parent permissions/guards/checks/middleware still run before autocomplete handlers. See [COMMAND-HELP.md](COMMAND-HELP.md) and [M5.2-COMMAND-DECLARATIONS.md](M5.2-COMMAND-DECLARATIONS.md).
 
 ## 5. Acknowledgement-first deferred plans
 

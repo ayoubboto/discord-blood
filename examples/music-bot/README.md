@@ -103,18 +103,25 @@ working encoder.
 
 ## Platform limits
 
-Verified offline on Windows x86-64 with Blood 0.0.29 for the published v0.17.0-preview pre-release
-`feat/voice-audio-0.17.0` (music-bot example **7/7** tests; full suite **942** distinct executions:
-**920** pure + **22** strict native; **87** benchmarks preserved; 0 lint findings; fresh consumers
-and 76-test bot pass). M7-B minimal live verification passed at `ac2734b` under **Blood 0.0.26**
-(DAVE ready/encrypted audible generated tone/shutdown/cleanup), and the accepted M7-C Phase C
-short encrypted playback smoke test passed at `3709e5f` under **Blood 0.0.28**; **no live
-operation has been performed under Blood 0.0.29**. M7-C Phase D is paused and broader M7-C
+Verified offline on Windows x86-64 with Blood 0.0.30 for the published v0.18.0-preview
+pre-release (music-bot example **7/7** tests; production **27 pure + 1 strict
+native**; **955/955 unique tests passed** = **933/933 pure/offline** + **22/22 strict native**;
+**23** new regression tests and **87/87** benchmark availability; 0 lint findings; isolated
+76-test bot copy passes; Opus/DAVE/FFmpeg consumers and production preflight **11/11** pass with
+recovered, hash-verified official libdave 1.3.0 and libopus 1.6.1 in an isolated temporary
+environment plus FFmpeg 9.0.1, providers not bundled). Historical published
+`v0.17.0-preview` on Blood 0.0.29 had **932 unique tests** (910 pure/offline + 22 strict native;
+historical reports of **942** executions included 10 repeated `music-bot-core` tests). M7-B
+minimal live verification passed at `ac2734b` under **Blood 0.0.26** (DAVE ready/encrypted
+audible generated tone/shutdown/cleanup), and the accepted M7-C Phase C short encrypted playback
+smoke test passed at `3709e5f` under **Blood 0.0.28**; **no live operation has been performed
+under Blood 0.0.29 or Blood 0.0.30**. M7-C Phase D is paused and broader M7-C
 controls are prepared but not executed/authorized ([M7C checklist](../../docs/M7C-OWNER-TESTING-CHECKLIST.md)).
 Linux/macOS execution, GitHub Actions, audio receive/recording and broad live controls remain
 unverified. There is no `/previous` or `/next` slash command (`Previous` is panel-only; `/skip`
 is next); queue order changes via `/move`/`/remove`; default cooldown is 0 with no production
-environment override. The offline demo's `plan` path provides `tls.Unaudited` (Blood 0.0.29
-explicit `tls.Tls` capability). See [`docs/MUSIC.md`](../../docs/MUSIC.md) for the full API and
-semantics guide, [`docs/VOICE.md`](../../docs/VOICE.md) for the voice/DAVE/audio pipeline and
+environment override. The offline demo's `plan` path provides `tls.Unaudited` (the explicit
+`tls.Tls` capability required since Blood 0.0.28). See [`docs/MUSIC.md`](../../docs/MUSIC.md) for
+the full API and semantics guide, [`docs/VOICE.md`](../../docs/VOICE.md) for the voice/DAVE/audio
+pipeline and [`docs/MIGRATION-0.0.30.md`](../../docs/MIGRATION-0.0.30.md) /
 [`docs/MIGRATION-0.0.29.md`](../../docs/MIGRATION-0.0.29.md).

@@ -1,10 +1,12 @@
 # Blood 0.0.30 compiler compatibility and migration assessment
 
-> **Status:** unreleased compatibility work based on current `main` at
-> `e02ec7fcd4c935296b53878762d1a69f5c0d4540` (2027-01-01).
-> **Published `v0.17.0-preview` remains unchanged on Blood 0.0.29**; no release or tag was created
-> by this work. Historical Blood 0.0.29 release documentation and live evidence remain accurate
-> and are not rewritten.
+> **Status:** Blood 0.0.30 compatibility is included in the published **`v0.18.0-preview`
+> pre-release**, based on final integrated `main` at
+> `0630f6469d676a46366587f09b7a3202d166cae3` (2027-01-01) following the original migration pass on
+> `e02ec7fcd4c935296b53878762d1a69f5c0d4540`.
+> **Previous `v0.17.0-preview` remains unchanged on Blood 0.0.29.** Historical Blood 0.0.29 release documentation and live evidence remain accurate
+> and are not rewritten. See [release-notes-0.18.0-preview.md](release-notes-0.18.0-preview.md)
+> and [TESTING.md](TESTING.md) for the consolidated release verification.
 
 ## 1. Official release and toolchain verification
 
@@ -64,31 +66,36 @@ Blood 0.0.30 is a focused point release on top of 0.0.29. The official API diff 
   and the responsive layout are unchanged; `node scripts/blood-badge.mjs --check` passes.
 - **Documentation:** added this migration report and updated README, INSTALL, TESTING,
   COMPATIBILITY, PERFORMANCE, PLATFORM-SUPPORT, index, MIGRATION, CONTRIBUTING, production
-  example README and CHANGELOG to distinguish unreleased 0.0.30 work from the unchanged
-  published `v0.17.0-preview` release on Blood 0.0.29.
+  example README and CHANGELOG to distinguish the published `v0.18.0-preview` pre-release
+  from the previous published `v0.17.0-preview` release on Blood 0.0.29. Release preparation
+  added `docs/release-notes-0.18.0-preview.md` and refreshed all current-facing guides.
 
 ## 4. Verification (Windows x86-64, Blood 0.0.30, offline)
+
+The table below records the consolidated `v0.18.0-preview` release verification; the
+original migration-pass counts were superseded by the corrected unique-test accounting.
 
 | Check | Result |
 | --- | --- |
 | Workspace check / lint | `ok: check` / **0 lint findings** across all 36 CI packages |
-| Main pure/offline lane | **910/910** passed (`--engine native --skip-tag native`) |
-| Explicit `examples/music-bot-core` pure | **10/10** passed |
-| Production example pure tests | **27/27** passed explicitly; preflight unit test accepts `blood 0.0.30` and rejects `0.0.29` |
-| Distinct pure/offline tests run | **920** (910 + 10); no source changes were needed |
+| Pure/offline lane | **933/933** passed (`--engine native --skip-tag native`), including `examples/music-bot-core` once |
+| Unique test inventory | **955** = **933 pure/offline** + **22 strict native**; **23** new regression tests over the 932-test `v0.17.0-preview` baseline; **0** baseline tests removed |
+| Production example pure tests | **27/27** passed; preflight **11/11 positive** with `blood 0.0.30`, `core/voice/production 0.18.0`, verified official libopus 1.6.1 and libdave 1.3.0; compiler/version checks reject `0.0.29` |
 | Badge guard | `node scripts/blood-badge.mjs --check` passes for `BLOOD | 0.0.30` |
-| Strict native lane (22 tests) | Not rerun in this migration pass; optional native libraries are not installed in the fresh worktree. Source and provider boundaries are unchanged from the 0.0.29 baseline. |
-| Standalone 76-test bot / isolated consumers | Not rerun in this migration pass; deferred under the accelerated development testing policy. Existing 0.0.29 baseline remains recorded in [TESTING.md](TESTING.md). |
-| Benchmarks (87) / workload | Not rerun in this migration pass; no runtime, audio or playback scheduling code changed. Existing 87-benchmark baseline remains in [PERFORMANCE.md](PERFORMANCE.md). |
-| Soak / live Discord | Not rerun. No live Discord operation was performed under Blood 0.0.30; historical M7-B (Blood 0.0.26) and M7-C Phase C (Blood 0.0.28) records remain the only live evidence. |
+| Strict native lane (22 tests) | **22/22 passed** in an isolated temporary copy using recovered, hash-verified official libdave 1.3.0 (`1764d01a...`) and libopus 1.6.1 (`00fdbcf1...`) plus FFmpeg 9.0.1; cleanup assertions passed. Providers remain ignored local dependencies, not committed or bundled. |
+| Standalone 76-test bot / isolated consumers | Isolated temp copy of the private 76-test standalone bot passed check/lint/test/build (76/76). Fresh isolated core consumer and scaffolded project install/check/build/run paths passed; fresh Opus, DAVE and FFmpeg consumers passed lock/check/lint/test (1/1 each)/build/run with verified providers and active resources 0. |
+| Benchmarks (87) | **87/87 availability** (`ok=true`, single-sample availability run, 57 core + 30 voice/DAVE/audio/music); no performance comparison claim. Historical full baselines remain in [PERFORMANCE.md](PERFORMANCE.md). |
+| Soak / live Discord | No new soak (playback/audio/scheduling code unchanged; corrected 1800 s synthetic soak remains historical Blood 0.0.28 evidence). **No live Discord operation was performed under Blood 0.0.29 or Blood 0.0.30**; historical M7-B (Blood 0.0.26) and M7-C Phase C (Blood 0.0.28) records remain the only live evidence. |
 
-These deferred checks are tracked for the consolidated v1.0 stabilization checklist. Linux and
+All 955/955 unique tests, strict native tests, provider consumers and production preflight passed for the release. Linux and
 macOS were not executed; hosted GitHub Actions remains blocked by the existing repository billing
 restriction.
 
 ## 5. Rollback and release status
 
-- Based on `origin/main` `e02ec7f`; no tag or release was created by this migration work.
+- Original migration based on `origin/main` `e02ec7f`; consolidated release based on final
+  integrated `main` `0630f6469d676a46366587f09b7a3202d166cae3`. `v0.18.0-preview` is published as the
+  current GitHub pre-release; `v0.17.0-preview` artifacts, tags and release notes are untouched.
 - Rollback: restore `package.lock` to `e81cbcb1b714` (`v0.0.29`) and use the preserved local
   Blood 0.0.29 toolchain; revert the migration changes. Published `v0.17.0-preview` artifacts,
   tags and release notes are untouched.

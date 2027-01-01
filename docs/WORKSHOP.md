@@ -6,7 +6,7 @@ A moderator runs `/notice message:Community night starts at 20:00 UTC`. The bot 
 
 ## Try it offline
 
-Use Blood 0.0.29 from the workspace root (unreleased 0.17.0 development tree; the published `v0.16.0-preview` remains on Blood 0.0.26).
+Use Blood 0.0.30 from the workspace root for the published `v0.18.0-preview` pre-release (the previous published `v0.17.0-preview` remains on Blood 0.0.29 and `v0.16.0-preview` remains on Blood 0.0.26).
 
 ```
 blood build --dev apps/hello -o showcase

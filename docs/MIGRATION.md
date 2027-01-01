@@ -1,18 +1,25 @@
 # Migration guide
 
-## Migrating to Blood 0.0.30 (unreleased development tree)
+## Migrating to v0.18.0-preview (Blood 0.0.30)
 
-The unreleased `main` compatibility tree requires **Blood 0.0.30** and preserves the published
-**`v0.17.0-preview`** pre-release on Blood 0.0.29 unchanged. Full assessment and verification:
-[MIGRATION-0.0.30.md](MIGRATION-0.0.30.md).
+The published **`v0.18.0-preview`** pre-release requires
+**Blood 0.0.30** and preserves the previous published **`v0.17.0-preview`** pre-release on Blood 0.0.29
+unchanged. Full compiler assessment: [MIGRATION-0.0.30.md](MIGRATION-0.0.30.md); release features,
+examples and verification: [release-notes-0.18.0-preview.md](release-notes-0.18.0-preview.md).
 
-- **Toolchain:** use verified official Blood 0.0.30 (Windows x86-64 SHA-256 `cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec`; Linux x86-64 SHA-256 `634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab`). There are no public `std/`/`pkg/` API changes and no automatic symbol rewrites.
-- **Lockfile:** `BLOOD_TOOLCHAIN=local blood pkg update` moves the six official `.Blood` packages (`html`, `http`, `schedule`, `tls`, `tls.io`, `verify`) from `e81cbcb1b714` (`v0.0.29`) to `c28f09053cb2` (`v0.0.30`) with unchanged content hashes.
-- **Source compatibility:** stricter ownership/borrowing rules (`lent` local rebind and `view_escapes`) and the checkout-pin floor required no source changes in this tree. Non-Windows AArch64 requires Clang 18+ / Apple Clang 17+; Windows x86-64 is unchanged.
-- **Preflight/CI:** production preflight now requires Blood 0.0.30 and rejects older compilers; CI pins 0.0.30 archives and checksums. Hosted GitHub Actions remains affected by the existing billing restriction.
-- **Verification:** full 36-package check ok, 0 lint findings, main pure/offline **910/910**, explicit music-bot-core **10/10** (**920** pure/offline), production pure **27/27**. Strict native, standalone bot/consumers, benchmarks and soak were not rerun in this migration pass. No live Discord operation occurred under Blood 0.0.30; historical live evidence and deferred M7-C Phase D / M7-D remain unchanged.
+- **Toolchain:** use verified official Blood 0.0.30 (Windows x86-64 SHA-256 `cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec`; Linux x86-64 SHA-256 `634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab`; `blood --version` reports `0.0.30`). There are no public `std/`/`pkg/` API changes and no automatic symbol rewrites. Non-Windows AArch64 now requires Clang 18+ / Apple Clang 17+.
+- **Lockfile:** `BLOOD_TOOLCHAIN=local blood pkg update` / `blood pkg lock` moves the six official `.Blood` packages (`html`, `http`, `schedule`, `tls`, `tls.io`, `verify`) from `e81cbcb1b714` (`v0.0.29`) to `c28f09053cb2` (`v0.0.30`) with unchanged content hashes.
+- **Consumer upgrade steps:**
+  1. Install Blood 0.0.30 and update the lockfile.
+  2. Change your Discord Blood dependency to `v0.18.0-preview`; keep all optional `bdiscord_*` packages on the same tag.
+  3. Run `blood check`, `blood lint`, `blood test --engine native --skip-tag native` and `blood build --dev`.
+  4. If your own code hits Blood 0.0.30's stricter ownership/borrowing rules (`lent` local rebind while an inline borrow is live, `view_escapes`), fix those local sites; the SDK itself required no source changes.
+- **Source compatibility (additive):** all existing REST, Gateway, command, deployment, voice/DAVE/audio/music, CLI and simulator public APIs remain source-compatible. New APIs are optional: typed `Mentionable` derived options, named `permissions` attributes, fluent `CommandPolicy`/`ComponentPolicy` helpers, `command_decl_autocomplete*`, generated command help, structured simulator diagnostics, `bdiscord new` scaffolding and safe `bdiscord deploy` preview/apply with consumer-defined schemas. Existing `CommandPolicy`/`ComponentRoute` literals and manual autocomplete/manual `sync_*`/`plan_*` calls remain supported.
+- **Behavior changes to review:** `bdiscord new` now defaults to the `v0.18.0-preview` tag and generates a Blood 0.0.30 project; pass `--tag` for another tag. Live `bdiscord deploy --apply` requires consumer-defined `--commands`/`--commands-file` unless `--allow-built-in` is explicitly passed; preview remains read-only by default. `bdiscord deploy --remote`/`--remote-file` fixtures never apply writes.
+- **Preflight/CI/versioning:** production preflight requires Blood 0.0.30 and core/voice/production `0.18.0`; CI pins Blood 0.0.30 and uses consumer tag `v0.18.0-preview-ci`; package versions and `VERSION_TRIPLE` are `0.18.0`; `tools/package-public.ps1` defaults to `0.18.0-preview`.
+- **Verification and corrected accounting:** Windows x86-64 offline under Blood 0.0.30: full 36-package check ok, 0 lint findings, **955/955 unique tests passed** (**933/933 pure/offline** + **22/22 strict native**; **23** new pure regression tests over the 932-test baseline, **0** removed), **87/87 benchmark availability**, CLI/showcase/scaffold/consumer/deploy fixtures, Opus/DAVE/FFmpeg consumers, production preflight **11/11 positive**, isolated 76-test standalone bot copy, archives and hygiene checks pass. Strict native tests ran in an isolated temporary copy with recovered, hash-verified official libdave 1.3.0 and libopus 1.6.1 plus FFmpeg 9.0.1 (providers not bundled). Historical `v0.17.0-preview` is **932 unique tests** (**910 pure/offline** + **22 strict native**; historical reports of 942 executions included 10 repeated `examples/music-bot-core` tests already in the main lane). No live Discord operation occurred under Blood 0.0.29 or Blood 0.0.30; historical live evidence and deferred M7-C Phase D / M7-D remain unchanged.
 
-## Migrating to Blood 0.0.29 (v0.17.0-preview published)
+## Migrating to Blood 0.0.29 (v0.17.0-preview published, historical)
 
 Blood 0.0.29 migration is verified for the published **v0.17.0-preview** pre-release
 (released from branch `feat/voice-audio-0.17.0`)
@@ -30,7 +37,7 @@ and [release-notes-0.17.0-preview.md](release-notes-0.17.0-preview.md).
 - **Logging test coverage:** added a `std.Log.Sim` regression verifying redacted credential fields, safe fields, level filtering and captured events for `LogRecord.emit()`/`Client.log_effectful`; existing logging APIs are unchanged.
 - **Preflight/CI:** `examples/music-bot-production -- preflight` now requires Blood 0.0.29 (rejects 0.0.28/0.26). CI pins 0.0.29 Linux/Windows archives and checksums; hosted GitHub Actions remains blocked by the existing billing restriction.
 - **Consumer local-snapshot testing:** local `file://` snapshot consumers with transitive local dependencies (voice/Opus/DAVE/FFmpeg) need `BLOOD_PKG_ALLOW_LOCAL=1` during package commands; this is a local testing convenience only.
-- **Verification:** full 36-package check ok, 0 lint findings, main pure/offline lane **910/910** + explicit music-bot-core **10/10** (**920** pure/offline) + strict native **22/22** (**942** distinct executions), **87** benchmarks preserved, workload/poll-budget `ok=true`, production **27 pure + 1 native**, voice **115/115**, music-bot **7/7**, fresh core/voice/Opus/DAVE/FFmpeg consumers and isolated 76-test bot pass. No live Discord operation occurred under Blood 0.0.29; historical M7-B (0.0.26) and M7-C Phase C (0.0.28) evidence and all private deployment artifacts are preserved; M7-C Phase D is paused and broader live checks remain UNVERIFIED.
+- **Verification:** full 36-package check ok, 0 lint findings, main pure/offline lane **910/910** + explicit music-bot-core **10/10** + strict native **22/22** (historical reporting counted **942 executions**; later audit reconciled **932 unique tests** = **910 pure/offline** + **22 strict native** because 10 `music-bot-core` tests were repeated), **87** benchmarks preserved, workload/poll-budget `ok=true`, production **27 pure + 1 native**, voice **115/115**, music-bot **7/7**, fresh core/voice/Opus/DAVE/FFmpeg consumers and isolated 76-test bot pass. No live Discord operation occurred under Blood 0.0.29; historical M7-B (0.0.26) and M7-C Phase C (0.0.28) evidence and all private deployment artifacts are preserved; M7-C Phase D is paused and broader live checks remain UNVERIFIED.
 
 ## Migrating to Blood 0.0.28 (historical checkpoint, locally integrated into `develop/0.17.0`; unpublished)
 

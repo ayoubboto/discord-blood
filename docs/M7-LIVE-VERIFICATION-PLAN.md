@@ -8,10 +8,10 @@
 > were cleaned with guarded cleanup restoring the 14 pre-existing commands. Details are recorded
 > in [TESTING.md](TESTING.md) and [M7B-OWNER-SETUP-GUIDE.md](M7B-OWNER-SETUP-GUIDE.md).
 >
-> **Blood 0.0.29 migration note:** the current unreleased submission branch
-> (`feat/voice-audio-0.17.0`, based on `develop/0.17.0` at `8ce1147`, `origin/main` merged at
-> `4f0edd6`) requires **Blood 0.0.29** and preflight now checks 0.0.29. **No live Discord
-> operation was performed under Blood 0.0.29.** M7-C Phase D is paused; broader M7-C controls,
+> **Blood 0.0.30 release-candidate note:** the prepared `v0.18.0-preview` release candidate
+> (Blood 0.0.30; not yet published or tagged) requires **Blood 0.0.30** and production preflight
+> now checks 0.0.30; the published `v0.17.0-preview` remains on Blood 0.0.29. **No live Discord
+> operation was performed under Blood 0.0.29 or Blood 0.0.30.** M7-C Phase D is paused; broader M7-C controls,
 > reconnect/RESUME, second-participant/authorization, moderator/DJ, multi-guild and extended
 > live playback remain UNVERIFIED and unauthorized. The private Phase B manifest, 17 deployed
 > commands and 14 pre-existing commands were untouched.

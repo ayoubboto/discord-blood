@@ -25,7 +25,7 @@ Thanks for helping improve Discord Blood. The SDK, examples and tests are Blood-
 
 Requirements:
 
-- [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) for the unreleased `main` development tree. The published `v0.17.0-preview` pre-release remains built with Blood 0.0.29; see [docs/MIGRATION-0.0.30.md](docs/MIGRATION-0.0.30.md).
+- [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) for the published `v0.18.0-preview` pre-release. The previous published `v0.17.0-preview` pre-release remains built with Blood 0.0.29; see [docs/MIGRATION-0.0.30.md](docs/MIGRATION-0.0.30.md) and [docs/release-notes-0.18.0-preview.md](docs/release-notes-0.18.0-preview.md).
 - A native linker toolchain (Clang/lld on Linux, MSVC on Windows)
 - Git
 
@@ -36,7 +36,7 @@ Run commands from the workspace root (the directory containing `workspace.blood`
 ```sh
 blood check apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-bench apps/bdiscord-voice-dave-bench apps/bdiscord-cli apps/hello apps/bdiscord-bench examples/voice-commands examples/voice-recovery examples/voice-runtime
 blood lint apps/bdiscord apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-bench apps/bdiscord-voice-dave-bench apps/bdiscord-cli apps/hello apps/bdiscord-bench examples/voice-commands examples/voice-recovery examples/voice-runtime
-blood test --engine native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice apps/bdiscord-voice-dave examples/voice-commands examples/voice-recovery examples/voice-runtime
+blood test --engine native --skip-tag native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice apps/bdiscord-voice-dave examples/voice-commands examples/voice-recovery examples/voice-runtime
 blood build --dev apps/bdiscord-cli -o bdiscord
 blood build --dev apps/hello -o showcase
 ./bdiscord --version

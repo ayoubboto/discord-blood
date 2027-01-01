@@ -2,7 +2,7 @@
 
 Offline tour of the 0.10.0 additions: context menu dispatch, modern modal controls, extended select/button rows, advanced Components V2, polls, webhook URL parsing, thread parsing and slash metadata/localization.
 
-This is a workspace member on the published v0.17.0-preview / **Blood 0.0.29** tree and uses a local workspace `.Path` dependency with workspace root grants. It does not target the published `v0.16.0-preview` tag (Blood 0.0.26). Run it from the workspace root:
+This is a workspace member on the published v0.18.0-preview pre-release / **Blood 0.0.30** tree and uses a local workspace `.Path` dependency with workspace root grants. It does not target the published `v0.16.0-preview` tag (Blood 0.0.26). Run it from the workspace root:
 
 ```sh
 blood run examples/feature-tour
@@ -12,4 +12,4 @@ blood build --dev examples/feature-tour -o feature-tour
 
 The program prints one line per feature and exits 0. It makes no network request and needs no Discord token.
 
-For an independent project, copy `package.blood` and `main.blood`, replace the `.Path` dependency with the published `v0.17.0-preview` `.Git` source (or a local snapshot of the same tree) and add the `source:` root grants from [docs/INSTALL.md](../../docs/INSTALL.md); do not use the published `v0.16.0-preview` tag with Blood 0.0.29.
+For an independent project, copy `package.blood` and `main.blood`, replace the `.Path` dependency with the published `v0.18.0-preview` `.Git` source (or a local snapshot of the same tree) and add the `source:` root grants from [docs/INSTALL.md](../../docs/INSTALL.md); do not use the published `v0.16.0-preview` tag with Blood 0.0.30.

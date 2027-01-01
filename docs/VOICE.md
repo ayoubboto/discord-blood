@@ -4,6 +4,8 @@
 
 ## Blood 0.0.29 migration status (published `v0.17.0-preview`)
 
+> **v0.18.0-preview published release note:** the optional voice/audio/music packages and applicable examples align to `0.18.0` and use **Blood 0.0.30** (published as the current GitHub pre-release). Release offline verification shows **955/955 unique tests passed** (**933/933 pure/offline** + **22/22 strict native**), including voice **115/115**, music-bot **7/7**, music-bot-core **10/10**, production **27 pure + 1 strict native**, and Opus/DAVE/FFmpeg consumers with active resources 0. Strict native tests ran in an isolated temporary environment with recovered, hash-verified official libdave 1.3.0 and libopus 1.6.1 plus FFmpeg 9.0.1 (providers not committed or bundled). No live Discord operation was performed under Blood 0.0.29 or Blood 0.0.30. Previous `v0.17.0-preview` remains unchanged on Blood 0.0.29; historical records below are preserved.
+
 The published v0.17.0-preview pre-release is built on **Blood 0.0.29** from release branch
 `feat/voice-audio-0.17.0` (based on `develop/0.17.0` at `8ce1147`, `origin/main` merged at
 `4f0edd6`; rollback branch `rollback/develop-0.17.0-blood-0.0.28` preserves `8ce1147`; published
@@ -12,7 +14,7 @@ owned `Option<std.os.Fd>` stream descriptors with linear cleanup instead of raw 
 with no FFI/`std.os.Libc` added to pure `bdiscord_voice` and no change to optional
 libdave/libopus/FFmpeg isolation. Offline verification under Blood 0.0.29: full 36-package check
 ok, 0 lint findings, voice **115/115**, main pure lane **910/910**, explicit music-bot-core
-**10/10**, strict native **22/22** (**942** distinct executions), **87** benchmarks preserved,
+**10/10** (already included in the main lane; historical reports of **942** executions reconcile to **932 unique tests** = 910 pure/offline + 22 strict native), strict native **22/22**, **87** benchmarks preserved,
 workload/poll-budget `ok=true`, fresh voice/Opus/DAVE/FFmpeg consumers and 76-test bot pass.
 **No live Discord operation was performed under Blood 0.0.29.** M7-B minimal live verification
 at `ac2734b` (Blood 0.0.26) and the accepted M7-C Phase C short encrypted playback smoke test at

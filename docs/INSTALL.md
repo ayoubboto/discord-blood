@@ -1,37 +1,40 @@
 # Install Discord Blood in an independent project
 
 > [!IMPORTANT]
-> **Unreleased Blood 0.0.30 compatibility:** the current development tree adds compiler compatibility work for Blood 0.0.30 and is not published. The published `v0.17.0-preview` instructions below remain on **Blood 0.0.29** and are accurate for that release. For the unreleased tree use Blood 0.0.30; see [MIGRATION-0.0.30.md](MIGRATION-0.0.30.md).
+> **v0.18.0-preview published pre-release:** `v0.18.0-preview` is published as the current GitHub pre-release on **Blood 0.0.30**. The previous published `v0.17.0-preview` remains on **Blood 0.0.29** and its instructions and evidence are preserved. See [MIGRATION-0.0.30.md](MIGRATION-0.0.30.md).
 
-Discord Blood has two separate installation paths:
+Discord Blood has separate installation paths for the current release and historical releases:
 
-- **Published `v0.17.0-preview` release (Blood 0.0.29):** the current public pre-release requires **Blood 0.0.29**, explicit `tls.Tls` provider wiring and `source:` on root `Grant` entries. Core SDK, CLI, showcase and optional voice/audio/music packages are version `0.17.0`. Install from the published `v0.17.0-preview` tag. The previous `v0.16.0-preview` release remains on Blood 0.0.26 and is not compatible with Blood 0.0.28/0.0.29.
-- **Previous `v0.16.0-preview` release (Blood 0.0.26):** previous published pre-release, built with Blood 0.0.26. It remains available on GitHub and its historical manifest/steps are preserved later in this guide.
+- **Published `v0.18.0-preview` release (Blood 0.0.30):** requires **Blood 0.0.30**, explicit `tls.Tls` provider wiring and `source:` on root `Grant` entries. Release-facing SDK packages (`bdiscord`, `bdiscord-cli`, `hello`/showcase, core/voice benchmark packages), optional voice/audio/music packages and applicable release-facing examples (`examples/music-bot*`, `examples/voice-*`) use version `0.18.0`; independent helper/demo/benchmark manifests (`apps/bdiscord-bench-effect`, `apps/bdiscord-bench-scheduler`, `examples/commands-tour`, `examples/dx-tour`, `examples/feature-tour`, `examples/management-tour`, `examples/minimal-bot`, `examples/m52-*`) retain `0.1.0`. Install from the published `v0.18.0-preview` tag. The previous published `v0.17.0-preview` release remains on Blood 0.0.29 and is not compatible with Blood 0.0.30.
+- **Previous published `v0.17.0-preview` release (Blood 0.0.29):** requires Blood 0.0.29; release notes and migration record remain in [release-notes-0.17.0-preview.md](release-notes-0.17.0-preview.md) and [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md). Its tag is unchanged.
+- **Earlier `v0.16.0-preview` release (Blood 0.0.26):** historical published pre-release; its manifest/steps are preserved later in this guide.
 
-See [release-notes-0.17.0-preview.md](release-notes-0.17.0-preview.md), [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md) and [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md) for the release, compiler migrations and TLS provider assessment, and [QUICKSTART.md](QUICKSTART.md) for the feature tour.
+See [release-notes-0.18.0-preview.md](release-notes-0.18.0-preview.md), [release-notes-0.17.0-preview.md](release-notes-0.17.0-preview.md), [MIGRATION-0.0.30.md](MIGRATION-0.0.30.md), [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md) and [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md) for the release, compiler migrations and TLS provider assessment, and [QUICKSTART.md](QUICKSTART.md) for the feature tour.
 
-## Published v0.17.0-preview install (Blood 0.0.29)
+## Published v0.18.0-preview install (Blood 0.0.30)
 
 ### Requirements
 
-- [Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29) for this release.
+- [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) for this release.
 - A native linker toolchain (Clang/lld on Linux, MSVC on Windows).
-- Git (used to fetch the published package tag).
+- Git (used to fetch the published package tag or a local snapshot tag).
 
 ### 1. Create a project and add the published dependency
 
 ```sh
 blood new mybot
 cd mybot
-blood pkg add github:ayoubboto/discord-blood@v0.17.0-preview --path apps/bdiscord --dry-run
-blood pkg add github:ayoubboto/discord-blood@v0.17.0-preview --path apps/bdiscord
+blood pkg add github:ayoubboto/discord-blood@v0.18.0-preview --path apps/bdiscord --dry-run
+blood pkg add github:ayoubboto/discord-blood@v0.18.0-preview --path apps/bdiscord
 ```
 
-`blood pkg add --dry-run` prints the exact `Dep` and `Grant` lines without modifying files. Paste them into `package.blood` or use the complete published-tag manifest below.
+You can also build the CLI from this workspace and run `./bdiscord new mybot`, which generates a project pinned to `v0.18.0-preview` (or pass `--tag`). For local development snapshots, tag a local clone/copy of the release tree as `v0.18.0-preview` and use `file:///<path-to-local-clone>` as the dependency URL, or use a workspace `.Path { path: "<local-checkout>/apps/bdiscord" }` during repository development. Local transitive `file://` snapshot consumers need `BLOOD_PKG_ALLOW_LOCAL=1` for package commands (local testing only).
+
+`blood pkg add --dry-run` prints the exact `Dep` and `Grant` lines without modifying files. Paste them into `package.blood` or use the complete manifest below.
 
 ### 2. Write `package.blood`
 
-Blood 0.0.29 requires `source:` on every root `Grant`, explicit `tls.Tls` provider wiring (`tls.Unaudited` is the pure-Blood default; optional official `tls.awslc` is opt-in), and a direct `tls` dependency in any consumer whose source names `tls.Unaudited`. The published-tag manifest is:
+Blood 0.0.30 requires `source:` on every root `Grant`, explicit `tls.Tls` provider wiring (`tls.Unaudited` is the pure-Blood default; optional official `tls.awslc` is opt-in), and a direct `tls` dependency in any consumer whose source names `tls.Unaudited`. The release-tag manifest is:
 
 ```blood
 Package {
@@ -45,7 +48,7 @@ Package {
             name: "bdiscord"
             source: .Git {
                 url: "https://github.com/ayoubboto/discord-blood.git"
-                tag: "v0.17.0-preview"
+                tag: "v0.18.0-preview"
                 path: "apps/bdiscord"
             }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
@@ -58,7 +61,7 @@ Package {
 }
 ```
 
-For local development of unreleased changes, a local snapshot Git source or a workspace `.Path { path: "<local-checkout>/apps/bdiscord" }` is also valid; local transitive `file://` snapshot consumers need `BLOOD_PKG_ALLOW_LOCAL=1` for Blood package commands (local testing only). Do not point at `v0.16.0-preview` (Blood 0.0.26) with Blood 0.0.29.
+For local development or while publication is pending, a local snapshot Git source or a workspace `.Path { path: "<local-checkout>/apps/bdiscord" }` is also valid; local transitive `file://` snapshot consumers need `BLOOD_PKG_ALLOW_LOCAL=1` for Blood package commands (local testing only). Do not point at `v0.17.0-preview` (Blood 0.0.29) or `v0.16.0-preview` (Blood 0.0.26) with Blood 0.0.30.
 
 Pin the resolved commit and content hashes:
 
@@ -113,7 +116,7 @@ client.start(86_400, true)
 
 Then run without registration (`false`) to listen for interactions. Keep credentials in the process environment; do not put them in source files or shell history. Use an isolated development application and guild: Blood's TLS implementation is unaudited.
 
-Notes for the 0.17.0-preview manifest:
+Notes for the 0.18.0-preview manifest:
 
 - No `ffi: Ffi {}` and no `allow_ffi` are needed for a core consumer. The library package has no `entry` and no `ffi`; the CLI entry point lives in the separate `apps/bdiscord-cli` package.
 - The `caps` on the `bdiscord` dependency cover the services the SDK uses. The direct `http` and `tls` dependencies and `grants` cover the official `http` package and its transitive `schedule`/`tls.io` packages and the explicit TLS provider.
@@ -123,7 +126,7 @@ Notes for the 0.17.0-preview manifest:
 
 ## Previous `v0.16.0-preview` release install (Blood 0.0.26, historical)
 
-> **Release status:** `v0.16.0-preview` remains the previous published pre-release on Blood 0.0.26. `v0.15.0-preview` is the preceding published pre-release; `v0.14.0-preview` the earlier one. See [release notes](release-notes-0.16.0-preview.md), [live verification](LIVE-VERIFICATION-0.16.0.md) and [platform support](PLATFORM-SUPPORT.md). The published `v0.17.0-preview` release instructions are above.
+> **Release status:** `v0.16.0-preview` remains a historical published pre-release on Blood 0.0.26. `v0.15.0-preview` is the preceding published pre-release; `v0.14.0-preview` the earlier one. See [release notes](release-notes-0.16.0-preview.md), [live verification](LIVE-VERIFICATION-0.16.0.md) and [platform support](PLATFORM-SUPPORT.md). The published `v0.18.0-preview` instructions are above; `v0.17.0-preview` remains the previous published pre-release on Blood 0.0.29.
 
 ### 1. Create a project
 
@@ -231,14 +234,14 @@ blood check
 
 `package.lock` pins the exact commit and content hash of `bdiscord` and the official Blood packages it uses. Review the printed `Grant` lines after an upgrade; new transitive packages may need new grants.
 
-## Supported v0.17.0-preview setups (normal bot, voice bot, music bot)
+## Supported v0.18.0-preview setups (normal bot, voice bot, music bot)
 
 The core SDK remains dependency-light. Choose the smallest setup that matches the bot; ordinary
-bots must not depend on voice, DAVE, Opus or FFmpeg packages. The published `v0.17.0-preview`
+bots must not depend on voice, DAVE, Opus or FFmpeg packages. The published `v0.18.0-preview`
 tag contains core `bdiscord` plus `bdiscord_voice`, `bdiscord_voice_opus`,
 `bdiscord_voice_dave`, `bdiscord_voice_ffmpeg`, `bdiscord_voice_*` tools, the `voice-*` examples,
-`examples/music-bot*` and the reusable `music_bot` package on Blood 0.0.29. Point all dependencies
-at the same published `v0.17.0-preview` tag. The previous `v0.16.0-preview` release contains only
+`examples/music-bot*` and the reusable `music_bot` package on Blood 0.0.30. Point all dependencies
+at the same published `v0.18.0-preview` tag. The `v0.16.0-preview` release contains only
 core `bdiscord` on Blood 0.0.26. For local development snapshots, a local `file://` snapshot can
 still be used; local transitive `file://` snapshot consumers need `BLOOD_PKG_ALLOW_LOCAL=1` for
 package commands (local testing only).
@@ -258,7 +261,7 @@ Package {
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep {
             name: "bdiscord"
-            source: .Git { url: "https://github.com/ayoubboto/discord-blood.git", tag: "v0.17.0-preview", path: "apps/bdiscord" }
+            source: .Git { url: "https://github.com/ayoubboto/discord-blood.git", tag: "v0.18.0-preview", path: "apps/bdiscord" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
     ]
@@ -269,14 +272,14 @@ Package {
 }
 ```
 
-Use the 0.0.29 minimal `main.blood` above and provide `tls.Unaudited`, `http.ClientFetch` (or
+Use the 0.0.30 minimal `main.blood` above and provide `tls.Unaudited`, `http.ClientFetch` (or
 `http.Client.Live`/`http.Client.Reactor`), `std.sys` services and
 `std.tasks.Tasks = std.tasks.PoolTasks`. `blood pkg lock` reports 6 verified dependencies for the published release; `blood check`, `lint`, `test` and `build` pass without any native library or
 FFI. Running without `DISCORD_BOT_TOKEN` prints `Set DISCORD_BOT_TOKEN` and exits 2.
 
 ### 2. Voice bot (optional `bdiscord_voice`, no native codecs required)
 
-Add `bdiscord_voice` from the same published `v0.17.0-preview` tag with the same `bdiscord`/`http`/`tls`
+Add `bdiscord_voice` from the same published `v0.18.0-preview` tag with the same `bdiscord`/`http`/`tls`
 dependency pattern (the previous `v0.16.0-preview` tag does not contain this package).
 Voice lifecycle, transport, handshake, reconnect/resume, command runtime and deterministic tests
 need no libopus, libdave or FFmpeg and no `allow_ffi`. For an isolated project use the published
@@ -285,12 +288,12 @@ Git tag; a `.Path` entry is valid only inside a workspace that contains the SDK 
 ```blood
 Dep {
     name: "bdiscord_voice"
-    source: .Git { url: "https://github.com/ayoubboto/discord-blood.git", tag: "v0.17.0-preview", path: "apps/bdiscord-voice" }
+    source: .Git { url: "https://github.com/ayoubboto/discord-blood.git", tag: "v0.18.0-preview", path: "apps/bdiscord-voice" }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
 }
 ```
 
-`bdiscord` and `bdiscord_voice` in that manifest must point to the same `v0.17.0-preview` tag; add
+`bdiscord` and `bdiscord_voice` in that manifest must point to the same `v0.18.0-preview` tag; add
 `Dep { name: "tls", source: .Blood, caps: [.Fs] }` when the root source provides
 `tls.Unaudited` (both packages already require `tls.Tls` in live transport layers).
 
@@ -304,14 +307,14 @@ FFI entry. For real audio playback, add the optional official providers below.
 ### 3. Music bot with local sources (official providers or offline demo)
 
 - **Offline demo/simulator (no native libraries):** build `examples/music-bot` directly from
-  the published v0.17.0-preview release or a local 0.17.0 checkout; it uses a deterministic demo PCM encoder and synthetic
+  the published v0.18.0-preview release or a local 0.18.0 checkout; it uses a deterministic demo PCM encoder and synthetic
   catalog, runs all 17 commands/panel controls offline, and fails closed for `-- live`. This is
   the simplest way to try the music bot without installing codecs. It is not available at the
   published `v0.16.0-preview` tag.
 - **Production music bot with generated/local audio:** depend on the reusable `music_bot`
-  package from `examples/music-bot-core` in the published v0.17.0-preview release (or local 0.17.0 checkout), plus `bdiscord`,
+  package from `examples/music-bot-core` in the published v0.18.0-preview release (or local 0.18.0 checkout), plus `bdiscord`,
   `bdiscord_voice`, `bdiscord_voice_opus` (official libopus) and `bdiscord_voice_dave` (official
-  libdave), all from that same `v0.17.0-preview` tag/checkout (not from `v0.16.0-preview`). Both
+  libdave), all from that same `v0.18.0-preview` tag/checkout (not from `v0.16.0-preview`). Both
   provider dependencies need `allow_ffi: true` and the root manifest needs
   `ffi: Ffi { symbols: ["bdave_*", "bopus_*"] }`; install the official DLL/SO/dylib files
   locally (they are ignored, not committed) or pass `BDISCORD_LIBOPUS_PATH`/`BDISCORD_LIBDAVE_PATH`.
@@ -324,7 +327,7 @@ FFI entry. For real audio playback, add the optional official providers below.
   pre-existing commands). Dedicated resource setup/guardrails are in
   [M7B-OWNER-SETUP-GUIDE.md](M7B-OWNER-SETUP-GUIDE.md); the M7-C Phase C short encrypted playback
   smoke test passed under Blood 0.0.28 at `3709e5f`, no live Discord operation was performed under
-  Blood 0.0.29, and the updated broader single-owner M7-C control checklist is in
+  Blood 0.0.30, and the updated broader single-owner M7-C control checklist is in
   [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.md) and is not executed/authorized
   (Phase D paused). Live operations require separate explicit authorization.
 - **Local source catalog:** add `MusicCatalogEntry` values to `MusicBotConfig.catalog` using
@@ -334,13 +337,13 @@ FFI entry. For real audio playback, add the optional official providers below.
   unity volume do not call the encoder; volume changes or PCM/WAV playback require a working
   encoder. Streaming Ogg partial-boundary volume conversion remains fail-closed
   (`UnsupportedFormat`/`TrackFailed`); in-memory Ogg exact decode/repack is supported.
-- **FFmpeg (optional):** add `bdiscord_voice_ffmpeg` from the published v0.17.0-preview tag only
+- **FFmpeg (optional):** add `bdiscord_voice_ffmpeg` from the published v0.18.0-preview tag only
   when local files need conversion; it invokes the user-installed `ffmpeg` CLI with a
   local-path-only protocol whitelist and bounded output/timeout. It is not linked or required
   for core, voice or music playback of already supported local sources and is not available at
   the published `v0.16.0-preview` tag.
 
-`blood pkg lock` for the published v0.17.0-preview release reports 8 verified dependencies for the official Opus and
+`blood pkg lock` for the published v0.18.0-preview release reports 8 verified dependencies for the official Opus and
 DAVE consumer setups (with the provider FFI C shim entry) and 8 for the optional FFmpeg consumer;
 missing provider libraries fail closed with clear diagnostics instead of silently falling back.
 
