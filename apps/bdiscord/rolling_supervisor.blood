@@ -1,0 +1,398 @@
+/// Supervisor integration for controlled rolling restarts. Launches shards through the normal
+/// per-shard Gateway runner, waits for initial readiness, then restarts shards in bounded batches
+/// using RollingRestartState while enforcing max unavailable, readiness confirmation, timeouts,
+/// cancellation and bounded failure recovery.
+namespace bdiscord;
+
+priv fn rs_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+priv fn rs_sat_add_ms(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn rs_sleep(ms: u64) {
+    let slice = if ms == 0u64 { 1u64 } else { ms }
+    let flag = std.sync.WaitFlag.new()
+    let _ = flag.wait_timeout(slice * 1_000_000u64)
+    std.sync.WaitFlag.close(move flag)
+}
+
+priv fn rs_sleep_or_stop_shard(ms: u64, control: RunControl, shard_id: u64) -> bool needs { std.sys.Clock } {
+    let remaining = ms
+    while remaining > 0u64 {
+        if control.is_stopping_for_shard(shard_id, std.sys.Clock.now()) { return true }
+        let slice = if remaining > 10u64 { 10u64 } else { remaining }
+        rs_sleep(slice)
+        remaining -= slice
+    }
+    control.is_stopping_for_shard(shard_id, std.sys.Clock.now())
+}
+
+priv fn rs_all_ready(control: RunControl, count: u64) -> bool {
+    for i in 0..count {
+        if !control.shard_ready(i) { return false }
+    }
+    true
+}
+
+priv fn rs_batch_ready(control: RunControl, batch: Vec<u64>) -> bool {
+    for i in 0..batch.len() {
+        if !control.shard_ready(batch[i]) { return false }
+    }
+    true
+}
+
+/// Waits for initial readiness using the derived initial budget (which accounts for legitimate
+/// IDENTIFY bucket spacing). Rolling operation timeout starts only after initial readiness.
+/// Labels: "ready", "readiness_timeout", "run_timeout", "cancelled".
+priv fn rs_wait_all_ready(control: RunControl, count: u64, timeout_ms: u64, run_deadline_ns: u64) -> str needs { std.sys.Clock } {
+    let deadline = rs_sat_add_ms(rs_now_ms(), timeout_ms)
+    while true {
+        if control.is_stopping() { return "cancelled" }
+        if std.sys.Clock.now() >= run_deadline_ns { return "run_timeout" }
+        if rs_all_ready(control, count) { return "ready" }
+        if rs_now_ms() >= deadline { return "readiness_timeout" }
+        rs_sleep(1u64)
+    }
+    "readiness_timeout"
+}
+
+priv fn rs_wait_batch_ready(control: RunControl, batch: Vec<u64>, timeout_ms: u64, op_deadline_ms: u64, run_deadline_ns: u64) -> str needs { std.sys.Clock } {
+    let deadline = rs_sat_add_ms(rs_now_ms(), timeout_ms)
+    while true {
+        if control.is_stopping() { return "cancelled" }
+        if std.sys.Clock.now() >= run_deadline_ns { return "run_timeout" }
+        let now = rs_now_ms()
+        if now >= op_deadline_ms { return "operation_timeout" }
+        if rs_batch_ready(control, batch) { return "ready" }
+        if now >= deadline { return "readiness_timeout" }
+        rs_sleep(1u64)
+    }
+    "readiness_timeout"
+}
+
+priv fn rs_wait_for_run_deadline(control: RunControl, run_deadline_ns: u64) needs { std.sys.Clock } {
+    while !control.is_stopping() && std.sys.Clock.now() < run_deadline_ns {
+        rs_sleep(1u64)
+    }
+}
+
+priv fn rs_batch_for_shard_start(remaining: u64, batch_size: u64) -> u64 {
+    if remaining >= batch_size { batch_size } else { remaining }
+}
+
+/// Refreshes the shared IDENTIFY budget from discovery before a rolling restart generation so
+/// fresh IDENTIFY still obeys the session-start budget and generation-safety rules.
+priv fn rs_refresh_gate(token: str, shard_count: u64, gate: std.sync.Channel<StartGate>) -> bool needs { http.Client, std.sys.Clock } {
+    let .Some(gen) = gate_generation(gate) else { return false }
+    let call = RestRequest { token: token.clone(), method: "GET", path: "/gateway/bot", body: "" }
+    let .Ok(reply) = rest_call(call) else { return false }
+    if reply.status != 200u16 { return false }
+    refresh_gate(gate, shard_count, reply.body, gen)
+}
+
+priv fn rs_run_core(
+    bot: Client,
+    token: str,
+    seconds: u64,
+    config: ShardSupervisorConfig,
+    rolling: RollingRestartExecutionConfig,
+    control: RunControl,
+) -> ShardSupervisorReport needs {
+    std.sys.Clock, std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks, RateLimits, GatewayTransport, HttpPoolMetrics, ShardClientFactory
+} {
+    if ShardSupervisorConfig.validate(config) is .Err(reason) {
+        let rep = RollingRestartExecutionReport { enabled: true, invalid: true, failed: true, error: reason.clone() }
+        return ShardSupervisorReport { invalid: true, rolling: rep, transcript: reason }
+    }
+    if sup_validate_bot(bot, token, seconds) is .Err(reason) {
+        let rep = RollingRestartExecutionReport { enabled: true, invalid: true, failed: true, error: reason.clone() }
+        return ShardSupervisorReport { invalid: true, rolling: rep, transcript: reason }
+    }
+    let plan = match sup_discover(token, config) {
+        .Ok(p) => p,
+        .Err(reason) => {
+            let rep = RollingRestartExecutionReport { enabled: true, invalid: true, failed: true, error: "discovery_failed" }
+            return ShardSupervisorReport { invalid: true, rolling: rep, transcript: reason }
+        },
+    }
+    if RollingRestartExecutionConfig.validate(rolling, plan.count) is .Err(reason) {
+        let rep = RollingRestartExecutionReport { enabled: true, invalid: true, failed: true, error: reason.clone(), shard_count: plan.count, batch_size: rolling.batch_size, max_unavailable: rolling.max_unavailable }
+        return ShardSupervisorReport { invalid: true, rolling: rep, transcript: reason }
+    }
+    control.configure_shutdown_grace(bot.shutdown_grace_ms)
+    for i in 0..plan.count {
+        control.clear_shard_restart(i)
+        control.clear_shard_ready(i)
+    }
+    let start_ms = rs_now_ms()
+    let start_ns = std.sys.Clock.now()
+    let run_deadline_ns = start_ns + seconds * 1_000_000_000u64
+    let policy = rolling.policy()
+    let gate = std.sync.Channel.new<StartGate>(1)
+    let _ = gate.send(StartGate.new(plan.limit))
+    let collected: std.sync.Shared<std.sync.Mutex<Vec<ShardReport>>> = std.sync.Shared.new_mutex<Vec<ShardReport>>([])
+    let rolling_ch = std.sync.Channel.new<RollingRestartExecutionReport>(1)
+    scope {
+        let tasks: Vec<std.tasks.Task<(),std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
+        for i in 0..plan.count {
+            let task: std.tasks.Task<(),std.tasks.NoError> = fork {
+                let shard = ShardClientFactory.make(i, plan.count)
+                if config.presence is .Some(p) {
+                    if presence_payload(p.clone()) is .Ok(frame) { shard.presence = .Some(frame) }
+                }
+                let total_attempts = 0u64
+                let failure_attempts = 0u64
+                let final_report = RunReport {}
+                while !control.is_stopping() && std.sys.Clock.now() < run_deadline_ns {
+                    control.clear_shard_restart(i)
+                    control.clear_shard_ready(i)
+                    total_attempts += 1u64
+                    let rem_ns = run_deadline_ns - std.sys.Clock.now()
+                    let rem_secs = (rem_ns + 999_999_999u64) / 1_000_000_000u64
+                    let run_secs = if rem_secs == 0u64 { 1u64 } else { rem_secs }
+                                        final_report = run_report_with_limits_transport(shard, token, run_secs, gate, control)
+                                        if std.sys.Clock.now() >= run_deadline_ns { break }
+                    if control.is_stopping() { break }
+                    if control.shard_restart_requested(i) {
+                        if !rs_refresh_gate(token, plan.count, gate) { break }
+                        continue
+                    }
+                    if final_report.retryable() && failure_attempts < config.max_restarts {
+                        if !rs_refresh_gate(token, plan.count, gate) { break }
+                        if !gate_should_retry_bounded(gate, final_report, !control.is_stopping(), failure_attempts, config.max_restarts) { break }
+                        if config.restart_backoff_ms > 0u64 {
+                            let wait_ms = restart_backoff_wait_ms(config, failure_attempts + 1u64, std.sys.Clock.now())
+                            failure_attempts += 1u64
+                            if rs_sleep_or_stop_shard(wait_ms, control, i) {
+                                if control.shard_restart_requested(i) { break }
+                                break
+                            }
+                        } else { failure_attempts += 1u64 }
+                        continue
+                    }
+                    if (final_report.fatal || final_report.invalid) && config.stop_on_fatal { let _ = control.stop() }
+                    break
+                }
+                let local = collected.share()
+                std.sync.Shared.with_mutex<Vec<ShardReport>, ()>(local, |mut v: Vec<ShardReport>| {
+                    v.push(ShardReport { shard_id: i, attempts: total_attempts, report: final_report })
+                })
+                std.sync.Shared.release_mutex<Vec<ShardReport>>(move local)
+            }
+            tasks.push_linear(move task)
+        }
+
+        // Coordinator task: initial readiness, then bounded rolling restart batches.
+        let coordinator: std.tasks.Task<(),std.tasks.NoError> = fork {
+            let rolling_report = RollingRestartExecutionReport {
+                enabled: true,
+                ok: false,
+                shard_count: plan.count,
+                batch_size: rolling.batch_size,
+                max_unavailable: rolling.max_unavailable,
+                batches_planned: (plan.count + rolling.batch_size - 1u64) / rolling.batch_size,
+            }
+            let stop_coordinator = false
+            let initial_timeout_ms = rolling.initial_readiness_timeout_ms(plan.count, plan.limit.max_concurrency)
+            let initial = rs_wait_all_ready(control, plan.count, initial_timeout_ms, run_deadline_ns)
+            if initial == "cancelled" {
+                rolling_report.cancelled = true
+                rolling_report.error = "cancelled_before_ready"
+                stop_coordinator = true
+            } else if initial == "run_timeout" {
+                rolling_report.timed_out = true
+                rolling_report.failed = true
+                rolling_report.error = "run_timeout"
+                let _ = control.stop()
+                stop_coordinator = true
+            } else if initial == "readiness_timeout" {
+                rolling_report.failed = true
+                rolling_report.readiness_timeouts += 1u64
+                rolling_report.restart_failures += 1u64
+                rolling_report.error = "initial_readiness_timeout"
+                let _ = control.stop()
+                stop_coordinator = true
+            }
+            if !stop_coordinator {
+                // Rolling scheduling and operation timeout start at the actual rolling-phase
+                // readiness checkpoint, not supervisor launch.
+                let rolling_start_ms = rs_now_ms()
+                let op_deadline_ms = rs_sat_add_ms(rolling_start_ms, rolling.operation_timeout_ms)
+                let rstate_result = RollingRestartState.new(plan.count, policy, rolling_start_ms)
+                match rstate_result {
+                    .Err(reason) => {
+                        rolling_report.failed = true
+                        rolling_report.error = reason
+                        let _ = control.stop()
+                        stop_coordinator = true
+                    },
+                    .Ok(start_state) => {
+                        let rstate = start_state
+                        while !rstate.done() && !stop_coordinator {
+                            if control.is_stopping() {
+                                rolling_report.cancelled = true
+                                rolling_report.error = "cancelled"
+                                stop_coordinator = true
+                                break
+                            }
+                            let now = rs_now_ms()
+                            if std.sys.Clock.now() >= run_deadline_ns {
+                                rolling_report.timed_out = true
+                                rolling_report.failed = true
+                                rolling_report.error = "run_timeout"
+                                let _ = control.stop()
+                                stop_coordinator = true
+                                break
+                            }
+                            if now >= op_deadline_ms {
+                                rolling_report.timed_out = true
+                                rolling_report.failed = true
+                                rolling_report.error = "operation_timeout"
+                                let _ = control.stop()
+                                stop_coordinator = true
+                                break
+                            }
+                            let next_batch_size = rs_batch_for_shard_start(rstate.remaining(), rstate.policy.batch_size)
+                            let unavailable = plan.count - control.ready_shard_count()
+                            if unavailable > rolling_report.max_unavailable_observed { rolling_report.max_unavailable_observed = unavailable }
+                            if unavailable + next_batch_size > rolling.max_unavailable {
+                                // Wait for unrelated unhealthy/restarting shards to recover; the
+                                // operation deadline and cancellation bound this wait.
+                                rs_sleep(1u64)
+                                continue
+                            }
+                            let due = rstate.due(now)
+                            if due.len() == 0u64 {
+                                rs_sleep(1u64)
+                                continue
+                            }
+                            let batch_ok = false
+                            let attempts = 0u64
+                            while !batch_ok && !stop_coordinator {
+                                for j in 0..due.len() {
+                                    let id = due[j]
+                                    // Request first (gating stale readiness), then clear any
+                                    // ready bit so an old generation cannot satisfy this batch.
+                                    if control.request_shard_restart(id) { rolling_report.restarts_requested += 1u64 }
+                                    control.clear_shard_ready(id)
+                                }
+                                let batch_timeout_ms = rolling.batch_readiness_timeout_ms(due.len(), plan.limit.max_concurrency)
+                                let wait = rs_wait_batch_ready(control, due, batch_timeout_ms, op_deadline_ms, run_deadline_ns)
+                                let after_unavailable = plan.count - control.ready_shard_count()
+                                if after_unavailable > rolling_report.max_unavailable_observed { rolling_report.max_unavailable_observed = after_unavailable }
+                                if wait == "ready" {
+                                    batch_ok = true
+                                    rolling_report.restarts_ready += due.len()
+                                    break
+                                }
+                                if wait == "cancelled" {
+                                    rolling_report.cancelled = true
+                                    rolling_report.error = "cancelled"
+                                    stop_coordinator = true
+                                    break
+                                }
+                                if wait == "operation_timeout" || wait == "run_timeout" {
+                                    rolling_report.timed_out = true
+                                    rolling_report.failed = true
+                                    rolling_report.error = if wait == "run_timeout" { "run_timeout" } else { "operation_timeout" }
+                                    let _ = control.stop()
+                                    stop_coordinator = true
+                                    break
+                                }
+                                // readiness_timeout: bounded recovery by restarting the batch again.
+                                rolling_report.readiness_timeouts += 1u64
+                                rolling_report.restart_failures += 1u64
+                                attempts += 1u64
+                                if attempts > rolling.max_restart_failures {
+                                    rolling_report.failed = true
+                                    rolling_report.error = "restart_readiness_timeout"
+                                    let _ = control.stop()
+                                    stop_coordinator = true
+                                    break
+                                }
+                            }
+                            if stop_coordinator { break }
+                            if batch_ok {
+                                rolling_report.batches_completed += 1u64
+                                if due.len() > rolling_report.max_unavailable_observed { rolling_report.max_unavailable_observed = due.len() }
+                            }
+                        }
+                    },
+                }
+            }
+            if !stop_coordinator {
+                // Keep shards serving until the configured run duration or an external stop/fatal
+                // failure. Rolling failure paths call control.stop() and skip this wait.
+                rs_wait_for_run_deadline(control, run_deadline_ns)
+            }
+            let _ = rolling_ch.try_send(rolling_report)
+        }
+        tasks.push_linear(move coordinator)
+        Vec.drain_with<std.tasks.Task<(),std.tasks.NoError>>(move tasks, |move task: std.tasks.Task<(),std.tasks.NoError>| {
+            let _ = std.tasks.Task.join<(),std.tasks.NoError>(move task)
+        })
+    }
+    let shards: Vec<ShardReport> = std.sync.Shared.with_mutex<Vec<ShardReport>, Vec<ShardReport>>(collected, |mut v: Vec<ShardReport>| -> Vec<ShardReport> { v.clone() })
+    std.sync.Shared.release_mutex<Vec<ShardReport>>(move collected)
+    let budget = gate_identify_snapshot(gate, 0u64, rs_now_ms()) ?? IdentifyBudgetSnapshot {}
+    let _ = std.sync.Channel.into_vec(move gate)
+    let received = rolling_ch.try_recv()
+    let rolling_report = match received {
+        .Ok(r) => r,
+        .Err(_) => RollingRestartExecutionReport {
+            enabled: true,
+            ok: false,
+            failed: true,
+            error: "coordinator_missing",
+            shard_count: plan.count,
+            batch_size: rolling.batch_size,
+            max_unavailable: rolling.max_unavailable,
+        },
+    }
+    let _ = std.sync.Channel.into_vec(move rolling_ch)
+    rolling_report.elapsed_ms = rs_now_ms() - start_ms
+    rolling_report.ok = !rolling_report.failed && !rolling_report.cancelled && !rolling_report.timed_out && !rolling_report.invalid
+    let summary = aggregate_shard_reports(mut shards)
+    summary.identify_budget = budget
+    summary.rolling = rolling_report
+    if !summary.rolling.ok { summary.ok = false }
+    summary
+}
+
+/// Controlled single-process rolling restart supervisor using a caller-provided
+/// [[GatewayTransport]] and local rate limits. Launches all shards, waits for initial readiness,
+/// then restarts each shard once in bounded batches before continuing service until `seconds`
+/// elapse or the run is stopped/cancelled.
+pub fn Client.run_shards_rolling_restart_controlled_with_transport(
+    bot: Client,
+    token: str,
+    seconds: u64,
+    config: ShardSupervisorConfig,
+    rolling: RollingRestartExecutionConfig,
+    control: RunControl,
+) -> ShardSupervisorReport needs {
+    std.sys.Clock, std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks, GatewayTransport
+} {
+    provide { ShardClientFactory.Config(bot.to_config()), RunLimits, HttpPoolMetrics.Noop } {
+        rs_run_core(bot, token, seconds, config, rolling, control)
+    }
+}
+
+/// Factory variant of [[Client.run_shards_rolling_restart_controlled_with_transport]].
+pub fn Client.run_shards_rolling_restart_controlled_with_transport_factory(
+    bot: Client,
+    token: str,
+    seconds: u64,
+    config: ShardSupervisorConfig,
+    rolling: RollingRestartExecutionConfig,
+    control: RunControl,
+) -> ShardSupervisorReport needs {
+    std.sys.Clock, std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks, GatewayTransport, ShardClientFactory
+} {
+    provide { RunLimits, HttpPoolMetrics.Noop } {
+        rs_run_core(bot, token, seconds, config, rolling, control)
+    }
+}

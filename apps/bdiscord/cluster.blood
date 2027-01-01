@@ -46,7 +46,9 @@ pub fn acquire_identify(gate: std.sync.Channel<StartGate>,index: u64,deadline: u
             return granted is .Some(_) && std.sys.Clock.now() < deadline
         }
         if gate.send(move state).is_err() || due >= deadline / 1_000_000 { return false }
-        std.time.sleep(std.time.millis((due - now).to_i64()))
+        let wait_ms = due - now
+        let slice = if wait_ms > 10u64 { 10u64 } else { wait_ms }
+        std.time.sleep(std.time.millis(slice.to_i64()))
     }
     false
 }
@@ -270,6 +272,8 @@ pub struct ShardSupervisorReport {
     pub health: Vec<ShardHealth> = [],
     /// Final shared IDENTIFY budget snapshot, when the supervisor consumed a gate.
     pub identify_budget: IdentifyBudgetSnapshot = IdentifyBudgetSnapshot {},
+    /// Rolling restart execution diagnostics (zero/disabled for non-rolling supervisors).
+    pub rolling: RollingRestartExecutionReport = RollingRestartExecutionReport {},
     pub transcript: str = "",
 }
 
@@ -288,6 +292,7 @@ pub fn ShardSupervisorReport.diagnostics_json(r: ShardSupervisorReport) -> str {
     out.push(",\"presence\":${r.presence.json()}")
     out.push(",\"ack_latency\":${r.ack_latency.json()}")
     out.push(",\"identify_budget\":${r.identify_budget.json()}")
+    out.push(",\"rolling\":${r.rolling.json()}")
     out.push(",\"health\":[")
     for i in 0..r.health.len() {
         if i > 0u64 { out.push(",") }

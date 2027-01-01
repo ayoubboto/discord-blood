@@ -1,0 +1,108 @@
+/// Rolling shard restart execution configuration and diagnostics. Connects the deterministic
+/// RollingRestartState planner to the actual supervisor with controlled batches, max unavailable
+/// shards, readiness confirmation, timeouts, cancellation and bounded retries.
+namespace bdiscord;
+
+@derive(Copy, std.Eq, std.Show)
+pub struct RollingRestartExecutionConfig {
+    pub batch_size: u64 = 1u64,
+    pub stagger_ms: u64 = 0u64,
+    pub drain_ms: u64 = 0u64,
+    /// Maximum shards that may be simultaneously unavailable/restarting.
+    pub max_unavailable: u64 = 1u64,
+    /// Maximum time to wait for a restarted batch to confirm READY/RESUMED.
+    pub readiness_timeout_ms: u64 = 5_000u64,
+    /// Upper bound for the rolling restart operation itself (not the whole run duration).
+    pub operation_timeout_ms: u64 = 30_000u64,
+    /// Additional restart attempts after a readiness timeout (0 = fail immediately).
+    pub max_restart_failures: u64 = 1u64,
+}
+
+/// Discord IDENTIFY bucket spacing enforced by `StartGate` for the same concurrency bucket.
+pub const ROLLING_RESTART_IDENTIFY_SPACING_MS: u64 = 5_100u64;
+
+pub fn RollingRestartExecutionConfig.default() -> RollingRestartExecutionConfig {
+    RollingRestartExecutionConfig {}
+}
+
+priv fn rs_cfg_sat_add_ms(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn rs_identify_width(max_concurrency: u64) -> u64 {
+    if max_concurrency == 0u64 { 1u64 } else if max_concurrency > 64u64 { 64u64 } else { max_concurrency }
+}
+
+/// Extra wait needed for legitimate IDENTIFY bucket spacing before the initial launch can
+/// become ready: `ceil(shard_count / max_concurrency) - 1` spacing turns from the first
+/// reservation to the last bucket's reservation. Added to the configured base readiness timeout
+/// so a default rolling run with narrow concurrency does not fail on bucket cooldown waits.
+pub fn RollingRestartExecutionConfig.initial_readiness_timeout_ms(c: RollingRestartExecutionConfig, shard_count: u64, max_concurrency: u64) -> u64 {
+    if shard_count == 0u64 { return c.readiness_timeout_ms }
+    let width = rs_identify_width(max_concurrency)
+    let rounds = (shard_count + width - 1u64) / width
+    let spacing_turns = if rounds > 1u64 { rounds - 1u64 } else { 0u64 }
+    let extra = spacing_turns * ROLLING_RESTART_IDENTIFY_SPACING_MS
+    rs_cfg_sat_add_ms(c.readiness_timeout_ms, extra)
+}
+
+/// Extra wait needed for a restarted batch's fresh IDENTIFY generation: up to
+/// `ceil(batch_size / max_concurrency)` spacing turns, including the cooldown already armed by
+/// the previous generation in the same bucket. Added to the configured base readiness timeout.
+pub fn RollingRestartExecutionConfig.batch_readiness_timeout_ms(c: RollingRestartExecutionConfig, batch_size: u64, max_concurrency: u64) -> u64 {
+    if batch_size == 0u64 { return c.readiness_timeout_ms }
+    let width = rs_identify_width(max_concurrency)
+    let rounds = (batch_size + width - 1u64) / width
+    let extra = rounds * ROLLING_RESTART_IDENTIFY_SPACING_MS
+    rs_cfg_sat_add_ms(c.readiness_timeout_ms, extra)
+}
+
+pub fn RollingRestartExecutionConfig.validate(c: RollingRestartExecutionConfig, shard_count: u64) -> Result<(), str> {
+    if shard_count == 0u64 || shard_count > 64u64 { return .Err("shard count out of range") }
+    if c.batch_size == 0u64 || c.batch_size > shard_count { return .Err("batch_size out of range") }
+    if c.max_unavailable == 0u64 || c.max_unavailable > shard_count { return .Err("max_unavailable out of range") }
+    if c.batch_size > c.max_unavailable { return .Err("batch_size exceeds max_unavailable") }
+    if c.stagger_ms > 60_000u64 { return .Err("stagger_ms out of range") }
+    if c.drain_ms > 60_000u64 { return .Err("drain_ms out of range") }
+    if c.readiness_timeout_ms == 0u64 || c.readiness_timeout_ms > 60_000u64 { return .Err("readiness_timeout_ms out of range") }
+    if c.operation_timeout_ms == 0u64 || c.operation_timeout_ms > 600_000u64 { return .Err("operation_timeout_ms out of range") }
+    if c.max_restart_failures > 10u64 { return .Err("max_restart_failures out of range") }
+    .Ok(())
+}
+
+pub fn RollingRestartExecutionConfig.policy(c: RollingRestartExecutionConfig) -> RollingRestartPolicy {
+    RollingRestartPolicy { batch_size: c.batch_size, stagger_ms: c.stagger_ms, drain_ms: c.drain_ms }
+}
+
+/// Identifier-free execution diagnostics for one rolling restart supervisor run.
+@derive(std.Eq, std.Show)
+pub struct RollingRestartExecutionReport {
+    pub enabled: bool = false,
+    pub ok: bool = false,
+    pub invalid: bool = false,
+    pub cancelled: bool = false,
+    pub timed_out: bool = false,
+    pub failed: bool = false,
+    pub error: str = "",
+    pub shard_count: u64 = 0u64,
+    pub batch_size: u64 = 0u64,
+    pub max_unavailable: u64 = 0u64,
+    pub batches_planned: u64 = 0u64,
+    pub batches_completed: u64 = 0u64,
+    pub restarts_requested: u64 = 0u64,
+    pub restarts_ready: u64 = 0u64,
+    pub readiness_timeouts: u64 = 0u64,
+    pub restart_failures: u64 = 0u64,
+    pub max_unavailable_observed: u64 = 0u64,
+    pub elapsed_ms: u64 = 0u64,
+}
+
+pub fn RollingRestartExecutionReport.json(r: RollingRestartExecutionReport) -> str {
+    let out: str = std.text.with_capacity(384u64)
+    out.push("{\"enabled\":${if r.enabled { "true" } else { "false" }},\"ok\":${if r.ok { "true" } else { "false" }},\"invalid\":${if r.invalid { "true" } else { "false" }}")
+    out.push(",\"cancelled\":${if r.cancelled { "true" } else { "false" }},\"timed_out\":${if r.timed_out { "true" } else { "false" }},\"failed\":${if r.failed { "true" } else { "false" }},\"error\":${json_string(r.error)}")
+    out.push(",\"shard_count\":${r.shard_count},\"batch_size\":${r.batch_size},\"max_unavailable\":${r.max_unavailable},\"max_unavailable_observed\":${r.max_unavailable_observed}")
+    out.push(",\"batches_planned\":${r.batches_planned},\"batches_completed\":${r.batches_completed},\"restarts_requested\":${r.restarts_requested},\"restarts_ready\":${r.restarts_ready}")
+    out.push(",\"readiness_timeouts\":${r.readiness_timeouts},\"restart_failures\":${r.restart_failures},\"elapsed_ms\":${r.elapsed_ms}}")
+    out
+}
