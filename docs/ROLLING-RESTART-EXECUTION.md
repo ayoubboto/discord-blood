@@ -1,4 +1,4 @@
-# Rolling shard restart execution (v0.20.0-preview second batch)
+# Rolling shard restart execution (v0.20.0-preview second and third batches)
 
 This guide documents runtime execution of rolling shard restarts integrated with the actual
 single-process shard supervisor. It extends the planning primitives from
@@ -94,13 +94,17 @@ advances simulated time deterministically without opening sockets.
 
 `rolling_effectful_tests.blood` covers effectful rolling restart execution with per-shard
 HandlerRuntime instances, readiness/budget accounting, factory entry point, worker cleanup
-counters, fail-closed readiness timeout and pre-cancelled control.
+counters, fail-closed readiness timeout, pre-cancelled control and shard-0
+BackgroundScheduler restart behavior with duplicate-worker prevention and background worker
+cleanup.
 
 ## Limits
 
-- Coordination remains single-process; cross-process shard ownership/coordinator leases are
-  covered only by the in-memory shared-state provider foundation in this batch.
+- Coordination remains single-process; opt-in shard ownership/coordinator lease integration is
+  documented in [SHARED-STATE-RUNTIME.md](SHARED-STATE-RUNTIME.md) and uses only the in-memory
+  reference provider. No production cross-process coordinator or provider package is bundled.
 - Rolling restart launches fresh IDENTIFY sessions after graceful closes; the operator must
   provide sufficient session-start budget and allow the 5.1 s bucket cooldown.
 - Effectful rolling restart uses the pure Gateway/worker lifecycle per generation and does not
-  add a shared cross-process coordinator; single-process coordination only.
+  add shared cross-process coordination; the opt-in shared-state rolling supervisor currently
+  covers the pure/non-effectful path.

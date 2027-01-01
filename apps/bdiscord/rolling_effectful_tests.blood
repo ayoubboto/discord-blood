@@ -21,6 +21,17 @@ priv layer RollingEffectApp: AppHandlers {
     fn event(ctx: EventContext) -> Result<Reply, CommandError> { let _ = ctx; .Ok(Reply {}) }
 }
 
+priv layer RollingSchedulerApp: AppHandlers needs { StateBackend } {
+    fn job(job: BackgroundJobInvocation, cancel: Option<std.tasks.CancelToken>) -> BackgroundJobOutcome {
+        let _ = cancel
+        let stored = StateBackend.increment("roll_ticks", job.started_ms, 1u64, 0u64)
+        match stored {
+            .Ok(_) => .Completed,
+            .Err(_) => .Failed { reason: "storage" },
+        }
+    }
+}
+
 test "v020 effectful rolling restart restarts shards with readiness and budget rules" {
     let cfg = http.ClientStubConfig.empty()
     let env = std.sys.EnvMap.from_in(.Exact, [])?
@@ -109,5 +120,37 @@ test "v020 effectful rolling restart fail-closed readiness timeout and cancellat
         assert report.rolling.cancelled && report.rolling.error == "cancelled_before_ready"
         assert report.rolling.restarts_requested == 0u64 && report.rolling.batches_completed == 0u64
         assert RtCtrl.connects() == 0u64
+    }
+}
+
+test "v020 effectful rolling restart keeps shard-0 scheduler single and cleans background workers" {
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    let runtime = RuntimeConfig { application_id: "9", guild_id: "7" }
+    let state_cfg = StateBackendConfig { max_entries: 32u64, max_key_bytes: 32u64, max_value_bytes: 256u64, max_total_bytes: 4096u64 }
+    provide { std.sim.SimClockStore, std.sim.SimClock, RollingTestGateway(50_000_000u64, 0u64, 0u64), RateLimits.Local, http.Client.Stub(move cfg), http.LiteralLookup, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, std.tasks.Tasks = std.tasks.PoolTasks, RollingSchedulerApp, HandlerRuntime.Live("fixture", runtime), StateBackend.Memory(state_cfg), BackgroundScheduler.Local, std.Log.Null } {
+        http.ClientStubCtrl.on_get("/api/v10/gateway/bot", 200, m5v15_discovery(2u64, 2u64, 2u64))
+        std.sim.ClockCtrl.advance(10_000_000_000u64)
+        let .Ok(_) = StateBackend.hydrate(0u64) else { assert false; return }
+        let base_spec = BackgroundJobSpec.new("tick", 0u64)
+        let spec = base_spec.max_runs(1u64)
+        assert BackgroundScheduler.add(spec).is_ok()
+        let bot = Client { intents: 1u64 }
+        let control = RunControl.new()
+        let rolling = RollingRestartExecutionConfig { batch_size: 1u64, max_unavailable: 1u64, readiness_timeout_ms: 9_000u64, operation_timeout_ms: 30_000u64, max_restart_failures: 1u64 }
+        let report = bot.run_shards_rolling_restart_controlled_effectful_jobs_with_transport("fixture", 8u64, ShardSupervisorConfig {}, rolling, control)
+        assert report.rolling.ok && report.ok && report.shard_count == 2u64
+        assert report.shards[0].attempts == 2u64 && report.shards[1].attempts == 2u64
+        assert report.restarts == 2u64
+        let ticks = StateBackend.get("roll_ticks", 0u64)
+        let .Ok(.Some(ticks_text)) = ticks else { assert false; return }
+        assert ticks_text == "1"
+        let infos = BackgroundScheduler.infos()
+        assert infos.len() == 1u64 && infos[0].runs == 1u64 && infos[0].finished && infos[0].last_outcome == "completed"
+        assert BackgroundScheduler.metrics().completed == 1u64
+        for i in 0..2u64 {
+            assert !report.shards[i].report.worker_failed
+            assert report.shards[i].report.unfinished_background_jobs == 0u64
+        }
     }
 }
