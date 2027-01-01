@@ -34,11 +34,15 @@ provides verification, envelope decoding and a `pkg/http` adapter for this endpo
   (`application_id`, event type, event timestamp and SHA-256 data hash). A successful delivery is
   remembered for `WEBHOOK_EVENTS_DEDUPE_TTL_MS` (660,000 ms, longer than the documented retry
   window): duplicates return `204 No Content` without invoking the handler. An in-flight
-  duplicate through `WebhookEventHttpApp` waits (bounded by the remaining Discord response
-  deadline: signed request timestamp plus 3 seconds) for the owning handler to complete or
-  release its reservation, then returns `204` on confirmed success or retries ownership if the
-  reservation was released; if no completion is available before the deadline it fails explicitly
-  with `500`. Empty HTTP `202` acknowledgements are not returned. Pending reservations are
+  duplicate through `WebhookEventHttpApp` waits (bounded by the remaining response budget measured
+  from local monotonic request receipt: receipt time plus 3 seconds; the signed timestamp is used
+  only for signature verification and freshness checks and clock skew never extends the budget)
+  for the owning handler to complete or release its reservation, then returns `204` on confirmed
+  success or retries ownership if the reservation was released. Validation, processing, lock
+  acquisition and waiting consume that same budget, which is recalculated from the local clock
+  after waiting; an exhausted budget fails promptly while completed cached deliveries still
+  replay, and if no completion is available before the deadline it fails explicitly with `500`.
+  Empty HTTP `202` acknowledgements are not returned. Pending reservations are
   protected from eviction while handlers execute; capacity exhaustion fails explicitly with
   `500`, and completion-recording failures release the reservation and fail explicitly. The
   single-state `handle_webhook_event_with_state` entry point has no shared waiter and returns an
@@ -76,7 +80,7 @@ provides verification, envelope decoding and a `pkg/http` adapter for this endpo
 | `WebhookEvent.entitlement()` | Decode `ENTITLEMENT_CREATE/UPDATE/DELETE` data as `Entitlement`. |
 | `WebhookEvent.message()` | Decode lobby/game direct-message event data as `Message` when present, including official SDK DM message objects that carry `channel.id` instead of `channel_id` via a webhook-local fallback that never appends a duplicate `channel_id` field (payloads already carrying `channel_id` are not patched); the general `Message.parse` contract is unchanged. Returns `.None` for delete-only payloads such as `LOBBY_MESSAGE_DELETE`. |
 | `WebhookEventHandler` | Service providing `fn handle(WebhookEvent) -> Result<(), str>`. |
-| `WebhookEventHttpApp(config)` | `pkg/http` `App` layer mounting `POST /webhook-events` and requiring `WebhookEventHandler` + `std.sys.Clock`; waits for in-flight duplicates within the remaining response deadline or fails explicitly. |
+| `WebhookEventHttpApp(config)` | `pkg/http` `App` layer mounting `POST /webhook-events` and requiring `WebhookEventHandler` + `std.sys.Clock`; captures local monotonic receipt time at request entry and waits for in-flight duplicates within the remaining response budget (recomputed after waiting) or fails explicitly. |
 | `WEBHOOK_EVENTS_PATH`, `WEBHOOK_EVENTS_MAX_BODY_BYTES`, `WEBHOOK_EVENTS_TYPE_PING`, `WEBHOOK_EVENTS_TYPE_EVENT`, `WEBHOOK_EVENTS_SEEN_CAP`, `WEBHOOK_EVENTS_MAX_SEEN_CAP`, `WEBHOOK_EVENTS_DEDUPE_TTL_MS`, `WEBHOOK_EVENTS_DUPLICATE_FAILURE_STATUS` | Defaults and constants (path, body bound, envelope types, dedupe cap/TTL and explicit `500` duplicate-failure status; no 202 pending status). |
 
 ## Minimal server
@@ -129,6 +133,7 @@ SDK DM / lobby / lobby-delete payload examples (including the unchanged general 
 guard), all typed accessors (`APPLICATION_AUTHORIZED`, `APPLICATION_DEAUTHORIZED`, entitlement,
 lobby message, lobby delete), unknown event preservation, bounded delivery deduplication/retry
 semantics (204 duplicate and confirmed success, explicit 500 pending/capacity/deadline failure,
-bounded wait completion, failure release/retry, retention expiry, bounded cap), SDK DM fallback
+local-receipt budget regressions for accepted future/past/normal timestamps, exhausted budgets and
+completion within budget, failure release/retry, retention expiry, bounded cap), SDK DM fallback
 without duplicate `channel_id`, and the `pkg/http` adapter through `http.call` with a fixed clock.
 All tests are deterministic and require no network, token or webhook registration.

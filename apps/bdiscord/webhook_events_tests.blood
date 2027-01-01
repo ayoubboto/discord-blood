@@ -181,32 +181,81 @@ test "v019 webhook event envelope decodes typed event payloads" {
     assert bad_data.authorized_guild() is .None
 }
 
-test "v019 webhook duplicate waiter waits for completion and fails at deadline" {
+test "v019 webhook duplicate waiter budget uses local receipt and replays within budget" {
     let cfg = we_config()
     let shared = std.sync.Shared.new_mutex<WebhookEventDeliveryState>(WebhookEventDeliveryState.new(cfg))
-    let _ = std.sync.Shared.with_mutex<WebhookEventDeliveryState, bool>(shared, |mut state: WebhookEventDeliveryState| -> bool {
-        state.seen.add_with_value("pending-key", WE_NOW_MS, "pending")
-        true
-    })
-    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        scope {
-            let writer = fork {
-                let _ = std.sync.Shared.with_mutex<WebhookEventDeliveryState, bool>(shared, |mut state: WebhookEventDeliveryState| -> bool {
-                    state.seen.update_value("pending-key", WE_NOW_MS, "done")
-                })
-            }
-            let got = we_acquire_delivery_wait(shared, cfg, "pending-key", WE_NOW_MS, WE_NOW_MS + 3_000u64)
-            let _ = std.tasks.Task.join(move writer)
-            assert got is WeReserveOutcome.Completed
-        }
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.millis(1_000_000i64))
+        let receipt_ms = std.sys.Clock.now() / 1_000_000u64
+        assert receipt_ms == 1_000_000u64
+        let deadline = http_response_deadline_ms(receipt_ms)
+        assert deadline == receipt_ms + INTERACTION_HTTP_RESPONSE_DEADLINE_MS
         let _ = std.sync.Shared.with_mutex<WebhookEventDeliveryState, bool>(shared, |mut state: WebhookEventDeliveryState| -> bool {
-            state.seen.add_with_value("deadline-key", WE_NOW_MS, "pending")
+            state.seen.add_with_value("done-budget", receipt_ms, "pending")
+            state.seen.update_value("done-budget", receipt_ms, "done")
             true
         })
-        let expired = we_acquire_delivery_wait(shared, cfg, "deadline-key", WE_NOW_MS + 3_000u64, WE_NOW_MS + 3_000u64)
+        let got = we_acquire_delivery_wait(shared, cfg, "done-budget", deadline)
+        assert got is WeReserveOutcome.Completed
+
+        // A pending delivery at an already-exhausted budget fails promptly without waiting.
+        let exhausted_now = std.sys.Clock.now() / 1_000_000u64
+        let _ = std.sync.Shared.with_mutex<WebhookEventDeliveryState, bool>(shared, |mut state: WebhookEventDeliveryState| -> bool {
+            state.seen.add_with_value("exhausted", exhausted_now, "pending")
+            true
+        })
+        let before_exhausted = std.sys.Clock.now() / 1_000_000u64
+        let exhausted = we_acquire_delivery_wait(shared, cfg, "exhausted", before_exhausted)
+        assert exhausted is WeReserveOutcome.Failure
+        assert std.sys.Clock.now() / 1_000_000u64 == before_exhausted
+
+        // Pending expiry is bounded by the local receipt budget.
+        let started = std.sys.Clock.now() / 1_000_000u64
+        let pending_deadline = http_response_deadline_ms(started)
+        let _ = std.sync.Shared.with_mutex<WebhookEventDeliveryState, bool>(shared, |mut state: WebhookEventDeliveryState| -> bool {
+            state.seen.add_with_value("deadline-key", started, "pending")
+            true
+        })
+        let expired = we_acquire_delivery_wait(shared, cfg, "deadline-key", pending_deadline)
         assert expired is WeReserveOutcome.Failure
+        let finished = std.sys.Clock.now() / 1_000_000u64
+        assert finished >= pending_deadline && finished <= pending_deadline + 5u64
     }
     std.sync.Shared.release_mutex<WebhookEventDeliveryState>(move shared)
+}
+
+test "v019 webhook app layer deadline uses local receipt for past future and normal timestamps" {
+    let cfg = we_config()
+    provide { WebhookEventHttpApp(cfg), WeAckHandler, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.millis(1_000_000i64))
+        let normal_body = we_event_json("ENTITLEMENT_CREATE", r#"{"id":"400","sku_id":"11","application_id":"1234560123453231555","user_id":"3","type":4,"deleted":false}"#)
+        let normal_req = we_request_at("1000", normal_body)
+        let normal_headers = "X-Signature-Ed25519: ${normal_req.signature}\r\nX-Signature-Timestamp: ${normal_req.timestamp}\r\n"
+        assert http.call(http.Method.Post, "/webhook-events", normal_headers, normal_body).status == 204u16
+
+        let future_body = we_event_json("ENTITLEMENT_CREATE", r#"{"id":"401","sku_id":"11","application_id":"1234560123453231555","user_id":"3","type":4,"deleted":false}"#)
+        let future_req = we_request_at("1300", future_body)
+        let future_headers = "X-Signature-Ed25519: ${future_req.signature}\r\nX-Signature-Timestamp: ${future_req.timestamp}\r\n"
+        assert http.call(http.Method.Post, "/webhook-events", future_headers, future_body).status == 204u16
+
+        let past_body = we_event_json("ENTITLEMENT_CREATE", r#"{"id":"402","sku_id":"11","application_id":"1234560123453231555","user_id":"3","type":4,"deleted":false}"#)
+        let past_req = we_request_at("700", past_body)
+        let past_headers = "X-Signature-Ed25519: ${past_req.signature}\r\nX-Signature-Timestamp: ${past_req.timestamp}\r\n"
+        assert http.call(http.Method.Post, "/webhook-events", past_headers, past_body).status == 204u16
+
+        // Confirmed duplicate replay remains 204.
+        assert http.call(http.Method.Post, "/webhook-events", future_headers, future_body).status == 204u16
+
+        // Local elapsed processing time beyond the 3-second budget expires promptly even when
+        // the signed timestamp is in the future (clock skew must not extend the budget).
+        std.sys.Clock.Test.set_step(std.time.millis(4_000i64))
+        let late_body = we_event_json("ENTITLEMENT_CREATE", r#"{"id":"403","sku_id":"11","application_id":"1234560123453231555","user_id":"3","type":4,"deleted":false}"#)
+        let late_req = we_request_at("1300", late_body)
+        let late_headers = "X-Signature-Ed25519: ${late_req.signature}\r\nX-Signature-Timestamp: ${late_req.timestamp}\r\n"
+        let late_resp = http.call(http.Method.Post, "/webhook-events", late_headers, late_body)
+        assert late_resp.status == WEBHOOK_EVENTS_DUPLICATE_FAILURE_STATUS
+        assert late_resp.body.as_bytes().len() == 0u64
+    }
 }
 
 test "v019 webhook event HTTP app layer acknowledges verified requests" {
