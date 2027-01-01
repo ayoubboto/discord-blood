@@ -1,0 +1,157 @@
+/// Optional persistent session checkpoint support built on the existing [[StateBackend]].
+/// Checkpoints never contain bot tokens, never log session identifiers or resume URLs, and are
+/// redacted by `Show`/diagnostics. Storage remains sensitive application state and must use a
+/// private backend (for example the SDK file/journal backends with restricted file modes).
+namespace bdiscord;
+
+pub const SESSION_CHECKPOINT_KEY_PREFIX: str = "__bdiscord_session:";
+pub const SESSION_CHECKPOINT_MAX_ID_BYTES: u64 = 256u64;
+pub const SESSION_CHECKPOINT_MAX_APP_ID_BYTES: u64 = 64u64;
+pub const SESSION_CHECKPOINT_MAX_URL_BYTES: u64 = 256u64;
+
+/// Persistable Gateway session state. `session_id` and `resume_base` are sensitive resume
+/// metadata; `Show` and `diagnostics_json` redact them. No token is ever stored.
+@derive(std.Eq)
+pub struct SessionCheckpoint {
+    pub shard_id: u64 = 0u64,
+    pub session_id: str = "",
+    pub resume_base: str = "",
+    pub app_id: str = "",
+    pub seq: i64 = 0i64,
+    pub has_seq: bool = false,
+    pub updated_ms: u64 = 0u64,
+}
+
+impl std.Show for SessionCheckpoint {
+    fn show(x: SessionCheckpoint, mut s: str) {
+        s.push("SessionCheckpoint { shard_id: ${x.shard_id}, session_id: <redacted>, resume_base: <redacted>, app_id: <redacted>, has_seq: ${if x.has_seq { "true" } else { "false" }}, seq: ${x.seq}, updated_ms: ${x.updated_ms} }")
+    }
+}
+
+pub fn session_checkpoint_key(shard_id: u64) -> str {
+    "${SESSION_CHECKPOINT_KEY_PREFIX}${shard_id}"
+}
+
+priv fn sr_safe_token_text(text: str, max_bytes: u64) -> bool {
+    if text.len() == 0u64 || text.len() > max_bytes { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 33u8 || c > 126u8 { return false }
+    }
+    true
+}
+
+pub fn SessionCheckpoint.validate(c: SessionCheckpoint) -> bool {
+    if !sr_safe_token_text(c.session_id, SESSION_CHECKPOINT_MAX_ID_BYTES) { return false }
+    if c.resume_base.len() > SESSION_CHECKPOINT_MAX_URL_BYTES { return false }
+    if c.resume_base.len() > 0u64 && trusted_resume(c.resume_base) != c.resume_base { return false }
+    if c.app_id.len() > SESSION_CHECKPOINT_MAX_APP_ID_BYTES { return false }
+    if c.app_id.len() > 0u64 && !valid_id(c.app_id) { return false }
+    if c.has_seq {
+        if c.seq < 0i64 { return false }
+    } else if c.seq != 0i64 {
+        return false
+    }
+    true
+}
+
+/// Captures resume metadata from a live `GatewaySession`. Returns `.None` when no resumable
+/// session exists or when the resume URL is not a trusted Discord Gateway authority.
+pub fn session_checkpoint_from_session(shard_id: u64, s: GatewaySession, now_ms: u64) -> Option<SessionCheckpoint> {
+    if s.session_id.len() == 0u64 { return .None }
+    let resume_base = if s.resume_base.len() > 0u64 { trusted_resume(s.resume_base) } else { "" }
+    let cp = SessionCheckpoint {
+        shard_id: shard_id,
+        session_id: s.session_id.clone(),
+        resume_base: resume_base,
+        app_id: s.app_id.clone(),
+        seq: if s.got_seq { s.seq } else { 0i64 },
+        has_seq: s.got_seq,
+        updated_ms: now_ms,
+    }
+    if !cp.validate() { return .None }
+    .Some(cp)
+}
+
+/// Applies a validated checkpoint to a `GatewaySession` without touching tokens or network
+/// state. Returns false and leaves the session unchanged when the checkpoint is invalid.
+pub fn GatewaySession.apply_checkpoint(mut s: GatewaySession, cp: SessionCheckpoint) -> bool {
+    if !cp.validate() { return false }
+    s.session_id = cp.session_id.clone()
+    s.resume_base = cp.resume_base.clone()
+    s.app_id = cp.app_id.clone()
+    s.got_seq = cp.has_seq
+    s.seq = cp.seq
+    true
+}
+
+/// Compatibility free-function form of [[GatewaySession.apply_checkpoint]].
+pub fn apply_session_checkpoint(cp: SessionCheckpoint, mut s: GatewaySession) -> bool {
+    s.apply_checkpoint(cp)
+}
+
+/// Sensitive storage encoding for [[StateBackend]]. Never write this value to logs or
+/// diagnostics; callers persist it only via the private state backend.
+pub fn SessionCheckpoint.storage_json(c: SessionCheckpoint) -> str {
+    let out: str = std.text.with_capacity(512u64)
+    out.push("{\"version\":1,\"shard_id\":${c.shard_id}")
+    out.push(",\"session_id\":${json_string(c.session_id)},\"resume_base\":${json_string(c.resume_base)}")
+    out.push(",\"app_id\":${json_string(c.app_id)},\"seq\":${c.seq},\"has_seq\":${if c.has_seq { "true" } else { "false" }},\"updated_ms\":${c.updated_ms}}")
+    out
+}
+
+pub fn SessionCheckpoint.from_storage_json(text: str) -> Option<SessionCheckpoint> {
+    if text.len() == 0u64 || text.len() > 4_096u64 { return .None }
+    let .Ok(v) = decode_json(text) else { return .None }
+    if !(v is .Object) { return .None }
+    let version = json_number(v, "version")
+    if version != "1" { return .None }
+    let has_seq = match json_field(v, "has_seq") { .Some(x) => value_bool(x), .None => false }
+    let seq_raw = json_number(v, "seq")
+    let seq_u = strict_decimal(seq_raw)
+    if seq_raw != "${seq_u}" { return .None }
+    if seq_u > 9_223_372_036_854_775_807u64 { return .None }
+    let cp = SessionCheckpoint {
+        shard_id: strict_decimal(json_number(v, "shard_id")),
+        session_id: json_str(v, "session_id"),
+        resume_base: json_str(v, "resume_base"),
+        app_id: json_str(v, "app_id"),
+        seq: seq_u.to_i64(),
+        has_seq: has_seq,
+        updated_ms: strict_decimal(json_number(v, "updated_ms")),
+    }
+    if !cp.validate() { return .None }
+    .Some(cp)
+}
+
+/// Identifier-free diagnostics for logs and health endpoints.
+pub fn SessionCheckpoint.diagnostics_json(c: SessionCheckpoint) -> str {
+    "{\"shard_id\":${c.shard_id},\"has_session\":${if c.session_id.len() > 0u64 { "true" } else { "false" }},\"has_seq\":${if c.has_seq { "true" } else { "false" }},\"seq\":${c.seq},\"resume_base_present\":${if c.resume_base.len() > 0u64 { "true" } else { "false" }},\"resume_trusted\":${if c.resume_base.len() == 0u64 || trusted_resume(c.resume_base) == c.resume_base { "true" } else { "false" }},\"app_id_present\":${if c.app_id.len() > 0u64 { "true" } else { "false" }},\"updated_ms\":${c.updated_ms}}"
+}
+
+/// Persists `checkpoint` using the existing `StateBackend` service. `ttl_ms==0` uses the backend
+/// default TTL. Invalid checkpoints are rejected before any write.
+pub fn save_session_checkpoint(checkpoint: SessionCheckpoint, now_ms: u64, ttl_ms: u64) -> Result<(), StateError> needs { StateBackend } {
+    if !checkpoint.validate() {
+        return .Err(StateError { kind: "invalid", detail: "invalid session checkpoint" })
+    }
+    StateBackend.put(session_checkpoint_key(checkpoint.shard_id), checkpoint.storage_json(), now_ms, ttl_ms)
+}
+
+/// Loads and validates a checkpoint for `shard_id`. Corrupt or mismatched data fails closed.
+pub fn load_session_checkpoint(shard_id: u64, now_ms: u64) -> Result<Option<SessionCheckpoint>, StateError> needs { StateBackend } {
+    let stored = StateBackend.get(session_checkpoint_key(shard_id), now_ms)?
+    let .Some(text) = stored else { return .Ok(.None) }
+    let .Some(cp) = SessionCheckpoint.from_storage_json(text) else {
+        return .Err(StateError { kind: "corrupt", detail: "invalid session checkpoint" })
+    }
+    if cp.shard_id != shard_id {
+        return .Err(StateError { kind: "corrupt", detail: "session checkpoint shard mismatch" })
+    }
+    .Ok(.Some(cp))
+}
+
+/// Removes the stored checkpoint for `shard_id`.
+pub fn clear_session_checkpoint(shard_id: u64) -> Result<bool, StateError> needs { StateBackend } {
+    StateBackend.remove(session_checkpoint_key(shard_id))
+}
