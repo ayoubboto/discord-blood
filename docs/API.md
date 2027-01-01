@@ -2,6 +2,29 @@
 
 > **Packaging note:** the SDK is the `bdiscord` library package in `apps/bdiscord`; the `bdiscord` executable is built from the separate `apps/bdiscord-cli` package. The published `v0.18.0-preview` library is installed with `blood pkg add github:ayoubboto/discord-blood@v0.18.0-preview --path apps/bdiscord` under Blood 0.0.30. The previous published `v0.17.0-preview` library is installed with `v0.17.0-preview` under Blood 0.0.29, and the earlier `v0.16.0-preview` release remains on Blood 0.0.26. The SDK requires `source:` root grants and explicit `tls.Tls` wiring; install it as documented in [Installation](INSTALL.md) (do not use older tags with Blood 0.0.30). The public `bdiscord` namespace and API are additive from 0.12.1. See [release-notes-0.18.0-preview.md](release-notes-0.18.0-preview.md), [release-notes-0.17.0-preview.md](release-notes-0.17.0-preview.md) and [QUICKSTART.md](QUICKSTART.md) for runnable examples. **Status:** `v0.18.0-preview` is published as the current GitHub pre-release on Blood 0.0.30 with **955/955 unique tests passing** (**933/933 pure/offline** + **22/22 strict native**) and **87/87 benchmark availability** on Windows x86-64. No live Discord operation was performed under Blood 0.0.29 or Blood 0.0.30. **Previous published `v0.17.0-preview`** (Blood 0.0.29) had **932 unique tests** (910 pure/offline + 22 strict native; historically reported as 942 executions because 10 `music-bot-core` tests were repeated). `v0.16.0-preview` remains on Blood 0.0.26 (**736** tests, **57** benchmarks), with focused live verification executed on 2026-12-29. Linux and macOS remain unverified and GitHub Actions remains blocked by the existing billing restriction.
 
+## Command framework additions (v0.19 development, additive)
+
+- **Resolved entity option decoding:** derived commands accept `User`, `Member` and `Channel`
+  fields that decode snapshots from interaction `resolved` data (`Role` prefers resolved data
+  and preserves the id-only fallback). Manual handlers can use `CommandOptions.resolved_user`,
+  `resolved_member`, `resolved_channel`, `resolved_role`, `resolved_message`,
+  `resolved_attachment` and their `optional_resolved_*` variants, plus matching
+  `command_option_resolved_*` helpers.
+- **Derived context menus:** `@derive(bdiscord.ContextMenu)` on an empty struct with
+  `@bdiscord.ContextMenu(kind: "user"|"message", name: ..., permissions: ..., ...)` generates
+  `context_menu_spec()`; register with `Client.context_menu_decl`/`_policy` or
+  `CommandModule.context_menu_decl`/`_policy`. New `context_menu_typed_policy`,
+  `context_menu_spec_typed` and `CommandModule.context_menu_spec_typed` provide slash-command
+  policy parity; `ContextMenuContext.target_user_snapshot()`, `target_member()` and `target_id()`
+  expose resolved targets.
+- **Subcommand ergonomics:** `CommandContext.subcommand_path()`, `subcommand_group()`,
+  `subcommand_leaf()`, `in_subcommand_group(group)` and `subcommand_is(path)` normalize and
+  inspect group/leaf paths.
+
+See [M5.2-COMMAND-DECLARATIONS.md](M5.2-COMMAND-DECLARATIONS.md) for examples and type mapping.
+These additions are unreleased and do not alter existing command, context-menu, autocomplete or
+policy APIs.
+
 ## Gateway cache and event decoding reliability (v0.19 development, additive)
 
 - Gateway cache update events (`GUILD_UPDATE`, `CHANNEL_UPDATE`, `THREAD_UPDATE`,
