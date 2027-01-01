@@ -1,5 +1,36 @@
 # Testing
 
+## v0.19.0-preview development verification snapshot (unreleased, PRs #38–#47)
+
+> **Status:** unreleased development candidate after independent review corrections for PRs
+> #38–#42 and companion batch PRs #43–#47; no merge, release tag or publication has occurred.
+> The section below the divider remains the preserved published `v0.18.0-preview` evidence.
+
+| Line | Source unique tests | Pure/offline source | Strict native source | Executed in this correction batch |
+| --- | --- | --- | --- | --- |
+| Unreleased `v0.19.0-preview` development (PRs #38–#47) | **999** | **977** | **22** | Pure/offline **977/977 passed** (`picked=977 executed=977 passed=977 failed=0 skipped=0 refused=0`); strict native **22 not rerun**; **no claim of 999 passing** |
+
+- **Correction results:** 38-package `blood check` ok and `blood lint` 0 findings; pure/offline lane
+  **977/977 passed** on the local consolidated integration candidate. Source inventory recalculated
+  by listing the same CI package selectors: 977 pure/offline + 22 strict native = **999 unique**
+  (published `v0.18.0-preview` was 955 unique = 933 pure/offline + 22 strict native; the unreleased
+  batch adds 22 new pure/offline tests, including review regressions for #38–#42, OAuth2,
+  autocomplete metadata, bounded pagination and structured errors). No benchmark campaign, soak,
+  native-provider consumer run or live Discord operation was performed for this correction batch.
+- **Review corrections covered:** #38 MESSAGE-menu snapshot kind guard; #39 guild/parent message
+  scope cleanup after channel/thread cache eviction; #40 bounded HTTP interaction duplicate
+  suppression (cached replay, 202 in-flight/oversize duplicate, replay-window retention, concurrent
+  reservation, body-limit precheck, narrowed mutex scope); #42 official SDK DM and lobby-delete
+  payload shapes without weakening `Message.parse`, documented ISO8601 timestamp validation,
+  bounded delivery-state deduplication (204 duplicate success, 202 in-flight, failure release for
+  legitimate retries, 660 s retention > 10-minute retry window) and explicit delivery limitations.
+- **Published `v0.18.0-preview` evidence below remains unchanged:** 955/955 unique tests passed
+  (933/933 pure/offline + 22/22 strict native), 36 packages, 87 benchmark availability. Do not
+  combine the published v0.18 strict-native run with the unreleased v0.19 pure/offline run as a
+  single "all passed" claim.
+
+---
+
 ## v0.18.0-preview release verification (Windows x86-64, Blood 0.0.30, offline)
 
 > **Status:** `v0.18.0-preview` is published as the current GitHub pre-release on Blood 0.0.30 from integrated `main` `0630f6469d676a46366587f09b7a3202d166cae3`. The previous published pre-release remains `v0.17.0-preview` on Blood 0.0.29; historical records below are preserved and annotated where the earlier test-count accounting was corrected. See [release-notes-0.18.0-preview.md](release-notes-0.18.0-preview.md) and [MIGRATION-0.0.30.md](MIGRATION-0.0.30.md).

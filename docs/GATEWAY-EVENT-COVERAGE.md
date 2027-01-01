@@ -68,5 +68,5 @@ The transport uses `http.WsConn`. Its documented API does not expose zlib/zstd W
 ## Verification
 
 - `apps/bdiscord/m4_v016_tests.blood` covers the M4 typed models/accessors, unknown-event capture, intent metadata/filtering, cache updates/invalidation and opcode 8 member-request validation/encoding.
-- v0.19 development adds `apps/bdiscord/gateway_cache_tests.blood` for bounded partial merges, scoped `GUILD_DELETE` invalidation and deletion consistency; the existing cache and event tests remain unchanged. No authenticated live Gateway session was run for v0.18 or v0.19 development.
+- v0.19 development adds `apps/bdiscord/gateway_cache_tests.blood` for bounded partial merges, scoped `GUILD_DELETE` invalidation, deletion consistency and eviction-before-delete coverage (cached message guild/parent scope metadata removes stale messages even after channel/thread cache eviction while preserving other guilds and bounded caps); the existing cache and event tests remain unchanged. No authenticated live Gateway session was run for v0.18 or v0.19 development.
 - `apps/bdiscord-bench/bench.blood` includes the M4 `bench_gateway_ingest_message` and `bench_gateway_event_parse_chunk` benchmarks; the current workspace benchmark inventory is recorded in `PERFORMANCE.md`.
