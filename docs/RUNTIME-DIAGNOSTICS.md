@@ -28,10 +28,10 @@ when needed.
 | `gateway` | Existing Gateway connection/ready/ACK/resume counters |
 | `reliability` | Heartbeat ACK/RTT aggregates, ready latency, duplicate events, reconnects/backoff and failure-class counts |
 | `heartbeat` | Explicit heartbeat sent/acked/missed and RTT average/max/last |
-| `delivery`, `tasks`, `effect`, `background`, `presence` | Existing bounded-worker counters plus saturation/overflow counters |
+| `delivery`, `tasks`, `effect`, `background`, `presence` | Existing bounded-worker counters plus saturation/overflow counters; `effect` includes event queue dropped/evicted/rejected/cancelled/discarded; `presence` includes application successful/reserved/attempted/failed and outbound-blocked counters |
 | `handler` | Handler timing samples, slow-handler count, total/max milliseconds |
-| `queues` | Delivery/effect/task/background saturation, handler queue dropped/evicted/rejected and attached stream event queue capacity/depth/high-water/dropped/evicted/rejected |
-| `shutdown` | Bounded shutdown request/deadline/expiry, elapsed, unfinished work and cleanup flag |
+| `queues` | Delivery/effect/task/background saturation, handler queue dropped/evicted/rejected/cancelled/discarded and attached stream event queue capacity/depth/high-water/dropped/evicted/evicted-control/rejected |
+| `shutdown` | Bounded shutdown request/deadline/expiry, elapsed, unfinished work, worker-failure, task-termination guarantee and cleanup flags |
 | `identify_budget` / `rolling` | Shared IDENTIFY budget snapshot and rolling-restart execution status |
 | `health` | Up to 64 secret-free `ShardHealth` records (plus `health_count`) |
 | `stream` | REST cache epoch, cache generation, READY count |
@@ -48,9 +48,11 @@ when needed.
 ## Tests
 
 `observability_tests.blood` verifies combined run diagnostics (heartbeat/reliability, queues,
-cache stats, handler timing, shutdown unfinished work), supervisor aggregation (health, rolling,
-budget, aggregated reliability, shutdown), secret-free output and bounded JSON size for 64
-shards.
+cache stats, handler timing, shutdown unfinished/worker-failed state), new effect/presence/
+stream/drain counters, supervisor aggregation (health, rolling, budget, aggregated reliability
+with sampled latency preserved when empty shards follow, shutdown), secret-free output and
+bounded JSON size for 64 shards. The JSON schema tag remains
+`discord-blood-runtime-diagnostics-v1` with additive counter fields only.
 
 ## Limits
 
