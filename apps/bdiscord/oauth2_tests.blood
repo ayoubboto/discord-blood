@@ -261,6 +261,112 @@ test "v019 oauth code exchange PKCE refresh client credentials and revocation" {
     }
 }
 
+test "v019 oauth public clients require PKCE and reject role connection combinations" {
+    let public_client = oauth_test_public()
+    let client = oauth_test_client()
+    let .Ok(pkce) = OAuth2Pkce.from_verifier(OAUTH_RFC_VERIFIER) else { assert false; return }
+    let identify = OAuth2AuthorizeOptions.new().with_scopes([OAuth2Scope.Identify]).with_state("s")
+    assert public_client.authorization_url(identify).is_err()
+    assert public_client.authorization_url(identify.with_pkce(pkce)).is_ok()
+    let role_only = OAuth2AuthorizeOptions.new().with_scopes([OAuth2Scope.RoleConnectionsWrite]).with_state("s")
+    // Public clients cannot request role_connections.write with or without PKCE.
+    assert public_client.authorization_url(role_only).is_err()
+    assert public_client.authorization_url(role_only.with_pkce(pkce)).is_err()
+    // Confidential clients keep the existing no-PKCE role-connection flow and reject PKCE combinations.
+    assert client.authorization_url(role_only).is_ok()
+    assert client.authorization_url(role_only.with_pkce(pkce)).is_err()
+    assert client.authorization_url(identify.with_pkce(pkce)).is_ok()
+
+    let default_public = match public_client.with_default_scopes([OAuth2Scope.Identify]) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; return },
+    }
+    assert default_public.authorization_url(OAuth2AuthorizeOptions.new().with_state("s")).is_err()
+    assert default_public.authorization_url(OAuth2AuthorizeOptions.new().with_state("s").with_pkce(pkce)).is_ok()
+}
+
+test "v019 oauth callback validation covers state issuer errors and malformed queries" {
+    let query = "?code=code-123&state=expected-state&iss=https%3A%2F%2Fdiscord.com"
+    let .Ok(cb) = oauth2_validate_callback_query(query, "expected-state") else { assert false; return }
+    assert cb.code == "code-123" && cb.state == "expected-state" && cb.issuer == "https://discord.com"
+    assert cb.error == "" && cb.error_description == ""
+    let shown = "${cb}"
+    assert !shown.contains("code-123") && !shown.contains("expected-state") && shown.contains("<redacted>")
+    let .Ok(unprefixed) = oauth2_validate_callback_query("code=c%2B2&state=expected-state&iss=https%3A%2F%2Fdiscord.com", "expected-state") else { assert false; return }
+    assert unprefixed.code == "c+2"
+
+    let .Err(mismatch) = oauth2_validate_callback_query(query, "other-state") else { assert false; return }
+    assert mismatch.kind == "oauth2" && mismatch.error == "state_mismatch" && !mismatch.message.contains("expected-state")
+    let .Err(empty_expected) = oauth2_validate_callback_query(query, "") else { assert false; return }
+    assert empty_expected.is_validation()
+    let .Err(missing_iss) = oauth2_validate_callback_query("?code=code-123&state=expected-state", "expected-state") else { assert false; return }
+    assert missing_iss.kind == "oauth2" && missing_iss.error == "invalid_issuer"
+    let .Err(wrong_iss) = oauth2_validate_callback_query("?code=code-123&state=expected-state&iss=https%3A%2F%2Fevil.example", "expected-state") else { assert false; return }
+    assert wrong_iss.kind == "oauth2" && wrong_iss.error == "invalid_issuer"
+
+    let denied = "?error=access_denied&error_description=Bearer+super-secret-denied&state=expected-state&iss=https%3A%2F%2Fdiscord.com"
+    let .Err(auth_err) = oauth2_validate_callback_query(denied, "expected-state") else { assert false; return }
+    assert auth_err.kind == "oauth2" && auth_err.error == "access_denied"
+    assert auth_err.message.contains("[redacted]") && !auth_err.message.contains("super-secret-denied")
+
+    assert oauth2_validate_callback_query("code=abc", "s").is_err()
+    let malformed = [
+        "",
+        "?code=&state=s&iss=https%3A%2F%2Fdiscord.com",
+        "?state=s&iss=https%3A%2F%2Fdiscord.com",
+        "?code=a&code=b&state=s&iss=https%3A%2F%2Fdiscord.com",
+        "?code=a&state=s&state=t&iss=https%3A%2F%2Fdiscord.com",
+        "?code=a&error=access_denied&state=s&iss=https%3A%2F%2Fdiscord.com",
+        "?code=%ZZ&state=s&iss=https%3A%2F%2Fdiscord.com",
+        "?code=a%0Ab&state=s&iss=https%3A%2F%2Fdiscord.com",
+        "?code=a&state=s&iss=https%3A%2F%2Fdiscord.com#fragment",
+        "?unknown=1",
+    ]
+    for item in malformed {
+        assert OAuth2Callback.parse_query(item).is_err()
+    }
+    let oversized = "?code=${std.text.repeat("a", 16_400u64)}&state=s&iss=https%3A%2F%2Fdiscord.com"
+    assert OAuth2Callback.parse_query(oversized).is_err()
+}
+
+test "v019 oauth authorization endpoints and truncation-after-redaction hardening" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/api/v10/oauth2/applications/@me", 200, r#"{"id":"159799960412356608","name":"AIRHORN SOLUTIONS","icon":"icon","description":"desc","bot_public":true,"bot_require_code_grant":false,"verify_key":"key","flags":0}"#)
+        http.ClientStubCtrl.on_get("/api/v10/oauth2/@me", 200, r#"{"application":{"id":"159799960412356608","name":"AIRHORN SOLUTIONS","icon":"icon","description":""},"scopes":["guilds.join","identify"],"expires":"2021-01-23T02:33:17.017000+00:00","user":{"id":"268473310986240001","username":"discord","discriminator":"0","public_flags":131072}}"#)
+        let bot_api = Rest.new("bot-token")
+        let .Ok(app) = bot_api.oauth2_application() else { assert false; return }
+        assert app.id == "159799960412356608" && app.name == "AIRHORN SOLUTIONS"
+        let bearer_api = Rest.new_bearer("access-token")
+        let before = http.ClientStubCtrl.request_count()
+        assert bearer_api.oauth2_application().is_err()
+        assert bot_api.oauth2_authorization().is_err()
+        assert http.ClientStubCtrl.request_count() == before
+        let .Ok(auth) = bearer_api.oauth2_authorization() else { assert false; return }
+        assert auth.application_id == "159799960412356608" && auth.application_name == "AIRHORN SOLUTIONS"
+        assert auth.scopes.len() == 2u64 && auth.has_scope("guilds.join") && auth.has_scope("identify")
+        assert !auth.has_scope("email") && auth.expires.starts_with("2021-01-23T")
+        let .Some(user) = auth.user else { assert false; return }
+        assert user.id == "268473310986240001" && user.username == "discord"
+        let auth_shown = "${auth}"
+        assert auth_shown.contains("AIRHORN SOLUTIONS") && auth_shown.contains("268473310986240001")
+        let .Ok(token) = OAuth2Token.parse_response(oauth_test_token_json("access-token", "refresh-token", 3600u64, "identify"), 0u64) else { assert false; return }
+        let .Ok(token_auth) = token.authorization() else { assert false; return }
+        assert token_auth.application_id == auth.application_id && token_auth.has_scope("identify")
+
+        // Redaction must happen before truncation so a credential near the 512-char boundary is not partial.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on_post("/api/oauth2/token", 400, "{\"error\":\"invalid_grant\",\"error_description\":\"${std.text.repeat("a", 500u64)} Bearer supersecret-boundary-value\"}")
+        let client = oauth_test_client()
+        let .Err(err) = client.exchange_code("bad-code", OAUTH_TEST_REDIRECT, "") else { assert false; return }
+        assert !err.message.contains("supe") && err.message.contains("[red")
+        assert std.text.char_count(err.message) <= 515u64
+        let shown = "${err}"
+        assert !shown.contains("supersecret-boundary-value") && std.text.char_count(shown) <= 1000u64
+    }
+}
+
 test "v019 oauth token parsing errors expiry and redaction" {
     let .Ok(token) = OAuth2Token.parse_response(oauth_test_token_json("a-token", "r-token", 10u64, "identify"), 500u64) else { assert false; return }
     assert token.obtained_at_ms == 500u64 && token.expires_at_ms == 10_500u64

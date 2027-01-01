@@ -234,17 +234,19 @@ pub fn OAuth2Error.is_transport(e: OAuth2Error) -> bool { e.kind == "transport" 
 impl std.Show for OAuth2Error {
     fn show(x: OAuth2Error, mut s: str) {
         s.push("OAuth2Error { kind: ")
-        s.push(redact_sensitive_text(x.kind))
+        s.push(oauth2_safe_small_text(x.kind, 64u64))
         s.push(", status: ${x.status}, code: ${x.code}, error: ")
-        s.push(redact_sensitive_text(x.error))
+        s.push(oauth2_safe_small_text(x.error, 64u64))
         s.push(", message: ")
-        s.push(redact_sensitive_text(x.message))
+        s.push(oauth2_safe_small_text(x.message, 512u64))
         s.push(", retry_ms: ${x.retry_ms} }")
     }
 }
 
+/// Sanitize/redact sensitive forms first, then truncate; truncating before redaction could leave
+/// a partial credential unredacted at the boundary.
 priv fn oauth2_safe_small_text(s: str, max_chars: u64) -> str {
-    redact_sensitive_text(truncate_chars(sanitize_terminal(s), max_chars))
+    truncate_chars(redact_sensitive_text(sanitize_terminal(s)), max_chars)
 }
 
 priv fn has_control_chars(s: str) -> bool {
@@ -291,9 +293,9 @@ pub struct OAuth2Pkce {
 impl std.Show for OAuth2Pkce {
     fn show(x: OAuth2Pkce, mut s: str) {
         s.push("OAuth2Pkce { challenge: ")
-        s.push(x.challenge)
+        s.push(oauth2_safe_small_text(x.challenge, 128u64))
         s.push(", challenge_method: ")
-        s.push(x.challenge_method)
+        s.push(oauth2_safe_small_text(x.challenge_method, 16u64))
         s.push(", verifier: <redacted> }")
     }
 }
@@ -346,6 +348,170 @@ pub fn oauth2_generate_state() -> Result<str, OAuth2Error> needs { std.sys.Rando
     }
     if bytes.len() != 32u64 { return .Err(OAuth2Error { kind: "transport", message: "random provider returned wrong length" }) }
     .Ok(std.enc.base64_str(bytes.view_of(), std.enc.Base64.UrlNoPad))
+}
+
+/// Validated OAuth2 authorization callback parameters. `code` and `state` are redacted by `Show`.
+@derive(std.Eq)
+pub struct OAuth2Callback {
+    pub code: str = "",
+    pub state: str = "",
+    pub issuer: str = "",
+    pub error: str = "",
+    pub error_description: str = "",
+}
+
+impl std.Show for OAuth2Callback {
+    fn show(x: OAuth2Callback, mut s: str) {
+        s.push("OAuth2Callback { code: ")
+        if x.code.len() > 0u64 { s.push("<redacted>") } else { s.push("<none>") }
+        s.push(", state: ")
+        if x.state.len() > 0u64 { s.push("<redacted>") } else { s.push("<none>") }
+        s.push(", issuer: ")
+        s.push(oauth2_safe_small_text(x.issuer, 256u64))
+        s.push(", error: ")
+        s.push(oauth2_safe_small_text(x.error, 64u64))
+        s.push(", error_description: ")
+        s.push(oauth2_safe_small_text(x.error_description, 512u64))
+        s.push(" }")
+    }
+}
+
+priv fn oauth2_decode_query_part(raw: str) -> Result<str, OAuth2Error> {
+    let out = std.text.with_capacity(raw.len())
+    let decoded: Result<bool, bool> = try {
+        std.enc.push_percent_decode_form(mut out, raw)?
+        .Ok(true)
+    } catch {
+        std.Malformed { .. } => .Err(false),
+    }
+    match decoded {
+        .Ok(_) => .Ok(out),
+        .Err(_) => .Err(OAuth2Error.validation("malformed OAuth2 callback encoding")),
+    }
+}
+
+priv fn oauth2_state_matches(expected: str, actual: str) -> bool {
+    if expected.len() != actual.len() || expected.len() == 0u64 { return false }
+    let diff: u8 = 0u8
+    for i in 0..expected.len() {
+        diff |= expected.byte(i) ^ actual.byte(i)
+    }
+    diff == 0u8
+}
+
+/// Parse an OAuth2 redirect query string (with or without leading `?`). Duplicate callback
+/// parameters, malformed percent-encoding, conflicting code/error parameters and oversized
+/// queries are rejected without echoing the raw query. Unknown parameters are ignored.
+pub fn OAuth2Callback.parse_query(query: str) -> Result<OAuth2Callback, OAuth2Error> {
+    let raw_query = if query.starts_with("?") { query[1..].clone() } else { query.clone() }
+    if raw_query.len() == 0u64 || raw_query.len() > 16_384u64 || raw_query.contains("#") {
+        return .Err(OAuth2Error.validation("malformed OAuth2 callback query"))
+    }
+    let cb = OAuth2Callback {}
+    let seen_code = false
+    let seen_state = false
+    let seen_iss = false
+    let seen_error = false
+    let seen_error_description = false
+    let parts = raw_query.split("&")
+    if parts.len() == 0u64 { return .Err(OAuth2Error.validation("malformed OAuth2 callback query")) }
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        if part.len() == 0u64 { return .Err(OAuth2Error.validation("malformed OAuth2 callback query")) }
+        let eq = part.find("=") ?? part.len()
+        if eq == 0u64 || eq >= part.len() { return .Err(OAuth2Error.validation("malformed OAuth2 callback query")) }
+        let key_raw = part[0..eq].clone()
+        let val_raw = part[eq + 1u64..part.len()].clone()
+        let key = match oauth2_decode_query_part(key_raw) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let value = match oauth2_decode_query_part(val_raw) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if key == "code" {
+            if seen_code { return .Err(OAuth2Error.validation("duplicate OAuth2 callback parameter")) }
+            seen_code = true
+            if value.len() == 0u64 || value.len() > 1024u64 || has_control_chars(value) {
+                return .Err(OAuth2Error.validation("malformed OAuth2 callback code"))
+            }
+            cb.code = value
+        } else if key == "state" {
+            if seen_state { return .Err(OAuth2Error.validation("duplicate OAuth2 callback parameter")) }
+            seen_state = true
+            if value.len() > 512u64 || has_control_chars(value) {
+                return .Err(OAuth2Error.validation("malformed OAuth2 callback state"))
+            }
+            cb.state = value
+        } else if key == "iss" {
+            if seen_iss { return .Err(OAuth2Error.validation("duplicate OAuth2 callback parameter")) }
+            seen_iss = true
+            if value.len() > 256u64 || has_control_chars(value) {
+                return .Err(OAuth2Error.validation("malformed OAuth2 callback issuer"))
+            }
+            cb.issuer = value
+        } else if key == "error" {
+            if seen_error { return .Err(OAuth2Error.validation("duplicate OAuth2 callback parameter")) }
+            seen_error = true
+            if value.len() == 0u64 || value.len() > 128u64 || has_control_chars(value) {
+                return .Err(OAuth2Error.validation("malformed OAuth2 callback error"))
+            }
+            cb.error = oauth2_safe_small_text(value, 64u64)
+        } else if key == "error_description" {
+            if seen_error_description { return .Err(OAuth2Error.validation("duplicate OAuth2 callback parameter")) }
+            seen_error_description = true
+            cb.error_description = oauth2_safe_small_text(value, 512u64)
+        }
+    }
+    if cb.code.len() > 0u64 && cb.error.len() > 0u64 {
+        return .Err(OAuth2Error.validation("conflicting OAuth2 callback parameters"))
+    }
+    if cb.code.len() == 0u64 && cb.error.len() == 0u64 {
+        return .Err(OAuth2Error.validation("OAuth2 callback missing code or error"))
+    }
+    .Ok(cb)
+}
+
+/// Validate parsed callback parameters: exact state comparison against the pending session value,
+/// strict official issuer validation, authorization-error mapping and required code presence.
+/// Error messages never include callback code, state or redirect URLs; error_description is
+/// redacted and bounded.
+pub fn OAuth2Callback.validate(c: OAuth2Callback, expected_state: str) -> Result<OAuth2Callback, OAuth2Error> {
+    if expected_state.len() == 0u64 || expected_state.len() > 512u64 || has_control_chars(expected_state) {
+        return .Err(OAuth2Error.validation("invalid expected OAuth2 state"))
+    }
+    if !oauth2_state_matches(expected_state, c.state) {
+        return .Err(OAuth2Error { kind: "oauth2", error: "state_mismatch", message: "OAuth2 callback state mismatch" })
+    }
+    if c.issuer != OAUTH2_ISSUER {
+        return .Err(OAuth2Error { kind: "oauth2", error: "invalid_issuer", message: "OAuth2 callback issuer mismatch" })
+    }
+    if c.error.len() > 0u64 {
+        let message = if c.error_description.len() > 0u64 {
+            oauth2_safe_small_text(c.error_description, 512u64)
+        } else {
+            "OAuth2 authorization was not granted"
+        }
+        return .Err(OAuth2Error {
+            kind: "oauth2",
+            error: oauth2_safe_small_text(c.error, 64u64),
+            message: message,
+        })
+    }
+    if c.code.len() == 0u64 || c.code.len() > 1024u64 || has_control_chars(c.code) {
+        return .Err(OAuth2Error.validation("malformed OAuth2 callback code"))
+    }
+    .Ok(c.clone())
+}
+
+/// One-step callback helper: parse and validate `query` against `expected_state`.
+pub fn oauth2_validate_callback_query(query: str, expected_state: str) -> Result<OAuth2Callback, OAuth2Error> {
+    let callback = match OAuth2Callback.parse_query(query) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    OAuth2Callback.validate(callback, expected_state)
 }
 
 /// Options for building a Discord OAuth2 authorization URL.
@@ -438,15 +604,15 @@ pub struct OAuth2Client {
 impl std.Show for OAuth2Client {
     fn show(x: OAuth2Client, mut s: str) {
         s.push("OAuth2Client { client_id: ")
-        s.push(sanitize_terminal(x.client_id))
+        s.push(oauth2_safe_small_text(x.client_id, 64u64))
         s.push(", client_secret: <redacted>, redirect_uri: ")
-        s.push(sanitize_terminal(x.redirect_uri))
+        s.push(oauth2_safe_small_text(x.redirect_uri, 512u64))
         s.push(", authorize_url: ")
-        s.push(sanitize_terminal(x.authorize_url))
+        s.push(oauth2_safe_small_text(x.authorize_url, 512u64))
         s.push(", token_url: ")
-        s.push(sanitize_terminal(x.token_url))
+        s.push(oauth2_safe_small_text(x.token_url, 512u64))
         s.push(", revoke_url: ")
-        s.push(sanitize_terminal(x.revoke_url))
+        s.push(oauth2_safe_small_text(x.revoke_url, 512u64))
         s.push(" }")
     }
 }
@@ -521,13 +687,19 @@ pub fn OAuth2Client.authorization_url(c: OAuth2Client, options: OAuth2AuthorizeO
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
+    let has_pkce = options.code_challenge.len() > 0u64 || options.code_challenge_method.len() > 0u64
     for i in 0..scopes.len() {
         if scopes[i] is OAuth2Scope.ApplicationsCommandsUpdate {
             return .Err(OAuth2Error.validation("applications.commands.update is only valid for the client credentials grant"))
         }
-        if scopes[i] is OAuth2Scope.RoleConnectionsWrite && options.code_challenge.len() > 0u64 {
-            return .Err(OAuth2Error.validation("role_connections.write cannot be requested with PKCE"))
+        if scopes[i] is OAuth2Scope.RoleConnectionsWrite {
+            if c.is_public() || has_pkce {
+                return .Err(OAuth2Error.validation("role_connections.write requires a confidential client without PKCE"))
+            }
         }
+    }
+    if c.is_public() && !has_pkce {
+        return .Err(OAuth2Error.validation("public client authorization URL requires PKCE"))
     }
     let redirect = if options.redirect_uri.len() > 0u64 { options.redirect_uri.clone() } else { c.redirect_uri.clone() }
     if redirect.len() == 0u64 || !valid_url(redirect) { return .Err(OAuth2Error.validation("invalid OAuth2 redirect_uri")) }
@@ -537,7 +709,6 @@ pub fn OAuth2Client.authorization_url(c: OAuth2Client, options: OAuth2AuthorizeO
     }
     if options.integration_type is .Some(v) { if v > 1u64 { return .Err(OAuth2Error.validation("invalid integration_type")) } }
     if options.guild_id.len() > 0u64 && !valid_id(options.guild_id) { return .Err(OAuth2Error.validation("invalid guild_id")) }
-    let has_pkce = options.code_challenge.len() > 0u64 || options.code_challenge_method.len() > 0u64
     if has_pkce {
         if options.code_challenge.len() != 43u64 { return .Err(OAuth2Error.validation("invalid PKCE code_challenge length")) }
         if options.code_challenge_method.len() > 0u64 && options.code_challenge_method != "S256" {
@@ -584,9 +755,9 @@ pub struct OAuth2Token {
 impl std.Show for OAuth2Token {
     fn show(x: OAuth2Token, mut s: str) {
         s.push("OAuth2Token { token_type: ")
-        s.push(sanitize_terminal(x.token_type))
+        s.push(oauth2_safe_small_text(x.token_type, 32u64))
         s.push(", scope: ")
-        s.push(sanitize_terminal(x.scope))
+        s.push(oauth2_safe_small_text(x.scope, 1024u64))
         s.push(", expires_in: ${x.expires_in}, obtained_at_ms: ${x.obtained_at_ms}, expires_at_ms: ${x.expires_at_ms}, access_token: <redacted>, refresh_token: ")
         if x.refresh_token.len() > 0u64 { s.push("<redacted>") } else { s.push("<none>") }
         s.push(" }")
@@ -876,4 +1047,116 @@ pub fn OAuth2Client.revoke_token(c: OAuth2Client, token: str, hint: str) -> Resu
     if resp.status >= 200u16 && resp.status < 300u16 { return .Ok(()) }
     let body = std.text.from_utf8_lossy(resp.body.view_of())
     .Err(oauth2_error_from_response(resp.status, body, 0u64))
+}
+
+/// Decoded response for `GET /oauth2/@me` (current authorization information).
+@derive(std.Eq)
+pub struct OAuth2Authorization {
+    pub application_id: str = "",
+    pub application_name: str = "",
+    pub application_icon: str = "",
+    pub application_description: str = "",
+    pub scopes: Vec<str> = [],
+    pub expires: str = "",
+    pub user: Option<User> = .None,
+}
+
+impl std.Show for OAuth2Authorization {
+    fn show(x: OAuth2Authorization, mut s: str) {
+        s.push("OAuth2Authorization { application_id: ")
+        s.push(oauth2_safe_small_text(x.application_id, 64u64))
+        s.push(", application_name: ")
+        s.push(oauth2_safe_small_text(x.application_name, 256u64))
+        s.push(", scopes: [")
+        for i in 0..x.scopes.len() {
+            if i > 0u64 { s.push(", ") }
+            s.push(oauth2_safe_small_text(x.scopes[i], 64u64))
+        }
+        s.push("], expires: ")
+        s.push(oauth2_safe_small_text(x.expires, 64u64))
+        s.push(", user: ")
+        if x.user is .Some(u) { s.push(oauth2_safe_small_text(u.id, 64u64)) } else { s.push("<none>") }
+        s.push(" }")
+    }
+}
+
+pub fn OAuth2Authorization.has_scope(a: OAuth2Authorization, name: str) -> bool {
+    if name.len() == 0u64 { return false }
+    for i in 0..a.scopes.len() {
+        if a.scopes[i] == name { return true }
+    }
+    false
+}
+
+/// GET `/oauth2/applications/@me` (Get Current Bot Application Information). Requires a bot-token
+/// `Rest` client; bearer clients are rejected locally before any HTTP request.
+pub fn Rest.oauth2_application(mut api: Rest) -> Result<Application, ApiError> needs { http.Client, std.sys.Clock } {
+    if api.is_bearer() { return .Err(ApiError { kind: "validation" }) }
+    let r = match api.checked("GET", "/oauth2/applications/@me", "") {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let .Ok(v) = decode_json(r.body) else { return .Err(ApiError { kind: "parse" }) }
+    if !(v is .Object) { return .Err(ApiError { kind: "parse" }) }
+    match Application.parse(v) {
+        .Some(app) => .Ok(app),
+        .None => .Err(ApiError { kind: "parse" }),
+    }
+}
+
+priv fn oauth2_valid_scope_name(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 64u64 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+/// GET `/oauth2/@me` (Get Current Authorization Information). Requires a Bearer client (for
+/// example `OAuth2Token.rest()`); bot-token clients are rejected locally before any request.
+pub fn Rest.oauth2_authorization(mut api: Rest) -> Result<OAuth2Authorization, ApiError> needs { http.Client, std.sys.Clock } {
+    if !api.is_bearer() { return .Err(ApiError { kind: "validation" }) }
+    let r = match api.checked("GET", "/oauth2/@me", "") {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let .Ok(v) = decode_json(r.body) else { return .Err(ApiError { kind: "parse" }) }
+    if !(v is .Object) { return .Err(ApiError { kind: "parse" }) }
+    let .Some(app_v) = json_field(v, "application") else { return .Err(ApiError { kind: "parse" }) }
+    if !(app_v is .Object) { return .Err(ApiError { kind: "parse" }) }
+    let application_id = json_str(app_v, "id")
+    if !valid_id(application_id) { return .Err(ApiError { kind: "parse" }) }
+    let expires = json_str(v, "expires")
+    if expires.len() == 0u64 || expires.len() > 64u64 || has_control_chars(expires) {
+        return .Err(ApiError { kind: "parse" })
+    }
+    let scopes = json_str_list(v, "scopes")
+    for i in 0..scopes.len() {
+        if !oauth2_valid_scope_name(scopes[i]) { return .Err(ApiError { kind: "parse" }) }
+    }
+    let user: Option<User> = match json_field(v, "user") {
+        .None => .None,
+        .Some(u) => {
+            match User.parse(u) {
+                .Some(parsed) => .Some(parsed),
+                .None => return .Err(ApiError { kind: "parse" }),
+            }
+        },
+    }
+    .Ok(OAuth2Authorization {
+        application_id: application_id,
+        application_name: oauth2_safe_small_text(json_str(app_v, "name"), 256u64),
+        application_icon: oauth2_safe_small_text(json_str(app_v, "icon"), 256u64),
+        application_description: oauth2_safe_small_text(json_str(app_v, "description"), 512u64),
+        scopes: scopes,
+        expires: oauth2_safe_small_text(expires, 64u64),
+        user: user,
+    })
+}
+
+/// Convenience: query `GET /oauth2/@me` using this token's bearer REST client.
+pub fn OAuth2Token.authorization(t: OAuth2Token) -> Result<OAuth2Authorization, ApiError> needs { http.Client, std.sys.Clock } {
+    let api = t.rest()
+    api.oauth2_authorization()
 }

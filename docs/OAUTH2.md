@@ -27,9 +27,21 @@ bearer REST clients from user or application tokens. No bot token is read or sen
   `client_secret`. Optional builders set default scopes and endpoints.
 - **Authorization URL:** `OAuth2Client.authorization_url(OAuth2AuthorizeOptions)` builds
   `https://discord.com/oauth2/authorize` with typed scopes, encoded redirect URI, state, prompt,
-  integration type, guild/disable-select, permissions and optional S256 PKCE challenge. It rejects
-  `role_connections.write` with PKCE, `applications.commands.update` (client credentials only),
-  invalid prompts/integration types, bad guild ids and malformed challenges before producing a URL.
+  integration type, guild/disable-select, permissions and optional S256 PKCE challenge. Public
+  clients **must** include PKCE in authorization URLs; confidential clients retain the no-PKCE
+  authorization-code flow and may also use PKCE. `role_connections.write` is rejected with PKCE
+  and for public clients (it requires a confidential client without PKCE);
+  `applications.commands.update` (client credentials only), invalid prompts/integration types, bad
+  guild ids and malformed challenges are also rejected before producing a URL.
+- **Callback validation:** `OAuth2Callback.parse_query(query)`,
+  `OAuth2Callback.validate(callback, expected_state)` and the one-step
+  `oauth2_validate_callback_query(query, expected_state)` parse redirect query strings (optional
+  leading `?`), reject duplicate/malformed/conflicting parameters and missing code-or-error,
+  compare state against the pending session value, require issuer exactly `https://discord.com`,
+  and map authorization errors (`access_denied` etc.) into bounded redacted `OAuth2Error`s.
+  `OAuth2Callback` `Show` redacts code/state and error descriptions; callers must still store and
+  compare the pending state value from the session. Unknown query parameters are ignored for
+  forward compatibility.
 - **Token exchange:** `OAuth2Client.exchange_code(code, redirect_uri, code_verifier)` uses
   HTTP Basic authentication for confidential clients and `client_id` form authentication for public
   clients. Public clients require a valid PKCE verifier.
@@ -49,8 +61,18 @@ bearer REST clients from user or application tokens. No bot token is read or sen
   validates token responses offline.
 - **Structured errors:** `OAuth2Error` carries `kind`, HTTP `status`, Discord numeric `code`,
   OAuth2 `error`/`message`, and `retry_ms` for 429 replies. It never stores tokens, client secrets
-  or raw response bodies; `Show` applies the SDK's redaction helpers. Interpreters include
-  `is_validation`, `is_auth`, `is_transport` and `is_rate_limit`.
+  or raw response bodies; `Show` applies bounded sanitize/redact/truncate helpers (redaction occurs
+  **before** truncation so a credential near a size boundary is never left partially visible).
+  Interpreters include `is_validation`, `is_auth`, `is_transport` and `is_rate_limit`.
+- **Current authorization/application endpoints:** `Rest.oauth2_authorization()` calls
+  `GET /oauth2/@me` with a Bearer client (`Rest.new_bearer` / `OAuth2Token.rest()`), returning
+  typed `OAuth2Authorization` (`application_id`, `application_name`, `application_icon`,
+  `application_description`, `scopes`, `expires`, optional `user`, `has_scope`) and
+  `OAuth2Token.authorization()` is a convenience wrapper; bot-token clients are rejected locally.
+  `Rest.oauth2_application()` calls `GET /oauth2/applications/@me` with a bot-token `Rest` client
+  and returns the existing `Application` model; bearer clients are rejected locally. Both have
+  deterministic offline tests; no live Discord request was performed. Application Identity
+  Profile and Lobby Social SDK resources remain deferred/out of scope for v1.0 bot SDK.
 
 ## Complete offline authorization-code example
 
@@ -103,6 +125,9 @@ See `examples/oauth2-tour` for a deterministic offline example using the RFC 763
 
 `apps/bdiscord/oauth2_tests.blood` adds deterministic offline tests for typed scope parsing and
 validation, RFC 7636 PKCE vector and random provider, client validation/redaction, authorization URL
-validation/encoding, confidential and public code exchange, PKCE-required public clients, token
+validation/encoding (public-client PKCE required, role-connection public/PKCE incompatibilities,
+confidential-client compatibility), callback parsing/state/issuer/authorization-error/redaction
+helper cases, `/oauth2/@me` and `/oauth2/applications/@me` endpoints with bot/bearer separation,
+redaction-before-truncation boundary hardening, confidential and public code exchange, token
 refresh with refresh-token fallback, client-credentials scope serialization, revocation/error
 redaction, token response validation, expiry/refresh boundaries and bearer REST separation.
