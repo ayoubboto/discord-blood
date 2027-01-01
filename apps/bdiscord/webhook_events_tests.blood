@@ -50,6 +50,12 @@ priv layer WeAckHandler: WebhookEventHandler {
     }
 }
 
+priv layer WeFailHandler: WebhookEventHandler {
+    fn handle(e: WebhookEvent) -> Result<(), str> {
+        we_fail_handler(e)
+    }
+}
+
 priv fn we_ping_json() -> str {
     r#"{"version":1,"application_id":"1234560123453231555","type":0}"#
 }
@@ -182,14 +188,129 @@ test "v019 webhook event HTTP app layer acknowledges verified requests" {
     let event_body = we_event_json("APPLICATION_DEAUTHORIZED", r#"{"user":{"id":"3","username":"alice"}}"#)
     let event = we_request_at("0", event_body)
     let bad = WebhookEventRequest.from_text("deadbeef", "0", ping_body)
+    let fail_body = we_event_json("ENTITLEMENT_CREATE", r#"{"id":"10","sku_id":"11","application_id":"1234560123453231555","user_id":"3","type":4,"deleted":false}"#)
     provide { WebhookEventHttpApp(cfg), WeAckHandler, std.sys.Clock.Fixed } {
         let ping_resp = http.call(http.Method.Post, "/webhook-events", "X-Signature-Ed25519: ${ping.signature}\r\nX-Signature-Timestamp: ${ping.timestamp}\r\n", ping_body)
         assert ping_resp.status == 204u16 && ping_resp.body.as_bytes().len() == 0u64
-        let event_resp = http.call(http.Method.Post, "/webhook-events", "X-Signature-Ed25519: ${event.signature}\r\nX-Signature-Timestamp: ${event.timestamp}\r\n", event_body)
+        let event_headers = "X-Signature-Ed25519: ${event.signature}\r\nX-Signature-Timestamp: ${event.timestamp}\r\n"
+        let event_resp = http.call(http.Method.Post, "/webhook-events", event_headers, event_body)
         assert event_resp.status == 204u16
+        // A duplicate successful delivery is acknowledged with 204 without changing the response.
+        let duplicate_resp = http.call(http.Method.Post, "/webhook-events", event_headers, event_body)
+        assert duplicate_resp.status == 204u16 && duplicate_resp.body.as_bytes().len() == 0u64
         let bad_resp = http.call(http.Method.Post, "/webhook-events", "X-Signature-Ed25519: ${bad.signature}\r\nX-Signature-Timestamp: ${bad.timestamp}\r\n", ping_body)
         assert bad_resp.status == 401u16
         assert http.call(http.Method.Get, "/webhook-events").status == 405u16
         assert http.call(http.Method.Post, "/missing", "", ping_body).status == 404u16
     }
+    provide { WebhookEventHttpApp(cfg), WeFailHandler, std.sys.Clock.Fixed } {
+        let req = we_request_at("0", fail_body)
+        let headers = "X-Signature-Ed25519: ${req.signature}\r\nX-Signature-Timestamp: ${req.timestamp}\r\n"
+        assert http.call(http.Method.Post, "/webhook-events", headers, fail_body).status == 500u16
+        // Handler failures release the reservation so Discord's retry invokes the handler again.
+        assert http.call(http.Method.Post, "/webhook-events", headers, fail_body).status == 500u16
+    }
+}
+
+test "v019 webhook event validates documented ISO8601 timestamps" {
+    assert webhook_event_timestamp_valid("2024-10-18T14:42:53.064834")
+    assert webhook_event_timestamp_valid("2025-08-05T20:38:43.660000+00:00")
+    assert webhook_event_timestamp_valid("2024-02-29T23:59:59Z")
+    assert webhook_event_timestamp_valid("2024-02-29T23:59:59")
+    assert !webhook_event_timestamp_valid("")
+    assert !webhook_event_timestamp_valid("2024-13-01T00:00:00")
+    assert !webhook_event_timestamp_valid("2024-02-30T00:00:00")
+    assert !webhook_event_timestamp_valid("2023-02-29T00:00:00")
+    assert !webhook_event_timestamp_valid("2024-01-01T24:00:00")
+    assert !webhook_event_timestamp_valid("2024-01-01T00:60:00")
+    assert !webhook_event_timestamp_valid("2024-01-01T00:00:00+24:00")
+    assert !webhook_event_timestamp_valid("2024-01-01T00:00:00junk")
+    assert !webhook_event_timestamp_valid("not-a-time")
+
+    let cfg = we_config()
+    let invalid_timestamps = [
+        "2024-13-01T00:00:00",
+        "2024-02-30T00:00:00",
+        "2024-01-01T24:00:00",
+        "2024-01-01T00:00:00+24:00",
+        "2024-01-01T00:00:00junk",
+    ]
+    for ts in invalid_timestamps {
+        let body = "{\"version\":1,\"application_id\":\"1234560123453231555\",\"type\":1,\"event\":{\"type\":\"APPLICATION_AUTHORIZED\",\"timestamp\":\"${ts}\",\"data\":{}}}"
+        assert parse_webhook_event_request(cfg, we_request_at(WE_TIMESTAMP, body), WE_NOW_MS) is .Err(HttpInteractionError.MalformedBody)
+    }
+}
+
+test "v019 webhook event decodes official SDK DM and lobby payload shapes" {
+    let cfg = we_config()
+    let timestamp = "2025-08-20T17:01:44.725000+00:00"
+    let sdk_data = r#"{"id":"1407771600643686503","type":0,"content":"cant make it in time","author":{"id":"3","username":"alice"},"flags":0,"application_id":"1234567765431056709","channel":{"id":"1405604229820715098","type":1,"recipients":[]},"attachments":[],"components":[]}"#
+    let sdk_body = "{\"version\":1,\"application_id\":\"1234567765431056709\",\"type\":1,\"event\":{\"type\":\"GAME_DIRECT_MESSAGE_CREATE\",\"timestamp\":\"${timestamp}\",\"data\":${sdk_data}}}"
+    let .Ok(sdk_event) = parse_webhook_event_request(cfg, we_request_at(WE_TIMESTAMP, sdk_body), WE_NOW_MS) else { assert false; return }
+    let .Some(sdk_msg) = sdk_event.message() else { assert false; return }
+    assert sdk_msg.id == "1407771600643686503" && sdk_msg.channel == "1405604229820715098"
+    assert sdk_msg.content == "cant make it in time" && sdk_msg.author == "3"
+    assert sdk_msg.application_id == "1234567765431056709"
+    // The general parser remains unchanged and still requires channel_id for ordinary callers.
+    let .Ok(raw_sdk) = decode_json(sdk_data) else { assert false; return }
+    assert Message.parse(raw_sdk) is .None
+
+    let delete_data = r#"{"id":"1402406637632884857","lobby_id":"1402399883394285659"}"#
+    let delete_body = we_event_json("LOBBY_MESSAGE_DELETE", delete_data)
+    let .Ok(delete_event) = parse_webhook_event_request(cfg, we_request_at(WE_TIMESTAMP, delete_body), WE_NOW_MS) else { assert false; return }
+    let .Some(deleted) = delete_event.lobby_message_delete() else { assert false; return }
+    assert deleted.id == "1402406637632884857" && deleted.lobby_id == "1402399883394285659"
+    assert delete_event.message() is .None && delete_event.lobby_id() == "1402399883394285659"
+
+    let lobby_data = r#"{"id":"1397729799727878254","type":0,"content":"welcome to the party!","lobby_id":"1397729744753266719","channel_id":"1397729744753266719","author":{"id":"3","username":"alice"},"metadata":{"tier":"gold"},"flags":65536,"application_id":"1234567765431056709"}"#
+    let lobby_body = we_event_json("LOBBY_MESSAGE_CREATE", lobby_data)
+    let .Ok(lobby_event) = parse_webhook_event_request(cfg, we_request_at(WE_TIMESTAMP, lobby_body), WE_NOW_MS) else { assert false; return }
+    let .Some(lobby_msg) = lobby_event.message() else { assert false; return }
+    assert lobby_msg.id == "1397729799727878254" && lobby_msg.channel == "1397729744753266719"
+    assert lobby_event.lobby_id() == "1397729744753266719"
+    assert lobby_event.message_metadata().contains("\"tier\":\"gold\"")
+    assert lobby_event.lobby_message_delete() is .None
+}
+
+test "v019 webhook delivery state suppresses successes and preserves failures for retry" {
+    let cfg = we_config()
+    let body = we_event_json("ENTITLEMENT_CREATE", r#"{"id":"10","sku_id":"11","application_id":"1234560123453231555","user_id":"3","type":4,"deleted":false}"#)
+    let state = WebhookEventDeliveryState.new(cfg)
+    let first = handle_webhook_event_with_state(cfg, we_request_at(WE_TIMESTAMP, body), WE_NOW_MS, mut state, we_ack_handler)
+    assert first.status == 204u16
+    // Duplicate within the documented 10-minute retry window returns 204 without invoking the handler.
+    let duplicate = handle_webhook_event_with_state(cfg, we_request_at("1700000600", body), WE_NOW_MS + 600_000u64, mut state, we_fail_handler)
+    assert duplicate.status == 204u16
+    // Past the bounded retention window the same event can be processed again (failure handler used as probe).
+    let expired = handle_webhook_event_with_state(cfg, we_request_at("1700000661", body), WE_NOW_MS + WEBHOOK_EVENTS_DEDUPE_TTL_MS + 1_000u64, mut state, we_fail_handler)
+    assert expired.status == 500u16
+
+    // Failed deliveries release their reservation so Discord's retry can invoke the handler again.
+    let retry_body = we_event_json("ENTITLEMENT_CREATE", r#"{"id":"12","sku_id":"11","application_id":"1234560123453231555","user_id":"3","type":4,"deleted":false}"#)
+    let failed = handle_webhook_event_with_state(cfg, we_request_at(WE_TIMESTAMP, retry_body), WE_NOW_MS, mut state, we_fail_handler)
+    assert failed.status == 500u16
+    let retried = handle_webhook_event_with_state(cfg, we_request_at(WE_TIMESTAMP, retry_body), WE_NOW_MS, mut state, we_ack_handler)
+    assert retried.status == 204u16
+    let completed_dup = handle_webhook_event_with_state(cfg, we_request_at(WE_TIMESTAMP, retry_body), WE_NOW_MS, mut state, we_fail_handler)
+    assert completed_dup.status == 204u16
+
+    // An in-flight delivery reservation returns the explicit 202 duplicate response.
+    let pending_body = we_event_json("ENTITLEMENT_CREATE", r#"{"id":"13","sku_id":"11","application_id":"1234560123453231555","user_id":"3","type":4,"deleted":false}"#)
+    let .Ok(pending_event) = parse_webhook_event_request(cfg, we_request_at(WE_TIMESTAMP, pending_body), WE_NOW_MS) else { assert false; return }
+    state.seen.add_with_value(pending_event.delivery_key, WE_NOW_MS, "pending")
+    let pending = handle_webhook_event_with_state(cfg, we_request_at(WE_TIMESTAMP, pending_body), WE_NOW_MS, mut state, we_fail_handler)
+    assert pending.status == WEBHOOK_EVENTS_DUPLICATE_PENDING_STATUS
+
+    // Seen-state storage remains bounded by max_seen_events.
+    let small_cfg = cfg.with_max_seen_events(2u64)
+    assert WebhookEventEndpointConfig.validate(small_cfg).is_ok()
+    assert WebhookEventEndpointConfig.validate(cfg.with_max_seen_events(0u64)).is_err()
+    assert WebhookEventEndpointConfig.validate(cfg.with_max_seen_events(WEBHOOK_EVENTS_MAX_SEEN_CAP + 1u64)).is_err()
+    let small_state = WebhookEventDeliveryState.new(small_cfg)
+    for i in 0..5u64 {
+        let unique_body = we_event_json("ENTITLEMENT_CREATE", "{\"id\":\"${200u64 + i}\",\"sku_id\":\"11\",\"application_id\":\"1234560123453231555\",\"user_id\":\"3\",\"type\":4,\"deleted\":false}")
+        let resp = handle_webhook_event_with_state(small_cfg, we_request_at(WE_TIMESTAMP, unique_body), WE_NOW_MS + i, mut small_state, we_ack_handler)
+        assert resp.status == 204u16
+    }
+    assert small_state.seen.ids.len() <= 2u64
 }
