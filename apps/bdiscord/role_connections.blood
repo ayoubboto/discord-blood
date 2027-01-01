@@ -1,0 +1,321 @@
+/// Linked-role application role connection metadata and OAuth2 user role connection
+/// endpoints. User role connection GET/PUT/DELETE require `Rest.new_bearer` with the
+/// `role_connections.write` scope; metadata GET/PUT use the application's registered metadata.
+namespace bdiscord;
+
+pub const OAUTH_SCOPE_ROLE_CONNECTIONS_WRITE: str = "role_connections.write";
+
+pub const ROLE_CONNECTION_METADATA_INTEGER_LESS_THAN_OR_EQUAL: u64 = 1u64;
+pub const ROLE_CONNECTION_METADATA_INTEGER_GREATER_THAN_OR_EQUAL: u64 = 2u64;
+pub const ROLE_CONNECTION_METADATA_INTEGER_EQUAL: u64 = 3u64;
+pub const ROLE_CONNECTION_METADATA_INTEGER_NOT_EQUAL: u64 = 4u64;
+pub const ROLE_CONNECTION_METADATA_DATETIME_LESS_THAN_OR_EQUAL: u64 = 5u64;
+pub const ROLE_CONNECTION_METADATA_DATETIME_GREATER_THAN_OR_EQUAL: u64 = 6u64;
+pub const ROLE_CONNECTION_METADATA_BOOLEAN_EQUAL: u64 = 7u64;
+pub const ROLE_CONNECTION_METADATA_BOOLEAN_NOT_EQUAL: u64 = 8u64;
+
+pub fn role_connection_metadata_type_name(kind: u64) -> str {
+    if kind == ROLE_CONNECTION_METADATA_INTEGER_LESS_THAN_OR_EQUAL { return "INTEGER_LESS_THAN_OR_EQUAL" }
+    if kind == ROLE_CONNECTION_METADATA_INTEGER_GREATER_THAN_OR_EQUAL { return "INTEGER_GREATER_THAN_OR_EQUAL" }
+    if kind == ROLE_CONNECTION_METADATA_INTEGER_EQUAL { return "INTEGER_EQUAL" }
+    if kind == ROLE_CONNECTION_METADATA_INTEGER_NOT_EQUAL { return "INTEGER_NOT_EQUAL" }
+    if kind == ROLE_CONNECTION_METADATA_DATETIME_LESS_THAN_OR_EQUAL { return "DATETIME_LESS_THAN_OR_EQUAL" }
+    if kind == ROLE_CONNECTION_METADATA_DATETIME_GREATER_THAN_OR_EQUAL { return "DATETIME_GREATER_THAN_OR_EQUAL" }
+    if kind == ROLE_CONNECTION_METADATA_BOOLEAN_EQUAL { return "BOOLEAN_EQUAL" }
+    if kind == ROLE_CONNECTION_METADATA_BOOLEAN_NOT_EQUAL { return "BOOLEAN_NOT_EQUAL" }
+    ""
+}
+
+priv fn role_connection_valid_key(key: str) -> bool {
+    let n = std.text.char_count(key)
+    if n < 1u64 || n > 50u64 { return false }
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { return false }
+    }
+    true
+}
+
+priv fn role_connection_valid_localizations(locs: Vec<(str, str)>, max_chars: u64) -> bool {
+    for i in 0..locs.len() {
+        if !valid_locale(locs[i].0) { return false }
+        let n = std.text.char_count(locs[i].1)
+        if n == 0u64 || n > max_chars { return false }
+        for j in 0..i { if locs[i].0 == locs[j].0 { return false } }
+    }
+    true
+}
+
+priv fn role_connection_localizations_json(locs: Vec<(str, str)>, max_chars: u64, field: str) -> Result<str, str> {
+    if !role_connection_valid_localizations(locs, max_chars) { return .Err("invalid ${field} localizations") }
+    if locs.len() == 0u64 { return .Ok("") }
+    let out = std.text.with_capacity(locs.len() * 48u64 + 8u64)
+    out.push("{")
+    for i in 0..locs.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("${json_string(locs[i].0)}:${json_string(locs[i].1)}")
+    }
+    out.push("}")
+    .Ok(out)
+}
+
+/// One Application Role Connection Metadata record (maximum 5 per application).
+@derive(std.Eq, std.Show)
+pub struct RoleConnectionMetadata {
+    pub kind: u64 = 1u64,
+    pub key: str = "",
+    pub name: str = "",
+    pub name_localizations: Vec<(str, str)> = [],
+    pub description: str = "",
+    pub description_localizations: Vec<(str, str)> = [],
+}
+
+pub fn RoleConnectionMetadata.new(kind: u64, key: str, name: str, description: str) -> RoleConnectionMetadata {
+    RoleConnectionMetadata { kind: kind, key: key.clone(), name: name.clone(), description: description.clone() }
+}
+
+pub fn RoleConnectionMetadata.localize_name(mut m: RoleConnectionMetadata, locale: str, text: str) -> RoleConnectionMetadata {
+    m.name_localizations.push((locale.clone(), text.clone()))
+    m.clone()
+}
+
+pub fn RoleConnectionMetadata.localize_description(mut m: RoleConnectionMetadata, locale: str, text: str) -> RoleConnectionMetadata {
+    m.description_localizations.push((locale.clone(), text.clone()))
+    m.clone()
+}
+
+pub fn RoleConnectionMetadata.build(m: RoleConnectionMetadata) -> Result<str, str> {
+    if m.kind < 1u64 || m.kind > 8u64 { return .Err("invalid role connection metadata type") }
+    if !role_connection_valid_key(m.key) { return .Err("invalid role connection metadata key") }
+    let name_n = std.text.char_count(m.name)
+    if name_n == 0u64 || name_n > 100u64 { return .Err("role connection metadata name must be 1..=100 characters") }
+    let desc_n = std.text.char_count(m.description)
+    if desc_n == 0u64 || desc_n > 200u64 { return .Err("role connection metadata description must be 1..=200 characters") }
+    let name_locs = match role_connection_localizations_json(m.name_localizations, 100u64, "name") {
+        .Ok(v) => v,
+        .Err(reason) => return .Err(reason),
+    }
+    let desc_locs = match role_connection_localizations_json(m.description_localizations, 200u64, "description") {
+        .Ok(v) => v,
+        .Err(reason) => return .Err(reason),
+    }
+    let out = std.text.with_capacity(192u64 + m.name.len() + m.description.len() + name_locs.len() + desc_locs.len())
+    out.push("{\"type\":${m.kind},\"key\":${json_string(m.key)},\"name\":${json_string(m.name)},\"description\":${json_string(m.description)}")
+    if name_locs.len() > 0u64 { out.push(",\"name_localizations\":${name_locs}") }
+    if desc_locs.len() > 0u64 { out.push(",\"description_localizations\":${desc_locs}") }
+    out.push("}")
+    .Ok(out)
+}
+
+pub fn RoleConnectionMetadata.parse(d: std.json.Value) -> Option<RoleConnectionMetadata> {
+    if !(d is .Object) { return .None }
+    let kind = strict_decimal(json_number(d, "type"))
+    let key = json_str(d, "key")
+    let name = json_str(d, "name")
+    let description = json_str(d, "description")
+    let .Some(name_locs) = command_parse_localizations(d, "name_localizations") else { return .None }
+    let .Some(desc_locs) = command_parse_localizations(d, "description_localizations") else { return .None }
+    let out = RoleConnectionMetadata {
+        kind: kind,
+        key: key,
+        name: name,
+        name_localizations: name_locs,
+        description: description,
+        description_localizations: desc_locs,
+    }
+    match out.build() {
+        .Ok(_) => .Some(out),
+        .Err(_) => .None,
+    }
+}
+
+/// Application role connection attached to the current OAuth2 user.
+@derive(std.Eq, std.Show)
+pub struct ApplicationRoleConnection {
+    pub platform_name: Option<str> = .None,
+    pub platform_username: Option<str> = .None,
+    pub metadata: Vec<(str, str)> = [],
+}
+
+pub fn ApplicationRoleConnection.metadata_value(c: ApplicationRoleConnection, key: str) -> Option<str> {
+    for i in 0..c.metadata.len() {
+        if c.metadata[i].0 == key { return .Some(c.metadata[i].1.clone()) }
+    }
+    .None
+}
+
+pub fn ApplicationRoleConnection.parse(d: std.json.Value) -> Option<ApplicationRoleConnection> {
+    if !(d is .Object) { return .None }
+    let platform_name: Option<str> = match json_field(d, "platform_name") {
+        .Some(v) => match v {
+            .Str { value } => if value.len() > 0u64 { .Some(value.clone()) } else { .None },
+            .Null => .None,
+            _ => return .None,
+        },
+        .None => .None,
+    }
+    let platform_username: Option<str> = match json_field(d, "platform_username") {
+        .Some(v) => match v {
+            .Str { value } => if value.len() > 0u64 { .Some(value.clone()) } else { .None },
+            .Null => .None,
+            _ => return .None,
+        },
+        .None => .None,
+    }
+    let .Some(metadata) = command_parse_localizations(d, "metadata") else { return .None }
+    for i in 0..metadata.len() {
+        if !role_connection_valid_key(metadata[i].0) { return .None }
+        if std.text.char_count(metadata[i].1) > 100u64 { return .None }
+        for j in 0..i { if metadata[i].0 == metadata[j].0 { return .None } }
+    }
+    .Some(ApplicationRoleConnection { platform_name: platform_name, platform_username: platform_username, metadata: metadata })
+}
+
+/// Fields for PUT `/users/@me/applications/{application.id}/role-connection`. Empty platform
+/// fields are sent as JSON null; `Some([])` metadata sends an empty object.
+@derive(std.Eq, std.Show)
+pub struct ApplicationRoleConnectionEdit {
+    pub platform_name: Option<str> = .None,
+    pub platform_username: Option<str> = .None,
+    pub metadata: Option<Vec<(str, str)>> = .None,
+}
+
+pub fn ApplicationRoleConnectionEdit.new() -> ApplicationRoleConnectionEdit { ApplicationRoleConnectionEdit {} }
+
+pub fn ApplicationRoleConnectionEdit.build(e: ApplicationRoleConnectionEdit) -> Result<str, str> {
+    if e.platform_name is .Some(v) {
+        let n = std.text.char_count(v)
+        if n > 50u64 { return .Err("platform_name must be at most 50 characters") }
+    }
+    if e.platform_username is .Some(v) {
+        let n = std.text.char_count(v)
+        if n > 100u64 { return .Err("platform_username must be at most 100 characters") }
+    }
+    if e.platform_name is .None && e.platform_username is .None && e.metadata is .None {
+        return .Err("at least one role connection field is required")
+    }
+    let metadata_json = if e.metadata is .Some(values) {
+        if values.len() > 64u64 { return .Err("too many role connection metadata entries") }
+        for i in 0..values.len() {
+            if !role_connection_valid_key(values[i].0) { return .Err("invalid role connection metadata key") }
+            if std.text.char_count(values[i].1) > 100u64 { return .Err("role connection metadata value must be at most 100 characters") }
+            for j in 0..i { if values[i].0 == values[j].0 { return .Err("duplicate role connection metadata key") } }
+        }
+        let out = std.text.with_capacity(values.len() * 48u64 + 8u64)
+        out.push("{")
+        for i in 0..values.len() {
+            if i > 0u64 { out.push(",") }
+            out.push("${json_string(values[i].0)}:${json_string(values[i].1)}")
+        }
+        out.push("}")
+        out
+    } else { "" }
+    let out = std.text.with_capacity(160u64 + metadata_json.len())
+    out.push("{")
+    let first = true
+    if e.platform_name is .Some(v) {
+        if !first { out.push(",") }
+        if v.len() == 0u64 { out.push("\"platform_name\":null") } else { out.push("\"platform_name\":${json_string(v)}") }
+        first = false
+    }
+    if e.platform_username is .Some(v) {
+        if !first { out.push(",") }
+        if v.len() == 0u64 { out.push("\"platform_username\":null") } else { out.push("\"platform_username\":${json_string(v)}") }
+        first = false
+    }
+    if e.metadata is .Some(_) {
+        if !first { out.push(",") }
+        out.push("\"metadata\":${metadata_json}")
+    }
+    out.push("}")
+    .Ok(out)
+}
+
+priv fn role_connection_parse_one(r: RestReply) -> Result<ApplicationRoleConnection, ApiError> {
+    let .Ok(v) = decode_json(r.body) else { return .Err(ApiError { kind: "parse" }) }
+    match ApplicationRoleConnection.parse(v) {
+        .Some(c) => .Ok(c),
+        .None => .Err(ApiError { kind: "parse" }),
+    }
+}
+
+priv fn role_connection_parse_metadata_list(r: RestReply) -> Result<Vec<RoleConnectionMetadata>, ApiError> {
+    let .Ok(v) = decode_json(r.body) else { return .Err(ApiError { kind: "parse" }) }
+    let .List { items } = v else { return .Err(ApiError { kind: "parse" }) }
+    let out: Vec<RoleConnectionMetadata> = []
+    for i in 0..items.len() {
+        let .Some(m) = RoleConnectionMetadata.parse(items.get(i).clone()) else { return .Err(ApiError { kind: "parse" }) }
+        out.push(m)
+    }
+    .Ok(out)
+}
+
+/// GET `/applications/{application.id}/role-connections/metadata`.
+pub fn Rest.application_role_connection_metadata(mut api: Rest, app: str) -> Result<Vec<RoleConnectionMetadata>, ApiError> needs { http.Client, std.sys.Clock } {
+    if !valid_id(app) { return .Err(ApiError { kind: "validation" }) }
+    let r = match api.checked("GET", "/applications/${app}/role-connections/metadata", "") {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    role_connection_parse_metadata_list(r)
+}
+
+/// PUT `/applications/{application.id}/role-connections/metadata` (0..=5 records, unique keys).
+pub fn Rest.update_application_role_connection_metadata(mut api: Rest, app: str, records: Vec<RoleConnectionMetadata>) -> Result<Vec<RoleConnectionMetadata>, ApiError> needs { http.Client, std.sys.Clock } {
+    if !valid_id(app) || records.len() > 5u64 { return .Err(ApiError { kind: "validation" }) }
+    let body = std.text.with_capacity(records.len() * 256u64 + 8u64)
+    body.push("[")
+    for i in 0..records.len() {
+        for j in 0..i {
+            if records[i].key == records[j].key { return .Err(ApiError { kind: "validation" }) }
+        }
+        let built = match RoleConnectionMetadata.build(records[i]) {
+            .Ok(v) => v,
+            .Err(_) => return .Err(ApiError { kind: "validation" }),
+        }
+        if i > 0u64 { body.push(",") }
+        body.push(built)
+    }
+    body.push("]")
+    let r = match api.checked("PUT", "/applications/${app}/role-connections/metadata", body) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    role_connection_parse_metadata_list(r)
+}
+
+/// GET `/users/@me/applications/{application.id}/role-connection`. Requires [[Rest.new_bearer]]
+/// with the `role_connections.write` OAuth2 scope.
+pub fn Rest.current_user_role_connection(mut api: Rest, app: str) -> Result<ApplicationRoleConnection, ApiError> needs { http.Client, std.sys.Clock } {
+    if !valid_id(app) { return .Err(ApiError { kind: "validation" }) }
+    if !api.is_bearer() { return .Err(ApiError { kind: "validation" }) }
+    let r = match api.checked("GET", "/users/@me/applications/${app}/role-connection", "") {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    role_connection_parse_one(r)
+}
+
+/// PUT `/users/@me/applications/{application.id}/role-connection`. Requires [[Rest.new_bearer]]
+/// with the `role_connections.write` OAuth2 scope.
+pub fn Rest.update_current_user_role_connection(mut api: Rest, app: str, edit: ApplicationRoleConnectionEdit) -> Result<ApplicationRoleConnection, ApiError> needs { http.Client, std.sys.Clock } {
+    if !valid_id(app) { return .Err(ApiError { kind: "validation" }) }
+    if !api.is_bearer() { return .Err(ApiError { kind: "validation" }) }
+    let body = match ApplicationRoleConnectionEdit.build(edit) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(ApiError { kind: "validation" }),
+    }
+    let r = match api.checked("PUT", "/users/@me/applications/${app}/role-connection", body) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    role_connection_parse_one(r)
+}
+
+/// DELETE `/users/@me/applications/{application.id}/role-connection`. Requires
+/// [[Rest.new_bearer]] with the `role_connections.write` OAuth2 scope.
+pub fn Rest.delete_current_user_role_connection(mut api: Rest, app: str) -> Result<RestReply, ApiError> needs { http.Client, std.sys.Clock } {
+    if !valid_id(app) { return .Err(ApiError { kind: "validation" }) }
+    if !api.is_bearer() { return .Err(ApiError { kind: "validation" }) }
+    api.checked("DELETE", "/users/@me/applications/${app}/role-connection", "")
+}

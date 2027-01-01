@@ -23,7 +23,7 @@ M3 adds typed application command CRUD, command permissions and safe deployment 
 | `POST /users/@me/channels` (Create DM) | New (M2) | `Rest.create_dm`; recipient id required. |
 | `POST /users/@me/channels` (Create Group DM) | New (M2) | `Rest.create_group_dm`; access tokens are credentials and never shown; Discord limits active group DMs to 10. |
 | `GET /users/@me/connections` | New (M2) | `Rest.current_user_connections`; **OAuth2-only (user token)** with `connections` scope; bot tokens normally receive 401/403. |
-| `GET/PUT/DELETE /users/@me/applications/{application.id}/role-connection` | Deferred | Requires OAuth2 user token with `role_connections.write`; not a bot-token workflow. |
+| `GET/PUT/DELETE /users/@me/applications/{application.id}/role-connection` | New (v0.19 development) | `Rest.current_user_role_connection` / `update_current_user_role_connection` / `delete_current_user_role_connection`; requires `Rest.new_bearer` with `role_connections.write` (`OAUTH_SCOPE_ROLE_CONNECTIONS_WRITE`). Typed `ApplicationRoleConnection` and `ApplicationRoleConnectionEdit`; bot-token clients are rejected locally before HTTP. |
 
 ## Guilds, members, roles and search
 
@@ -64,7 +64,7 @@ M3 adds typed application command CRUD, command permissions and safe deployment 
 | `DELETE /guilds/{guild.id}/integrations/{integration.id}` | Supported | `Rest.delete_integration`; `MANAGE_GUILD`. |
 | `GET/PATCH /guilds/{guild.id}/widget` | Supported | `Rest.widget_settings` / `Rest.modify_widget`; `MANAGE_GUILD`. |
 | `GET /guilds/{guild.id}/widget.json` | Supported | `Rest.widget`. |
-| `GET /guilds/{guild.id}/widget.png` | Deferred | Binary PNG response; current `RestReply` body is text-oriented. |
+| `GET /guilds/{guild.id}/widget.png` | New (v0.19 development) | `Rest.widget_image` / `fetch_widget_image` return `BinaryReply` (status, content type, exact PNG bytes, `is_png()`), validated styles, 5 MiB response bound, no authentication header, structured `ApiError` on non-2xx. Existing `widget_image_url` preserved. |
 | `GET /guilds/{guild.id}/vanity-url` | Supported | `Rest.vanity_url`; `MANAGE_GUILD`. |
 | `GET/PATCH /guilds/{guild.id}/welcome-screen` | Supported | `Rest.welcome_screen` / `Rest.modify_welcome_screen`; `MANAGE_GUILD` for modify. |
 | `GET/PUT /guilds/{guild.id}/onboarding` | Supported | `Rest.onboarding` / `Rest.modify_onboarding`; `MANAGE_GUILD` and `MANAGE_ROLES` for modify. |
@@ -157,7 +157,7 @@ M3 adds typed application command CRUD, command permissions and safe deployment 
 | `POST /invites/{invite.code}/target-users/bulk-add` | New (M2) | `Rest.bulk_add_invite_target_users`; 1–1000 unique user ids; inviter or `MANAGE_GUILD`. |
 | `POST /invites/{invite.code}/target-users/bulk-delete` | New (M2) | `Rest.bulk_remove_invite_target_users`; 1–1000 unique user ids; inviter or `MANAGE_GUILD`. |
 | `GET /invites/{invite.code}/target-users/job-status` | New (M2) | `Rest.invite_target_users_job_status`; inviter, `MANAGE_GUILD` or `VIEW_AUDIT_LOG`. |
-| Create Channel Invite `target_users_file` multipart | Partial | `target_user_ids` and the target-users update endpoint are supported; creating an invite with a CSV file in the same multipart request is deferred. |
+| Create Channel Invite `target_users_file` multipart | Supported (v0.19 development) | `InviteOptions.target_users_file` sends `payload_json` plus CSV `target_users_file` as multipart/form-data with `role_ids` and audit reason support. Mutually exclusive with `target_user_ids`, bounded to 1 MiB, rejects boundary collisions. Existing `target_user_ids` JSON path and `update_invite_target_users` preserved. |
 
 ## Applications
 
@@ -166,6 +166,7 @@ M3 adds typed application command CRUD, command permissions and safe deployment 
 | `GET /applications/@me` | New (M2) | `Rest.current_application`; bot token. |
 | `PATCH /applications/@me` | New (M2) | `Rest.modify_current_application`; tags ≤5 (≤20 chars each), event webhook status 1/2, URL/data-URI validation; limited intent flags only. |
 | `GET /applications/{application.id}/activity-instances/{instance_id}` | New (M2) | `Rest.application_activity_instance`; instance id validated as a path segment. |
+| `GET/PUT /applications/{application.id}/role-connections/metadata` | New (v0.19 development) | `Rest.application_role_connection_metadata` / `update_application_role_connection_metadata`; typed `RoleConnectionMetadata` with metadata type constants/names, key/length/localization validation, duplicate-key rejection and Discord's 5-record limit. |
 | Application emojis | Supported | `Rest.application_emojis` / `application_emoji` / create / modify / delete. |
 | `GET /applications/{application.id}/commands` | New (M3) | `Rest.global_commands`; optional `with_localizations=true`; bot or client-credentials token. |
 | `POST /applications/{application.id}/commands` | New (M3) | `Rest.create_global_command`; `ApplicationCommandSpec`; Discord POST is an upsert (201 created, 200 updated). |
@@ -208,8 +209,8 @@ M3 adds typed application command CRUD, command permissions and safe deployment 
 | Attachments and multipart | Supported | Bounded uploads, multipart message send/edit, webhook files. |
 | Gateway and interactions | Supported + New (M3-M5.1) | Existing Gateway loop, interactions, components and modals; M3 adds interaction metadata/resolved-data accessors, autocomplete pairs, deferred ephemeral replies, builder-based follow-ups/edits, modal text display/descriptions, File/Collapsible/Overflow Menu/Menu Action Item builders and raw component validation. M4 adds typed Gateway events/accessors, intent metadata/filtering, opcode 8 member requests and bounded cache consistency; M5 adds collector/developer APIs; M5.1 adds offline `try`/`inspect`/`doctor`. Compression remains unsupported. See [GATEWAY-EVENT-COVERAGE.md](GATEWAY-EVENT-COVERAGE.md). |
 | Command deployment APIs | New (M3/M3.1/M5.2/M6) | Safe read-only-by-default planning and explicit write/prune/bulk-replace opt-ins; per-type limits, partial reports, schema normalization and direct typed specs; legacy `SyncMode` remains unchanged. M5.2 adds opt-in `@derive(bdiscord.Command)` declarations that generate canonical `ApplicationCommandSpec` values and register through the same typed path; M6 enforces declared choices/length/numeric bounds during derived decoding and rejects duplicate module slash registration explicitly; no automatic deployment or destructive sync. |
-| Guild widget image (`widget.png`) | Deferred | Binary PNG response not represented by the current text `RestReply`. |
-| OAuth2 role connections | Deferred | Requires OAuth2 user token with `role_connections.write`. |
+| Guild widget image (`widget.png`) | Supported (v0.19 development) | `Rest.widget_image` / `fetch_widget_image` return `BinaryReply` with exact raw PNG bytes; no auth required. |
+| OAuth2 role connections | Supported (v0.19 development) | User role connection GET/PUT/DELETE require `Rest.new_bearer` with `role_connections.write`; metadata GET/PUT are supported with typed validation. See [ROLE-CONNECTIONS.md](ROLE-CONNECTIONS.md). |
 
 ## Shared rate limits and retry safety
 
