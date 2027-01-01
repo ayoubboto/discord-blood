@@ -1,0 +1,429 @@
+/// Automatically generated detailed command help from registered route metadata and canonical
+/// command schemas. Existing `Client.help_text()` and `Client.command_metadata_json()` remain
+/// unchanged; these helpers add human-readable details and structured JSON.
+namespace bdiscord;
+
+/// Human-readable type name for an application command option kind.
+pub fn command_option_type_name(kind: u64) -> str {
+    if kind == COMMAND_OPTION_SUB_COMMAND { return "Subcommand" }
+    if kind == COMMAND_OPTION_SUB_COMMAND_GROUP { return "Subcommand group" }
+    if kind == COMMAND_OPTION_STRING { return "String" }
+    if kind == COMMAND_OPTION_INTEGER { return "Integer" }
+    if kind == COMMAND_OPTION_BOOLEAN { return "Boolean" }
+    if kind == COMMAND_OPTION_USER { return "User" }
+    if kind == COMMAND_OPTION_CHANNEL { return "Channel" }
+    if kind == COMMAND_OPTION_ROLE { return "Role" }
+    if kind == COMMAND_OPTION_MENTIONABLE { return "Mentionable" }
+    if kind == COMMAND_OPTION_NUMBER { return "Number" }
+    if kind == COMMAND_OPTION_ATTACHMENT { return "Attachment" }
+    "Unknown"
+}
+
+/// Names of the Discord permission bits set in `mask`, in bit order.
+pub fn command_permission_names(mask: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for bit_index in 0..64u64 {
+        let bit = (1u64 << bit_index)
+        if (mask & bit) == bit {
+            let name = permission_name(bit)
+            if name == "unknown" { out.push("UNKNOWN(${bit})") } else { out.push(name) }
+        }
+    }
+    out
+}
+
+priv fn help_strip_slash(name: str) -> str {
+    if name.starts_with("/") && name.len() > 1u64 {
+        return name[1u64..name.len()].clone()
+    }
+    name.clone()
+}
+
+priv fn help_find_route(bot: Client, name: str) -> Option<Route> {
+    let key = help_strip_slash(name)
+    let raw_key = name.clone()
+    for r in bot.routes.view_of() {
+        if r.kind == "slash" && (r.key == key || r.key == raw_key) { return .Some(r.clone()) }
+    }
+    for r in bot.routes.view_of() {
+        if r.kind == "user_command" && r.key == key { return .Some(r.clone()) }
+    }
+    for r in bot.routes.view_of() {
+        if r.kind == "message_command" && r.key == key { return .Some(r.clone()) }
+    }
+    .None
+}
+
+priv fn help_route_spec(r: Route) -> ApplicationCommandSpec {
+    if r.spec is .Some(s) { return s.clone() }
+    if r.schema.len() > 0u64 {
+        if decode_json(r.schema) is .Ok(v) {
+            if ApplicationCommandSpec.parse(v) is .Some(s) { return s }
+        }
+    }
+    let kind: u64 = if r.kind == "user_command" {
+        COMMAND_TYPE_USER
+    } else if r.kind == "message_command" {
+        COMMAND_TYPE_MESSAGE
+    } else {
+        COMMAND_TYPE_CHAT_INPUT
+    }
+    let spec = ApplicationCommandSpec.new(kind, r.key, r.description)
+    if r.permission != 0u64 { spec.permission(r.permission) }
+    if r.kind == "slash" && r.argument.len() > 0u64 {
+        let opt = ApplicationCommandOption.new(COMMAND_OPTION_STRING, r.argument, "Text")
+        opt.required = true
+        spec.option(opt)
+    }
+    spec
+}
+
+priv fn help_has_subcommands(options: Vec<ApplicationCommandOption>) -> bool {
+    for i in 0..options.len() {
+        if options[i].kind == COMMAND_OPTION_SUB_COMMAND || options[i].kind == COMMAND_OPTION_SUB_COMMAND_GROUP {
+            return true
+        }
+    }
+    false
+}
+
+priv fn help_usage_token(opt: ApplicationCommandOption) -> str {
+    let ty = command_option_type_name(opt.kind)
+    let lower = std.text.lower(ty)
+    let token = if opt.required { "${opt.name}=<${lower}>" } else { "[${opt.name}=<${lower}>]" }
+    token
+}
+
+priv fn help_usage_lines(spec: ApplicationCommandSpec) -> Vec<str> {
+    let out: Vec<str> = []
+    if spec.kind == COMMAND_TYPE_USER {
+        out.push("Apps > ${spec.name} (user command)")
+        return out
+    }
+    if spec.kind == COMMAND_TYPE_MESSAGE {
+        out.push("Apps > ${spec.name} (message command)")
+        return out
+    }
+    if !help_has_subcommands(spec.options) {
+        let line = std.text.with_capacity(128u64)
+        line.push("/${spec.name}")
+        for i in 0..spec.options.len() {
+            line.push(" ${help_usage_token(spec.options[i])}")
+        }
+        out.push(line)
+        return out
+    }
+    for i in 0..spec.options.len() {
+        let top = spec.options[i]
+        if top.kind == COMMAND_OPTION_SUB_COMMAND {
+            let line = std.text.with_capacity(160u64)
+            line.push("/${spec.name} ${top.name}")
+            for j in 0..top.options.len() {
+                line.push(" ${help_usage_token(top.options[j])}")
+            }
+            out.push(line)
+        } else if top.kind == COMMAND_OPTION_SUB_COMMAND_GROUP {
+            for j in 0..top.options.len() {
+                let sub = top.options[j]
+                let line = std.text.with_capacity(192u64)
+                line.push("/${spec.name} ${top.name} ${sub.name}")
+                for k in 0..sub.options.len() {
+                    line.push(" ${help_usage_token(sub.options[k])}")
+                }
+                out.push(line)
+            }
+        }
+    }
+    out
+}
+
+priv fn help_num(value: f64) -> str {
+    let text = "${value}"
+    if text.contains(".") { return text }
+    "${text}.0"
+}
+
+priv fn help_choice_list(opt: ApplicationCommandOption) -> str {
+    let out = std.text.with_capacity(96u64)
+    for i in 0..opt.choices.len() {
+        if i > 0u64 { out.push(", ") }
+        let c = opt.choices[i]
+        out.push(c.name)
+        if c.name != c.value { out.push("=${c.value}") }
+    }
+    out
+}
+
+priv fn help_append_indent(mut out: str, depth: u64) {
+    for i in 0..depth {
+        out.push("  ")
+    }
+}
+
+priv fn help_has_f64(value: Option<f64>) -> bool {
+    match value {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn help_has_u64(value: Option<u64>) -> bool {
+    match value {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn help_append_option(mut out: str, opt: ApplicationCommandOption, depth: u64) {
+    help_append_indent(mut out, depth)
+    if opt.kind == COMMAND_OPTION_SUB_COMMAND_GROUP {
+        out.push("${opt.name} (group)")
+        if opt.description.len() > 0u64 { out.push(" - ${opt.description}") }
+        out.push("\n")
+        for i in 0..opt.options.len() {
+            help_append_option(mut out, opt.options[i], depth + 1u64)
+        }
+        return
+    }
+    if opt.kind == COMMAND_OPTION_SUB_COMMAND {
+        out.push("${opt.name}")
+        if opt.description.len() > 0u64 { out.push(" - ${opt.description}") }
+        out.push("\n")
+        for i in 0..opt.options.len() {
+            help_append_option(mut out, opt.options[i], depth + 1u64)
+        }
+        return
+    }
+    let required = if opt.required { "required" } else { "optional" }
+    out.push("${opt.name} (${command_option_type_name(opt.kind)}, ${required})")
+    if opt.description.len() > 0u64 { out.push(" - ${opt.description}") }
+    out.push("\n")
+    if opt.choices.len() > 0u64 {
+        help_append_indent(mut out, depth + 1u64)
+        out.push("choices: ${help_choice_list(opt)}\n")
+    }
+    if help_has_f64(opt.min_value) || help_has_f64(opt.max_value) {
+        help_append_indent(mut out, depth + 1u64)
+        out.push("range: ")
+        match opt.min_value { .Some(v) => out.push(help_num(v)), .None => out.push("unbounded") }
+        out.push("..")
+        match opt.max_value { .Some(v) => out.push(help_num(v)), .None => out.push("unbounded") }
+        out.push("\n")
+    }
+    if help_has_u64(opt.min_length) || help_has_u64(opt.max_length) {
+        help_append_indent(mut out, depth + 1u64)
+        out.push("length: ")
+        match opt.min_length { .Some(v) => out.push("${v}"), .None => out.push("0") }
+        out.push("..")
+        match opt.max_length { .Some(v) => out.push("${v}"), .None => out.push("unbounded") }
+        out.push("\n")
+    }
+    if opt.channel_types.len() > 0u64 {
+        help_append_indent(mut out, depth + 1u64)
+        out.push("channel types: ")
+        for i in 0..opt.channel_types.len() {
+            if i > 0u64 { out.push(", ") }
+            out.push("${opt.channel_types[i]}")
+        }
+        out.push("\n")
+    }
+    if opt.file_types.len() > 0u64 {
+        help_append_indent(mut out, depth + 1u64)
+        out.push("file types: ")
+        for i in 0..opt.file_types.len() {
+            if i > 0u64 { out.push(", ") }
+            out.push(opt.file_types[i])
+        }
+        out.push("\n")
+    }
+    if opt.autocomplete {
+        help_append_indent(mut out, depth + 1u64)
+        out.push("autocomplete: enabled\n")
+    }
+}
+
+priv fn help_append_spec(mut out: str, spec: ApplicationCommandSpec, route: Route) {
+    if spec.kind == COMMAND_TYPE_USER {
+        out.push("User command: ${spec.name}\n")
+    } else if spec.kind == COMMAND_TYPE_MESSAGE {
+        out.push("Message command: ${spec.name}\n")
+    } else {
+        out.push("/${spec.name}\n")
+    }
+    if spec.description.len() > 0u64 { out.push("\n${spec.description}\n") }
+    let usages = help_usage_lines(spec)
+    if usages.len() > 0u64 {
+        out.push("\nUsage:\n")
+        for i in 0..usages.len() { out.push("  ${usages[i]}\n") }
+    }
+    if spec.kind == COMMAND_TYPE_CHAT_INPUT && spec.options.len() > 0u64 {
+        if help_has_subcommands(spec.options) {
+            out.push("\nSubcommands and groups:\n")
+        } else {
+            out.push("\nArguments:\n")
+        }
+        for i in 0..spec.options.len() {
+            help_append_option(mut out, spec.options[i], 1u64)
+        }
+    }
+    out.push("\nPermissions: ")
+    let perm_names = command_permission_names(route.permission)
+    if route.permission == 0u64 {
+        out.push("none\n")
+    } else {
+        out.push("${route.permission} (")
+        for i in 0..perm_names.len() {
+            if i > 0u64 { out.push(", ") }
+            out.push(perm_names[i])
+        }
+        out.push(")\n")
+    }
+    if route.cooldown.ms > 0u64 {
+        out.push("Cooldown: ${route.cooldown.ms} ms (${route.cooldown.scope})\n")
+    } else {
+        out.push("Cooldown: none\n")
+    }
+    if spec.nsfw { out.push("Age-restricted: yes\n") }
+    if spec.dm_permission is .Some(false) { out.push("Direct messages: disabled\n") }
+    if spec.dm_permission is .Some(true) { out.push("Direct messages: enabled\n") }
+    if spec.contexts.len() > 0u64 {
+        out.push("Contexts: ")
+        for i in 0..spec.contexts.len() {
+            if i > 0u64 { out.push(", ") }
+            out.push("${spec.contexts[i]}")
+        }
+        out.push("\n")
+    }
+    if spec.integration_types.len() > 0u64 {
+        out.push("Integration types: ")
+        for i in 0..spec.integration_types.len() {
+            if i > 0u64 { out.push(", ") }
+            out.push("${spec.integration_types[i]}")
+        }
+        out.push("\n")
+    }
+}
+
+/// Detailed human-readable help for one slash or context-menu command, or `.None` when no
+/// matching command route exists. Leading `/` is accepted for slash commands.
+pub fn Client.command_help(bot: Client, name: str) -> Option<str> {
+    let .Some(route) = help_find_route(bot, name) else { return .None }
+    let spec = help_route_spec(route)
+    let out = std.text.with_capacity(1024u64)
+    help_append_spec(mut out, spec, route)
+    .Some(out)
+}
+
+priv fn help_string_array(items: Vec<str>) -> str {
+    let out = std.text.with_capacity(items.len() * 48u64 + 8u64)
+    out.push("[")
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(json_string(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn help_u64_array(items: Vec<u64>) -> str {
+    let out = std.text.with_capacity(items.len() * 12u64 + 8u64)
+    out.push("[")
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("${items[i]}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn help_option_json(opt: ApplicationCommandOption) -> str {
+    let out = std.text.with_capacity(opt.name.len() * 2u64 + opt.description.len() * 2u64 + 512u64)
+    out.push("{\"type\":${opt.kind},\"type_name\":${json_string(command_option_type_name(opt.kind))}")
+    out.push(",\"name\":${json_string(opt.name)},\"description\":${json_string(opt.description)}")
+    out.push(",\"required\":${if opt.required { "true" } else { "false" }}")
+    out.push(",\"autocomplete\":${if opt.autocomplete { "true" } else { "false" }}")
+    out.push(",\"choices\":[")
+    for i in 0..opt.choices.len() {
+        if i > 0u64 { out.push(",") }
+        let c = opt.choices[i]
+        out.push("{\"name\":${json_string(c.name)},\"value\":${json_string(c.value)}}")
+    }
+    out.push("],\"channel_types\":${help_u64_array(opt.channel_types)}")
+    out.push(",\"min_value\":")
+    match opt.min_value { .Some(v) => out.push(help_num(v)), .None => out.push("null") }
+    out.push(",\"max_value\":")
+    match opt.max_value { .Some(v) => out.push(help_num(v)), .None => out.push("null") }
+    out.push(",\"min_length\":")
+    match opt.min_length { .Some(v) => out.push("${v}"), .None => out.push("null") }
+    out.push(",\"max_length\":")
+    match opt.max_length { .Some(v) => out.push("${v}"), .None => out.push("null") }
+    out.push(",\"file_types\":${help_string_array(opt.file_types)}")
+    out.push(",\"options\":[")
+    for i in 0..opt.options.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(help_option_json(opt.options[i]))
+    }
+    out.push("]}")
+    out
+}
+
+priv fn help_spec_json(spec: ApplicationCommandSpec, route: Route) -> str {
+    let out = std.text.with_capacity(1024u64 + spec.description.len() * 2u64)
+    let kind = if spec.kind == COMMAND_TYPE_USER {
+        "user_command"
+    } else if spec.kind == COMMAND_TYPE_MESSAGE {
+        "message_command"
+    } else {
+        "slash"
+    }
+    out.push("{\"name\":${json_string(spec.name)},\"kind\":${json_string(kind)},\"description\":${json_string(spec.description)}")
+    out.push(",\"usage\":${help_string_array(help_usage_lines(spec))}")
+    out.push(",\"permission\":${route.permission}")
+    out.push(",\"permission_names\":${help_string_array(command_permission_names(route.permission))}")
+    out.push(",\"cooldown_ms\":${route.cooldown.ms},\"cooldown_scope\":${json_string(route.cooldown.scope)}")
+    out.push(",\"nsfw\":${if spec.nsfw { "true" } else { "false" }}")
+    out.push(",\"dm_permission\":")
+    match spec.dm_permission {
+        .Some(v) => out.push(if v { "true" } else { "false" }),
+        .None => out.push("null"),
+    }
+    out.push(",\"contexts\":${help_u64_array(spec.contexts)}")
+    out.push(",\"integration_types\":${help_u64_array(spec.integration_types)}")
+    if spec.default_member_permissions.len() > 0u64 {
+        out.push(",\"default_member_permissions\":${json_string(spec.default_member_permissions)}")
+    } else {
+        out.push(",\"default_member_permissions\":\"\"")
+    }
+    out.push(",\"options\":[")
+    for i in 0..spec.options.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(help_option_json(spec.options[i]))
+    }
+    out.push("]}")
+    out
+}
+
+/// Structured JSON help for one slash or context-menu command, or `.None` when no matching
+/// command route exists.
+pub fn Client.command_help_json(bot: Client, name: str) -> Option<str> {
+    let .Some(route) = help_find_route(bot, name) else { return .None }
+    let spec = help_route_spec(route)
+    .Some(help_spec_json(spec, route))
+}
+
+/// Structured JSON help for every registered slash and context-menu command.
+pub fn Client.help_json(bot: Client) -> str {
+    let out = std.text.with_capacity(512u64 + bot.routes.len() * 256u64)
+    out.push("{\"commands\":[")
+    let count: u64 = 0u64
+    for i in 0..bot.routes.len() {
+        let r = bot.routes[i].clone()
+        if r.kind != "slash" && r.kind != "user_command" && r.kind != "message_command" { continue }
+        if count > 0u64 { out.push(",") }
+        count += 1u64
+        let spec = help_route_spec(r)
+        out.push(help_spec_json(spec, r))
+    }
+    out.push("]}")
+    out
+}
