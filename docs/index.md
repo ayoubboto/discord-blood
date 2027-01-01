@@ -14,6 +14,7 @@
 | Install the SDK in an independent project | [Installation](INSTALL.md) |
 | Learn the SDK features | [Quickstart](QUICKSTART.md) |
 | Try the SDK features offline | [Developer-experience tour](../examples/dx-tour/main.blood) |
+| Simulate commands and diagnose failures offline | [Simulator guide](SIMULATOR.md) |
 | Review live soak requirements | [Live verification checklist](LIVE-VERIFICATION.md) |
 | Try a complete bot without credentials | [Community notice board](WORKSHOP.md) |
 | Read the implementation | [Workshop source](../apps/hello/workshop.blood) |
