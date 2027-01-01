@@ -503,6 +503,9 @@ pub fn gateway_intent_privileged(bit: u64) -> bool {
     bit == INTENT_GUILD_MEMBERS || bit == INTENT_GUILD_PRESENCES || bit == INTENT_MESSAGE_CONTENT
 }
 
+/// Unknown Gateway events retain at most this many bytes of encoded payload.
+pub const MAX_UNKNOWN_EVENT_BYTES: u64 = 65_536u64;
+
 /// Bounded typed snapshot cache updated from Gateway events. Keys are namespaced by guild/channel
 /// so a deleted guild cannot leave stale entries behind.
 pub struct GatewayCache {
@@ -574,58 +577,207 @@ priv fn ge_merge_object(base: str, patch: std.json.Value) -> str {
     std.json.Value.Object { keys, values }.encode()
 }
 
+priv fn ge_cache_remove_scope(mut cache: Cache, scope: str) {
+    let kept: Vec<CacheEntry> = []
+    for item in cache.entries.view_of() {
+        let parts = item.key.split(":")
+        let drop = parts.len() >= 2u64 && parts[1] == scope
+        if !drop { kept.push(item.clone()) }
+    }
+    cache.entries = kept
+}
+
+priv fn ge_cache_remove_prefix(mut cache: Cache, prefix: str) {
+    let kept: Vec<CacheEntry> = []
+    for item in cache.entries.view_of() {
+        if !item.key.starts_with(prefix) { kept.push(item.clone()) }
+    }
+    cache.entries = kept
+}
+
+priv fn ge_put_merged(mut cache: Cache, key: str, patch: std.json.Value, now: u64) {
+    let body = if cache.get(key, now) is .Some(old) { ge_merge_object(old, patch) } else { patch.encode() }
+    cache.put(key, body, now)
+}
+
+priv fn ge_member_without_role(body: str, role_id: str) -> str {
+    let .Ok(v) = decode_json(body) else { return body.clone() }
+    let .Some(roles_v) = json_field(v, "roles") else { return body.clone() }
+    let .List { items } = roles_v else { return body.clone() }
+    let patch = std.text.with_capacity(items.len() * 24u64 + 24u64)
+    patch.push("{\"roles\":[")
+    let first = true
+    for i in 0..items.len() {
+        let item = items.get(i).clone()
+        if item is .Str { value } {
+            if value == role_id { continue }
+            if !first { patch.push(",") }
+            patch.push(json_string(value))
+            first = false
+        }
+    }
+    patch.push("]}")
+    let .Ok(pv) = decode_json(patch) else { return body.clone() }
+    ge_merge_object(body, pv)
+}
+
+priv fn ge_remove_role_from_members(mut cache: Cache, guild: str, role_id: str) {
+    let kept: Vec<CacheEntry> = []
+    for item in cache.entries.view_of() {
+        let parts = item.key.split(":")
+        let in_guild = parts.len() >= 3u64 && parts[1] == guild
+        let body = if in_guild { ge_member_without_role(item.value, role_id) } else { item.value.clone() }
+        kept.push(CacheEntry { key: item.key.clone(), value: body, expires_ms: item.expires_ms })
+    }
+    cache.entries = kept
+}
+
+priv fn ge_remove_threads_for_parent(mut c: GatewayCache, guild: str, parent: str) {
+    let thread_ids: Vec<str> = []
+    let kept: Vec<CacheEntry> = []
+    for item in c.threads.entries.view_of() {
+        let parts = item.key.split(":")
+        let in_guild = parts.len() >= 3u64 && parts[1] == guild
+        let is_child = if in_guild && decode_json(item.value) is .Ok(v) { json_str(v, "parent_id") == parent } else { false }
+        if is_child {
+            thread_ids.push(parts[2].clone())
+        } else {
+            kept.push(item.clone())
+        }
+    }
+    c.threads.entries = kept
+    for i in 0..thread_ids.len() {
+        ge_cache_remove_prefix(mut c.messages, "msg:${thread_ids[i]}:")
+    }
+}
+
+priv fn ge_remove_voice_states_for_channel(mut cache: Cache, channel: str) {
+    let kept: Vec<CacheEntry> = []
+    for item in cache.entries.view_of() {
+        let on_channel = if decode_json(item.value) is .Ok(v) { json_str(v, "channel_id") == channel } else { false }
+        if !on_channel { kept.push(item.clone()) }
+    }
+    cache.entries = kept
+}
+
+priv fn ge_remove_guild(mut c: GatewayCache, guild: str) {
+    let channel_ids: Vec<str> = []
+    for item in c.channels.entries.view_of() {
+        let parts = item.key.split(":")
+        if parts.len() >= 3u64 && parts[1] == guild { channel_ids.push(parts[2].clone()) }
+    }
+    for item in c.threads.entries.view_of() {
+        let parts = item.key.split(":")
+        if parts.len() >= 3u64 && parts[1] == guild { channel_ids.push(parts[2].clone()) }
+    }
+    for i in 0..channel_ids.len() {
+        ge_cache_remove_prefix(mut c.messages, "msg:${channel_ids[i]}:")
+    }
+    let _ = c.guilds.remove(ge_key("g", "", guild))
+    ge_cache_remove_scope(mut c.channels, guild)
+    ge_cache_remove_scope(mut c.threads, guild)
+    ge_cache_remove_scope(mut c.roles, guild)
+    ge_cache_remove_scope(mut c.members, guild)
+    ge_cache_remove_scope(mut c.presences, guild)
+    ge_cache_remove_scope(mut c.voice_states, guild)
+    ge_cache_remove_scope(mut c.scheduled_events, guild)
+    ge_cache_remove_scope(mut c.automod_rules, guild)
+    ge_cache_remove_scope(mut c.command_permissions, guild)
+    let kept_invites: Vec<CacheEntry> = []
+    for item in c.invites.entries.view_of() {
+        let belongs = if decode_json(item.value) is .Ok(v) { json_str(v, "guild_id") == guild } else { false }
+        if !belongs { kept_invites.push(item.clone()) }
+    }
+    c.invites.entries = kept_invites
+}
+
 pub fn GatewayCache.apply(mut c: GatewayCache, t: str, d: std.json.Value, e: Event, now: u64) {
-    if t == "READY" || t == "GUILD_DELETE" {
+    if t == "READY" {
         c.clear()
         return
     }
+    if t == "GUILD_DELETE" {
+        if valid_id(e.guild) {
+            ge_remove_guild(mut c, e.guild)
+        } else {
+            c.clear()
+        }
+        return
+    }
     if t == "GUILD_CREATE" || t == "GUILD_UPDATE" {
-        if valid_id(e.guild) { c.guilds.put(ge_key("g", "", e.guild), d.encode(), now) }
-        if t == "GUILD_CREATE" {
-            if json_field(d, "channels") is .Some(list) {
-                if list is .List { items } {
-                    for i in 0..items.len() {
-                        let ch = items.get(i).clone()
-                        let id = json_str(ch, "id")
-                        if valid_id(id) { c.channels.put(ge_key("c", e.guild, id), ch.encode(), now) }
+        if valid_id(e.guild) {
+            if t == "GUILD_CREATE" {
+                ge_remove_guild(mut c, e.guild)
+                c.guilds.put(ge_key("g", "", e.guild), d.encode(), now)
+                if json_field(d, "channels") is .Some(list) {
+                    if list is .List { items } {
+                        for i in 0..items.len() {
+                            let ch = items.get(i).clone()
+                            let id = json_str(ch, "id")
+                            if valid_id(id) { c.channels.put(ge_key("c", e.guild, id), ch.encode(), now) }
+                        }
                     }
                 }
-            }
-            if json_field(d, "roles") is .Some(list) {
-                if list is .List { items } {
-                    for i in 0..items.len() {
-                        let role = items.get(i).clone()
-                        let id = json_str(role, "id")
-                        if valid_id(id) { c.roles.put(ge_key("r", e.guild, id), role.encode(), now) }
+                if json_field(d, "roles") is .Some(list) {
+                    if list is .List { items } {
+                        for i in 0..items.len() {
+                            let role = items.get(i).clone()
+                            let id = json_str(role, "id")
+                            if valid_id(id) { c.roles.put(ge_key("r", e.guild, id), role.encode(), now) }
+                        }
                     }
                 }
-            }
-            if json_field(d, "members") is .Some(list) {
-                if list is .List { items } {
-                    for i in 0..items.len() {
-                        let member = items.get(i).clone()
-                        let uid = if json_field(member, "user") is .Some(u) { json_str(u, "id") } else { "" }
-                        if valid_id(uid) { c.members.put(ge_key("m", e.guild, uid), member.encode(), now) }
+                if json_field(d, "members") is .Some(list) {
+                    if list is .List { items } {
+                        for i in 0..items.len() {
+                            let member = items.get(i).clone()
+                            let uid = if json_field(member, "user") is .Some(u) { json_str(u, "id") } else { "" }
+                            if valid_id(uid) { c.members.put(ge_key("m", e.guild, uid), member.encode(), now) }
+                        }
                     }
                 }
+            } else {
+                ge_put_merged(mut c.guilds, ge_key("g", "", e.guild), d, now)
             }
         }
         return
     }
     if t == "CHANNEL_CREATE" || t == "CHANNEL_UPDATE" {
-        if valid_id(e.guild) && valid_id(e.channel) { c.channels.put(ge_key("c", e.guild, e.channel), d.encode(), now) }
+        if valid_id(e.guild) && valid_id(e.channel) {
+            let key = ge_key("c", e.guild, e.channel)
+            if t == "CHANNEL_UPDATE" {
+                ge_put_merged(mut c.channels, key, d, now)
+            } else {
+                c.channels.put(key, d.encode(), now)
+            }
+        }
         return
     }
     if t == "CHANNEL_DELETE" {
-        if valid_id(e.guild) && valid_id(e.channel) { let _ = c.channels.remove(ge_key("c", e.guild, e.channel)) }
+        if valid_id(e.guild) && valid_id(e.channel) {
+            let _ = c.channels.remove(ge_key("c", e.guild, e.channel))
+            ge_cache_remove_prefix(mut c.messages, "msg:${e.channel}:")
+            ge_remove_threads_for_parent(mut c, e.guild, e.channel)
+            ge_remove_voice_states_for_channel(mut c.voice_states, e.channel)
+        }
         return
     }
     if t == "THREAD_CREATE" || t == "THREAD_UPDATE" {
-        if valid_id(e.guild) && valid_id(e.channel) { c.threads.put(ge_key("t", e.guild, e.channel), d.encode(), now) }
+        if valid_id(e.guild) && valid_id(e.channel) {
+            let key = ge_key("t", e.guild, e.channel)
+            if t == "THREAD_UPDATE" {
+                ge_put_merged(mut c.threads, key, d, now)
+            } else {
+                c.threads.put(key, d.encode(), now)
+            }
+        }
         return
     }
     if t == "THREAD_DELETE" {
-        if valid_id(e.guild) && valid_id(e.channel) { let _ = c.threads.remove(ge_key("t", e.guild, e.channel)) }
+        if valid_id(e.guild) && valid_id(e.channel) {
+            let _ = c.threads.remove(ge_key("t", e.guild, e.channel))
+            ge_cache_remove_prefix(mut c.messages, "msg:${e.channel}:")
+        }
         return
     }
     if t == "THREAD_LIST_SYNC" {
@@ -642,20 +794,41 @@ pub fn GatewayCache.apply(mut c: GatewayCache, t: str, d: std.json.Value, e: Eve
     }
     if t == "GUILD_ROLE_CREATE" || t == "GUILD_ROLE_UPDATE" {
         if valid_id(e.guild) && valid_id(e.id) {
-            if json_field(d, "role") is .Some(role) { c.roles.put(ge_key("r", e.guild, e.id), role.encode(), now) }
+            if json_field(d, "role") is .Some(role) {
+                let key = ge_key("r", e.guild, e.id)
+                if t == "GUILD_ROLE_UPDATE" {
+                    ge_put_merged(mut c.roles, key, role, now)
+                } else {
+                    c.roles.put(key, role.encode(), now)
+                }
+            }
         }
         return
     }
     if t == "GUILD_ROLE_DELETE" {
-        if valid_id(e.guild) && valid_id(e.id) { let _ = c.roles.remove(ge_key("r", e.guild, e.id)) }
+        if valid_id(e.guild) && valid_id(e.id) {
+            let _ = c.roles.remove(ge_key("r", e.guild, e.id))
+            ge_remove_role_from_members(mut c.members, e.guild, e.id)
+        }
         return
     }
     if t == "GUILD_MEMBER_ADD" || t == "GUILD_MEMBER_UPDATE" {
-        if valid_id(e.guild) && valid_id(e.user_id) { c.members.put(ge_key("m", e.guild, e.user_id), d.encode(), now) }
+        if valid_id(e.guild) && valid_id(e.user_id) {
+            let key = ge_key("m", e.guild, e.user_id)
+            if t == "GUILD_MEMBER_UPDATE" {
+                ge_put_merged(mut c.members, key, d, now)
+            } else {
+                c.members.put(key, d.encode(), now)
+            }
+        }
         return
     }
     if t == "GUILD_MEMBER_REMOVE" {
-        if valid_id(e.guild) && valid_id(e.user_id) { let _ = c.members.remove(ge_key("m", e.guild, e.user_id)) }
+        if valid_id(e.guild) && valid_id(e.user_id) {
+            let _ = c.members.remove(ge_key("m", e.guild, e.user_id))
+            let _ = c.presences.remove(ge_key("p", e.guild, e.user_id))
+            let _ = c.voice_states.remove(ge_key("v", e.guild, e.user_id))
+        }
         return
     }
     if t == "GUILD_MEMBERS_CHUNK" {
@@ -678,9 +851,7 @@ pub fn GatewayCache.apply(mut c: GatewayCache, t: str, d: std.json.Value, e: Eve
     }
     if t == "MESSAGE_UPDATE" {
         if valid_id(e.channel) && valid_id(e.id) {
-            let key = ge_key("msg", e.channel, e.id)
-            let body = if c.messages.get(key, now) is .Some(old) { ge_merge_object(old, d) } else { d.encode() }
-            c.messages.put(key, body, now)
+            ge_put_merged(mut c.messages, ge_key("msg", e.channel, e.id), d, now)
         }
         return
     }
@@ -695,7 +866,9 @@ pub fn GatewayCache.apply(mut c: GatewayCache, t: str, d: std.json.Value, e: Eve
         return
     }
     if t == "PRESENCE_UPDATE" {
-        if valid_id(e.guild) && valid_id(e.user_id) { c.presences.put(ge_key("p", e.guild, e.user_id), d.encode(), now) }
+        if valid_id(e.guild) && valid_id(e.user_id) {
+            ge_put_merged(mut c.presences, ge_key("p", e.guild, e.user_id), d, now)
+        }
         return
     }
     if t == "VOICE_STATE_UPDATE" {
@@ -703,7 +876,14 @@ pub fn GatewayCache.apply(mut c: GatewayCache, t: str, d: std.json.Value, e: Eve
         return
     }
     if t == "GUILD_SCHEDULED_EVENT_CREATE" || t == "GUILD_SCHEDULED_EVENT_UPDATE" {
-        if valid_id(e.guild) && valid_id(e.id) { c.scheduled_events.put(ge_key("se", e.guild, e.id), d.encode(), now) }
+        if valid_id(e.guild) && valid_id(e.id) {
+            let key = ge_key("se", e.guild, e.id)
+            if t == "GUILD_SCHEDULED_EVENT_UPDATE" {
+                ge_put_merged(mut c.scheduled_events, key, d, now)
+            } else {
+                c.scheduled_events.put(key, d.encode(), now)
+            }
+        }
         return
     }
     if t == "GUILD_SCHEDULED_EVENT_DELETE" {
@@ -711,7 +891,14 @@ pub fn GatewayCache.apply(mut c: GatewayCache, t: str, d: std.json.Value, e: Eve
         return
     }
     if t == "AUTO_MODERATION_RULE_CREATE" || t == "AUTO_MODERATION_RULE_UPDATE" {
-        if valid_id(e.guild) && valid_id(e.id) { c.automod_rules.put(ge_key("am", e.guild, e.id), d.encode(), now) }
+        if valid_id(e.guild) && valid_id(e.id) {
+            let key = ge_key("am", e.guild, e.id)
+            if t == "AUTO_MODERATION_RULE_UPDATE" {
+                ge_put_merged(mut c.automod_rules, key, d, now)
+            } else {
+                c.automod_rules.put(key, d.encode(), now)
+            }
+        }
         return
     }
     if t == "AUTO_MODERATION_RULE_DELETE" {
@@ -830,6 +1017,12 @@ pub fn Event.unknown_payload(e: Event) -> Option<std.json.Value> {
     if !e.unknown || e.unknown_data.len() == 0u64 { return .None }
     let .Ok(v) = decode_json(e.unknown_data) else { return .None }
     .Some(v)
+}
+
+/// Whether an unknown event's raw payload exceeded [[MAX_UNKNOWN_EVENT_BYTES]] and was dropped
+/// rather than retained in memory. Known events always report false.
+pub fn Event.unknown_was_truncated(e: Event) -> bool {
+    e.unknown && e.unknown_truncated
 }
 
 pub fn StreamState.cached_guild(state: StreamState, id: str) -> Option<Guild> {
