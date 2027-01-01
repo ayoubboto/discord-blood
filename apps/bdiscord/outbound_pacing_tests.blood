@@ -1,0 +1,69 @@
+namespace bdiscord;
+
+// v0.20.0 second batch: shared outbound pacing for application/bridge frames, control priority
+// and bounded burst draining of the bridge queue.
+
+test "v020 application outbound sharing enforces the send window while control stays immediate" {
+    let p = GatewayPacer.new()
+    p.max_events = 2u64
+    assert p.application_slots(100u64) == 2u64
+    assert p.claim_application(100u64) && p.claim_application(100u64)
+    assert p.application == 2u64 && p.event_count == 2u64 && p.outbound_blocked == 0u64
+    assert p.application_slots(101u64) == 0u64
+    assert !p.claim_application(101u64) && p.outbound_blocked == 1u64
+    // Control frames remain sendable immediately even while application slots are saturated.
+    p.record_critical(102u64)
+    assert p.critical == 1u64 && p.event_count == 3u64
+    assert !p.claim_application(103u64) && p.outbound_blocked == 2u64
+    // Window resets at start + 60s using the existing pacer rollover.
+    assert p.application_slots(60_099u64) == 0u64
+    assert p.application_slots(60_100u64) == 2u64
+    assert p.claim_application(60_100u64) && p.application == 3u64
+    let m = p.metrics()
+    assert m.application == 3u64 && m.outbound_blocked == 2u64 && m.critical == 1u64
+    let mj = m.json()
+    assert mj.contains("\"application\":3") && mj.contains("\"outbound_blocked\":2") && mj.contains("\"critical\":1")
+    let diag = p.diagnostics_json()
+    let .Ok(v) = decode_json(diag) else { assert false; return }
+    assert json_number(v, "application") == "3" && json_number(v, "outbound_blocked") == "2"
+    assert !diag.contains("token")
+}
+
+test "v020 presence pacing continues to share the outbound window without blocking control" {
+    let p = GatewayPacer.new()
+    p.max_events = 2u64
+    p.queue_presence("{\"op\":3}", 0u64)
+    assert p.take_presence(10u64) is .Some(_)
+    p.note_sent()
+    let _ = p.claim_application(10u64)
+    assert p.application_slots(11u64) == 0u64 && !p.can_send_presence(11u64)
+    p.queue_presence("{\"op\":3,\"d\":{}}", 11u64)
+    assert p.take_presence(11u64) is .None && p.pending is .Some(_)
+    p.record_critical(11u64)
+    assert p.critical == 1u64 && p.outbound_blocked == 0u64
+    // After the 60s window rolls, pending presence can be sent again.
+    assert p.take_presence(60_010u64) is .Some(_)
+    assert p.metrics().sent == 1u64
+}
+
+test "v020 bridge queue drains in bounded slices and refuses overflow explicitly" {
+    let bridge = GatewayBridge.new()
+    for i in 0..3u64 {
+        assert GatewayBridge.enqueue_voice_state(bridge, "${100u64 + i}", "20", GatewayVoiceFlags {}) is .Ok(_)
+    }
+    let none = GatewayBridge.take_outbound_limited(bridge, 0u64)
+    assert none.len() == 0u64 && GatewayBridge.pending_outbound(bridge) == 3u64
+    let first = GatewayBridge.take_outbound_limited(bridge, 2u64)
+    assert first.len() == 2u64 && first[0].contains("\"guild_id\":\"100\"") && first[1].contains("\"guild_id\":\"101\"")
+    assert GatewayBridge.pending_outbound(bridge) == 1u64
+    let second = GatewayBridge.take_outbound_limited(bridge, 5u64)
+    assert second.len() == 1u64 && second[0].contains("\"guild_id\":\"102\"") && GatewayBridge.pending_outbound(bridge) == 0u64
+    for i in 0..GATEWAY_BRIDGE_MAX_OUTBOUND {
+        assert GatewayBridge.enqueue_voice_state(bridge, "${200u64 + i}", "20", GatewayVoiceFlags {}) is .Ok(_)
+    }
+    assert GatewayBridge.enqueue_voice_state(bridge, "999", "20", GatewayVoiceFlags {}) is .Err("gateway outbound queue full")
+    assert GatewayBridge.dropped_outbound(bridge) == 1u64
+    let drained = GatewayBridge.take_outbound_limited(bridge, GATEWAY_APPLICATION_BURST)
+    assert drained.len() == GATEWAY_APPLICATION_BURST && GatewayBridge.pending_outbound(bridge) == GATEWAY_BRIDGE_MAX_OUTBOUND - GATEWAY_APPLICATION_BURST
+    GatewayBridge.close(move bridge)
+}

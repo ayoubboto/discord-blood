@@ -139,6 +139,7 @@ test "gateway loop delivers raw voice credentials to the bridge and sends queued
             if frame.contains("\"op\":4") && frame.contains("\"guild_id\":\"10\"") && frame.contains("\"channel_id\":\"20\"") && frame.contains("\"self_deaf\":true") { found = true }
         }
         assert found
+        assert report.presence.application >= 1u64
         let events = GatewayBridge.take_voice_events(bridge)
         assert events.len() == 2u64
         let state = events[0]
@@ -212,6 +213,7 @@ test "gateway heartbeats keep flowing while the voice bridge is active" {
             if frame.contains("\"op\":4") && frame.contains("\"guild_id\":\"10\"") { op4 = true }
         }
         assert heartbeat && op4
+        assert report.presence.application >= 1u64 && report.presence.critical >= 1u64
         let _ = std.sync.Channel.into_vec(move gate)
     }
 }
