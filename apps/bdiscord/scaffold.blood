@@ -1,11 +1,11 @@
 /// Offline project scaffolding for `bdiscord new <name>`.
 ///
-/// Generates a minimal Blood 0.0.29 project pinned to the published `v0.17.0-preview` tag:
+/// Generates a minimal Blood 0.0.30 project pinned to the published `v0.18.0-preview` tag:
 /// `package.blood`, `main.blood` with an offline-testable `/ping` command, and a short README.
 /// No token, network request or Discord connection is used.
 namespace bdiscord;
 
-pub const SCAFFOLD_DEFAULT_TAG: str = "v0.17.0-preview";
+pub const SCAFFOLD_DEFAULT_TAG: str = "v0.18.0-preview";
 
 @derive(std.Eq, std.Show)
 pub struct ScaffoldFile {

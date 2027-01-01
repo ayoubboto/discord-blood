@@ -2,7 +2,7 @@
 /// hot paths. Kept in its own package so bdiscord_voice does not expose `std.perf.Bencher`.
 Package {
     name: "bdiscord_voice_bench"
-    version: "0.17.0"
+    version: "0.18.0"
     src: "."
     deps: [
         Dep {
