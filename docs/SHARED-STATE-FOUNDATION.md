@@ -1,0 +1,70 @@
+# Shared-state provider foundation (v0.20.0-preview second batch)
+
+This guide documents the in-memory reference foundation for the shared-state direction proposed
+in [V020-SHARED-STATE-PROPOSAL.md](V020-SHARED-STATE-PROPOSAL.md). It adds no external
+service, native dependency or cross-process transport. The reference provider is deterministic
+single-process simulation used for contract tests and future adapter integration.
+
+## Service contract
+
+`shared_state.blood` defines `SharedStateProvider`, an optional service seam with:
+
+- **Leases:** `lease_acquire`, `lease_renew`, `lease_release`, `lease_view`.
+- **Shared IDENTIFY budget:** `identify_configure`, `identify_refresh`,
+  `identify_reserve`, `identify_view`.
+- **Scheduler leadership:** `scheduler_acquire`, `scheduler_renew`,
+  `scheduler_release`, `scheduler_leader` (dedicated lease name internally).
+- **Bounded key/value state:** `state_put`, `state_get`, `state_cas`, `state_delete`.
+- **Diagnostics:** identifier-free JSON counters and provider status.
+
+Existing single-process entry points do not require this service and remain unchanged.
+
+## Fencing and stale-owner rejection
+
+Every lease acquisition creates a monotonic fencing token (`LeaseGrant.fence`). Renewal and
+release must present both the owner and current fence. A live lease cannot be acquired by
+another owner (`reason: "held"`). Expired leases allow a new acquisition with a higher fence;
+the previous owner's renewal or release is then rejected as `stale_owner`. Renewals after
+expiry are rejected as `expired`. Allocation failures fail closed without mutating state.
+
+## Shared IDENTIFY budget
+
+`identify_configure` stores shard count, normalized concurrency width (1-64), remaining session
+starts, reset timing and one next-slot timestamp per bucket. `identify_reserve` atomically:
+
+- enforces the remaining session-start budget,
+- spaces reservations in the same bucket by 5100 ms,
+- returns `bucket_wait` with a deterministic wait time when a bucket is busy,
+- rejects requests carrying a stale generation,
+- increments the budget generation on successful reservations.
+
+`identify_refresh` accepts a discovery update only when the captured generation still matches;
+per-bucket slots are preserved. RESUME remains exempt from consuming permits at the Gateway
+layer.
+
+## In-memory reference provider
+
+`SharedStateStore` is a bounded, mutex-protected in-memory store with:
+
+- Lease records, a single IDENTIFY budget record, and at most 256 bounded key/value entries
+  (128-byte keys, 16 KiB values) with TTL and compare-and-swap versions.
+- `SharedStateProvider.Memory(store)` layer delegating the service contract to a store handle.
+- `set_fault` deterministic injection (`unavailable` and similar labels) for contract tests;
+  operations fail closed and diagnostics report the fault. Clearing the fault restores access
+  to unchanged state.
+- Secret-free diagnostics: provider kind, fault label, fencing counter, lease counters,
+  IDENTIFY budget view and key/value counters. Values, keys, owners, session identifiers and
+  tokens are never emitted.
+
+**Important distinction:** sharing a `SharedStateStore` handle coordinates tasks within one
+process only (a deterministic simulation of multiple logical workers). It is **not** actual
+cross-process coordination. A real deployment needs an external provider package implementing
+`SharedStateProvider` with durable/network shared storage; core `bdiscord` does not require or
+bundle such a package. Shared rate-limit adapter work remains deferred until contributor PR #21
+accounting semantics are reconciled.
+
+## Deterministic contract tests
+
+`shared_state_tests.blood` covers lease ownership, expiry and stale fencing, scheduler
+leadership, IDENTIFY bucket spacing/generation/refresh/exhaustion, bounded expiring CAS state,
+fault injection, secret-free diagnostics and the in-memory service layer.
