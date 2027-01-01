@@ -118,4 +118,40 @@ test "v018 component policy propagates effectful ack ephemeral ownership and coo
     assert !again.allowed && again.reason == "cooldown"
     let .Some(cooldown_reply) = again.reply else { assert false; return }
     assert cooldown_reply.data.contains("Try again in 1600 ms.") && cooldown_reply.data.contains("\"flags\":64")
+
+    // Module mount preserves policy fields and prepends module guards/middleware.
+    let module = CommandModule.new("tickets")
+    module.guard(v018_component_guard)
+    assert module.middleware(Middleware { name: "v018-module-comp", run: v018_component_middleware }).is_ok()
+    let .Ok(module_route) = ComponentRoute.new("button", "ticket:{owner}:{id}", v018_component_handler).with_policy(policy) else { assert false; return }
+    assert module.component_route(module_route).is_ok()
+    let mounted = Client {}
+    assert mounted.mount(module).is_ok()
+    assert mounted.component_routes.len() == 1u64
+    let route = mounted.component_routes[0].clone()
+    assert route.owner_param == "owner" && route.require_permission == PERM_MANAGE_CHANNELS
+    assert route.guards.len() == 1u64 && route.middleware.len() == 2u64
+    assert route.ack is AckStrategy.Immediate && route.defer_ephemeral
+    let module_state = DispatchState { capacity: 100u64 }
+    let guard_event = v018_component_event("ticket:100:55", "100", "blocked-channel", PERM_MANAGE_CHANNELS)
+    let guard_prepared = prepare_effectful(mounted, mut module_state, guard_event, 150u64)
+    assert !guard_prepared.allowed && guard_prepared.reason == "guard"
+    let .Some(guard_reply) = guard_prepared.reply else { assert false; return }
+    assert guard_reply.data.contains("unavailable") && guard_reply.data.contains("\"flags\":64")
+    let blocked_event = v018_component_event("ticket:100:55", "100", "2", PERM_MANAGE_CHANNELS)
+    blocked_event.text = "blocked"
+    let blocked_prepared = prepare_effectful(mounted, mut module_state, blocked_event, 160u64)
+    assert !blocked_prepared.allowed && blocked_prepared.reason == "middleware"
+    let .Some(blocked_reply) = blocked_prepared.reply else { assert false; return }
+    assert blocked_reply.data.contains("blocked by component policy middleware") && blocked_reply.data.contains("\"flags\":64")
+    let mounted_event = v018_component_event("ticket:100:55", "100", "2", PERM_MANAGE_CHANNELS)
+    let mounted_prepared = prepare_effectful(mounted, mut module_state, mounted_event, 200u64)
+    assert mounted_prepared.allowed && mounted_prepared.route_kind == "component"
+    assert mounted_prepared.owner_param == "owner" && mounted_prepared.params.len() == 2u64
+    assert mounted_prepared.ack is AckStrategy.Immediate && mounted_prepared.defer_ephemeral
+    assert mounted_prepared.cooldown_key.len() > 0u64
+    let mounted_again = prepare_effectful(mounted, mut module_state, mounted_event, 300u64)
+    assert !mounted_again.allowed && mounted_again.reason == "cooldown"
+    let .Some(mounted_cooldown) = mounted_again.reply else { assert false; return }
+    assert mounted_cooldown.data.contains("Try again in 1900 ms.") && mounted_cooldown.data.contains("\"flags\":64")
 }

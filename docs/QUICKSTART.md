@@ -155,7 +155,7 @@ let .Ok(route) = route.with_policy(policy) else { return }
 let _ = bot.component_route(route)
 ```
 
-Existing `ComponentRoute.owner_param`, `require_permission`, `check`, `cooldown` and direct field assignments remain supported. Denied component interactions stay private (ephemeral) and do not run the handler.
+Existing `ComponentRoute.owner_param`, `require_permission`, `check`, `cooldown` and direct field assignments remain supported. Denied component interactions stay private (ephemeral) and do not run the handler. Mounting a module preserves the route's policy fields (ownership, permission, cooldown, acknowledgement and private deferred behavior) and prepends module guards/middleware before route guards/middleware.
 
 ## 5. Acknowledgement-first deferred plans
 
