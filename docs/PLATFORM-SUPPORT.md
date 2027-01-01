@@ -1,5 +1,7 @@
 # Supported platforms and Linux verification procedure
 
+> **Unreleased Blood 0.0.30 compatibility:** the development tree is verified offline on Windows x86-64 under Blood 0.0.30 for 36-package check/lint and the pure/offline lane (920 tests); strict native, consumers, benchmarks and soak were not rerun in this migration pass. Not published. Published `v0.17.0-preview` remains on Blood 0.0.29. See [MIGRATION-0.0.30.md](MIGRATION-0.0.30.md).
+
 ## Support matrix
 
 | Platform | Offline build/test | Live Discord networking | Status |

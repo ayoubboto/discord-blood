@@ -1,10 +1,20 @@
 # Testing
 
+## Blood 0.0.30 compiler compatibility verification (unreleased, Windows x86-64)
+
+> **Status:** local verification on the Blood 0.0.30 compatibility tree based on `origin/main` at `e02ec7f` (unreleased; no tag or publication). Published `v0.17.0-preview` remains on Blood 0.0.29; historical 0.0.29 records below are preserved. See [MIGRATION-0.0.30.md](MIGRATION-0.0.30.md).
+
+- **Toolchain:** official Blood 0.0.30 Windows x86-64 archive verified against the release checksum; `blood --version` = `blood 0.0.30 (#29ac5249, store vintage #0a10e4f8)`. Local Blood 0.0.29 preserved for baseline/rollback.
+- **Workspace:** full 36-package `blood check` ok; `blood lint` **0 findings**; `package.lock` six official `.Blood` packages at `c28f09053cb2` (`v0.0.30`) with unchanged content hashes; no source changes required for stricter ownership/borrowing rules; no root toolchain pin/rewrite needed.
+- **Tests:** main pure/offline lane **910/910**, explicit `examples/music-bot-core` **10/10** (**920** pure/offline), production example pure **27/27** explicitly. Preflight unit tests verify `blood 0.0.30` is accepted and `0.0.29` rejected.
+- **Deferred in this migration pass:** strict native lane (22), standalone 76-test bot, isolated consumers, 87 benchmarks, workload/poll-budget, soak and live Discord. These are recorded in the consolidated v1.0 stabilization checklist; no unexecuted check is classified as passed.
+- **No live Discord operation** was performed under Blood 0.0.30; historical live evidence remains 0.0.26/0.0.28 only.
+
 ## Reproducible public testing procedure
 
 ### Offline verification (no credentials)
 
-Run from the workspace root with Blood 0.0.29 (unreleased `feat/voice-audio-0.17.0` migration; published `v0.16.0-preview` remains on Blood 0.0.26) and a native linker toolchain:
+Run from the workspace root with Blood 0.0.29 (published `v0.17.0-preview`; unreleased development tree uses Blood 0.0.30) and a native linker toolchain:
 
 ```sh
 blood check apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-bench

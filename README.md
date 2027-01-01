@@ -28,6 +28,9 @@
   <a href="#contributing-and-community">Contributing</a>
 </p>
 
+> [!IMPORTANT]
+> **Unreleased compiler compatibility:** this development tree adds Blood 0.0.30 compatibility on top of `v0.17.0-preview`. It is not published and creates no release or tag. The published **`v0.17.0-preview` pre-release remains built with Blood 0.0.29**; the published-tag install instructions, release notes and historical live evidence remain accurate for that release. For this tree, use Blood 0.0.30 and see [docs/MIGRATION-0.0.30.md](docs/MIGRATION-0.0.30.md).
+
 > [!NOTE]
 > **Preview release:** `v0.17.0-preview` is a published pre-release built with Blood 0.0.29. Core and voice features are verified offline on Windows x86-64; no live Discord operation has been performed under Blood 0.0.29. See [Performance and verification](#performance-and-verification) and the [release notes](docs/release-notes-0.17.0-preview.md).
 
