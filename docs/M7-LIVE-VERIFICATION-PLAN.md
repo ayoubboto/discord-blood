@@ -59,7 +59,7 @@ Out of scope:
 
 - Production guilds, production credentials, personal audio, copyrighted media, user recordings,
   audio receive/recording, moderation of real members, public command registration in unrelated
-  guilds, billing/account/security-setting changes, external contributor PR execution, or any
+  guilds, billing/account/security-setting changes, unrelated third-party code execution, or any
   release/publication step.
 - Linux/macOS live verification and GitHub Actions unless separately authorized and available.
 
