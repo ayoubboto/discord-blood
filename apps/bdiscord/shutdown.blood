@@ -1,0 +1,162 @@
+/// Bounded graceful-shutdown reporting and deadline helpers. Runtime loops use [[RunControl]]
+/// deadlines; this module provides deterministic policy, deadline and accounting types for
+/// custom launchers and diagnostics.
+namespace bdiscord;
+
+/// Shutdown policy for one client run. `grace_ms == 0` means stop immediately; values above the
+/// SDK's 60-second bound are rejected by [[ShutdownPolicy.validate]].
+@derive(Copy, std.Eq, std.Show)
+pub struct ShutdownPolicy {
+    pub grace_ms: u64 = 5_000u64,
+}
+
+pub fn ShutdownPolicy.default() -> ShutdownPolicy { ShutdownPolicy {} }
+
+pub fn ShutdownPolicy.validate(p: ShutdownPolicy) -> Result<(), str> {
+    if p.grace_ms > 60_000u64 { return .Err("shutdown grace must be at most 60000 ms") }
+    .Ok(())
+}
+
+/// Absolute deadline in nanoseconds, saturating at `u64.MAX`.
+pub fn shutdown_deadline_ns(now_ns: u64, grace_ms: u64) -> u64 {
+    let ms = if grace_ms > 60_000u64 { 60_000u64 } else { grace_ms }
+    let delta = ms * 1_000_000u64
+    if now_ns > std.u64.MAX - delta { std.u64.MAX } else { now_ns + delta }
+}
+
+pub fn shutdown_remaining_ms(deadline_ns: u64, now_ns: u64) -> u64 {
+    if deadline_ns == 0u64 || now_ns >= deadline_ns { 0u64 } else { (deadline_ns - now_ns) / 1_000_000u64 }
+}
+
+pub fn shutdown_elapsed_ms(started_ns: u64, now_ns: u64) -> u64 {
+    if now_ns <= started_ns { 0u64 } else { (now_ns - started_ns) / 1_000_000u64 }
+}
+
+/// Identifier-free shutdown accounting for one run.
+@derive(std.Eq, std.Show)
+pub struct ShutdownReport {
+    pub requested: bool = false,
+    pub started_ns: u64 = 0u64,
+    pub deadline_ns: u64 = 0u64,
+    pub grace_ms: u64 = 0u64,
+    pub expired: bool = false,
+    pub finished_ns: u64 = 0u64,
+    pub unfinished_acks: u64 = 0u64,
+    pub unfinished_jobs: u64 = 0u64,
+    pub unfinished_effect_jobs: u64 = 0u64,
+    pub unfinished_background_jobs: u64 = 0u64,
+    pub worker_failed: bool = false,
+    /// Always false: Blood tasks are cooperative and cancellation cannot preempt a handler or
+    /// blocking HTTP call that ignores its cancellation signal.
+    pub task_termination_guaranteed: bool = false,
+    pub cleanup_complete: bool = false,
+}
+
+pub fn ShutdownReport.json(r: ShutdownReport) -> str {
+    let elapsed = if r.finished_ns > r.started_ns { (r.finished_ns - r.started_ns) / 1_000_000u64 } else { 0u64 }
+    let out: str = std.text.with_capacity(448u64)
+    out.push("{\"requested\":${if r.requested { "true" } else { "false" }},\"grace_ms\":${r.grace_ms},\"expired\":${if r.expired { "true" } else { "false" }}")
+    out.push(",\"elapsed_ms\":${elapsed},\"cleanup_complete\":${if r.cleanup_complete { "true" } else { "false" }}")
+    out.push(",\"worker_failed\":${if r.worker_failed { "true" } else { "false" }},\"task_termination_guaranteed\":${if r.task_termination_guaranteed { "true" } else { "false" }}")
+    out.push(",\"unfinished\":{\"acks\":${r.unfinished_acks},\"jobs\":${r.unfinished_jobs},\"effect_jobs\":${r.unfinished_effect_jobs},\"background_jobs\":${r.unfinished_background_jobs}}")
+    out.push("}")
+    out
+}
+
+/// Pure shutdown state tracker used by launchers and deterministic tests.
+pub struct ShutdownTracker {
+    pub policy: ShutdownPolicy = ShutdownPolicy {},
+    pub requested: bool = false,
+    pub started_ns: u64 = 0u64,
+    pub deadline_ns: u64 = 0u64,
+    pub expired: bool = false,
+    pub finished_ns: u64 = 0u64,
+    /// Current lifecycle phase label (`idle`, `draining`, `finished`) for diagnostics.
+    pub phase: str = "idle",
+}
+
+pub fn ShutdownTracker.new(policy: ShutdownPolicy) -> Result<ShutdownTracker, str> {
+    if ShutdownPolicy.validate(policy) is .Err(reason) { return .Err(reason) }
+    .Ok(ShutdownTracker { policy: policy })
+}
+
+/// Records a shutdown request at `now_ns`; only the first request starts the deadline.
+pub fn ShutdownTracker.begin(mut t: ShutdownTracker, now_ns: u64) -> bool {
+    if t.requested { return false }
+    t.requested = true
+    t.phase = "draining"
+    t.started_ns = now_ns
+    t.deadline_ns = shutdown_deadline_ns(now_ns, t.policy.grace_ms)
+    true
+}
+
+pub fn ShutdownTracker.is_expired(t: ShutdownTracker, now_ns: u64) -> bool {
+    t.requested && now_ns >= t.deadline_ns
+}
+
+pub fn ShutdownTracker.remaining_ms(t: ShutdownTracker, now_ns: u64) -> u64 {
+    if !t.requested { return t.policy.grace_ms }
+    shutdown_remaining_ms(t.deadline_ns, now_ns)
+}
+
+/// Finalizes shutdown accounting. `cleanup_complete` requires all four pending counters to be
+/// zero; an expired tracker is never reported as cleanly drained.
+pub fn ShutdownTracker.finish(mut t: ShutdownTracker, now_ns: u64, unfinished: ShutdownReport) -> ShutdownReport {
+    let expired = t.is_expired(now_ns)
+    let clean = unfinished.unfinished_acks == 0u64 && unfinished.unfinished_jobs == 0u64 &&
+        unfinished.unfinished_effect_jobs == 0u64 && unfinished.unfinished_background_jobs == 0u64 && !expired
+    t.expired = expired
+    t.finished_ns = now_ns
+    t.phase = "finished"
+    ShutdownReport {
+        requested: t.requested,
+        started_ns: t.started_ns,
+        deadline_ns: t.deadline_ns,
+        grace_ms: t.policy.grace_ms,
+        expired: expired,
+        finished_ns: now_ns,
+        unfinished_acks: unfinished.unfinished_acks,
+        unfinished_jobs: unfinished.unfinished_jobs,
+        unfinished_effect_jobs: unfinished.unfinished_effect_jobs,
+        unfinished_background_jobs: unfinished.unfinished_background_jobs,
+        worker_failed: unfinished.worker_failed,
+        task_termination_guaranteed: false,
+        cleanup_complete: t.requested && clean && !unfinished.worker_failed,
+    }
+}
+
+/// Captures a report from a [[RunControl]] and a [[RunReport]] after a controlled run. The
+/// resulting JSON is identifier-free and safe for structured logs. `started_ns`/`deadline_ns`/
+/// `grace_ms` come from the immutable shutdown transition captured by `RunControl` (no
+/// subtraction underflow). `cleanup_complete` is false when any reported queue is unfinished,
+/// the deadline expired, or a delivery/ack worker failed; it does not claim preemptive task
+/// termination.
+pub fn shutdown_report_from_run(control: RunControl, report: RunReport, now_ns: u64) -> ShutdownReport {
+    let requested = control.is_stopping()
+    if requested { let _ = control.arm_shutdown(now_ns) }
+    let started = control.started_ns()
+    let deadline = control.deadline_ns()
+    let grace = control.grace_ms()
+    let expired = requested && deadline != 0u64 && now_ns >= deadline
+    let unfinished_acks = report.unfinished_acks
+    let unfinished_jobs = report.unfinished_jobs
+    let unfinished_effect = report.unfinished_effect_jobs
+    let unfinished_bg = report.unfinished_background_jobs
+    let worker_failed = report.worker_failed
+    let clean = !expired && !worker_failed && unfinished_acks == 0u64 && unfinished_jobs == 0u64 && unfinished_effect == 0u64 && unfinished_bg == 0u64
+    ShutdownReport {
+        requested: requested,
+        started_ns: started,
+        deadline_ns: deadline,
+        grace_ms: grace,
+        expired: expired,
+        finished_ns: now_ns,
+        unfinished_acks: unfinished_acks,
+        unfinished_jobs: unfinished_jobs,
+        unfinished_effect_jobs: unfinished_effect,
+        unfinished_background_jobs: unfinished_bg,
+        worker_failed: worker_failed,
+        task_termination_guaranteed: false,
+        cleanup_complete: requested && clean,
+    }
+}

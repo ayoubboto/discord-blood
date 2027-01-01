@@ -773,13 +773,13 @@ priv fn callbacks_effectful_receiver(token: str, move rx: std.sync.Receiver<Deli
     rx.release()
 }
 
-priv fn wait_effect_ack(id: str, control: RunControl) -> u64 needs { EffectAckGate, std.tasks.Tasks } {
+priv fn wait_effect_ack(id: str, control: RunControl) -> u64 needs { EffectAckGate, std.tasks.Tasks, std.sys.Clock } {
     let attempts: u64 = 0u64
     while attempts < 560u64 {
         let st = EffectAckGate.status(id)
         if st == 1u64 { return 1u64 }
         if st == 2u64 { return 2u64 }
-        if control.is_stopping() { return 3u64 }
+        if control.is_stopping_or_expired(std.sys.Clock.now()) { return 3u64 }
         let _ = try { std.tasks.sleep(std.time.millis(5))?; true } catch { std.tasks.Cancelled { .. } => false }
         attempts += 1u64
     }
@@ -912,7 +912,7 @@ priv fn process_effect_job(job: EffectJob, jobs: std.sync.Channel<Delivery>, urg
         }
         let done = false
         while !done {
-            if control.is_stopping() {
+            if control.is_stopping_or_expired(std.sys.Clock.now()) {
                 cancelled = true
                 shared.cancel()
                 done = true
@@ -1005,10 +1005,10 @@ priv fn process_effect_job(job: EffectJob, jobs: std.sync.Channel<Delivery>, urg
 priv fn effect_worker_loop(effect_jobs: std.sync.Channel<EffectJob>, jobs: std.sync.Channel<Delivery>, urgent: std.sync.Channel<Delivery>, effect_state: std.sync.Shared<std.sync.Mutex<DispatchState>>, control: RunControl, config: RuntimeConfig) needs { AppHandlers, EffectCount, DeliveryCount, EffectAckGate, HandlerRuntime, std.tasks.Tasks, std.sys.Clock } {
     let _ = config
     while true {
-        if control.is_stopping() { break }
+        if control.is_stopping_or_expired(std.sys.Clock.now()) { break }
         match effect_jobs.recv_timeout(50_000_000u64) {
             .Ok(job) => {
-                if control.is_stopping() {
+                if control.is_stopping_or_expired(std.sys.Clock.now()) {
                     EffectCount.job_cancelled()
                     if job.ack is .Defer || job.ack is .DeferUpdate { EffectAckGate.clear(job.event.id) }
                     effect_release_cooldown(effect_state, job.cooldown_key)
