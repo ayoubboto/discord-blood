@@ -1,6 +1,6 @@
 # Discord Blood v0.21.0-preview — Voice Audio Engine, Processing, Music Framework & Audio Sources
 
-> **Status:** release candidate prepared for the `v0.21.0-preview` GitHub pre-release. Builds with **Blood 0.0.30** on Windows x86-64. The previous published `v0.20.0-preview`, `v0.19.0-preview` and `v0.18.0-preview` pre-releases remain on Blood 0.0.30; `v0.17.0-preview` remains on Blood 0.0.29 and `v0.16.0-preview` remains on Blood 0.0.26. Their release notes, tags, assets and evidence remain preserved. No live Discord, OAuth2, webhook-registration or endpoint-delivery operation was performed under Blood 0.0.29 or Blood 0.0.30. Linux, macOS and hosted GitHub Actions remain unverified. This candidate is not yet merged, tagged or published and awaits owner approval. See [Verification](#verification), [Test-count reconciliation](#test-count-reconciliation), [Release artifacts](#release-artifacts) and [Known limitations](#known-limitations).
+> **Status:** **`v0.21.0-preview` is published as a GitHub pre-release on 2027-01-02.** Builds with **Blood 0.0.30** on Windows x86-64. The previous published `v0.20.0-preview`, `v0.19.0-preview` and `v0.18.0-preview` pre-releases remain on Blood 0.0.30; `v0.17.0-preview` remains on Blood 0.0.29 and `v0.16.0-preview` remains on Blood 0.0.26. Their release notes, tags, assets and evidence remain preserved. No live Discord, OAuth2, webhook-registration or endpoint-delivery operation was performed under Blood 0.0.29 or Blood 0.0.30. Linux, macOS and hosted GitHub Actions remain unverified. The published tag and assets are immutable; the original tagged snapshot retains historical release-candidate wording in its immutable files, while current-main documentation records publication status. See [Verification](#verification), [Test-count reconciliation](#test-count-reconciliation), [Release artifacts](#release-artifacts) and [Known limitations](#known-limitations).
 
 Discord Blood is a Discord SDK and bot CLI written entirely in Blood. Version 0.21.0-preview advances the optional voice, audio-playback and music stack across four cohesive batches: deterministic streaming audio engine hardening, a configurable Blood-native audio-processing pipeline with opt-in genuine overlapping crossfade, a richer bounded music framework with playlists/persistence/search/settings/diagnostics, and bounded metadata extraction plus an extensible audio-source provider layer. The core SDK, CLI, command framework, REST/Gateway runtime and existing public APIs remain source-compatible, and **Blood 0.0.30 remains required with no compiler migration or lockfile change from `v0.20.0-preview`.**
 
@@ -30,13 +30,13 @@ Discord Blood is a Discord SDK and bot CLI written entirely in Blood. Version 0.
 - **Extensible bounded source provider:** `AudioSourceProvider` service with `Local(config)` wrapper over an injected `AudioStreamProvider`: bounded handle table/leases with stale-handle rejection and idempotent close, per-operation timeout/cancellation checks, frame clamping, bounded metadata extraction, custom-spec forwarding and `audio_source_read_bounded` open-first/always-close helper deriving custom metadata after open when local extraction is unsupported. See [V021-AUDIO-SOURCES.md](V021-AUDIO-SOURCES.md).
 - **Optional FFmpeg metadata probing:** isolated `bdiscord_voice_ffmpeg.Ffmpeg.probe_metadata`/`FfmpegMediaMetadata` with local-path validation, `file` protocol whitelist, bounded output/timeout/parsing and pre-spawn cancellation; `ffmpeg_run_cancel` avoids spawning for a pre-cancelled token. FFmpeg/ffprobe remain optional user-installed tools and are not bundled. The offline `examples/voice-audio` example adds a metadata/provider scenario. See [V021-AUDIO-SOURCES.md](V021-AUDIO-SOURCES.md).
 
-## Review corrections and release-candidate hardening
+## Review corrections and release-preparation hardening
 
 The four stacked feature PRs were merged in approved order **#73 → #70 → #72 → #71** after independent review and correction of findings F1–F10:
 
 - F1 bounded pre-skip pre-roll priming on Ogg seek; F2 raw-PCM carry and reprocessing on mid-repack volume/processing changes; F3 bounded Ogg metadata probe outside the provider mutex; F4 genuine opt-in overlapping dual-lane crossfade; F5 codec release at unity volume; F6 restored-queue source policy/authorization gate; F7 `MusicQueue.json` `shuffle_saved`; F8 bounded custom-provider metadata/handle cleanup in `audio_source_read_bounded`; F9 documented cooperative timeout/cancellation limits and provider layering; F10 accurate WAV bit-depth codec labels.
 - Three non-blocking review observations were also corrected as hardening defects during release preparation: runtime overlap-capacity re-evaluation/transactional settings validation with fail-closed `.Capacity`; clearing prepared mixed frames on crossfade promotion/`cancel_crossfade_to_next`; merging mixed-frame limiter/clipping stats into the promoted processor. Deterministic regressions cover each correction.
-- Release-candidate stress regressions added in `apps/bdiscord-voice/release_v021_tests.blood`: six-guild overlapping playback with bounded per-guild contexts and full cleanup, and ten repeated playback/seek/skip/cancellation cycles verifying zero leaked codec contexts.
+- v0.21 release stress regressions added in `apps/bdiscord-voice/release_v021_tests.blood`: six-guild overlapping playback with bounded per-guild contexts and full cleanup, and ten repeated playback/seek/skip/cancellation cycles verifying zero leaked codec contexts.
 
 ## Scope classification and boundaries
 
@@ -77,7 +77,7 @@ See [MIGRATION.md](MIGRATION.md), [INSTALL.md](INSTALL.md), [COMPATIBILITY.md](C
 | Compiler | **Blood 0.0.30** (Windows x86-64 archive SHA-256 `cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec`; Linux x86-64 CI pin `634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab`) |
 | Lockfile | Unchanged `package.lock` (`c28f09053cb2` / Blood 0.0.30 official `.Blood` packages) |
 | TLS provider | Explicit `tls.Tls` required; pure-Blood `tls.Unaudited` default in CLI/tests/examples; optional official `tls.awslc`/`crypto.awslc` opt-in |
-| Release status | `v0.21.0-preview` release candidate prepared for GitHub pre-release on Blood 0.0.30 (pending owner approval; not yet merged/tagged/published); previous published `v0.20.0-preview` remains on Blood 0.0.30 |
+| Release status | `v0.21.0-preview` published as a GitHub pre-release on 2027-01-02 on Blood 0.0.30 (tag `v0.21.0-preview`, merge commit `add0f281e3a8e8263fec8204906bf9698372ac24`); previous published `v0.20.0-preview` remains on Blood 0.0.30 |
 
 - No custom cryptography is added to the SDK; Blood TLS/crypto remain upstream pre-alpha unaudited implementations.
 - Local snapshot consumers that pull packages through transitive `file://` sources need `BLOOD_PKG_ALLOW_LOCAL=1` for Blood package commands; this is a local testing convenience, not a publication path.
@@ -136,7 +136,7 @@ The release preparation build produces and preserves outside temporary directori
 - `discord-blood-0.21.0-preview-windows-x86_64.zip` — Windows x86-64 `bdiscord.exe`, `showcase.exe`, public source workspace, docs, examples, licenses and `PACKAGE-README.txt`.
 - `SHA256SUMS` and `SHA256SUMS.txt` — SHA-256 checksums for all three archives.
 
-Fresh extraction, binary execution, source check/lint/build/smoke, checksum verification and archive hygiene are performed before publication.
+Fresh extraction, binary execution, source check/lint/build/smoke, checksum verification and archive hygiene were performed before publication; the published tag, archives, checksums and assets remain unchanged.
 
 ## Known limitations
 

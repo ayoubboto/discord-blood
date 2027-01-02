@@ -2,9 +2,9 @@
 
 This document records reproducible native Blood measurements for the SDK hot paths. It is a baseline, not a cross-machine comparison. Re-run on the same machine and compiler before comparing changes.
 
-## v0.21.0-preview verification note (Blood 0.0.30; release candidate)
+## v0.21.0-preview verification note (Blood 0.0.30; published 2027-01-02)
 
-The v0.21.0-preview release candidate changes optional voice/audio/music code paths
+The published v0.21.0-preview release changes optional voice/audio/music code paths
 (streaming/seek/gapless scheduling, processing and opt-in overlapping crossfade, music
 framework, metadata/source providers) and aligns package versions while preserving the existing
 **87** benchmarks. Release verification checked **87/87 benchmark availability** on Windows

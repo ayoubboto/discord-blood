@@ -1,16 +1,17 @@
-## v0.21.0-preview release-candidate verification (Windows x86-64, Blood 0.0.30, offline)
+## v0.21.0-preview published pre-release verification (Windows x86-64, Blood 0.0.30, offline)
 
-> **Status:** `v0.21.0-preview` is the release candidate prepared for GitHub pre-release on Blood 0.0.30 and awaits owner approval; it is not yet merged, tagged or published. The previous published `v0.20.0-preview`, `v0.19.0-preview` and `v0.18.0-preview` pre-releases remain on Blood 0.0.30; the sections below remain the preserved published evidence for those releases.
+> **Status:** `v0.21.0-preview` is published as a GitHub pre-release on Blood 0.0.30 (published 2027-01-02). The previous published `v0.20.0-preview`, `v0.19.0-preview` and `v0.18.0-preview` pre-releases remain on Blood 0.0.30; the sections below remain the preserved published evidence for those releases. The original immutable tagged snapshot retains historical release-candidate wording in its files; current-main documentation records publication status.
 
 | Line | Unique tests | Pure/offline | Strict native | Notes |
 | --- | --- | --- | --- | --- |
 | Published `v0.20.0-preview` (baseline) | **1100** | **1078** | **22** | 89 new pure/offline tests over the 1011-test v0.19 baseline; 87 benchmarks preserved |
-| `v0.21.0-preview` release candidate | **1133** | **1111** | **22** | **33** new pure/offline tests over the 1100-test v0.20 baseline; **0** baseline tests removed; **87** benchmarks preserved; **1133/1133 unique tests passed** = **1111/1111 pure/offline** + **22/22 strict native** |
+| Published `v0.21.0-preview` | **1133** | **1111** | **22** | **33** new pure/offline tests over the 1100-test v0.20 baseline; **0** baseline tests removed; **87** benchmarks preserved; **1133/1133 unique tests passed** = **1111/1111 pure/offline** + **22/22 strict native** |
 
 ### Source inventory and accounting
 
 - **Inventory method:** listed the same CI package selectors and reconciled direct `test` declarations on the release tree: **1111 pure/offline + 22 strict native = 1133 unique tests**. The 33 new pure/offline tests cover streaming Ogg boundary repack/seek/cleanup, sample-accurate scheduling/gapless transitions, processing/crossfade paths, metadata extraction, bounded `AudioSourceProvider` handles/custom forwarding, playlists/queue persistence/restore authorization/search/history/shuffle/settings/inactivity/diagnostics, runtime overlap capacity, and release stress/cleanup cycles. No baseline tests were removed.
 - **Accurate result statement:** all **1133/1133 unique workspace tests passed** on the release tree under Blood 0.0.30 on Windows x86-64: **1111/1111 pure/offline** + **22/22 strict native**. Strict native execution used hash-verified official libdave 1.3.0 and libopus 1.6.1 (providers remain ignored local dependencies and are not committed or bundled) plus FFmpeg 9.0.1.
+- **Badge reconciliation:** `offline-tests-1111.svg` intentionally reports the **1111/1111 pure/offline** lane (same convention as the prior `offline-tests-1078.svg` badge); README alt text and this record state the combined **1133/1133 unique** total including **22/22 strict native** as `1111 pure/offline + 22 strict native = 1133 unique`. No published badge or asset was replaced.
 - **Per-package source declarations:** `apps/bdiscord` **900 pure**, `apps/bdiscord-voice` **148 pure** (+33 over v0.20's 115), `apps/hello` **17 pure**, `examples/music-bot` **7 pure**, `examples/music-bot-production` **27 pure + 1 strict native**, `examples/m52-help` **1 pure**, voice examples **6 pure** (commands 2, runtime 2, recovery 1, audio 1), provider packages **5 pure + 21 strict native** (`bdiscord-voice-dave` 1 pure + 6 native, `bdiscord-voice-opus` 2 pure + 8 native, `bdiscord-voice-ffmpeg` 1 pure + 1 native, `bdiscord-voice-interop` 1 pure + 1 native, `bdiscord-voice-workload` 5 native). **`examples/music-bot-core` contains zero direct test declarations**; all other apps/examples packages also contain zero direct test declarations. Totals: **1111 pure + 22 strict native = 1133 unique tests**.
 - **Isolated standalone bot accounting:** the isolated private standalone bot copy used for this verification contains **76** bot-owned tests; all **76/76** passed with check ok, 0 lint findings, build and offline demo exit 0. Earlier release records describing a 67-test copy are preserved as historical; the copy's private source is not included in release archives.
 
@@ -194,7 +195,7 @@
 
 ### Offline verification (no credentials)
 
-Run from the workspace root with Blood 0.0.30 (for the `v0.21.0-preview` release candidate or previous published `v0.20.0-preview`/`v0.19.0-preview`/`v0.18.0-preview`; `v0.17.0-preview` requires Blood 0.0.29) and a native linker toolchain:
+Run from the workspace root with Blood 0.0.30 (for the published `v0.21.0-preview` or previous published `v0.20.0-preview`/`v0.19.0-preview`/`v0.18.0-preview`; `v0.17.0-preview` requires Blood 0.0.29) and a native linker toolchain:
 
 ```sh
 blood check apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-bench

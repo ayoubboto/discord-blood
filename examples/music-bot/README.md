@@ -105,7 +105,7 @@ working encoder.
 
 ## Platform limits
 
-Verified offline on Windows x86-64 with Blood 0.0.30 for the v0.21.0-preview release candidate
+Verified offline on Windows x86-64 with Blood 0.0.30 for the published v0.21.0-preview pre-release
 (music-bot example **7/7** tests; production **27 pure + 1 strict native**;
 **1133/1133 unique tests passed** = **1111/1111 pure/offline** + **22/22 strict native**;
 **33** new pure/offline regression tests and **87/87** benchmark availability plus same-host
