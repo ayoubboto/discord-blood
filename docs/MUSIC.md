@@ -1,4 +1,6 @@
-# Offline music player, queue and controls (0.17.0 M5 + M5.7)
+# Offline music player, queue and controls (0.17.0 M5 + M5.7 + 0.21.0)
+
+> **v0.21.0 additions (unreleased):** playlists, queue persistence over existing `StateBackend` with source validation and explicit restore authorization, queue search/history pagination, restoreable shuffle, per-guild settings, paused/alone inactivity policy, extended permissions, consolidated diagnostics and processing/overlapping-crossfade integration are documented in [V021-AUDIO-PROCESSING.md](V021-AUDIO-PROCESSING.md), [V021-MUSIC.md](V021-MUSIC.md) and [V021-AUDIO-SOURCES.md](V021-AUDIO-SOURCES.md). See [V021-AUDIO-ENGINE.md](V021-AUDIO-ENGINE.md) for streaming Ogg boundary correction, seek priming/bounds, mid-repack configuration changes and gapless scheduling.
 
 `bdiscord_voice` now includes a bounded, deterministic music layer built on the M4.1 streaming
 engine: `MusicQueue`, `MusicTrack`, `MusicPlayer`, `MusicPlayerConfig`, `PlaybackSnapshot`,
@@ -124,12 +126,12 @@ See [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md) and [TESTING.md](TESTING.md).
   attempted.
 - **Multi-guild scaling:** `apps/bdiscord-voice-workload` measures 1/3/5/10/16 guilds with real
   libopus encode and controlled fake transports. Work scales with active guilds, pause isolation
-  holds, fairness spread stayed â‰¤60 ms in the measured runs, contexts opened==closed and final
+  holds, fairness spread stayed ≤60 ms in the measured runs, contexts opened==closed and final
   sessions/players/transport/UDP were 0. Provider-aware capacity is 31 players with official
   libopus (63 explicit contexts at worst-case 2 contexts/player); the 32nd join is rejected
   `Capacity` and leave recovers capacity without restart. Raw measurements:
   [workload-0.17.0-m6.json](workload-0.17.0-m6.json).
-- **Bounded resource stress:** 32 cycles Ã— 2 guilds exercise join/leave, player create/destroy,
+- **Bounded resource stress:** 32 cycles × 2 guilds exercise join/leave, player create/destroy,
   stream open/close, queue replace/clear, track switching, cancellation during buffering, source
   failures, provider context acquire/release, multi-guild playback and cleanup. Measured live
   RSS stayed flat after warm-up, cumulative heap allocation is reported separately (not live
