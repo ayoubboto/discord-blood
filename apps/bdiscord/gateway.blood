@@ -911,6 +911,8 @@ priv fn listen_loop_controlled_presence_bridge(bot: Client, token: str, seconds:
         }
     }
     stream.cancel_all()
+    let module_shutdown = bot.shutdown_modules()
+    if module_shutdown.failed > 0u64 { out.push("module shutdown hook failed\n") }
     if stopped {
         let _ = bot.log(LogLevel.Info, "gateway", "stopping", [("shard", "${bot.shard_id}")])
         let stopping_event = LifecycleEvent { phase: LifecyclePhase.Stopping, shard_id: bot.shard_id, shard_count: bot.shard_count }
@@ -1258,6 +1260,8 @@ priv fn listen_loop_effectful_controlled_presence_bridge(bot: Client, token: str
         }
     }
     stream.cancel_all()
+    let module_shutdown = bot.shutdown_modules()
+    if module_shutdown.failed > 0u64 { out.push("module shutdown hook failed\n") }
     if stopped {
         let _ = bot.log(LogLevel.Info, "gateway", "stopping", [("shard", "${bot.shard_id}")])
         let stopping_event = LifecycleEvent { phase: LifecyclePhase.Stopping, shard_id: bot.shard_id, shard_count: bot.shard_count }

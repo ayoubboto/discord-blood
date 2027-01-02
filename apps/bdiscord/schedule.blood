@@ -9,6 +9,8 @@ pub struct Reminder {
     pub text: str,
     pub due_ms: u64,
     pub repeat_ms: u64 = 0,
+    /// False while the owning module is disabled.
+    pub enabled: bool = true,
 }
 
 @derive(std.Eq, std.Show)
@@ -40,6 +42,7 @@ pub fn Schedule.tick(mut s: Schedule,now_ns: u64,jobs: std.sync.Channel<Delivery
     let finished: Vec<u64> = []
     for i in 0..s.items.len() {
         let item = s.items[i].clone()
+        if !item.enabled {continue}
         if now < item.due_ms {continue}
         let job = Delivery {path:"/channels/${item.channel}/messages",body:message_data_text(item.text),expires:now_ns+15_000_000_000}
         if jobs.try_send(move job).is_err() {break}
