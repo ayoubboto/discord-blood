@@ -204,6 +204,55 @@ test "v020 shared state identify budget coordinates buckets budget generation an
     SharedStateStore.close(move fresh)
 }
 
+test "v020 shared state rolling restart issuance is coordinator fenced and generation safe" {
+    let store = SharedStateStore.new()
+    let generic = store.lease_acquire("generic:lease", "coord-a", 100_000u64, 1_000u64)
+    assert generic.acquired
+    let wrong_role = store.rolling_restart_issue("generic:lease", "coord-a", generic.fence, 0u64, 2u64, 0u64, 1_000u64)
+    assert !wrong_role.issued && wrong_role.reason == "wrong_role" && wrong_role.generation == 0u64
+    let shard_role = store.lease_acquire_shard(0u64, 2u64, "coord-a", 100_000u64, 1_000u64)
+    assert shard_role.acquired
+    let wrong_role_shard = store.rolling_restart_issue("shard:0", "coord-a", shard_role.fence, 0u64, 2u64, 0u64, 1_000u64)
+    assert !wrong_role_shard.issued && wrong_role_shard.reason == "wrong_role" && wrong_role_shard.generation == 0u64
+    let coord = store.lease_acquire_coordinator("rolling:coordinator", "coord-a", 100u64, 1_000u64)
+    assert coord.acquired && coord.fence == 3u64
+    let issue1 = store.rolling_restart_issue("rolling:coordinator", "coord-a", coord.fence, 0u64, 2u64, 0u64, 1_000u64)
+    assert issue1.issued && issue1.generation == 1u64 && issue1.fence == coord.fence && issue1.reason == "issued"
+    let .Some(view0) = store.rolling_restart_issue_view(0u64) else { assert false; return }
+    assert view0.issued && view0.generation == 1u64 && view0.fence == coord.fence
+    let stale = store.rolling_restart_issue("rolling:coordinator", "coord-a", coord.fence, 1u64, 2u64, 0u64, 1_000u64)
+    assert !stale.issued && stale.reason == "stale_generation" && stale.generation == 1u64
+    let wrong_owner = store.rolling_restart_issue("rolling:coordinator", "coord-b", coord.fence, 1u64, 2u64, 1u64, 1_000u64)
+    assert !wrong_owner.issued && wrong_owner.reason == "stale_owner" && wrong_owner.generation == 1u64
+    let wrong_fence = store.rolling_restart_issue("rolling:coordinator", "coord-a", 99u64, 1u64, 2u64, 1u64, 1_000u64)
+    assert !wrong_fence.issued && wrong_fence.reason == "stale_owner" && wrong_fence.generation == 1u64
+    let invalid_lease = store.rolling_restart_issue("", "coord-a", coord.fence, 1u64, 2u64, 1u64, 1_000u64)
+    assert !invalid_lease.issued && invalid_lease.reason == "invalid_lease" && invalid_lease.generation == 1u64
+    let bad_shard = store.rolling_restart_issue("rolling:coordinator", "coord-a", coord.fence, 2u64, 2u64, 1u64, 1_000u64)
+    assert !bad_shard.issued && bad_shard.reason == "invalid_shard" && bad_shard.generation == 1u64
+    let expired = store.rolling_restart_issue("rolling:coordinator", "coord-a", coord.fence, 1u64, 2u64, 1u64, 1_100u64)
+    assert !expired.issued && expired.reason == "expired" && expired.generation == 1u64
+    assert store.rolling_restart_issue_view(1u64) is .None
+    let coord2 = store.lease_acquire_coordinator("rolling:coordinator", "coord-b", 100u64, 1_100u64)
+    assert coord2.acquired && coord2.fence == 4u64
+    let old_owner = store.rolling_restart_issue("rolling:coordinator", "coord-a", coord.fence, 1u64, 2u64, 1u64, 1_100u64)
+    assert !old_owner.issued && old_owner.reason == "stale_owner" && old_owner.generation == 1u64
+    let wrong_role2 = store.rolling_restart_issue("generic:lease", "coord-a", generic.fence, 1u64, 2u64, 1u64, 1_100u64)
+    assert !wrong_role2.issued && wrong_role2.reason == "wrong_role" && wrong_role2.generation == 1u64
+    let issue2 = store.rolling_restart_issue("rolling:coordinator", "coord-b", coord2.fence, 1u64, 2u64, 1u64, 1_100u64)
+    assert issue2.issued && issue2.generation == 2u64 && issue2.fence == coord2.fence
+    store.set_fault("unavailable")
+    let fault = store.rolling_restart_issue("rolling:coordinator", "coord-b", coord2.fence, 0u64, 2u64, 2u64, 1_100u64)
+    assert !fault.issued && fault.reason == "unavailable" && fault.generation == 2u64
+    store.set_fault("")
+    let .Some(view1) = store.rolling_restart_issue_view(1u64) else { assert false; return }
+    assert view1.generation == 2u64 && view1.issued
+    let diag = store.diagnostics_json(1_100u64)
+    assert diag.contains("\"generation\":2") && diag.contains("\"rolling_ops\"")
+    assert !diag.contains("coord-a") && !diag.contains("coord-b")
+    SharedStateStore.close(move store)
+}
+
 test "v020 shared state identify lease roles and shard assignments are enforced" {
     let store = SharedStateStore.new()
     let generic = store.lease_acquire("budget:coordinator", "coordinator-a", 60_000u64, 1_000u64)
@@ -347,6 +396,9 @@ test "v020 shared state provider service exposes the in-memory reference layer" 
         assert shard_lease.acquired
         let permit = SharedStateProvider.identify_reserve("shard:0", "worker-1", shard_lease.fence, 0u64, cfg.generation, 50u64)
         assert permit.granted && permit.generation == cfg.generation
+        let issue = SharedStateProvider.rolling_restart_issue("budget:coordinator", "worker-1", coord.fence, 0u64, 2u64, 0u64, 50u64)
+        assert issue.issued && issue.generation == 1u64
+        assert SharedStateProvider.rolling_restart_issue_view(0u64) is .Some(_)
         assert SharedStateProvider.identify_refresh("budget:coordinator", "worker-1", coord.fence, 3u64, 1_000u64, cfg.generation, 50u64)
         assert SharedStateProvider.state_cas("k", 0u64, "v", 0u64, 50u64).ok
         let got = SharedStateProvider.state_get("k", 50u64)

@@ -10,6 +10,7 @@ pub const SHARED_LEASE_MAX_OWNER_BYTES: u64 = 128u64;
 /// reclaimed before a new distinct lease is admitted.
 pub const SHARED_LEASE_MAX_RECORDS: u64 = 256u64;
 pub const SHARED_IDENTIFY_COOLDOWN_MS: u64 = 5_100u64;
+pub const SHARED_ROLLING_MAX_SHARDS: u64 = 64u64;
 pub const SHARED_LEASE_ROLE_COORDINATOR: str = "coordinator";
 pub const SHARED_LEASE_ROLE_SHARD: str = "shard";
 pub const SHARED_STATE_MAX_ENTRIES: u64 = 256u64;
@@ -80,6 +81,22 @@ pub fn LeaseGrant.json(g: LeaseGrant) -> str {
     "{\"acquired\":${if g.acquired { "true" } else { "false" }},\"fence\":${g.fence},\"expires_ms\":${g.expires_ms},\"reason\":${json_string(g.reason)}}"
 }
 
+/// Result of one coordinator-fenced rolling-restart issuance attempt.
+@derive(std.Eq, std.Show)
+pub struct RollingRestartIssue {
+    pub issued: bool = false,
+    pub shard_id: u64 = 0u64,
+    pub owner: str = "",
+    pub fence: u64 = 0u64,
+    pub generation: u64 = 0u64,
+    pub issued_ms: u64 = 0u64,
+    pub reason: str = "",
+}
+
+pub fn RollingRestartIssue.json(i: RollingRestartIssue) -> str {
+    "{\"issued\":${if i.issued { "true" } else { "false" }},\"shard_id\":${i.shard_id},\"owner\":${json_string(i.owner)},\"fence\":${i.fence},\"generation\":${i.generation},\"issued_ms\":${i.issued_ms},\"reason\":${json_string(i.reason)}}"
+}
+
 @derive(std.Eq, std.Show)
 pub struct SharedStateWrite {
     pub ok: bool = false,
@@ -123,10 +140,22 @@ priv struct SharedKvRecord {
     pub expires_ms: u64 = 0u64,
 }
 
+priv struct SharedRollingIssueRecord {
+    pub shard_id: u64 = 0u64,
+    pub owner: str = "",
+    pub fence: u64 = 0u64,
+    pub generation: u64 = 0u64,
+    pub issued_ms: u64 = 0u64,
+}
+
 priv struct SharedStateData {
     pub leases: Vec<SharedLeaseRecord> = [],
     pub identify: SharedIdentifyRecord = SharedIdentifyRecord {},
     pub kv: Vec<SharedKvRecord> = [],
+    pub rolling_issues: Vec<SharedRollingIssueRecord> = [],
+    pub rolling_generation: u64 = 0u64,
+    pub rolling_issued: u64 = 0u64,
+    pub rolling_issue_denied: u64 = 0u64,
     pub next_fence: u64 = 1u64,
     pub fault: str = "",
     pub lease_acquired: u64 = 0u64,
@@ -536,6 +565,68 @@ pub fn SharedStateStore.identify_reserve(
     })
 }
 
+priv fn ss_rolling_issue_index(d: SharedStateData, shard_id: u64) -> Option<u64> {
+    for i in 0..d.rolling_issues.len() {
+        if d.rolling_issues[i].shard_id == shard_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ss_rolling_reject(mut d: SharedStateData, shard_id: u64, owner: str, fence: u64, now_ms: u64, reason: str) -> RollingRestartIssue {
+    d.rolling_issue_denied += 1u64
+    RollingRestartIssue { shard_id: shard_id, owner: owner.clone(), fence: fence, generation: d.rolling_generation, issued_ms: now_ms, reason: reason.clone() }
+}
+
+/// Issues one rolling-restart authorization under a live coordinator-role lease. The caller must
+/// present the coordinator-role lease's owner/fence and exact current rolling issuance
+/// generation. Generic/shard leases are rejected as `wrong_role`. Provider faults,
+/// invalid/stale/expired leases, invalid shards, stale generations and capacity rejection fail
+/// closed without consuming or advancing issuance generation/records.
+pub fn SharedStateStore.rolling_restart_issue(
+    s: SharedStateStore,
+    lease_name: str,
+    owner: str,
+    fence: u64,
+    shard_id: u64,
+    shard_count: u64,
+    expected_generation: u64,
+    now_ms: u64,
+) -> RollingRestartIssue {
+    std.sync.Shared.with_mutex<SharedStateData, RollingRestartIssue>(s.state, |mut d: SharedStateData| -> RollingRestartIssue {
+        if d.fault.len() > 0u64 { return ss_rolling_reject(mut d, shard_id, owner, fence, now_ms, d.fault.clone()) }
+        if !ss_valid_name(lease_name) || !ss_valid_owner(owner) || fence == 0u64 { return ss_rolling_reject(mut d, shard_id, owner, fence, now_ms, "invalid_lease") }
+        let .Some(lease_idx) = ss_lease_index(d, lease_name) else { return ss_rolling_reject(mut d, shard_id, owner, fence, now_ms, "missing_lease") }
+        let rec = d.leases[lease_idx].clone()
+        if rec.role != SHARED_LEASE_ROLE_COORDINATOR { return ss_rolling_reject(mut d, shard_id, owner, fence, now_ms, "wrong_role") }
+        if rec.owner != owner || rec.fence != fence { return ss_rolling_reject(mut d, shard_id, owner, fence, now_ms, "stale_owner") }
+        if rec.expires_ms <= now_ms { return ss_rolling_reject(mut d, shard_id, owner, fence, now_ms, "expired") }
+        if shard_count == 0u64 || shard_count > SHARED_ROLLING_MAX_SHARDS || shard_id >= shard_count { return ss_rolling_reject(mut d, shard_id, owner, fence, now_ms, "invalid_shard") }
+        if expected_generation != d.rolling_generation { return ss_rolling_reject(mut d, shard_id, owner, fence, now_ms, "stale_generation") }
+        let existing = ss_rolling_issue_index(d, shard_id)
+        if existing is .None && d.rolling_issues.len() >= SHARED_ROLLING_MAX_SHARDS {
+            return ss_rolling_reject(mut d, shard_id, owner, fence, now_ms, "full")
+        }
+        let gen = d.rolling_generation + 1u64
+        d.rolling_generation = gen
+        if existing is .Some(idx) {
+            d.rolling_issues[idx] = SharedRollingIssueRecord { shard_id: shard_id, owner: owner.clone(), fence: fence, generation: gen, issued_ms: now_ms }
+        } else {
+            d.rolling_issues.push(SharedRollingIssueRecord { shard_id: shard_id, owner: owner.clone(), fence: fence, generation: gen, issued_ms: now_ms })
+        }
+        d.rolling_issued += 1u64
+        RollingRestartIssue { issued: true, shard_id: shard_id, owner: owner.clone(), fence: fence, generation: gen, issued_ms: now_ms, reason: "issued" }
+    })
+}
+
+pub fn SharedStateStore.rolling_restart_issue_view(s: SharedStateStore, shard_id: u64) -> Option<RollingRestartIssue> {
+    std.sync.Shared.with_mutex<SharedStateData, Option<RollingRestartIssue>>(s.state, |mut d: SharedStateData| -> Option<RollingRestartIssue> {
+        if d.fault.len() > 0u64 { return .None }
+        let .Some(idx) = ss_rolling_issue_index(d, shard_id) else { return .None }
+        let rec = d.rolling_issues[idx].clone()
+        .Some(RollingRestartIssue { issued: true, shard_id: rec.shard_id, owner: rec.owner, fence: rec.fence, generation: rec.generation, issued_ms: rec.issued_ms, reason: "issued" })
+    })
+}
+
 /// Scheduler leadership uses a dedicated lease with the same fencing and stale-owner rules.
 pub fn SharedStateStore.scheduler_acquire(s: SharedStateStore, owner: str, ttl_ms: u64, now_ms: u64) -> LeaseGrant {
     s.lease_acquire("__scheduler__", owner, ttl_ms, now_ms)
@@ -677,6 +768,7 @@ pub fn SharedStateStore.diagnostics_json(s: SharedStateStore, now_ms: u64) -> st
         out.push(",\"leases\":{\"live\":${live_leases},\"max\":${SHARED_LEASE_MAX_RECORDS},\"acquired\":${d.lease_acquired},\"renewed\":${d.lease_renewed},\"denied\":${d.lease_denied},\"stale_rejected\":${d.lease_stale_rejected}}")
         out.push(",\"identify\":${ss_identify_view(d.identify, now_ms).json()}")
         out.push(",\"identify_ops\":{\"reserved\":${d.identify_reserved},\"denied\":${d.identify_denied},\"configured\":${d.identify_configured},\"refreshed\":${d.identify_refreshed},\"control_denied\":${d.identify_control_denied}}")
+        out.push(",\"rolling_ops\":{\"generation\":${d.rolling_generation},\"issued\":${d.rolling_issued},\"denied\":${d.rolling_issue_denied}}")
         out.push(",\"kv\":{\"entries\":${d.kv.len()},\"puts\":${d.kv_puts},\"conflicts\":${d.kv_conflicts}}}")
         out
     })
@@ -695,6 +787,8 @@ pub shareable service SharedStateProvider {
     fn identify_refresh(lease_name: str, owner: str, fence: u64, remaining: u64, reset_after_ms: u64, expected_generation: u64, now_ms: u64) -> bool;
     fn identify_reserve(lease_name: str, owner: str, fence: u64, shard_index: u64, expected_generation: u64, now_ms: u64) -> IdentifyPermit;
     fn identify_view(now_ms: u64) -> IdentifyBudgetView;
+    fn rolling_restart_issue(lease_name: str, owner: str, fence: u64, shard_id: u64, shard_count: u64, expected_generation: u64, now_ms: u64) -> RollingRestartIssue;
+    fn rolling_restart_issue_view(shard_id: u64) -> Option<RollingRestartIssue>;
     fn scheduler_acquire(owner: str, ttl_ms: u64, now_ms: u64) -> LeaseGrant;
     fn scheduler_renew(owner: str, fence: u64, ttl_ms: u64, now_ms: u64) -> LeaseGrant;
     fn scheduler_release(owner: str, fence: u64) -> LeaseRelease;
@@ -720,6 +814,8 @@ pub layer SharedStateProvider.Memory(move store: SharedStateStore): SharedStateP
     fn identify_refresh(lease_name: str, owner: str, fence: u64, remaining: u64, reset_after_ms: u64, expected_generation: u64, now_ms: u64) -> bool { store.identify_refresh(lease_name, owner, fence, remaining, reset_after_ms, expected_generation, now_ms) }
     fn identify_reserve(lease_name: str, owner: str, fence: u64, shard_index: u64, expected_generation: u64, now_ms: u64) -> IdentifyPermit { store.identify_reserve(lease_name, owner, fence, shard_index, expected_generation, now_ms) }
     fn identify_view(now_ms: u64) -> IdentifyBudgetView { store.identify_view(now_ms) }
+    fn rolling_restart_issue(lease_name: str, owner: str, fence: u64, shard_id: u64, shard_count: u64, expected_generation: u64, now_ms: u64) -> RollingRestartIssue { store.rolling_restart_issue(lease_name, owner, fence, shard_id, shard_count, expected_generation, now_ms) }
+    fn rolling_restart_issue_view(shard_id: u64) -> Option<RollingRestartIssue> { store.rolling_restart_issue_view(shard_id) }
     fn scheduler_acquire(owner: str, ttl_ms: u64, now_ms: u64) -> LeaseGrant { store.scheduler_acquire(owner, ttl_ms, now_ms) }
     fn scheduler_renew(owner: str, fence: u64, ttl_ms: u64, now_ms: u64) -> LeaseGrant { store.scheduler_renew(owner, fence, ttl_ms, now_ms) }
     fn scheduler_release(owner: str, fence: u64) -> LeaseRelease { store.scheduler_release(owner, fence) }
