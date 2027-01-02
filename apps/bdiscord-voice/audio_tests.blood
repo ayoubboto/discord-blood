@@ -289,6 +289,8 @@ priv struct TestCodecState {
     capacity: u64 = 63u64,
     fail_open: bool = false,
     fail_decode_at: u64 = 0u64,
+    stateful_priming: bool = false,
+    primed_handles: Vec<u64> = [],
 }
 
 priv fn test_codec_shutdown(move state: std.sync.Mutex<TestCodecState>) {
@@ -308,6 +310,8 @@ priv service TestCodecCtl {
     fn capacity() -> u64;
     fn fail_next_open();
     fn fail_decode_at(n: u64);
+    fn set_stateful_priming(on: bool);
+    fn primed_count() -> u64;
     fn opened() -> u64;
     fn closed() -> u64;
     fn active() -> u64;
@@ -344,6 +348,12 @@ priv layer TestAudioEncoder: AudioEncoder, AudioCodecContexts, TestCodecCtl {
     }
     fn contexts_close(handle: u64) {
         std.sync.Mutex.with<TestCodecState, ()>(state, |mut s: TestCodecState| {
+            for i in 0..s.primed_handles.len() {
+                if s.primed_handles[i] == handle {
+                    let _ = s.primed_handles.try_remove(i)
+                    break
+                }
+            }
             for i in 0..s.active.len() {
                 if s.active[i] == handle {
                     let _ = s.active.try_remove(i)
@@ -356,6 +366,12 @@ priv layer TestAudioEncoder: AudioEncoder, AudioCodecContexts, TestCodecCtl {
     fn contexts_reset(handle: u64) -> Result<(), PlaybackError> {
         std.sync.Mutex.with<TestCodecState, Result<(), PlaybackError>>(state, |mut s: TestCodecState| -> Result<(), PlaybackError> {
             if !test_codec_contains(s, handle) { return .Err(.InvalidState) }
+            for i in 0..s.primed_handles.len() {
+                if s.primed_handles[i] == handle {
+                    let _ = s.primed_handles.try_remove(i)
+                    break
+                }
+            }
             s.resets += 1u64
             .Ok(())
         })
@@ -372,7 +388,23 @@ priv layer TestAudioEncoder: AudioEncoder, AudioCodecContexts, TestCodecCtl {
             if !test_codec_contains(s, handle) { return .Err(.InvalidState) }
             s.decodes += 1u64
             if s.fail_decode_at != 0u64 && s.decodes == s.fail_decode_at { return .Err(.DecoderFailed) }
-            test_audio_decode(frame, frame_samples)
+            let pcm = match test_audio_decode(frame, frame_samples) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if s.stateful_priming {
+                // Deterministic stateful decoder model: a priming packet whose first PCM sample
+                // is marker 27499 arms the decoder handle; an unprimed target packet decodes to
+                // silence, so missing Ogg pre-skip/pre-roll priming is observable in output.
+                let marker = frame.len() >= 4u64 && std.bytes.load_i16_le(frame, 2u64) == 27499i16
+                let primed = false
+                for h in s.primed_handles.view_of() { if h == handle { primed = true } }
+                if marker {
+                    if !primed { s.primed_handles.push(handle) }
+                    return .Ok(pcm)
+                }
+                if !primed {
+                    for i in 0..pcm.len() { pcm[i] = 0i16 }
+                }
+            }
+            .Ok(pcm)
         })
     }
     fn name() -> str { "test-pcm" }
@@ -395,6 +427,8 @@ priv layer TestAudioEncoder: AudioEncoder, AudioCodecContexts, TestCodecCtl {
             s.capacity = 63u64
             s.fail_open = false
             s.fail_decode_at = 0u64
+            s.stateful_priming = false
+            s.primed_handles.clear()
         })
     }
     fn set_capacity(n: u64) {
@@ -409,6 +443,10 @@ priv layer TestAudioEncoder: AudioEncoder, AudioCodecContexts, TestCodecCtl {
     fn fail_decode_at(n: u64) {
         std.sync.Mutex.with<TestCodecState, ()>(state, |mut s: TestCodecState| { s.fail_decode_at = n })
     }
+    fn set_stateful_priming(on: bool) {
+        std.sync.Mutex.with<TestCodecState, ()>(state, |mut s: TestCodecState| { s.stateful_priming = on })
+    }
+    fn primed_count() -> u64 { std.sync.Mutex.with<TestCodecState, u64>(state, |mut s: TestCodecState| -> u64 { s.primed_handles.len() }) }
     fn opened() -> u64 { std.sync.Mutex.with<TestCodecState, u64>(state, |mut s: TestCodecState| -> u64 { s.opened }) }
     fn closed() -> u64 { std.sync.Mutex.with<TestCodecState, u64>(state, |mut s: TestCodecState| -> u64 { s.closed }) }
     fn active() -> u64 { std.sync.Mutex.with<TestCodecState, u64>(state, |mut s: TestCodecState| -> u64 { s.active.len() }) }
@@ -433,6 +471,8 @@ priv struct TestSinkState {
     fail_at: u64 = 0u64,
     states: Vec<PlaybackState> = [],
     due_times: Vec<u64> = [],
+    payloads: Vec<Vec<u8>> = [],
+    samples_seen: Vec<u32> = [],
 }
 
 priv service TestSinkCtl {
@@ -444,6 +484,9 @@ priv service TestSinkCtl {
     fn bytes() -> u64;
     fn state_count(state: PlaybackState) -> u64;
     fn due_times() -> Vec<u64>;
+    fn payload_at(index: u64) -> Vec<u8>;
+    fn samples_at(index: u64) -> u32;
+    fn payload_count() -> u64;
 }
 
 priv layer TestAudioSink: AudioSink, TestSinkCtl {
@@ -460,6 +503,10 @@ priv layer TestAudioSink: AudioSink, TestSinkCtl {
             s.accepted += 1u64
             s.bytes += frame.len()
             s.due_times.push(due_ms)
+            let copied: Vec<u8> = []
+            for b in frame { copied.push(b) }
+            s.payloads.push(copied)
+            s.samples_seen.push(samples)
             .Accepted
         })
     }
@@ -477,6 +524,8 @@ priv layer TestAudioSink: AudioSink, TestSinkCtl {
             s.fail_at = 0u64
             s.states.clear()
             s.due_times.clear()
+            s.payloads.clear()
+            s.samples_seen.clear()
         })
     }
     fn set_backpressure_every(n: u64) {
@@ -497,6 +546,21 @@ priv layer TestAudioSink: AudioSink, TestSinkCtl {
     }
     fn due_times() -> Vec<u64> {
         std.sync.Mutex.with<TestSinkState, Vec<u64>>(state, |mut s: TestSinkState| -> Vec<u64> { s.due_times.clone() })
+    }
+    fn payload_at(index: u64) -> Vec<u8> {
+        std.sync.Mutex.with<TestSinkState, Vec<u8>>(state, |mut s: TestSinkState| -> Vec<u8> {
+            if index >= s.payloads.len() { return [] }
+            s.payloads[index].clone()
+        })
+    }
+    fn samples_at(index: u64) -> u32 {
+        std.sync.Mutex.with<TestSinkState, u32>(state, |mut s: TestSinkState| -> u32 {
+            if index >= s.samples_seen.len() { return 0u32 }
+            s.samples_seen[index]
+        })
+    }
+    fn payload_count() -> u64 {
+        std.sync.Mutex.with<TestSinkState, u64>(state, |mut s: TestSinkState| -> u64 { s.payloads.len() })
     }
 }
 
@@ -1254,60 +1318,59 @@ test "M5.7 audio players fail predictably on codec context exhaustion and releas
     }
 }
 
-test "M5.7 partial-trim Ogg volume conversion fails closed across streaming and music players" {
+test "M5.7 partial-trim Ogg volume conversion repacks boundaries across streaming and music players" {
     provide { std.sys.MemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
         TestCodecCtl.reset()
         TestSinkCtl.reset()
-        // Two 480-sample packets encoded in the test encoder's decodable wire shape; the EOS
-        // granule trims the second boundary packet to 240 samples (metadata-trimmed).
-        let packet1: Vec<u8> = []
-        packet1.push_byte(0xAAu8)
-        packet1.push_byte(0x55u8)
-        for _ in 2..90u64 { packet1.push_byte(0u8) }
-        let packet2: Vec<u8> = []
-        packet2.push_byte(0xAAu8)
-        packet2.push_byte(0x55u8)
-        for _ in 2..90u64 { packet2.push_byte(1u8) }
+        // Two decodable 480-sample packets; the EOS granule trims the second boundary packet to
+        // 240 samples while pre-skip remains zero, so the playable result is exactly 720 samples.
+        let pcm1: Vec<i16> = []
+        let pcm2: Vec<i16> = []
+        for _ in 0..480u64 { pcm1.push(4000i16); pcm1.push(-4000i16); pcm2.push(6000i16); pcm2.push(-6000i16) }
+        let .Ok(ef1) = test_audio_encode(pcm1.view_of(), 480u32) else { assert false; return }
+        let .Ok(ef2) = test_audio_encode(pcm2.view_of(), 480u32) else { assert false; return }
         let trimmed_ogg: Vec<u8> = []
         trimmed_ogg.push_bytes(ogg_page_granule(55u32, 0u32, 0x02u8, 0u64, opus_head_packet(2u8, 0u16, 48000u32)).view_of())
         trimmed_ogg.push_bytes(ogg_page_granule(55u32, 1u32, 0x00u8, 0u64, opus_tags_packet()).view_of())
-        trimmed_ogg.push_bytes(ogg_page_granule(55u32, 2u32, 0x00u8, 480u64, packet1).view_of())
-        trimmed_ogg.push_bytes(ogg_page_granule(55u32, 3u32, 0x04u8, 720u64, packet2).view_of())
+        trimmed_ogg.push_bytes(ogg_page_granule(55u32, 2u32, 0x00u8, 480u64, ef1[0u64].bytes.clone()).view_of())
+        trimmed_ogg.push_bytes(ogg_page_granule(55u32, 3u32, 0x04u8, 720u64, ef2[0u64].bytes.clone()).view_of())
 
-        // Streaming player: partial boundary packet cannot be re-encoded per packet at volume != 1.
+        // Non-unity volume converts both full and partial boundary frames without failing.
         let sp = StreamingAudioPlayer.new(AudioPlayerConfig { volume: 0.5f32, max_frames_per_pump: 1u64 })
         assert sp.load_source(AudioSourceSpec.OggOpusBytes { bytes: trimmed_ogg.clone() }) is .Ok(_)
         assert sp.play(0u64) is .Ok(_)
         let first = sp.pump(0u64, .None)
-        assert first.frames_sent == 1u64 && sp.state() == PlaybackState.Playing
-        let failed = sp.pump(20u64, .None)
-        assert failed.state == PlaybackState.Failed && failed.frames_sent == 0u64 && !sp.loaded()
-        assert sp.metrics().frames_dropped >= 1u64
+        assert first.frames_sent == 1u64 && sp.state() == PlaybackState.Playing && sp.position_samples() == 480u64
+        let done = sp.pump(10u64, .None)
+        assert done.state == PlaybackState.Completed && done.frames_sent == 1u64 && sp.position_samples() == 720u64
+        assert sp.position_ms() == 15u64 && sp.metrics().frames_played == 2u64 && sp.metrics().frames_dropped == 0u64
         assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
 
         // Unity volume needs no re-encode and plays the metadata-trimmed frames.
+        TestSinkCtl.reset()
         let sp_unity = StreamingAudioPlayer.new(AudioPlayerConfig { volume: 1.0f32, max_frames_per_pump: 1u64 })
         assert sp_unity.load_source(AudioSourceSpec.OggOpusBytes { bytes: trimmed_ogg.clone() }) is .Ok(_)
         assert sp_unity.play(0u64) is .Ok(_)
         assert sp_unity.pump(0u64, .None).frames_sent == 1u64
-        let done = sp_unity.pump(20u64, .None)
-        assert done.state == PlaybackState.Completed && done.frames_sent == 1u64
+        let done_unity = sp_unity.pump(10u64, .None)
+        assert done_unity.state == PlaybackState.Completed && done_unity.frames_sent == 1u64 && sp_unity.position_samples() == 720u64
 
-        // MusicPlayer uses StreamingAudioPlayer: the valid first frame plays, then the trimmed
-        // boundary frame fails the track clearly with TrackFailed and no incorrect output.
+        // MusicPlayer uses StreamingAudioPlayer and completes the track cleanly at non-unity volume.
         let p = MusicPlayer.new(MusicPlayerConfig { volume: 0.5f32, audio: AudioPlayerConfig { max_frames_per_pump: 1u64 } }, "990")
         let track = MusicTrack { title: "partial-trim", source: AudioSourceSpec.OggOpusBytes { bytes: trimmed_ogg.clone() }, duration_ms: 15u64, seekable: true }
         assert p.play(track, 0u64) is .Ok(_)
         let _ = p.tick(0u64)
-        assert p.snapshot().metrics.frames_played == 1u64
-        let _ = p.tick(20u64)
+        assert p.snapshot().metrics.frames_played == 1u64 && p.position_samples() == 480u64
+        let _ = p.tick(10u64)
         let evs = p.take_events()
         let failed_events = 0u64
+        let ended_events = 0u64
         for e in evs.view_of() {
             if PlayerEvent.kind(e) == "track_failed" { failed_events += 1u64 }
+            if PlayerEvent.kind(e) == "track_ended" { ended_events += 1u64 }
         }
-        assert failed_events == 1u64
-        assert p.snapshot().metrics.frames_played == 1u64
+        assert failed_events == 0u64 && ended_events == 1u64
+        assert p.snapshot().metrics.frames_played == 2u64 && p.position_samples() == 720u64
         p.destroy(40u64)
         assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
     }
@@ -1376,5 +1439,36 @@ test "M6.1 StreamingAudioPlayer timing preserves original deadline lateness and 
         assert dues.len() == 4u64 && dues[3u64] == 60u64
         let _ = sp.stop(220u64)
         assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+    }
+}
+
+test "v0.21 AudioPlayer seek position and sample-accurate schedule" {
+    provide { TestAudioEncoder, TestAudioSink, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        let frames: Vec<OpusFrame> = []
+        let .Ok(f1) = OpusFrame.new([0xF8u8, 1u8], 480u32) else { assert false; return }
+        let .Ok(f2) = OpusFrame.new([0xF8u8, 2u8], 960u32) else { assert false; return }
+        let .Ok(f3) = OpusFrame.new([0xF8u8, 3u8], 1920u32) else { assert false; return }
+        frames.push(f1)
+        frames.push(f2)
+        frames.push(f3)
+        let .Ok(track) = AudioTrack.from_opus_frames(frames) else { assert false; return }
+        let p = AudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64 })
+        assert p.load(track) is .Ok(_)
+        assert p.position_samples() == 0u64 && p.position_ms() == 0u64
+        assert p.play(0u64) is .Ok(_)
+        assert p.pump(0u64, .None).frames_sent == 1u64
+        assert p.position_samples() == 480u64 && p.position_ms() == 10u64
+        // Seeking 15 ms advances to the next frame boundary at 30 ms (1440 samples).
+        assert p.seek(15u64, 20u64) is .Ok(_)
+        assert p.position_samples() == 1440u64 && p.position_ms() == 30u64
+        let r = p.pump(20u64, .None)
+        assert r.state == PlaybackState.Completed && r.frames_sent == 1u64
+        assert p.position_samples() == 3360u64 && p.position_ms() == 70u64
+        let dues = TestSinkCtl.due_times()
+        assert dues.len() == 2u64 && dues[0u64] == 0u64 && dues[1u64] == 20u64
+        assert p.seek(1000u64, 30u64) is .Err(PlaybackError.InvalidAudio)
+        assert p.seek(70u64, 40u64) is .Ok(_) && p.position_samples() == 3360u64 && p.state() == PlaybackState.Completed
+        p.destroy(50u64)
     }
 }

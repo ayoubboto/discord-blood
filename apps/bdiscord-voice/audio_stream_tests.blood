@@ -76,10 +76,17 @@ test "M4.1 streaming synthetic Ogg file and variable-duration in-memory sources"
             std.sys.Fs.write(path, ogg.clone()) catch { std.sys.IoError { .. } => { assert false; return } }
             let .Ok(oh) = AudioStreamProvider.open(AudioSourceSpec.ogg_opus_file(path)) else { assert false; return }
             let .Ok(oinfo) = AudioStreamProvider.info(oh) else { assert false; return }
-            assert oinfo.kind == "ogg_opus_file" && !oinfo.seekable
+            assert oinfo.kind == "ogg_opus_file" && oinfo.seekable && oinfo.duration_ms == 40u64 && oinfo.total_samples == 1920u64
             let .Ok(o1) = AudioStreamProvider.next_frames(oh, 8u64) else { assert false; return }
-            assert o1.frames.len() == 2u64 && o1.ended
-            assert AudioStreamProvider.seek(oh, 10u64) is .Err(PlaybackError.UnsupportedFormat)
+            assert o1.frames.len() == 2u64 && o1.ended && o1.start_samples == 0u64 && o1.position_ms == 40u64
+            assert AudioStreamProvider.seek(oh, 20u64) is .Ok(_)
+            let .Ok(o2) = AudioStreamProvider.next_frames(oh, 8u64) else { assert false; return }
+            assert o2.frames.len() == 1u64 && o2.ended && o2.start_samples == 960u64 && o2.position_ms == 40u64
+            assert AudioStreamProvider.seek(oh, 41u64) is .Err(PlaybackError.InvalidAudio)
+            // Seeking to exact end completes immediately without emitting frames.
+            assert AudioStreamProvider.seek(oh, 40u64) is .Ok(_)
+            let .Ok(oend) = AudioStreamProvider.next_frames(oh, 8u64) else { assert false; return }
+            assert oend.frames.len() == 0u64 && oend.ended && oend.start_samples == 1920u64
             AudioStreamProvider.close(oh)
             let trunc = "${dir}/trunc.ogg"
             let partial = std.slice.to_vec(ogg[0u64..40u64])
@@ -361,5 +368,295 @@ test "M5.7 stream provider slot limit and codec context exhaustion fail predicta
         for i in 1..handles.len() { AudioStreamProvider.close(handles[i]) }
         AudioStreamProvider.close(hnew)
         assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+    }
+}
+
+test "v0.21 streaming Ogg pre-skip final-granule volume repack seek and cleanup" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        let packets: Vec<Vec<u8>> = []
+        for k in 0..3u64 {
+            let pcm: Vec<i16> = []
+            let base = 2000i16 + k.to_i16() * 1000i16
+            for _ in 0..480u64 { pcm.push(base); pcm.push(-base) }
+            let .Ok(enc) = test_audio_encode(pcm.view_of(), 480u32) else { assert false; return }
+            packets.push(enc[0u64].bytes.clone())
+        }
+        // Three 480-sample packets, 300-sample pre-skip and a final granule at 1340:
+        // playable = 1340 - 300 = 1040 samples in effective 180 + 480 + 380 frames.
+        let ogg: Vec<u8> = []
+        ogg.push_bytes(ogg_page_granule(71u32, 0u32, 0x02u8, 0u64, opus_head_packet(2u8, 300u16, 48000u32)).view_of())
+        ogg.push_bytes(ogg_page_granule(71u32, 1u32, 0x00u8, 0u64, opus_tags_packet()).view_of())
+        ogg.push_bytes(ogg_page_granule(71u32, 2u32, 0x00u8, 480u64, packets[0u64].clone()).view_of())
+        ogg.push_bytes(ogg_page_granule(71u32, 3u32, 0x00u8, 960u64, packets[1u64].clone()).view_of())
+        ogg.push_bytes(ogg_page_granule(71u32, 4u32, 0x04u8, 1340u64, packets[2u64].clone()).view_of())
+
+        // Pre-skip entirely inside the first two packets produces a retained leading packet.
+        let lead_packets: Vec<Vec<u8>> = []
+        let lead_pcm: Vec<i16> = []
+        for _ in 0..480u64 { lead_pcm.push(3200i16); lead_pcm.push(-3200i16) }
+        let .Ok(le) = test_audio_encode(lead_pcm.view_of(), 480u32) else { assert false; return }
+        lead_packets.push(le[0u64].bytes.clone())
+        lead_packets.push(le[0u64].bytes.clone())
+        let lead_ogg: Vec<u8> = []
+        lead_ogg.push_bytes(ogg_page_granule(72u32, 0u32, 0x02u8, 0u64, opus_head_packet(2u8, 500u16, 48000u32)).view_of())
+        lead_ogg.push_bytes(ogg_page_granule(72u32, 1u32, 0x00u8, 0u64, opus_tags_packet()).view_of())
+        lead_ogg.push_bytes(ogg_page_granule(72u32, 2u32, 0x00u8, 480u64, lead_packets[0u64].clone()).view_of())
+        lead_ogg.push_bytes(ogg_page_granule(72u32, 3u32, 0x04u8, 960u64, lead_packets[1u64].clone()).view_of())
+
+        std.test.with_temp_dir("bdiscord-v021-ogg-", |dir| {
+            let path = "${dir}/trim.ogg"
+            let lead_path = "${dir}/lead.ogg"
+            std.sys.Fs.write(path, ogg.clone()) catch { std.sys.IoError { .. } => { assert false; return } }
+            std.sys.Fs.write(lead_path, lead_ogg.clone()) catch { std.sys.IoError { .. } => { assert false; return } }
+            let .Ok(h) = AudioStreamProvider.open(AudioSourceSpec.ogg_opus_file(path)) else { assert false; return }
+            let .Ok(info) = AudioStreamProvider.info(h) else { assert false; return }
+            assert info.seekable && info.total_samples == 1040u64 && info.duration_ms == 22u64
+            let .Ok(chunk) = AudioStreamProvider.next_frames(h, 8u64) else { assert false; return }
+            assert chunk.frames.len() == 3u64 && chunk.ended && chunk.start_samples == 0u64 && chunk.position_ms == 22u64
+            assert chunk.frames[0u64].samples == 180u32 && chunk.frames[0u64].trimmed && chunk.frames[0u64].trim_start == 300u32 && chunk.frames[0u64].trim_end == 480u32
+            assert chunk.frames[1u64].samples == 480u32 && !chunk.frames[1u64].trimmed
+            assert chunk.frames[2u64].samples == 380u32 && chunk.frames[2u64].trimmed && chunk.frames[2u64].trim_end == 380u32
+            AudioStreamProvider.close(h)
+            assert TestCodecCtl.active() == 0u64
+
+            let sp = StreamingAudioPlayer.new(AudioPlayerConfig { volume: 0.5f32, max_frames_per_pump: 4u64 })
+            assert sp.load_source(AudioSourceSpec.ogg_opus_file(path)) is .Ok(_)
+            assert sp.seekable() && sp.duration_ms() == 22u64
+            assert sp.play(0u64) is .Ok(_)
+            let r0 = sp.pump(0u64, .None)
+            assert r0.frames_sent == 1u64 && sp.state() == PlaybackState.Playing && sp.position_samples() == 960u64
+            assert sp.position_ms() == 20u64 && sp.metrics().frames_dropped == 0u64 && sp.codec_active()
+            // Seeking 10 ms lands on the next packet boundary (660 playable samples = 14 ms).
+            assert sp.seek(10u64, 25u64) is .Ok(_)
+            assert sp.position_samples() == 660u64 && sp.position_ms() == 14u64
+            let r1 = sp.pump(25u64, .None)
+            assert r1.state == PlaybackState.Completed && r1.frames_sent == 1u64
+            assert sp.position_samples() == 1040u64 && sp.position_ms() == 22u64 && sp.metrics().frames_played == 2u64
+            assert sp.metrics().frames_dropped == 0u64 && !sp.codec_active() && !sp.loaded()
+            assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+
+            // Leading pre-skip packet primes the decoder before the trimmed kept packet.
+            TestCodecCtl.reset()
+            TestSinkCtl.reset()
+            let sp2 = StreamingAudioPlayer.new(AudioPlayerConfig { volume: 0.5f32, max_frames_per_pump: 4u64 })
+            assert sp2.load_source(AudioSourceSpec.ogg_opus_file(lead_path)) is .Ok(_)
+            assert sp2.duration_ms() == 10u64
+            assert sp2.play(0u64) is .Ok(_)
+            let lr = sp2.pump(0u64, .None)
+            assert lr.state == PlaybackState.Completed && lr.frames_sent == 1u64
+            assert sp2.position_samples() == 460u64 && sp2.metrics().frames_dropped == 0u64
+            assert TestCodecCtl.decodes() == 2u64 && TestCodecCtl.encodes() == 1u64
+            assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+            let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => { assert false } }
+            let _ = std.sys.Fs.remove(lead_path) catch { std.sys.IoError { .. } => { assert false } }
+        })?;
+    }
+}
+
+test "v0.21 streaming queue bounds provider chunks and cleanup" {
+    provide { std.sys.MemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        let sp = StreamingAudioPlayer.new(AudioPlayerConfig { buffer_capacity_frames: 128u64, initial_buffer_frames: 4u64, max_frames_per_pump: 1u64 })
+        assert sp.load_source(AudioSourceSpec.synthetic(128u64 * 960u64, 440u32, 6000i16)) is .Ok(_)
+        // The initial pull is capped at 64 provider frames even when capacity is larger.
+        assert sp.buffered_frames() == STREAM_PLAYER_MAX_CHUNK_FRAMES
+        assert sp.play(0u64) is .Ok(_)
+        let r = sp.pump(0u64, .None)
+        assert r.frames_sent == 1u64 && sp.buffered_frames() <= 128u64
+        assert sp.metrics().buffer_high_water <= 128u64 && sp.metrics().buffer_high_water == 128u64
+        assert sp.buffered_bytes() <= 128u64 * 4096u64
+        let _ = sp.stop(20u64)
+        assert sp.buffered_frames() == 0u64 && sp.buffered_bytes() == 0u64
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+    }
+}
+
+priv fn v021_make_ogg_constant(value: i16, packet_count: u64, pre_skip: u16, final_granule: u64, serial: u32) -> Vec<u8> {
+    let packets: Vec<Vec<u8>> = []
+    for _ in 0..packet_count {
+        let pcm: Vec<i16> = []
+        for _ in 0..480u64 { pcm.push(value); pcm.push(value) }
+        let .Ok(enc) = test_audio_encode(pcm.view_of(), 480u32) else { return [] }
+        packets.push(enc[0u64].bytes.clone())
+    }
+    let ogg: Vec<u8> = []
+    ogg.push_bytes(ogg_page_granule(serial, 0u32, 0x02u8, 0u64, opus_head_packet(2u8, pre_skip, 48000u32)).view_of())
+    ogg.push_bytes(ogg_page_granule(serial, 1u32, 0x00u8, 0u64, opus_tags_packet()).view_of())
+    let seq = 2u32
+    for i in 0..packet_count {
+        let flag = if i + 1u64 == packet_count { 0x04u8 } else { 0x00u8 }
+        let granule = if i + 1u64 == packet_count { final_granule } else { (i + 1u64) * 480u64 }
+        ogg.push_bytes(ogg_page_granule(serial, seq, flag, granule, packets[i].clone()).view_of())
+        seq += 1u32
+    }
+    ogg
+}
+
+priv fn v021_make_ogg_trimmed_value(value: i16, serial: u32) -> Vec<u8> {
+    // Four 480-sample packets, 100-sample pre-skip, final granule 1800:
+    // playable frames are 380 + 480 + 480 + 360 = 1700 samples.
+    v021_make_ogg_constant(value, 4u64, 100u16, 1800u64, serial)
+}
+
+test "v0.21 F1 Ogg file seek preserves bounded pre-skip priming for stateful decoder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        TestCodecCtl.set_stateful_priming(true)
+        // Build four packets: p0 is a pre-skip priming packet (marker 27499), p1/p2/p3 carry
+        // target values 2000/3000/4000. Ten ms seek lands on p3 after skipping p1/p2.
+        let packets: Vec<Vec<u8>> = []
+        let values: Vec<i16> = [27499i16, 2000i16, 3000i16, 4000i16]
+        for v in values {
+            let pcm: Vec<i16> = []
+            for _ in 0..480u64 { pcm.push(v); pcm.push(v) }
+            let .Ok(enc) = test_audio_encode(pcm.view_of(), 480u32) else { assert false; return }
+            packets.push(enc[0u64].bytes.clone())
+        }
+        let ogg: Vec<u8> = []
+        ogg.push_bytes(ogg_page_granule(73u32, 0u32, 0x02u8, 0u64, opus_head_packet(2u8, 500u16, 48000u32)).view_of())
+        ogg.push_bytes(ogg_page_granule(73u32, 1u32, 0x00u8, 0u64, opus_tags_packet()).view_of())
+        ogg.push_bytes(ogg_page_granule(73u32, 2u32, 0x00u8, 480u64, packets[0u64].clone()).view_of())
+        ogg.push_bytes(ogg_page_granule(73u32, 3u32, 0x00u8, 960u64, packets[1u64].clone()).view_of())
+        ogg.push_bytes(ogg_page_granule(73u32, 4u32, 0x00u8, 1440u64, packets[2u64].clone()).view_of())
+        ogg.push_bytes(ogg_page_granule(73u32, 5u32, 0x04u8, 1920u64, packets[3u64].clone()).view_of())
+        std.test.with_temp_dir("bdiscord-v021-f1-", |dir| {
+            let path = "${dir}/primed.ogg"
+            std.sys.Fs.write(path, ogg.clone()) catch { std.sys.IoError { .. } => { assert false; return } }
+            let sp = StreamingAudioPlayer.new(AudioPlayerConfig { volume: 0.5f32, max_frames_per_pump: 4u64 })
+            assert sp.load_source(AudioSourceSpec.ogg_opus_file(path)) is .Ok(_)
+            assert sp.duration_ms() == 30u64
+            assert sp.play(0u64) is .Ok(_)
+            // Seeking 10 ms returns p3 at playable sample 940, primed by p0/p1/p2 pre-roll.
+            assert sp.seek(10u64, 10u64) is .Ok(_)
+            assert sp.position_samples() == 940u64 && sp.position_ms() == 20u64
+            assert TestCodecCtl.primed_count() == 0u64
+            let r = sp.pump(10u64, .None)
+            assert r.state == PlaybackState.Completed && r.frames_sent == 1u64
+            assert sp.position_samples() == 1420u64 && sp.position_ms() == 30u64
+            assert sp.metrics().frames_dropped == 0u64
+            // Four decodes: three pre-roll packets (including the pre-skip marker) + p3 target.
+            assert TestCodecCtl.decodes() == 4u64 && TestCodecCtl.encodes() == 1u64
+            let .Ok(out) = test_audio_decode(TestSinkCtl.payload_at(0u64).view_of(), 480u32) else { assert false; return }
+            assert out.len() == 960u64 && out[0u64] == 2000i16 && out[1u64] == 2000i16
+            assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+            let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => { assert false } }
+        })?;
+    }
+}
+
+test "v0.21 F2 mid-repack volume changes preserve samples and apply new config" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ogg = v021_make_ogg_trimmed_value(4000i16, 74u32)
+        std.test.with_temp_dir("bdiscord-v021-f2-", |dir| {
+            let path = "${dir}/repack.ogg"
+            std.sys.Fs.write(path, ogg.clone()) catch { std.sys.IoError { .. } => { assert false; return } }
+
+            // Volume change mid-repack: first chunk scaled by 0.5, remaining samples under 1.0.
+            TestCodecCtl.reset()
+            TestSinkCtl.reset()
+            let sp = StreamingAudioPlayer.new(AudioPlayerConfig { volume: 0.5f32, max_frames_per_pump: 1u64, max_catchup_ms: 200u64 })
+            assert sp.load_source(AudioSourceSpec.ogg_opus_file(path)) is .Ok(_)
+            assert sp.play(0u64) is .Ok(_)
+            assert sp.pump(0u64, .None).frames_sent == 1u64
+            assert sp.position_samples() == 960u64 && sp.codec_active()
+            let .Ok(first) = test_audio_decode(TestSinkCtl.payload_at(0u64).view_of(), 960u32) else { assert false; return }
+            assert first[0u64] == 2000i16 && first[1u64] == 2000i16
+            assert sp.set_volume(1.0f32) is .Ok(_)
+            assert sp.position_samples() == 960u64
+            let r = sp.pump(20u64, .None)
+            assert r.state == PlaybackState.Completed && r.frames_sent == 1u64
+            assert sp.position_samples() == 1700u64
+            assert sp.metrics().frames_played == 2u64 && sp.metrics().frames_dropped == 0u64
+            let .Ok(second) = test_audio_decode(TestSinkCtl.payload_at(1u64).view_of(), 740u32) else { assert false; return }
+            assert second.len() == 1480u64 && second[0u64] == 4000i16 && second[1u64] == 4000i16
+            assert TestSinkCtl.samples_at(0u64) == 960u32 && TestSinkCtl.samples_at(1u64) == 740u32
+            assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+            let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => { assert false } }
+        })?;
+    }
+}
+
+test "v0.21 F3 bounded Ogg metadata probe accepts bounded files and rejects byte/time limits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, TestAudioEncoder, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ogg = v021_make_ogg_trimmed_value(4000i16, 75u32)
+        std.test.with_temp_dir("bdiscord-v021-f3-", |dir| {
+            let path = "${dir}/probe.ogg"
+            std.sys.Fs.write(path, ogg.clone()) catch { std.sys.IoError { .. } => { assert false; return } }
+            let open1: Result<std.os.Fd, PlaybackError> = try { .Ok(std.sys.Fs.open(path, .Read)?) } catch { std.sys.IoError { .. } => .Err(.Io) }
+            let .Ok(fd1) = open1 else { assert false; return }
+            let slot1 = StreamSlot { fd: .Some(fd1), file_len: ogg.len(), file_path: path.clone(), kind: "ogg_opus_file" }
+            assert stream_ogg_ensure_metadata_bounded(mut slot1, ogg.len() - 1u64, 1_000u64) is .Err(PlaybackError.BufferFull)
+            stream_dispose_slot(move slot1)
+            let open2: Result<std.os.Fd, PlaybackError> = try { .Ok(std.sys.Fs.open(path, .Read)?) } catch { std.sys.IoError { .. } => .Err(.Io) }
+            let .Ok(fd2) = open2 else { assert false; return }
+            let slot2 = StreamSlot { fd: .Some(fd2), file_len: ogg.len(), file_path: path.clone(), kind: "ogg_opus_file" }
+            assert stream_ogg_ensure_metadata_bounded(mut slot2, ogg.len(), 0u64) is .Err(PlaybackError.TimedOut)
+            stream_dispose_slot(move slot2)
+            let open3: Result<std.os.Fd, PlaybackError> = try { .Ok(std.sys.Fs.open(path, .Read)?) } catch { std.sys.IoError { .. } => .Err(.Io) }
+            let .Ok(fd3) = open3 else { assert false; return }
+            let slot3 = StreamSlot { fd: .Some(fd3), file_len: ogg.len(), file_path: path.clone(), kind: "ogg_opus_file" }
+            assert stream_ogg_ensure_metadata_bounded(mut slot3, ogg.len(), 1_000u64) is .Ok(_)
+            assert slot3.seekable && slot3.out_total_frames == 1700u64 && slot3.duration_ms == 35u64
+            stream_dispose_slot(move slot3)
+            // Provider info outside the global mutex publishes the same bounded scan result.
+            let .Ok(h) = AudioStreamProvider.open(AudioSourceSpec.ogg_opus_file(path)) else { assert false; return }
+            let .Ok(info) = AudioStreamProvider.info(h) else { assert false; return }
+            assert info.seekable && info.total_samples == 1700u64 && info.duration_ms == 35u64
+            AudioStreamProvider.close(h)
+            let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => { assert false } }
+        })?;
+    }
+}
+
+test "v0.21 F5 streaming set_volume unity closes codec and restores fast path" {
+    provide { std.sys.MemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        let pcm: Vec<i16> = []
+        for _ in 0..1920u64 { pcm.push(4000i16); pcm.push(4000i16) }
+        let .Ok(frames) = test_audio_encode(pcm.view_of(), 960u32) else { assert false; return }
+        let sp = StreamingAudioPlayer.new(AudioPlayerConfig { volume: 0.5f32, max_frames_per_pump: 1u64 })
+        assert sp.load_source(AudioSourceSpec.OpusFrames { frames }) is .Ok(_)
+        assert sp.play(0u64) is .Ok(_)
+        assert sp.pump(0u64, .None).frames_sent == 1u64 && sp.codec_active()
+        assert TestCodecCtl.active() == 1u64
+        assert sp.set_volume(1.0f32) is .Ok(_)
+        assert !sp.codec_active() && TestCodecCtl.active() == 0u64
+        let r = sp.pump(20u64, .None)
+        assert r.state == PlaybackState.Completed && r.frames_sent == 1u64 && !sp.codec_active()
+        let .Ok(second) = test_audio_decode(TestSinkCtl.payload_at(1u64).view_of(), 960u32) else { assert false; return }
+        assert second[0u64] == 4000i16
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == 1u64 && TestCodecCtl.closed() == 1u64
+    }
+}
+
+test "v0.21 streaming sample-accurate scheduling avoids fractional frame drift" {
+    provide { std.sys.MemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestSinkCtl.reset()
+        let frames: Vec<OpusFrame> = []
+        for i in 0..3u64 {
+            let .Ok(f) = OpusFrame.new([0xF8u8, i.to_u8()], 648u32) else { assert false; return }
+            frames.push(f)
+        }
+        let p = StreamingAudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64, max_catchup_ms: 200u64 })
+        assert p.load_source(AudioSourceSpec.OpusFrames { frames }) is .Ok(_)
+        assert p.duration_ms() == 41u64
+        assert p.play(0u64) is .Ok(_)
+        assert p.pump(0u64, .None).frames_sent == 1u64
+        assert p.pump(13u64, .None).frames_sent == 0u64
+        assert p.pump(14u64, .None).frames_sent == 1u64
+        assert p.pump(26u64, .None).frames_sent == 0u64
+        let r = p.pump(27u64, .None)
+        assert r.state == PlaybackState.Completed && r.frames_sent == 1u64
+        // Cumulative 648-sample frames fall at 0, 13.5 and 27 ms; rounding the cumulative
+        // position yields 0, 14 and 27 ms rather than drifting by one millisecond per frame.
+        assert p.metrics().scheduled_ms == 41u64 && p.position_samples() == 1944u64 && p.position_ms() == 41u64
+        let dues = TestSinkCtl.due_times()
+        assert dues.len() == 3u64 && dues[0u64] == 0u64 && dues[1u64] == 14u64 && dues[2u64] == 27u64
+        assert p.metrics().late_frames == 0u64 && p.metrics().overruns == 0u64
     }
 }

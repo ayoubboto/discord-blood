@@ -44,6 +44,7 @@ pub enum PlaybackError {
     TransportFailed,
     InvalidVolume,
     Io,
+    TimedOut,
 }
 
 pub fn PlaybackError.name(e: PlaybackError) -> str {
@@ -61,6 +62,7 @@ pub fn PlaybackError.name(e: PlaybackError) -> str {
         .TransportFailed => "transport_failed",
         .InvalidVolume => "invalid_volume",
         .Io => "io",
+        .TimedOut => "timed_out",
     }
 }
 
@@ -79,6 +81,7 @@ pub fn PlaybackError.message(e: PlaybackError) -> str {
         .TransportFailed => "voice media transport failed",
         .InvalidVolume => "volume must be between 0.0 and 2.0",
         .Io => "audio input/output failed",
+        .TimedOut => "audio source operation timed out",
     }
 }
 
@@ -136,9 +139,15 @@ pub struct OpusFrame {
     pub bytes: Vec<u8> = [],
     pub samples: u32 = DEFAULT_OPUS_FRAME_SAMPLES,
     /// True when `samples` is a metadata-trimmed subset of the packet's decoded duration
-    /// (for example an Ogg Opus pre-skip/final-granule boundary packet). Such frames cannot be
-    /// volume-re-encoded one packet at a time without changing packet duration.
+    /// (for example an Ogg Opus pre-skip/final-granule boundary packet).
     pub trimmed: bool = false,
+    /// Inclusive start sample offset into the decoded packet (Ogg Opus pre-skip boundary).
+    pub trim_start: u32 = 0u32,
+    /// Exclusive end sample offset into the decoded packet; 0 means the full decoded packet.
+    pub trim_end: u32 = 0u32,
+    /// Decoder priming packets that precede this frame (Ogg packets dropped before pre-skip).
+    /// Streaming volume conversion decodes these once before the first trimmed frame.
+    pub leading_packets: Vec<Vec<u8>> = [],
 }
 
 pub fn OpusFrame.new(move bytes: Vec<u8>, samples: u32) -> Result<OpusFrame, PlaybackError> {
@@ -554,6 +563,8 @@ pub fn parse_ogg_opus_limited(bytes: [u8], max_bytes: u64, max_frames: u64, max_
             kept.samples = effective
             if trim_start != 0u32 || trim_end != original_samples {
                 kept.trimmed = true
+                kept.trim_start = trim_start
+                kept.trim_end = trim_end
             }
             trim_starts.push(trim_start)
             trim_ends.push(trim_end)
@@ -563,6 +574,11 @@ pub fn parse_ogg_opus_limited(bytes: [u8], max_bytes: u64, max_frames: u64, max_
         }
     }
     if trimmed.len() == 0u64 { return .Err(.InvalidAudio) }
+    if leading.len() > 0u64 {
+        let priming: Vec<Vec<u8>> = []
+        for lf in leading.view_of() { priming.push(lf.bytes.clone()) }
+        trimmed[0u64].leading_packets = priming
+    }
     let playable = final_granule - pre_skip.to_u64()
     .Ok(OggOpusClip {
         frames: trimmed, pre_skip, channels, input_sample_rate: input_rate,
@@ -907,8 +923,18 @@ pub fn AudioTrack.apply_volume_with_context(mut track: AudioTrack, volume: f32, 
             .Err(e) => return .Err(e),
         }
         if encoded.len() == 0u64 { return .Err(.EncoderFailed) }
+        let expected_samples = playable.len() / 2u64
         let total = 0u64
         for f in encoded.view_of() { total += f.samples.to_u64() }
+        if total > expected_samples && encoded.len() > 0u64 {
+            // A fixed-frame encoder pads the final frame with silence; keep the exact playable
+            // sample duration in metadata so scheduling and position stay accurate.
+            let excess = total - expected_samples
+            let last = encoded.len() - 1u64
+            if excess >= encoded[last].samples.to_u64() { return .Err(.EncoderFailed) }
+            encoded[last].samples -= excess.to_u32()
+            total = expected_samples
+        }
         track.frames = encoded
         track.total_samples = total
         track.duration_ms = (total * 1000u64 + 24000u64) / 48000u64
@@ -959,6 +985,14 @@ pub fn AudioTrack.apply_volume(mut track: AudioTrack, volume: f32) -> Result<(),
         if track.frame_trim_starts.len() != track.frames.len() || track.frame_trim_ends.len() != track.frames.len() {
             return .Err(.InvalidAudio)
         }
+        // Prime stateful decoder output with packets dropped before Ogg pre-skip.
+        for lf in track.leading_frames.view_of() {
+            let .Ok(ls) = opus_packet_samples(lf.bytes.view_of()) else { return .Err(.InvalidAudio) }
+            match AudioEncoder.decode_opus_48k_stereo(lf.bytes.view_of(), ls) {
+                .Ok(_) => (),
+                .Err(_) => return .Err(.DecoderFailed),
+            }
+        }
         let playable: Vec<i16> = []
         for i in 0..track.frames.len() {
             let frame = track.frames[i]
@@ -982,8 +1016,16 @@ pub fn AudioTrack.apply_volume(mut track: AudioTrack, volume: f32) -> Result<(),
             .Err(e) => return .Err(e),
         }
         if encoded.len() == 0u64 { return .Err(.EncoderFailed) }
+        let expected_samples = playable.len() / 2u64
         let total = 0u64
         for f in encoded.view_of() { total += f.samples.to_u64() }
+        if total > expected_samples && encoded.len() > 0u64 {
+            let excess = total - expected_samples
+            let last = encoded.len() - 1u64
+            if excess >= encoded[last].samples.to_u64() { return .Err(.EncoderFailed) }
+            encoded[last].samples -= excess.to_u32()
+            total = expected_samples
+        }
         track.frames = encoded
         track.total_samples = total
         track.duration_ms = (total * 1000u64 + 24000u64) / 48000u64

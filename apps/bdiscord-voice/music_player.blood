@@ -18,6 +18,8 @@ pub struct MusicPlayerConfig {
     pub idle_timeout_ms: u64 = DEFAULT_MUSIC_IDLE_TIMEOUT_MS,
     pub auto_disconnect_idle: bool = true,
     pub max_consecutive_failures: u64 = DEFAULT_MUSIC_MAX_FAILURES,
+    /// Keep automatic track transitions aligned to the prior track's exact end boundary.
+    pub gapless_transitions: bool = true,
 }
 
 pub fn MusicPlayerConfig.default() -> MusicPlayerConfig { MusicPlayerConfig {} }
@@ -91,6 +93,8 @@ pub struct MusicPlayer {
     priv last_error: str = "",
     priv resume_after_reconnect: bool = false,
     priv voice_lost_at_ms: Option<u64> = .None,
+    priv pending_gapless_due_ms: Option<u64> = .None,
+    priv gapless_transitions: u64 = 0u64,
     priv events: Vec<PlayerEvent> = [],
 }
 
@@ -140,8 +144,9 @@ pub fn MusicPlayer.new(config: MusicPlayerConfig, guild_id: str) -> MusicPlayer 
     let q = MusicQueue.new(cfg.queue_limit, cfg.history_limit)
     q.set_source_limit(cfg.max_queue_source_bytes)
     q.set_shuffle_seed(cfg.shuffle_seed)
-    let engine = StreamingAudioPlayer.new(cfg.audio)
-    let _ = engine.set_volume(cfg.volume)
+    let engine_cfg = cfg.audio
+    engine_cfg.volume = cfg.volume
+    let engine = StreamingAudioPlayer.new(engine_cfg)
     let initial_volume = cfg.volume
     let initial_repeat = cfg.repeat_mode
     MusicPlayer {
@@ -152,7 +157,7 @@ pub fn MusicPlayer.new(config: MusicPlayerConfig, guild_id: str) -> MusicPlayer 
 }
 
 pub fn MusicPlayer.guild_id(p: MusicPlayer) -> str { p.guild_id.clone() }
-pub fn MusicPlayer.config(p: MusicPlayer) -> MusicPlayerConfig { p.config }
+pub fn MusicPlayer.config(p: MusicPlayer) -> MusicPlayerConfig { p.config.clone() }
 pub fn MusicPlayer.state(p: MusicPlayer) -> PlaybackState { p.state }
 pub fn MusicPlayer.volume(p: MusicPlayer) -> f32 { p.volume }
 pub fn MusicPlayer.repeat_mode(p: MusicPlayer) -> RepeatMode { p.repeat_mode }
@@ -175,6 +180,8 @@ pub fn MusicPlayer.duration_ms(p: MusicPlayer) -> u64 {
     }
 }
 pub fn MusicPlayer.position_ms(p: MusicPlayer) -> u64 { p.engine.position_ms() }
+pub fn MusicPlayer.position_samples(p: MusicPlayer) -> u64 { p.engine.position_samples() }
+pub fn MusicPlayer.gapless_transition_count(p: MusicPlayer) -> u64 { p.gapless_transitions }
 
 pub fn MusicPlayer.take_events(mut p: MusicPlayer) -> Vec<PlayerEvent> {
     let old = std.mem.replace(mut p.events, [])
@@ -282,13 +289,14 @@ pub fn MusicPlayer.clear_queue(mut p: MusicPlayer, now_ms: u64) -> u64 needs { A
     p.state = .Stopped
     p.resume_after_reconnect = false
     p.voice_lost_at_ms = .None
+    p.pending_gapless_due_ms = .None
     p.idle_since_ms = .Some(now_ms)
     n
 }
 
 pub fn MusicPlayer.set_volume(mut p: MusicPlayer, volume: f32) -> Result<(), PlayerError> {
     if !(volume >= 0.0f32 && volume <= 2.0f32) { return .Err(.InvalidVolume) }
-    match p.engine.set_volume(volume) {
+    match p.engine.set_volume_deferred(volume) {
         .Ok(_) => (),
         .Err(_) => return .Err(.InvalidVolume),
     }
@@ -319,6 +327,7 @@ priv fn music_map_audio_error(e: PlaybackError) -> PlayerError {
 }
 
 priv fn music_start_current(mut p: MusicPlayer, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
+    let transition_due = std.mem.take(mut p.pending_gapless_due_ms)
     let .Some(track) = p.queue.current() else { return .Err(.QueueEmpty) }
     if MusicTrack.validate(track) is .Err(_) {
         p.last_error = PlayerError.name(.InvalidTrack)
@@ -354,6 +363,13 @@ priv fn music_start_current(mut p: MusicPlayer, now_ms: u64) -> Result<MusicTrac
             })
             return .Err(pe)
         },
+    }
+    match transition_due {
+        .Some(due) => {
+            p.engine.set_next_due_ms(due)
+            p.gapless_transitions += 1u64
+        },
+        .None => (),
     }
     p.state = .Playing
     p.consecutive_failures = 0u64
@@ -497,6 +513,7 @@ pub fn MusicPlayer.stop(mut p: MusicPlayer, now_ms: u64) -> Result<(), PlayerErr
     p.state = .Stopped
     p.resume_after_reconnect = false
     p.voice_lost_at_ms = .None
+    p.pending_gapless_due_ms = .None
     p.consecutive_failures = 0u64
     p.idle_since_ms = .Some(now_ms)
     if had_current { music_emit(mut p, PlayerEvent.QueueFinished { guild_id: p.guild_id.clone() }) }
@@ -564,12 +581,15 @@ priv fn music_finish_queue(mut p: MusicPlayer, now_ms: u64) {
     p.idle_since_ms = .Some(now_ms)
     p.resume_after_reconnect = false
     p.voice_lost_at_ms = .None
+    p.pending_gapless_due_ms = .None
     music_emit(mut p, PlayerEvent.QueueFinished { guild_id: p.guild_id.clone() })
 }
 
 priv fn music_on_engine_completed(mut p: MusicPlayer, now_ms: u64) -> Result<(), PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
     let .Some(cur) = p.queue.current() else { music_finish_queue(mut p, now_ms); return .Ok(()) }
     music_emit(mut p, PlayerEvent.TrackEnded { guild_id: p.guild_id.clone(), track_id: cur.id.clone(), title: cur.title.clone() })
+    let end_due = p.engine.next_due_ms()
+    if p.config.gapless_transitions { p.pending_gapless_due_ms = .Some(end_due) }
     p.engine.stop(now_ms)
     p.engine.destroy()
     match p.repeat_mode {

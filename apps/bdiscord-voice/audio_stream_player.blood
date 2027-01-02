@@ -8,6 +8,19 @@ namespace bdiscord_voice;
 
 pub const STREAM_PLAYER_DEFAULT_TICK_MS: u64 = 5u64;
 pub const STREAM_PLAYER_DEFAULT_MAX_RUNTIME_MS: u64 = 3_600_000u64;
+/// Built-in and provider chunks are requested in bounded units; callers may configure a larger
+/// player queue, but each refill pull remains bounded by this provider chunk cap.
+pub const STREAM_PLAYER_MAX_CHUNK_FRAMES: u64 = 64u64;
+/// Reference frame duration used when repacking trimmed Ogg Opus boundaries at non-unity volume.
+pub const STREAM_PLAYER_REPACK_FRAME_SAMPLES: u32 = 960u32;
+
+priv struct PreparedOutput {
+    frame: OpusFrame = OpusFrame {},
+    repack: bool = false,
+    raw_pcm: Vec<i16> = [],
+    start_sample: u64 = 0u64,
+    flush_partial: bool = false,
+}
 
 pub struct StreamingAudioPlayer {
     priv config: AudioPlayerConfig = AudioPlayerConfig {},
@@ -18,14 +31,24 @@ pub struct StreamingAudioPlayer {
     priv state: PlaybackState = .Idle,
     priv volume: f32 = 1.0f32,
     priv next_due_ms: u64 = 0u64,
+    priv schedule_base_ms: u64 = 0u64,
+    priv scheduled_samples: u64 = 0u64,
     priv last_now_ms: u64 = 0u64,
     priv total_scheduled_ms: u64 = 0u64,
+    priv scheduled_total_samples: u64 = 0u64,
     priv prev_drift_ms: i64 = 0i64,
     priv late_streak: u64 = 0u64,
     priv played_samples: u64 = 0u64,
     priv metrics: PlaybackMetrics = PlaybackMetrics {},
     priv lifetime: PlaybackLifetimeMetrics = PlaybackLifetimeMetrics {},
     priv codec: Option<u64> = .None,
+    priv reset_codec_next: bool = false,
+    priv decoder_primed: bool = false,
+    priv repack_active: bool = false,
+    priv pending_pcm: Vec<i16> = [],
+    priv prepared: Option<PreparedOutput> = .None,
+    priv prepared_frames: Vec<PreparedOutput> = [],
+    priv pending_codec_release: bool = false,
     priv recovery_started_ms: Option<u64> = .None,
     pub guild_id: str = "",
 }
@@ -76,6 +99,78 @@ pub fn StreamingAudioPlayer.info(p: StreamingAudioPlayer) -> AudioStreamInfo { p
 pub fn StreamingAudioPlayer.duration_ms(p: StreamingAudioPlayer) -> u64 { p.info.duration_ms }
 pub fn StreamingAudioPlayer.seekable(p: StreamingAudioPlayer) -> bool { p.info.seekable }
 pub fn StreamingAudioPlayer.position_ms(p: StreamingAudioPlayer) -> u64 { (p.played_samples * 1000u64 + 24000u64) / 48000u64 }
+pub fn StreamingAudioPlayer.position_samples(p: StreamingAudioPlayer) -> u64 { p.played_samples }
+pub fn StreamingAudioPlayer.buffered_bytes(p: StreamingAudioPlayer) -> u64 {
+    let bytes = 0u64
+    for f in p.queue.view_of() { bytes += f.bytes.len() }
+    bytes
+}
+pub fn StreamingAudioPlayer.recovering(p: StreamingAudioPlayer) -> bool { p.recovery_started_ms is .Some(_) }
+pub fn StreamingAudioPlayer.codec_active(p: StreamingAudioPlayer) -> bool { p.codec is .Some(_) }
+pub fn StreamingAudioPlayer.next_due_ms(p: StreamingAudioPlayer) -> u64 { p.next_due_ms }
+/// Align the next scheduled frame to an explicit boundary (used by gapless track transitions).
+pub fn StreamingAudioPlayer.set_next_due_ms(mut p: StreamingAudioPlayer, due_ms: u64) {
+    p.schedule_base_ms = due_ms
+    p.scheduled_samples = 0u64
+    p.next_due_ms = due_ms
+}
+
+priv fn stream_player_clear_repack(mut p: StreamingAudioPlayer) {
+    p.repack_active = false
+    p.pending_pcm.clear()
+    p.prepared_frames.clear()
+    let old = std.mem.take(mut p.prepared)
+    match old {
+        .Some(_) => (),
+        .None => (),
+    }
+    p.decoder_primed = false
+}
+
+/// Return queued repack outputs to the raw PCM carry in playback order so a volume change during
+/// an active trimmed-Ogg repack applies the new volume to every remaining sample without loss.
+priv fn stream_player_requeue_repack_outputs(mut p: StreamingAudioPlayer) {
+    let rebuilt: Vec<i16> = []
+    let old_prepared = std.mem.take(mut p.prepared)
+    match old_prepared {
+        .Some(po) => {
+            if po.repack {
+                for i in 0..po.raw_pcm.len() { rebuilt.push(po.raw_pcm[i]) }
+            }
+        },
+        .None => (),
+    }
+    for i in 0..p.prepared_frames.len() {
+        let po = p.prepared_frames[i].clone()
+        if po.repack {
+            for j in 0..po.raw_pcm.len() { rebuilt.push(po.raw_pcm[j]) }
+        }
+    }
+    p.prepared_frames.clear()
+    for i in 0..p.pending_pcm.len() { rebuilt.push(p.pending_pcm[i]) }
+    p.pending_pcm = rebuilt
+}
+
+priv fn stream_player_release_pending_codec(mut p: StreamingAudioPlayer) needs { AudioCodecContexts } {
+    if p.pending_codec_release {
+        if p.volume == 1.0f32 && !p.repack_active {
+            stream_player_clear_repack(mut p)
+            stream_player_close_codec(mut p)
+            p.reset_codec_next = false
+        }
+        p.pending_codec_release = false
+    }
+}
+
+priv fn stream_round_ms(samples: u64) -> u64 {
+    (samples * 1000u64 + 24000u64) / 48000u64
+}
+
+priv fn stream_schedule_anchor(mut p: StreamingAudioPlayer, now_ms: u64) {
+    p.schedule_base_ms = now_ms
+    p.scheduled_samples = 0u64
+    p.next_due_ms = now_ms
+}
 
 pub fn StreamingAudioPlayer.bind_guild(mut p: StreamingAudioPlayer, guild_id: str) {
     p.guild_id = guild_id.clone()
@@ -118,8 +213,23 @@ priv fn stream_player_open_codec(mut p: StreamingAudioPlayer) -> Result<u64, Pla
 
 priv fn stream_player_ensure_codec(mut p: StreamingAudioPlayer) -> Result<u64, PlaybackError> needs { AudioCodecContexts } {
     match p.codec {
-        .Some(h) => .Ok(h),
-        .None => stream_player_open_codec(mut p),
+        .Some(h) => {
+            if p.reset_codec_next {
+                match AudioCodecContexts.contexts_reset(h) {
+                    .Ok(_) => (),
+                    .Err(e) => return .Err(e),
+                }
+                p.reset_codec_next = false
+                p.decoder_primed = false
+            }
+            .Ok(h)
+        },
+        .None => {
+            let h = stream_player_open_codec(mut p)?
+            p.reset_codec_next = false
+            p.decoder_primed = false
+            .Ok(h)
+        },
     }
 }
 
@@ -127,6 +237,9 @@ pub fn StreamingAudioPlayer.load_source(mut p: StreamingAudioPlayer, move spec: 
     let skipped_on_replace = p.queue.len()
     stream_player_close(p)
     stream_player_close_codec(mut p)
+    stream_player_clear_repack(mut p)
+    p.reset_codec_next = false
+    p.pending_codec_release = false
     let handle = match AudioStreamProvider.open(move spec) {
         .Ok(h) => h,
         .Err(e) => return .Err(e),
@@ -141,8 +254,11 @@ pub fn StreamingAudioPlayer.load_source(mut p: StreamingAudioPlayer, move spec: 
     p.stream_ended = false
     p.state = .Buffering
     p.next_due_ms = 0u64
+    p.schedule_base_ms = 0u64
+    p.scheduled_samples = 0u64
     p.last_now_ms = 0u64
     p.total_scheduled_ms = 0u64
+    p.scheduled_total_samples = 0u64
     p.prev_drift_ms = 0i64
     p.late_streak = 0u64
     p.played_samples = 0u64
@@ -151,8 +267,10 @@ pub fn StreamingAudioPlayer.load_source(mut p: StreamingAudioPlayer, move spec: 
     p.lifetime.tracks_reset += 1u64
     p.metrics = PlaybackMetrics {}
     p.metrics.frames_skipped = skipped_on_replace
-    // Prefetch a bounded initial queue.
-    match AudioStreamProvider.next_frames(handle, p.config.buffer_capacity_frames) {
+    // Prefetch a bounded initial queue. The provider chunk cap may be smaller than a
+    // configured queue capacity; subsequent pumps fill the remaining room.
+    let initial_want = if p.config.buffer_capacity_frames < STREAM_PLAYER_MAX_CHUNK_FRAMES { p.config.buffer_capacity_frames } else { STREAM_PLAYER_MAX_CHUNK_FRAMES }
+    match AudioStreamProvider.next_frames(handle, initial_want) {
         .Ok(chunk) => {
             for i in 0..chunk.frames.len() { p.queue.push(chunk.frames[i].clone()) }
             p.stream_ended = chunk.ended
@@ -169,9 +287,59 @@ pub fn StreamingAudioPlayer.load_source(mut p: StreamingAudioPlayer, move spec: 
     .Ok(())
 }
 
-pub fn StreamingAudioPlayer.set_volume(mut p: StreamingAudioPlayer, volume: f32) -> Result<(), PlaybackError> {
+pub fn StreamingAudioPlayer.set_volume(mut p: StreamingAudioPlayer, volume: f32) -> Result<(), PlaybackError> needs { AudioCodecContexts } {
     if !(volume >= 0.0f32 && volume <= 2.0f32) { return .Err(.InvalidVolume) }
+    if volume == p.volume { return .Ok(()) }
+    if p.repack_active {
+        stream_player_requeue_repack_outputs(mut p)
+        p.volume = volume
+        p.reset_codec_next = false
+        p.pending_codec_release = false
+        return .Ok(())
+    }
+    let old_prepared = std.mem.take(mut p.prepared)
+    match old_prepared {
+        .Some(_) => (),
+        .None => (),
+    }
     p.volume = volume
+    if volume == 1.0f32 {
+        stream_player_clear_repack(mut p)
+        stream_player_close_codec(mut p)
+        p.reset_codec_next = false
+        p.pending_codec_release = false
+    } else {
+        p.reset_codec_next = true
+        p.pending_codec_release = false
+    }
+    .Ok(())
+}
+
+/// Effect-free volume update used by high-level player setters that do not hold an
+/// `AudioCodecContexts` capability; unity codec release is performed on the next pump.
+pub fn StreamingAudioPlayer.set_volume_deferred(mut p: StreamingAudioPlayer, volume: f32) -> Result<(), PlaybackError> {
+    if !(volume >= 0.0f32 && volume <= 2.0f32) { return .Err(.InvalidVolume) }
+    if volume == p.volume { return .Ok(()) }
+    if p.repack_active {
+        stream_player_requeue_repack_outputs(mut p)
+        p.volume = volume
+        p.reset_codec_next = false
+        p.pending_codec_release = false
+        return .Ok(())
+    }
+    let old_prepared = std.mem.take(mut p.prepared)
+    match old_prepared {
+        .Some(_) => (),
+        .None => (),
+    }
+    p.volume = volume
+    if volume == 1.0f32 {
+        p.pending_codec_release = true
+        p.reset_codec_next = false
+    } else {
+        p.reset_codec_next = true
+        p.pending_codec_release = false
+    }
     .Ok(())
 }
 
@@ -183,7 +351,7 @@ pub fn StreamingAudioPlayer.play(mut p: StreamingAudioPlayer, now_ms: u64) -> Re
             if p.queue.len() == 0u64 && p.info.total_samples == 0u64 { return .Err(.InvalidAudio) }
             if p.metrics.started_at_ms == 0u64 { p.metrics.started_at_ms = now_ms }
             p.state = .Playing
-            p.next_due_ms = now_ms
+            stream_schedule_anchor(mut p, now_ms)
             p.last_now_ms = now_ms
             p.recovery_started_ms = .None
             .Ok(())
@@ -211,7 +379,7 @@ pub fn StreamingAudioPlayer.pause_voice(mut p: StreamingAudioPlayer, mut manager
 pub fn StreamingAudioPlayer.resume(mut p: StreamingAudioPlayer, now_ms: u64) -> Result<(), PlaybackError> {
     if p.state is .Paused {
         p.state = .Playing
-        p.next_due_ms = now_ms
+        stream_schedule_anchor(mut p, now_ms)
         p.last_now_ms = now_ms
         p.recovery_started_ms = .None
         return .Ok(())
@@ -223,9 +391,12 @@ pub fn StreamingAudioPlayer.stop(mut p: StreamingAudioPlayer, now_ms: u64) -> Pl
     p.last_now_ms = now_ms
     p.metrics.frames_skipped += p.queue.len()
     p.queue.clear()
+    stream_player_clear_repack(mut p)
     stream_player_close(p)
     p.stream = .None
     stream_player_close_codec(mut p)
+    p.reset_codec_next = false
+    p.pending_codec_release = false
     p.state = .Stopped
     p.recovery_started_ms = .None
     p.metrics.clone()
@@ -241,9 +412,12 @@ pub fn StreamingAudioPlayer.cancel(mut p: StreamingAudioPlayer, now_ms: u64) -> 
     p.last_now_ms = now_ms
     p.metrics.frames_skipped += p.queue.len()
     p.queue.clear()
+    stream_player_clear_repack(mut p)
     stream_player_close(p)
     p.stream = .None
     stream_player_close_codec(mut p)
+    p.reset_codec_next = false
+    p.pending_codec_release = false
     p.state = .Stopped
     p.metrics.cancellations += 1u64
     p.recovery_started_ms = .None
@@ -259,9 +433,12 @@ pub fn StreamingAudioPlayer.cancel_voice(mut p: StreamingAudioPlayer, mut manage
 pub fn StreamingAudioPlayer.destroy(mut p: StreamingAudioPlayer) needs { AudioStreamProvider, AudioCodecContexts } {
     p.metrics.frames_skipped += p.queue.len()
     p.queue.clear()
+    stream_player_clear_repack(mut p)
     stream_player_close(p)
     p.stream = .None
     stream_player_close_codec(mut p)
+    p.reset_codec_next = false
+    p.pending_codec_release = false
     p.state = .Stopped
     p.recovery_started_ms = .None
 }
@@ -281,19 +458,24 @@ pub fn StreamingAudioPlayer.seek(mut p: StreamingAudioPlayer, position_ms: u64, 
         .Err(e) => return .Err(e),
     }
     p.queue.clear()
+    stream_player_clear_repack(mut p)
     p.stream_ended = false
     match p.codec {
         .Some(h) => { let _ = AudioCodecContexts.contexts_reset(h) },
         .None => (),
     }
+    p.reset_codec_next = false
     p.played_samples = position_ms * 48u64
-    p.next_due_ms = now_ms
+    stream_schedule_anchor(mut p, now_ms)
     p.last_now_ms = now_ms
     if p.state is .Completed || p.state is .Failed { p.state = .Paused }
-    match AudioStreamProvider.next_frames(h, p.config.buffer_capacity_frames) {
+    let want = if p.config.buffer_capacity_frames < STREAM_PLAYER_MAX_CHUNK_FRAMES { p.config.buffer_capacity_frames } else { STREAM_PLAYER_MAX_CHUNK_FRAMES }
+    match AudioStreamProvider.next_frames(h, want) {
         .Ok(chunk) => {
             for i in 0..chunk.frames.len() { p.queue.push(chunk.frames[i].clone()) }
             p.stream_ended = chunk.ended
+            p.played_samples = chunk.start_samples
+            if p.queue.len() > p.metrics.buffer_high_water { p.metrics.buffer_high_water = p.queue.len() }
         },
         .Err(e) => return .Err(e),
     }
@@ -304,7 +486,8 @@ priv fn stream_refill_queue(mut p: StreamingAudioPlayer, max_add: u64) needs { A
     let .Some(h) = p.stream else { return }
     if p.stream_ended || p.queue.len() >= p.config.buffer_capacity_frames || max_add == 0u64 { return }
     let room = p.config.buffer_capacity_frames - p.queue.len()
-    let want = if room < max_add { room } else { max_add }
+    let capped_add = if max_add < STREAM_PLAYER_MAX_CHUNK_FRAMES { max_add } else { STREAM_PLAYER_MAX_CHUNK_FRAMES }
+    let want = if room < capped_add { room } else { capped_add }
     if want == 0u64 { return }
     match AudioStreamProvider.next_frames(h, want) {
         .Ok(chunk) => {
@@ -322,21 +505,170 @@ priv fn stream_refill_queue(mut p: StreamingAudioPlayer, max_add: u64) needs { A
     }
 }
 
+priv fn stream_scale_sample(v: i16, volume: f32) -> i16 {
+    let scaled = v.to_f32() * volume
+    if scaled > 32767.0f32 { 32767i16 } else if scaled < -32768.0f32 { -32768i16 } else { scaled.to_i16() }
+}
+
 priv fn stream_volume_frame(move frame: OpusFrame, volume: f32, context: u64) -> Result<OpusFrame, PlaybackError> needs { AudioCodecContexts } {
     if volume == 1.0f32 { return .Ok(frame) }
-    if frame.trimmed {
-        // A metadata-trimmed Ogg boundary packet cannot be re-encoded one packet at a time
-        // without changing its decoded packet duration; fail closed instead of corrupting timing.
+    if frame.trimmed || frame.trim_start != 0u32 || frame.trim_end != 0u32 || frame.leading_packets.len() > 0u64 {
         return .Err(.UnsupportedFormat)
     }
     let pcm = AudioCodecContexts.contexts_decode(context, frame.bytes.view_of(), frame.samples)?
-    for i in 0..pcm.len() {
-        let v = pcm[i].to_f32() * volume
-        pcm[i] = if v > 32767.0f32 { 32767i16 } else if v < -32768.0f32 { -32768i16 } else { v.to_i16() }
-    }
+    for i in 0..pcm.len() { pcm[i] = stream_scale_sample(pcm[i], volume) }
     let frames = AudioCodecContexts.contexts_encode(context, pcm.view_of(), frame.samples)?
     if frames.len() != 1u64 { return .Err(.EncoderFailed) }
     .Ok(frames[0u64].clone())
+}
+
+/// Decode one source packet (priming stateful decoder output with any Ogg pre-skip/pre-roll
+/// packets), keep the exact playable sample range, and append raw bounded PCM to the carry.
+/// Volume conversion happens when a reference chunk is built so a mid-repack volume change
+/// reprocesses retained raw samples without dropping audio.
+priv fn stream_append_trimmed_frame(mut p: StreamingAudioPlayer, frame: OpusFrame, context: u64) -> Result<(), PlaybackError> needs { AudioCodecContexts } {
+    if !p.decoder_primed {
+        for lp in frame.leading_packets.view_of() {
+            let .Ok(ls) = opus_packet_samples(lp.view_of()) else { return .Err(.InvalidAudio) }
+            match AudioCodecContexts.contexts_decode(context, lp.view_of(), ls) {
+                .Ok(_) => (),
+                .Err(_) => return .Err(.DecoderFailed),
+            }
+        }
+        p.decoder_primed = true
+    }
+    let .Ok(decoded_samples) = opus_packet_samples(frame.bytes.view_of()) else { return .Err(.InvalidAudio) }
+    let pcm = match AudioCodecContexts.contexts_decode(context, frame.bytes.view_of(), decoded_samples) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let start_samples = frame.trim_start.to_u64()
+    let end_samples = if frame.trimmed && frame.trim_end != 0u32 { frame.trim_end.to_u64() } else { frame.samples.to_u64() }
+    if end_samples > pcm.len() / 2u64 || start_samples > end_samples { return .Err(.InvalidAudio) }
+    for i in (start_samples * 2u64)..(end_samples * 2u64) { p.pending_pcm.push(pcm[i]) }
+    if p.pending_pcm.len() > (MAX_OPUS_FRAME_SAMPLES.to_u64() + STREAM_PLAYER_REPACK_FRAME_SAMPLES.to_u64()) * 4u64 {
+        return .Err(.InvalidAudio)
+    }
+    .Ok(())
+}
+
+priv fn stream_take_repack_chunk(mut p: StreamingAudioPlayer) -> Vec<i16> {
+    let out: Vec<i16> = []
+    for i in 0..1920u64 { out.push(p.pending_pcm[i]) }
+    p.pending_pcm.drop_front(1920u64)
+    out
+}
+
+priv fn stream_take_all_repack_chunk(mut p: StreamingAudioPlayer) -> Vec<i16> {
+    let out: Vec<i16> = []
+    for i in 0..p.pending_pcm.len() { out.push(p.pending_pcm[i]) }
+    p.pending_pcm.clear()
+    out
+}
+
+priv fn stream_repack_build(mut p: StreamingAudioPlayer, context: u64, move raw_pcm: Vec<i16>, flush_partial: bool) -> Result<PreparedOutput, PlaybackError> needs { AudioCodecContexts } {
+    if raw_pcm.len() == 0u64 || raw_pcm.len() % 2u64 != 0u64 { return .Err(.InvalidAudio) }
+    let total_samples = raw_pcm.len() / 2u64
+    if !flush_partial && total_samples != STREAM_PLAYER_REPACK_FRAME_SAMPLES.to_u64() { return .Err(.InvalidAudio) }
+    let processed = raw_pcm.clone()
+    for i in 0..processed.len() { processed[i] = stream_scale_sample(processed[i], p.volume) }
+    let requested = if flush_partial {
+        if total_samples <= STREAM_PLAYER_REPACK_FRAME_SAMPLES.to_u64() { total_samples.to_u32() } else { STREAM_PLAYER_REPACK_FRAME_SAMPLES }
+    } else { STREAM_PLAYER_REPACK_FRAME_SAMPLES }
+    let first_try = AudioCodecContexts.contexts_encode(context, processed.view_of(), requested)
+    let encoded: Vec<OpusFrame> = match first_try {
+        .Ok(f) => f,
+        .Err(e) => {
+            if !flush_partial || requested == STREAM_PLAYER_REPACK_FRAME_SAMPLES || total_samples > STREAM_PLAYER_REPACK_FRAME_SAMPLES.to_u64() { return .Err(e) }
+            let padded: Vec<i16> = []
+            for i in 0..1920u64 {
+                if i < processed.len() { padded.push(processed[i]) } else { padded.push(0i16) }
+            }
+            match AudioCodecContexts.contexts_encode(context, padded.view_of(), STREAM_PLAYER_REPACK_FRAME_SAMPLES) {
+                .Ok(f) => f,
+                .Err(e2) => return .Err(e2),
+            }
+        },
+    }
+    if encoded.len() != 1u64 { return .Err(.EncoderFailed) }
+    if flush_partial {
+        let encoded_total = encoded[0u64].samples.to_u64()
+        if encoded_total > total_samples {
+            let excess = encoded_total - total_samples
+            if excess >= encoded[0u64].samples.to_u64() { return .Err(.EncoderFailed) }
+            encoded[0u64].samples -= excess.to_u32()
+        }
+    }
+    .Ok(PreparedOutput { frame: encoded[0u64].clone(), repack: true, raw_pcm, start_sample: 0u64, flush_partial })
+}
+
+/// Produce the next output frame without consuming accepted queue state. Unity volume uses the
+/// zero-copy fast path; non-unity volume repacks partial Ogg boundaries through raw PCM.
+priv fn stream_prepare_output_frame(mut p: StreamingAudioPlayer, context: u64) -> Result<Option<OpusFrame>, PlaybackError> needs { AudioStreamProvider, AudioCodecContexts } {
+    if p.prepared is .Some(_) {
+        let .Some(po) = p.prepared.clone() else { return .Ok(.None) }
+        return .Ok(.Some(po.frame))
+    }
+    if p.volume == 1.0f32 && !p.repack_active {
+        if p.queue.len() == 0u64 {
+            stream_refill_queue(mut p, 1u64)
+            if p.state is .Failed { return .Err(.InvalidAudio) }
+        }
+        if p.queue.len() == 0u64 { return .Ok(.None) }
+        let frame = p.queue[0u64].clone()
+        p.prepared = .Some(PreparedOutput { frame: frame.clone() })
+        return .Ok(.Some(frame))
+    }
+    if !p.repack_active {
+        if p.queue.len() == 0u64 {
+            stream_refill_queue(mut p, 1u64)
+            if p.state is .Failed { return .Err(.InvalidAudio) }
+        }
+        if p.queue.len() == 0u64 { return .Ok(.None) }
+        let head = p.queue[0u64].clone()
+        if head.trimmed || head.trim_start != 0u32 || head.trim_end != 0u32 || head.leading_packets.len() > 0u64 {
+            p.repack_active = true
+        } else {
+            let transformed = stream_volume_frame(head, p.volume, context)?
+            p.prepared = .Some(PreparedOutput { frame: transformed.clone() })
+            return .Ok(.Some(transformed))
+        }
+    }
+    loop {
+        if p.prepared_frames.len() > 0u64 {
+            let .Some(po) = p.prepared_frames.try_remove(0u64) else { break }
+            let frame = po.frame.clone()
+            p.prepared = .Some(po)
+            return .Ok(.Some(frame))
+        }
+        if p.pending_pcm.len() >= 1920u64 {
+            let raw = stream_take_repack_chunk(mut p)
+            let out = stream_repack_build(mut p, context, move raw, false)?
+            p.prepared_frames.push(out)
+            continue
+        }
+        if p.queue.len() > 0u64 {
+            let .Some(frame) = p.queue.try_remove(0u64) else { break }
+            stream_append_trimmed_frame(mut p, frame, context)?
+            continue
+        }
+        if !p.stream_ended {
+            stream_refill_queue(mut p, 1u64)
+            if p.state is .Failed { return .Err(.InvalidAudio) }
+            if p.queue.len() > 0u64 { continue }
+        }
+        if p.stream_ended || p.stream is .None {
+            if p.pending_pcm.len() > 0u64 {
+                let raw = stream_take_all_repack_chunk(mut p)
+                let out = stream_repack_build(mut p, context, move raw, true)?
+                p.prepared_frames.push(out)
+                continue
+            }
+            return .Ok(.None)
+        }
+        return .Ok(.None)
+    }
+    .Ok(.None)
 }
 
 priv fn stream_is_cancelled(cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
@@ -355,15 +687,18 @@ pub fn StreamingAudioPlayer.pump(mut p: StreamingAudioPlayer, now_ms: u64, cance
     if stream_is_cancelled(cancel) {
         p.metrics.frames_skipped += p.queue.len()
         p.queue.clear()
+        stream_player_clear_repack(mut p)
         stream_player_close(p)
         p.stream = .None
         stream_player_close_codec(mut p)
+        p.reset_codec_next = false
         p.state = .Stopped
         p.recovery_started_ms = .None
         p.metrics.cancellations += 1u64
         stream_emit_state(p)
         return PlaybackPumpReport { state: p.state, frames_sent: 0u64, underruns: p.metrics.underruns, overruns: p.metrics.overruns, buffer_len: p.queue.len(), drift_ms: p.metrics.drift_ms }
     }
+    stream_player_release_pending_codec(mut p)
     if p.state is .Buffering {
         stream_refill_queue(mut p, p.config.buffer_capacity_frames)
         if p.state is .Failed {
@@ -374,7 +709,7 @@ pub fn StreamingAudioPlayer.pump(mut p: StreamingAudioPlayer, now_ms: u64, cance
         if p.queue.len() >= p.config.initial_buffer_frames || (p.stream_ended && p.queue.len() > 0u64) {
             if p.metrics.started_at_ms == 0u64 { p.metrics.started_at_ms = now_ms }
             p.state = .Playing
-            p.next_due_ms = now_ms
+            stream_schedule_anchor(mut p, now_ms)
         }
     }
     p.last_now_ms = now_ms
@@ -385,16 +720,18 @@ pub fn StreamingAudioPlayer.pump(mut p: StreamingAudioPlayer, now_ms: u64, cance
             if p.state != previous { stream_emit_state(p) }
             return PlaybackPumpReport { state: p.state, frames_sent: 0u64, underruns: p.metrics.underruns, overruns: p.metrics.overruns, buffer_len: p.queue.len(), drift_ms: p.metrics.drift_ms }
         }
-        let codec_handle = if p.volume != 1.0f32 {
+        let codec_handle = if p.volume != 1.0f32 || p.repack_active {
             match stream_player_ensure_codec(mut p) {
                 .Ok(h) => h,
                 .Err(_) => {
                     p.state = .Failed
                     p.metrics.frames_dropped += p.queue.len()
                     p.queue.clear()
+                    stream_player_clear_repack(mut p)
                     stream_player_close(p)
                     p.stream = .None
                     stream_player_close_codec(mut p)
+                    p.reset_codec_next = false
                     if p.state != previous { stream_emit_state(p) }
                     return PlaybackPumpReport { state: p.state, frames_sent: 0u64, underruns: p.metrics.underruns, overruns: p.metrics.overruns, buffer_len: p.queue.len(), drift_ms: p.metrics.drift_ms }
                 },
@@ -405,33 +742,37 @@ pub fn StreamingAudioPlayer.pump(mut p: StreamingAudioPlayer, now_ms: u64, cance
         let sent = 0u64
         let pump_started_late = false
         while sent < p.config.max_frames_per_pump {
-            if p.queue.len() == 0u64 {
-                stream_refill_queue(mut p, 1u64)
-                if p.state is .Failed { break }
-                if p.queue.len() == 0u64 {
-                    if p.stream_ended || p.stream is .None { p.state = .Completed }
-                    else { p.metrics.underruns += 1u64 }
-                    break
-                }
-            }
             if now_ms < p.next_due_ms { break }
+            let frame_opt = match stream_prepare_output_frame(mut p, codec_handle) {
+                .Ok(v) => v,
+                .Err(_) => { p.metrics.frames_dropped += 1u64; p.state = .Failed; break },
+            }
+            let .Some(frame) = frame_opt else {
+                if p.stream_ended || p.stream is .None {
+                    if p.queue.len() == 0u64 && p.pending_pcm.len() == 0u64 && p.prepared_frames.len() == 0u64 {
+                        p.state = .Completed
+                    }
+                } else if p.queue.len() == 0u64 && p.pending_pcm.len() == 0u64 && p.prepared_frames.len() == 0u64 {
+                    p.metrics.underruns += 1u64
+                }
+                break
+            }
             let original_due_ms = p.next_due_ms
             if now_ms > p.next_due_ms { pump_started_late = true }
             if now_ms > p.next_due_ms && now_ms - p.next_due_ms > p.config.max_catchup_ms {
                 p.metrics.overruns += 1u64
-                p.next_due_ms = now_ms
+                stream_schedule_anchor(mut p, now_ms)
             }
             let scheduled_due_ms = p.next_due_ms
-            let raw_frame = p.queue[0u64].clone()
-            let frame = match stream_volume_frame(move raw_frame, p.volume, codec_handle) {
-                .Ok(f) => f,
-                .Err(_) => { p.metrics.frames_dropped += 1u64; p.state = .Failed; break },
-            }
             let result = AudioSink.push(p.guild_id, frame.bytes.view_of(), frame.samples, original_due_ms)
             match result {
                 .Accepted => {
-                    let .Some(popped) = p.queue.try_remove(0u64) else { break }
-                    let _ = popped
+                    if !p.repack_active {
+                        let .Some(popped) = p.queue.try_remove(0u64) else { break }
+                        let _ = popped
+                    }
+                    let old_prepared = std.mem.take(mut p.prepared)
+                    match old_prepared { .Some(_) => (), .None => () }
                     let (next_drift, next_streak) = audio_timing_record(mut p.metrics, now_ms, original_due_ms, scheduled_due_ms, p.prev_drift_ms, p.late_streak)
                     p.prev_drift_ms = next_drift
                     p.late_streak = next_streak
@@ -441,8 +782,10 @@ pub fn StreamingAudioPlayer.pump(mut p: StreamingAudioPlayer, now_ms: u64, cance
                     p.played_samples += frame.samples.to_u64()
                     let dur = stream_frame_duration_ms(frame.samples)
                     p.total_scheduled_ms += dur
-                    p.metrics.scheduled_ms = p.total_scheduled_ms
-                    p.next_due_ms = scheduled_due_ms.wrapping_add(dur)
+                    p.scheduled_total_samples += frame.samples.to_u64()
+                    p.metrics.scheduled_ms = stream_round_ms(p.scheduled_total_samples)
+                    p.scheduled_samples += frame.samples.to_u64()
+                    p.next_due_ms = p.schedule_base_ms + stream_round_ms(p.scheduled_samples)
                     sent += 1u64
                 },
                 .Backpressure => {
@@ -463,14 +806,16 @@ pub fn StreamingAudioPlayer.pump(mut p: StreamingAudioPlayer, now_ms: u64, cance
             p.metrics.catch_up_bursts += 1u64
             if sent > p.metrics.max_catch_up_frames { p.metrics.max_catch_up_frames = sent }
         }
-        if p.state is .Playing && p.queue.len() == 0u64 && p.stream_ended {
+        if p.state is .Playing && p.queue.len() == 0u64 && p.pending_pcm.len() == 0u64 && p.prepared_frames.len() == 0u64 && (p.stream_ended || p.stream is .None) {
             p.state = .Completed
         }
         if p.state is .Completed || p.state is .Failed {
             p.recovery_started_ms = .None
+            stream_player_clear_repack(mut p)
             stream_player_close(p)
             p.stream = .None
             stream_player_close_codec(mut p)
+            p.reset_codec_next = false
         }
         stream_refill_queue(mut p, p.config.buffer_capacity_frames)
         if p.state != previous { stream_emit_state(p) }
@@ -486,14 +831,17 @@ pub fn StreamingAudioPlayer.pump_voice(mut p: StreamingAudioPlayer, mut manager:
         let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
         p.metrics.frames_skipped += p.queue.len()
         p.queue.clear()
+        stream_player_clear_repack(mut p)
         stream_player_close(p)
         p.stream = .None
         stream_player_close_codec(mut p)
+        p.reset_codec_next = false
         p.state = .Stopped
         p.recovery_started_ms = .None
         p.metrics.cancellations += 1u64
         return PlaybackPumpReport { state: p.state, frames_sent: 0u64, underruns: p.metrics.underruns, overruns: p.metrics.overruns, buffer_len: p.queue.len(), drift_ms: p.metrics.drift_ms }
     }
+    stream_player_release_pending_codec(mut p)
     if p.state is .Buffering {
         stream_refill_queue(mut p, p.config.buffer_capacity_frames)
         if p.state is .Failed {
@@ -503,7 +851,7 @@ pub fn StreamingAudioPlayer.pump_voice(mut p: StreamingAudioPlayer, mut manager:
         if p.queue.len() >= p.config.initial_buffer_frames || p.queue.len() > 0u64 {
             if p.metrics.started_at_ms == 0u64 { p.metrics.started_at_ms = now_ms }
             p.state = .Playing
-            p.next_due_ms = now_ms
+            stream_schedule_anchor(mut p, now_ms)
         }
     }
     p.last_now_ms = now_ms
@@ -513,7 +861,7 @@ pub fn StreamingAudioPlayer.pump_voice(mut p: StreamingAudioPlayer, mut manager:
             stream_player_close_codec(mut p)
             return PlaybackPumpReport { state: p.state, frames_sent: 0u64, underruns: p.metrics.underruns, overruns: p.metrics.overruns, buffer_len: p.queue.len(), drift_ms: p.metrics.drift_ms }
         }
-        let codec_handle = if p.volume != 1.0f32 {
+        let codec_handle = if p.volume != 1.0f32 || p.repack_active {
             match stream_player_ensure_codec(mut p) {
                 .Ok(h) => h,
                 .Err(_) => {
@@ -521,9 +869,11 @@ pub fn StreamingAudioPlayer.pump_voice(mut p: StreamingAudioPlayer, mut manager:
                     p.metrics.frames_dropped += p.queue.len()
                     p.queue.clear()
                     let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
+                    stream_player_clear_repack(mut p)
                     stream_player_close(p)
                     p.stream = .None
                     stream_player_close_codec(mut p)
+                    p.reset_codec_next = false
                     return PlaybackPumpReport { state: p.state, frames_sent: 0u64, underruns: p.metrics.underruns, overruns: p.metrics.overruns, buffer_len: p.queue.len(), drift_ms: p.metrics.drift_ms }
                 },
             }
@@ -533,23 +883,7 @@ pub fn StreamingAudioPlayer.pump_voice(mut p: StreamingAudioPlayer, mut manager:
         let sent = 0u64
         let pump_started_late = false
         while sent < p.config.max_frames_per_pump {
-            if p.queue.len() == 0u64 {
-                stream_refill_queue(mut p, 1u64)
-                if p.state is .Failed { break }
-                if p.queue.len() == 0u64 {
-                    if p.stream_ended || p.stream is .None { p.state = .Completed }
-                    else { p.metrics.underruns += 1u64 }
-                    break
-                }
-            }
             if now_ms < p.next_due_ms { break }
-            let original_due_ms = p.next_due_ms
-            if now_ms > p.next_due_ms { pump_started_late = true }
-            if now_ms > p.next_due_ms && now_ms - p.next_due_ms > p.config.max_catchup_ms {
-                p.metrics.overruns += 1u64
-                p.next_due_ms = now_ms
-            }
-            let scheduled_due_ms = p.next_due_ms
             let gate = voice_send_gate(manager, p.guild_id)
             if gate is .Transient {
                 p.metrics.delayed_frames += 1u64
@@ -566,16 +900,36 @@ pub fn StreamingAudioPlayer.pump_voice(mut p: StreamingAudioPlayer, mut manager:
                 stream_player_fail_permanent(mut p)
                 break
             }
-            let raw_frame = p.queue[0u64].clone()
-            let frame = match stream_volume_frame(move raw_frame, p.volume, codec_handle) {
-                .Ok(f) => f,
+            let frame_opt = match stream_prepare_output_frame(mut p, codec_handle) {
+                .Ok(v) => v,
                 .Err(_) => { p.metrics.frames_dropped += 1u64; p.state = .Failed; p.recovery_started_ms = .None; break },
             }
+            let .Some(frame) = frame_opt else {
+                if p.stream_ended || p.stream is .None {
+                    if p.queue.len() == 0u64 && p.pending_pcm.len() == 0u64 && p.prepared_frames.len() == 0u64 {
+                        p.state = .Completed
+                    }
+                } else if p.queue.len() == 0u64 && p.pending_pcm.len() == 0u64 && p.prepared_frames.len() == 0u64 {
+                    p.metrics.underruns += 1u64
+                }
+                break
+            }
+            let original_due_ms = p.next_due_ms
+            if now_ms > p.next_due_ms { pump_started_late = true }
+            if now_ms > p.next_due_ms && now_ms - p.next_due_ms > p.config.max_catchup_ms {
+                p.metrics.overruns += 1u64
+                stream_schedule_anchor(mut p, now_ms)
+            }
+            let scheduled_due_ms = p.next_due_ms
             let send_res = VoiceManager.send_audio_frame_at_with_dave(mut manager, p.guild_id, frame.bytes.view_of(), frame.samples, now_ms)
             match send_res {
                 .Ok(_) => {
-                    let .Some(popped) = p.queue.try_remove(0u64) else { break }
-                    let _ = popped
+                    if !p.repack_active {
+                        let .Some(popped) = p.queue.try_remove(0u64) else { break }
+                        let _ = popped
+                    }
+                    let old_prepared = std.mem.take(mut p.prepared)
+                    match old_prepared { .Some(_) => (), .None => () }
                     p.recovery_started_ms = .None
                     let (next_drift, next_streak) = audio_timing_record(mut p.metrics, now_ms, original_due_ms, scheduled_due_ms, p.prev_drift_ms, p.late_streak)
                     p.prev_drift_ms = next_drift
@@ -586,8 +940,10 @@ pub fn StreamingAudioPlayer.pump_voice(mut p: StreamingAudioPlayer, mut manager:
                     p.played_samples += frame.samples.to_u64()
                     let dur = stream_frame_duration_ms(frame.samples)
                     p.total_scheduled_ms += dur
-                    p.metrics.scheduled_ms = p.total_scheduled_ms
-                    p.next_due_ms = scheduled_due_ms.wrapping_add(dur)
+                    p.scheduled_total_samples += frame.samples.to_u64()
+                    p.metrics.scheduled_ms = stream_round_ms(p.scheduled_total_samples)
+                    p.scheduled_samples += frame.samples.to_u64()
+                    p.next_due_ms = p.schedule_base_ms + stream_round_ms(p.scheduled_samples)
                     sent += 1u64
                 },
                 .Err(e) => {
@@ -612,15 +968,17 @@ pub fn StreamingAudioPlayer.pump_voice(mut p: StreamingAudioPlayer, mut manager:
             p.metrics.catch_up_bursts += 1u64
             if sent > p.metrics.max_catch_up_frames { p.metrics.max_catch_up_frames = sent }
         }
-        if p.state is .Playing && p.queue.len() == 0u64 && p.stream_ended {
+        if p.state is .Playing && p.queue.len() == 0u64 && p.pending_pcm.len() == 0u64 && p.prepared_frames.len() == 0u64 && (p.stream_ended || p.stream is .None) {
             p.state = .Completed
         }
         if p.state is .Completed || p.state is .Failed {
             let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
             p.recovery_started_ms = .None
+            stream_player_clear_repack(mut p)
             stream_player_close(p)
             p.stream = .None
             stream_player_close_codec(mut p)
+            p.reset_codec_next = false
         }
         stream_refill_queue(mut p, p.config.buffer_capacity_frames)
         return PlaybackPumpReport { state: p.state, frames_sent: sent, underruns: p.metrics.underruns, overruns: p.metrics.overruns, buffer_len: p.queue.len(), drift_ms: p.metrics.drift_ms }
