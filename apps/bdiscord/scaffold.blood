@@ -1,11 +1,15 @@
 /// Offline project scaffolding for `bdiscord new <name>`.
 ///
-/// Generates a minimal Blood 0.0.30 project pinned to the `v0.21.0-preview` release tag:
-/// `package.blood`, `main.blood` with an offline-testable `/ping` command, and a short README.
+/// Generates a Blood 0.0.30 project pinned to the `v0.21.0-preview` release tag:
+/// `package.blood`, `main.blood` and a short README. The default `minimal` template is an
+/// offline-testable `/ping` command; `modular` adds a mounted module with a component route,
+/// `http-interactions` starts a signed HTTP interactions endpoint and `voice-music` adds the
+/// optional `bdiscord_voice` dependency with an in-memory music queue starter.
 /// No token, network request or Discord connection is used.
 namespace bdiscord;
 
 pub const SCAFFOLD_DEFAULT_TAG: str = "v0.21.0-preview";
+pub const SCAFFOLD_DEFAULT_TEMPLATE: str = "minimal";
 
 @derive(std.Eq, std.Show)
 pub struct ScaffoldFile {
@@ -89,8 +93,22 @@ pub fn scaffold_validate_tag(tag: str) -> Result<str, str> {
     .Ok(tag.clone())
 }
 
-priv fn scaffold_package_manifest(ns: str, tag: str) -> str {
-    let out = std.text.with_capacity(1200u64)
+/// Validate a scaffold template name. Supported: `minimal`, `modular`, `http-interactions`
+/// and `voice-music`.
+pub fn scaffold_validate_template(template: str) -> Result<str, str> {
+    if template == "minimal" || template == "modular" || template == "http-interactions" || template == "voice-music" {
+        return .Ok(template.clone())
+    }
+    .Err("unknown template \"${template}\"; expected minimal, modular, http-interactions or voice-music")
+}
+
+/// All supported scaffold template names in display order.
+pub fn scaffold_template_names() -> Vec<str> {
+    ["minimal", "modular", "http-interactions", "voice-music"]
+}
+
+priv fn scaffold_package_manifest(ns: str, tag: str, template: str) -> str {
+    let out = std.text.with_capacity(1600u64)
     out.push("Package {\n")
     out.push("    name: \"${ns}\"\n")
     out.push("    version: \"0.1.0\"\n")
@@ -107,6 +125,17 @@ priv fn scaffold_package_manifest(ns: str, tag: str) -> str {
     out.push("            }\n")
     out.push("            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]\n")
     out.push("        }\n")
+    if template == "voice-music" {
+        out.push("        Dep {\n")
+        out.push("            name: \"bdiscord_voice\"\n")
+        out.push("            source: .Git {\n")
+        out.push("                url: \"https://github.com/ayoubboto/discord-blood.git\"\n")
+        out.push("                tag: \"${tag}\"\n")
+        out.push("                path: \"apps/bdiscord-voice\"\n")
+        out.push("            }\n")
+        out.push("            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]\n")
+        out.push("        }\n")
+    }
     out.push("    ]\n")
     out.push("    grants: [\n")
     out.push("        Grant { source: .Blood, via: [\"bdiscord\", \"http\", \"schedule\"], caps: [.Clock] }\n")
@@ -156,6 +185,173 @@ priv fn scaffold_main_source(ns: str) -> str {
     out
 }
 
+priv fn scaffold_sim_runner(app: str) -> str {
+    let out = std.text.with_capacity(1100u64)
+    out.push("pub fn main() -> u8 {\n")
+    out.push("    provide {\n")
+    out.push("        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio,\n")
+    out.push("        std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live,\n")
+    out.push("        std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, http.DnsLookup,\n")
+    out.push("        tls.Unaudited, http.ClientFetch(http.ClientFetchConfig.default()), std.tasks.Tasks = std.tasks.PoolTasks,\n")
+    out.push("    } {\n")
+    out.push("        let args = std.os.args_bytes()\n")
+    out.push("        if args.len() > 0u64 {\n")
+    out.push("            let words: Vec<str> = Vec.with_capacity(args.len())\n")
+    out.push("            for a in args.view_of() {\n")
+    out.push("                words.push(std.text.from_utf8_lossy(a.view_of()))\n")
+    out.push("            }\n")
+    out.push("            bdiscord.simulator_exec_words(words, ${app})\n")
+    out.push("        } else {\n")
+    out.push("            let client = ${app}()\n")
+    out.push("            client.start(86_400, false)\n")
+    out.push("        }\n")
+    out.push("    }\n")
+    out.push("}\n")
+    out
+}
+
+priv fn scaffold_modular_source(ns: str) -> str {
+    let d = "$"
+    let out = std.text.with_capacity(4200u64)
+    out.push("namespace ${ns};\n\n")
+    out.push("/// Reply with Pong.\n")
+    out.push("@derive(Copy, bdiscord.Command)\n")
+    out.push("pub struct Ping {\n")
+    out.push("}\n\n")
+    out.push("/// Open a small button panel.\n")
+    out.push("@derive(Copy, bdiscord.Command)\n")
+    out.push("pub struct Panel {\n")
+    out.push("}\n\n")
+    out.push("priv fn ping_handler(ctx: bdiscord.CommandContext, state: bdiscord.StateStore) -> Result<bdiscord.Reply, bdiscord.CommandError> {\n")
+    out.push("    let _ = ctx\n")
+    out.push("    let _ = state.len()\n")
+    out.push("    .Ok(bdiscord.reply(\"Pong!\"))\n")
+    out.push("}\n\n")
+    out.push("priv fn panel_handler(ctx: bdiscord.CommandContext, state: bdiscord.StateStore) -> Result<bdiscord.Reply, bdiscord.CommandError> {\n")
+    out.push("    let _ = ctx\n")
+    out.push("    let _ = state.len()\n")
+    out.push("    let row = bdiscord.RowBuilder.new()\n")
+    out.push("    row.button(\"panel:hello\", \"Say hello\", 1u64)\n")
+    out.push("    let msg = bdiscord.MessageBuilder.new()\n")
+    out.push("    msg.content(\"Choose an action below.\")\n")
+    out.push("    msg.row(row)\n")
+    out.push("    .Ok(msg.reply())\n")
+    out.push("}\n\n")
+    out.push("priv fn panel_component(ctx: bdiscord.ComponentContext, state: bdiscord.StateStore) -> Result<bdiscord.Reply, bdiscord.CommandError> {\n")
+    out.push("    let _ = state.len()\n")
+    out.push("    .Ok(bdiscord.ephemeral(\"Handled ${d}{ctx.event.name}\"))\n")
+    out.push("}\n\n")
+    out.push("priv fn module_ready(event: bdiscord.ModuleEvent) -> Result<(), str> {\n")
+    out.push("    let _ = event\n")
+    out.push("    .Ok(())\n")
+    out.push("}\n\n")
+    out.push("priv fn module_stopping(event: bdiscord.ModuleEvent) -> Result<(), str> {\n")
+    out.push("    let _ = event\n")
+    out.push("    .Ok(())\n")
+    out.push("}\n\n")
+    out.push("/// Mount the feature module on the client.\n")
+    out.push("pub fn app() -> bdiscord.Client {\n")
+    out.push("    let bot = bdiscord.Client {}\n")
+    out.push("    let module = bdiscord.CommandModule.new(\"core\")\n")
+    out.push("    let policy = bdiscord.CommandPolicy.new().cooldown(1000u64, \"user\").check(bdiscord.Check.guild_only())\n")
+    out.push("    let _ = module.command_decl_policy<Ping>(policy, ping_handler)\n")
+    out.push("    let _ = module.command_decl<Panel>(panel_handler)\n")
+    out.push("    let _ = module.component_route(bdiscord.ComponentRoute.new(\"button\", \"panel:{action}\", panel_component))\n")
+    out.push("    module.on_load(module_ready)\n")
+    out.push("    module.on_unload(module_stopping)\n")
+    out.push("    let _ = bot.mount(module)\n")
+    out.push("    bot\n")
+    out.push("}\n\n")
+    out.push(scaffold_sim_runner("app"))
+    out
+}
+
+priv fn scaffold_http_source(ns: str) -> str {
+    let d = "$"
+    let out = std.text.with_capacity(3600u64)
+    out.push("/// HTTP interactions endpoint starter. Set DISCORD_PUBLIC_KEY to the application's public\n")
+    out.push("/// key from the Discord Developer Portal, then forward POST /interactions from an HTTPS\n")
+    out.push("/// reverse proxy or platform load balancer to this server.\n")
+    out.push("namespace ${ns};\n\n")
+    out.push("priv fn ping(e: bdiscord.Event) -> bdiscord.Reply {\n")
+    out.push("    bdiscord.reply(\"Pong: ${d}{e.text}\")\n")
+    out.push("}\n\n")
+    out.push("pub fn app() -> bdiscord.Client {\n")
+    out.push("    let bot = bdiscord.Client {}\n")
+    out.push("    bot.on(\"slash\", \"ping\", ping)\n")
+    out.push("    bot\n")
+    out.push("}\n\n")
+    out.push("pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {\n")
+    out.push("    provide { std.sys.SystemEnv, std.sys.SystemStdio } {\n")
+    out.push("        let args = std.os.args_bytes()\n")
+    out.push("        if args.len() > 0u64 {\n")
+    out.push("            let words: Vec<str> = Vec.with_capacity(args.len())\n")
+    out.push("            for a in args.view_of() {\n")
+    out.push("                words.push(std.text.from_utf8_lossy(a.view_of()))\n")
+    out.push("            }\n")
+    out.push("            return provide {\n")
+    out.push("                std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio,\n")
+    out.push("                std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live,\n")
+    out.push("                std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, http.DnsLookup,\n")
+    out.push("                tls.Unaudited, http.ClientFetch(http.ClientFetchConfig.default()), std.tasks.Tasks = std.tasks.PoolTasks,\n")
+    out.push("            } { bdiscord.simulator_exec_words(words, app) }\n")
+    out.push("        }\n")
+    out.push("    }\n")
+    out.push("    provide {\n")
+    out.push("        std.sys.Host,\n")
+    out.push("        tls.Unaudited,\n")
+    out.push("    } {\n")
+    out.push("        let .Some(public_key) = std.sys.Env.var_non_empty(\"DISCORD_PUBLIC_KEY\") else {\n")
+    out.push("            std.sys.Stdio.eprintln(\"Set DISCORD_PUBLIC_KEY to the application public key\")\n")
+    out.push("            return 2u8\n")
+    out.push("        }\n")
+    out.push("        let config = match bdiscord.InteractionEndpointConfig.new(public_key) {\n")
+    out.push("            .Ok(c) => c,\n")
+    out.push("            .Err(_) => {\n")
+    out.push("                std.sys.Stdio.eprintln(\"DISCORD_PUBLIC_KEY is not a valid Ed25519 public key\")\n")
+    out.push("                return 2u8\n")
+    out.push("            },\n")
+    out.push("        }\n")
+    out.push("        provide { bdiscord.InteractionHttpApp(app(), config) } {\n")
+    out.push("            std.sys.Stdio.eprintln(\"Listening on http://127.0.0.1:8080/interactions\")\n")
+    out.push("            http.serve(8080u16)?\n")
+    out.push("            0u8\n")
+    out.push("        }\n")
+    out.push("    }\n")
+    out.push("}\n")
+    out
+}
+
+priv fn scaffold_voice_source(ns: str) -> str {
+    let d = "$"
+    let out = std.text.with_capacity(3200u64)
+    out.push("namespace ${ns};\n\n")
+    out.push("/// Queue a short synthetic track in an in-memory music queue.\n")
+    out.push("@derive(Copy, bdiscord.Command)\n")
+    out.push("pub struct Queue {\n")
+    out.push("}\n\n")
+    out.push("priv fn queue_handler(ctx: bdiscord.CommandContext, state: bdiscord.StateStore) -> Result<bdiscord.Reply, bdiscord.CommandError> {\n")
+    out.push("    let _ = ctx\n")
+    out.push("    let _ = state.len()\n")
+    out.push("    let queue = bdiscord_voice.MusicQueue.new(32u64, 16u64)\n")
+    out.push("    let track = bdiscord_voice.MusicTrack.synthetic(\"Demo tone\", 960u64, 440u32, 6000i16)\n")
+    out.push("    match bdiscord_voice.MusicQueue.enqueue(mut queue, move track) {\n")
+    out.push("        .Ok(item) => {\n")
+    out.push("            let count = bdiscord_voice.MusicQueue.total_len(queue)\n")
+    out.push("            .Ok(bdiscord.reply(\"Queued ${d}{item.title} (${d}{count} track(s) in queue)\"))\n")
+    out.push("        },\n")
+    out.push("        .Err(_) => .Err(bdiscord.CommandError.user(\"Queue unavailable\")),\n")
+    out.push("    }\n")
+    out.push("}\n\n")
+    out.push("pub fn app() -> bdiscord.Client {\n")
+    out.push("    let bot = bdiscord.Client {}\n")
+    out.push("    let _ = bot.command_decl<Queue>(queue_handler)\n")
+    out.push("    bot\n")
+    out.push("}\n\n")
+    out.push(scaffold_sim_runner("app"))
+    out
+}
+
 priv fn scaffold_compiler_requirement(tag: str) -> str {
     if tag == SCAFFOLD_DEFAULT_TAG {
         return "Blood 0.0.30 or newer"
@@ -189,10 +385,14 @@ priv fn scaffold_uses_historical_manifest_layout(tag: str) -> bool {
         || tag == "v0.13.2-preview" || tag == "v0.13.1-preview"
 }
 
-priv fn scaffold_readme(ns: str, tag: str) -> str {
-    let out = std.text.with_capacity(1200u64)
+priv fn scaffold_readme(ns: str, tag: str, template: str) -> str {
+    let out = std.text.with_capacity(2200u64)
     out.push("# ${ns}\n\n")
-    out.push("Minimal Discord Blood bot generated with `bdiscord new` and pinned to the `${tag}` tag.\n\n")
+    if template == "minimal" {
+        out.push("Minimal Discord Blood bot generated with `bdiscord new` and pinned to the `${tag}` tag.\n\n")
+    } else {
+        out.push("Discord Blood bot generated with `bdiscord new --template ${template}` and pinned to the `${tag}` tag.\n\n")
+    }
     out.push("## Requirements\n\n")
     let compiler_requirement = scaffold_compiler_requirement(tag)
     if compiler_requirement.len() > 0u64 {
@@ -204,34 +404,101 @@ priv fn scaffold_readme(ns: str, tag: str) -> str {
     if scaffold_uses_historical_manifest_layout(tag) {
         out.push("The generated manifest and starter use the current Discord Blood package layout; for this historical tag, follow that release's installation guide for any tag-specific manifest or provider differences.\n\n")
     }
-    out.push("## Try it offline\n\n")
-    out.push("```sh\n")
-    out.push("blood pkg lock\n")
-    out.push("blood check\n")
-    out.push("blood run -- try ping\n")
-    out.push("```\n\n")
-    out.push("Expected reply: `status=ok kind=slash name=ping reply_kind=4` and `reply={\"content\":\"Pong!\",\"allowed_mentions\":{\"parse\":[]}}`.\n\n")
-    out.push("## Run live\n\n")
-    out.push("Set `DISCORD_BOT_TOKEN` in the process environment, build, and run:\n\n")
-    out.push("```sh\n")
-    out.push("blood build --dev ${ns}.main -o ${ns}\n")
-    out.push("DISCORD_BOT_TOKEN=... ./${ns}\n")
-    out.push("```\n\n")
-    out.push("On Windows run `.\\${ns}.exe`. To register `/ping` once in a development guild, set\n")
-    out.push("`DISCORD_APPLICATION_ID` and `DISCORD_GUILD_ID`, change `client.start(86_400, false)` to `true`,\n")
-    out.push("run once, then switch back to `false`.\n\n")
+    if template == "minimal" {
+        out.push("## Try it offline\n\n")
+        out.push("```sh\n")
+        out.push("blood pkg lock\n")
+        out.push("blood check\n")
+        out.push("blood run -- try ping\n")
+        out.push("```\n\n")
+        out.push("Expected reply: `status=ok kind=slash name=ping reply_kind=4` and `reply={\"content\":\"Pong!\",\"allowed_mentions\":{\"parse\":[]}}`.\n\n")
+        out.push("## Run live\n\n")
+        out.push("Set `DISCORD_BOT_TOKEN` in the process environment, build, and run:\n\n")
+        out.push("```sh\n")
+        out.push("blood build --dev ${ns}.main -o ${ns}\n")
+        out.push("DISCORD_BOT_TOKEN=... ./${ns}\n")
+        out.push("```\n\n")
+        out.push("On Windows run `.\\${ns}.exe`. To register `/ping` once in a development guild, set\n")
+        out.push("`DISCORD_APPLICATION_ID` and `DISCORD_GUILD_ID`, change `client.start(86_400, false)` to `true`,\n")
+        out.push("run once, then switch back to `false`.\n\n")
+    } else if template == "modular" {
+        out.push("## Try it offline\n\n")
+        out.push("```sh\n")
+        out.push("blood pkg lock\n")
+        out.push("blood check\n")
+        out.push("blood run -- try ping\n")
+        out.push("blood run -- try panel\n")
+        out.push("```\n\n")
+        out.push("`/ping` is mounted through a `CommandModule` with a guild-only, per-user cooldown policy; `/panel` returns an action row whose button targets the parameterized component route `panel:{action}`.\n\n")
+        out.push("## Run live\n\n")
+        out.push("Set `DISCORD_BOT_TOKEN` in the process environment, build, and run:\n\n")
+        out.push("```sh\n")
+        out.push("blood build --dev ${ns}.main -o ${ns}\n")
+        out.push("DISCORD_BOT_TOKEN=... ./${ns}\n")
+        out.push("```\n\n")
+        out.push("On Windows run `.\\${ns}.exe`. To register commands once in a development guild, set\n")
+        out.push("`DISCORD_APPLICATION_ID` and `DISCORD_GUILD_ID`, change `client.start(86_400, false)` to `true`,\n")
+        out.push("run once, then switch back to `false`.\n\n")
+    } else if template == "http-interactions" {
+        out.push("## Try it offline\n\n")
+        out.push("```sh\n")
+        out.push("blood pkg lock\n")
+        out.push("blood check\n")
+        out.push("blood run -- try ping\n")
+        out.push("```\n\n")
+        out.push("## Run live\n\n")
+        out.push("Set `DISCORD_PUBLIC_KEY` to the application's Ed25519 public key from the Discord Developer Portal, build, and run:\n\n")
+        out.push("```sh\n")
+        out.push("blood build --dev ${ns}.main -o ${ns}\n")
+        out.push("DISCORD_PUBLIC_KEY=... ./${ns}\n")
+        out.push("```\n\n")
+        out.push("On Windows run `.\\${ns}.exe`. The process serves `POST http://127.0.0.1:8080/interactions`; forward requests from an HTTPS reverse proxy or platform load balancer. No gateway connection or bot token is used by this starter.\n\n")
+    } else {
+        out.push("## Try it offline\n\n")
+        out.push("```sh\n")
+        out.push("blood pkg lock\n")
+        out.push("blood check\n")
+        out.push("blood run -- try queue\n")
+        out.push("```\n\n")
+        out.push("Expected reply includes `Queued Demo tone` and `1 track(s) in queue`. The starter uses the optional `bdiscord_voice` package and an in-memory `MusicQueue` with a synthetic track; it does not open a voice connection or send audio.\n\n")
+        out.push("## Run live\n\n")
+        out.push("Set `DISCORD_BOT_TOKEN` in the process environment, build, and run:\n\n")
+        out.push("```sh\n")
+        out.push("blood build --dev ${ns}.main -o ${ns}\n")
+        out.push("DISCORD_BOT_TOKEN=... ./${ns}\n")
+        out.push("```\n\n")
+        out.push("On Windows run `.\\${ns}.exe`. To register `/queue` once in a development guild, set\n")
+        out.push("`DISCORD_APPLICATION_ID` and `DISCORD_GUILD_ID`, change `client.start(86_400, false)` to `true`,\n")
+        out.push("run once, then switch back to `false`.\n\n")
+    }
     out.push("The generated manifest pins the requested Git tag `${tag}`.\n")
     out
 }
 
-/// Build the three scaffold files in memory without touching the filesystem.
+/// Build the three minimal scaffold files in memory without touching the filesystem.
 pub fn scaffold_files(project_name: str, tag: str) -> Result<Vec<ScaffoldFile>, str> {
+    scaffold_files_with_template(project_name, tag, SCAFFOLD_DEFAULT_TEMPLATE)
+}
+
+/// Build scaffold files for an explicit template (`minimal`, `modular`, `http-interactions`
+/// or `voice-music`) in memory without touching the filesystem.
+pub fn scaffold_files_with_template(project_name: str, tag: str, template: str) -> Result<Vec<ScaffoldFile>, str> {
     let ns = scaffold_validate_project_name(project_name)?
     let resolved_tag = scaffold_validate_tag(tag)?
+    let resolved_template = scaffold_validate_template(template)?
+    let main_source = if resolved_template == "modular" {
+        scaffold_modular_source(ns)
+    } else if resolved_template == "http-interactions" {
+        scaffold_http_source(ns)
+    } else if resolved_template == "voice-music" {
+        scaffold_voice_source(ns)
+    } else {
+        scaffold_main_source(ns)
+    }
     let files: Vec<ScaffoldFile> = [
-        ScaffoldFile { path: "package.blood", content: scaffold_package_manifest(ns, resolved_tag) },
-        ScaffoldFile { path: "main.blood", content: scaffold_main_source(ns) },
-        ScaffoldFile { path: "README.md", content: scaffold_readme(ns, resolved_tag) },
+        ScaffoldFile { path: "package.blood", content: scaffold_package_manifest(ns, resolved_tag, resolved_template) },
+        ScaffoldFile { path: "main.blood", content: main_source },
+        ScaffoldFile { path: "README.md", content: scaffold_readme(ns, resolved_tag, resolved_template) },
     ]
     .Ok(files)
 }
@@ -293,7 +560,7 @@ pub fn scaffold_write_files(base_dir: str, files: Vec<ScaffoldFile>) -> Result<(
 }
 
 priv fn scaffold_usage() -> str {
-    "usage: bdiscord new <NAME> [--tag TAG] [--dry-run]\n\nCreate a minimal Discord Blood bot project without a token or network connection."
+    "usage: bdiscord new <NAME> [--template minimal|modular|http-interactions|voice-music] [--tag TAG] [--dry-run]\n\nCreate a minimal Discord Blood bot project without a token or network connection.\nTemplates: minimal (default), modular, http-interactions, voice-music."
 }
 
 /// Execute `bdiscord new ...`. Returns 0 on success, 1 on filesystem failure, 2 on usage error.
@@ -309,6 +576,7 @@ pub fn scaffold_exec_words(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.St
     }
     let name = ""
     let tag = SCAFFOLD_DEFAULT_TAG
+    let template = SCAFFOLD_DEFAULT_TEMPLATE
     let dry_run = false
     let i = 1u64
     while i < words.len() {
@@ -327,6 +595,19 @@ pub fn scaffold_exec_words(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.St
             i += 2u64
             continue
         }
+        if w == "--template" {
+            if i + 1u64 >= words.len() {
+                std.sys.Stdio.eprintln("bdiscord: --template requires a value")
+                return 2u8
+            }
+            template = words[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if w == "--help" || w == "-h" {
+            std.sys.Stdio.write_out_or_broken_pipe("${scaffold_usage()}\n") ?? false
+            return 0u8
+        }
         if w.starts_with("-") {
             std.sys.Stdio.eprintln("bdiscord: unknown option ${w}")
             std.sys.Stdio.eprintln(scaffold_usage())
@@ -344,7 +625,7 @@ pub fn scaffold_exec_words(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.St
         std.sys.Stdio.eprintln("bdiscord: missing project name")
         return 2u8
     }
-    let files = match scaffold_files(name, tag) {
+    let files = match scaffold_files_with_template(name, tag, template) {
         .Ok(v) => v,
         .Err(reason) => {
             std.sys.Stdio.eprintln("bdiscord: ${reason}")
@@ -352,7 +633,7 @@ pub fn scaffold_exec_words(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.St
         },
     }
     if dry_run {
-        let out = std.text.with_capacity(4096u64)
+        let out = std.text.with_capacity(8192u64)
         for f in files.view_of() {
             out.push("--- ${name}/${f.path} ---\n${f.content}\n")
         }
@@ -365,14 +646,18 @@ pub fn scaffold_exec_words(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.St
             1u8
         },
         .Ok(_) => {
-            let out = std.text.with_capacity(512u64)
-            out.push("Created ${name}/\n")
+            let out = std.text.with_capacity(640u64)
+            out.push("Created ${name}/ (${template} template)\n")
             out.push("  package.blood\n  main.blood\n  README.md\n\n")
             out.push("Next steps:\n")
             out.push("  cd ${name}\n")
             out.push("  blood pkg lock\n")
             out.push("  blood check\n")
-            out.push("  blood run -- try ping\n")
+            if template == "voice-music" {
+                out.push("  blood run -- try queue\n")
+            } else {
+                out.push("  blood run -- try ping\n")
+            }
             std.sys.Stdio.write_out_or_broken_pipe(out) ?? false
             0u8
         },

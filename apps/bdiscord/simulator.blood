@@ -956,6 +956,42 @@ pub struct DoctorEnvironment {
 
 pub fn DoctorEnvironment.new() -> DoctorEnvironment { DoctorEnvironment {} }
 
+/// Actionable, credential-free hints for `bdiscord doctor`. `env` only carries presence
+/// booleans; credential values are never read or printed here.
+pub fn doctor_hints(bot: Client, env: DoctorEnvironment) -> Vec<str> {
+    let hints: Vec<str> = []
+    let config = bot.check()
+    if !env.token_present {
+        if bot.token_env.len() > 0u64 {
+            hints.push("Set ${bot.token_env} in the process environment before running the bot live.")
+        } else {
+            hints.push("Configure a non-empty token environment variable name before running the bot live.")
+        }
+    }
+    if !config.ok() {
+        for i in 0..config.issues.len() {
+            let issue = config.issues[i].clone()
+            hints.push("Fix config field ${issue.field} (${issue.code}): ${issue.message}")
+        }
+    }
+    if bot.routes.len() == 0u64 && bot.component_routes.len() == 0u64 {
+        hints.push("Register a command with client.command_decl<T>() or a component with client.component_route(...).")
+    }
+    if bot.shard_count > 1u64 {
+        hints.push("Sharding is single-process only; run one process per client and adjust shard_count.")
+    }
+    if (bot.intents & (INTENT_GUILD_MEMBERS | INTENT_GUILD_PRESENCES | INTENT_MESSAGE_CONTENT)) != 0u64 {
+        hints.push("Enable the privileged intents you use in the Discord Developer Portal (Bot settings).")
+    }
+    if !env.application_id_present && bot.application_id_env.len() > 0u64 {
+        hints.push("Set ${bot.application_id_env} so bdiscord deploy can target your application.")
+    }
+    if !env.guild_id_present && bot.guild_id_env.len() > 0u64 {
+        hints.push("Set ${bot.guild_id_env} for guild-scoped command deployment; global commands do not require it.")
+    }
+    hints
+}
+
 /// Identifier-free doctor diagnostics. `env` only carries presence booleans; credential values
 /// are never read or printed here.
 pub fn doctor_json(bot: Client, env: DoctorEnvironment) -> str {
@@ -991,13 +1027,24 @@ pub fn doctor_json(bot: Client, env: DoctorEnvironment) -> str {
     if bot.routes.len() == 0u64 && bot.component_routes.len() == 0u64 { if !wfirst { out.push(",") }; out.push("\"no_routes\""); wfirst = false }
     if bot.shard_count > 1u64 { if !wfirst { out.push(",") }; out.push("\"single_process_sharding\""); wfirst = false }
     if (bot.intents & (INTENT_GUILD_MEMBERS | INTENT_GUILD_PRESENCES | INTENT_MESSAGE_CONTENT)) != 0u64 { if !wfirst { out.push(",") }; out.push("\"privileged_intents_enabled\""); wfirst = false }
+    out.push("],\"hints\":[")
+    let hints = doctor_hints(bot, env)
+    for i in 0..hints.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(json_string(hints[i]))
+    }
     out.push("]}")
     out
 }
 
 pub fn doctor_text(bot: Client, env: DoctorEnvironment) -> str {
-    let out = std.text.with_capacity(512u64)
-    out.push("config: ${if bot.check().ok() { "ok" } else { "invalid" }}\n")
+    let out = std.text.with_capacity(900u64)
+    let config = bot.check()
+    out.push("config: ${if config.ok() { "ok" } else { "invalid" }}\n")
+    for i in 0..config.issues.len() {
+        let issue = config.issues[i].clone()
+        out.push("config issue: ${issue.field} (${issue.code}): ${issue.message}\n")
+    }
     out.push("token: ${bot.token_env} (${if env.token_present { "present" } else { "missing" }})\n")
     out.push("application id: ${bot.application_id_env} (${if env.application_id_present { "present" } else { "missing" }})\n")
     out.push("guild id: ${bot.guild_id_env} (${if env.guild_id_present { "present" } else { "missing" }})\n")
@@ -1006,6 +1053,8 @@ pub fn doctor_text(bot: Client, env: DoctorEnvironment) -> str {
     out.push("routes: ${bot.routes.len()} commands, ${bot.component_routes.len()} components, ${bot.collectors.len()} collectors, ${bot.task_scheduler.items.len()} tasks\n")
     if bot.shard_count > 1u64 { out.push("warning: sharding is single-process only\n") }
     if (bot.intents & (INTENT_GUILD_MEMBERS | INTENT_GUILD_PRESENCES | INTENT_MESSAGE_CONTENT)) != 0u64 { out.push("warning: privileged intents enabled; enable them in the Developer Portal\n") }
+    let hints = doctor_hints(bot, env)
+    for i in 0..hints.len() { out.push("hint: ${hints[i]}\n") }
     out
 }
 

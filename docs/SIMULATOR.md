@@ -146,7 +146,9 @@ Each result object contains the diagnostic fields alongside the existing reply/a
   `--remote JSON` or `--remote-file PATH` supplies a deterministic remote command list.
 - `bdiscord doctor` prints configuration/route diagnostics. `DoctorEnvironment` carries only
   presence booleans for credentials; token, application-id and guild-id values are never read
-  or printed.
+  or printed. `doctor_hints(bot, env)` returns actionable, secret-free hints (missing env names,
+  config field/code/message issues, missing routes, sharding and privileged intents); `doctor_json`
+  includes them in a `hints` array and `doctor_text` prints safe `config issue:`/`hint:` lines.
 - `simulator_main(app)` lets an independently compiled consumer expose its own `Client` route
   factory without dynamic loading. `simulator_exec_words(words, app)` is the testable seam.
 
