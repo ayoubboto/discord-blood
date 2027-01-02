@@ -78,20 +78,35 @@ pub service MusicRuntime {
     fn pause(guild_id: str, now_ms: u64) -> Result<(), PlayerError>;
     fn resume(guild_id: str, now_ms: u64) -> Result<(), PlayerError>;
     fn skip(guild_id: str, now_ms: u64) -> Result<MusicTrack, PlayerError>;
+    fn next(guild_id: str, now_ms: u64) -> Result<MusicTrack, PlayerError>;
     fn previous(guild_id: str, now_ms: u64) -> Result<MusicTrack, PlayerError>;
     fn stop(guild_id: str, now_ms: u64) -> Result<(), PlayerError>;
     fn seek(guild_id: str, position_ms: u64, now_ms: u64) -> Result<(), PlayerError>;
     fn set_volume(guild_id: str, volume: f32) -> Result<(), PlayerError>;
     fn set_processing(guild_id: str, config: AudioProcessingConfig) -> Result<(), PlayerError>;
     fn processing_config(guild_id: str) -> Option<AudioProcessingConfig>;
+    fn set_guild_settings(guild_id: str, settings: GuildPlayerSettings) -> Result<(), PlayerError>;
+    fn guild_settings(guild_id: str) -> Option<GuildPlayerSettings>;
     fn shuffle(guild_id: str) -> Result<(), PlayerError>;
+    fn unshuffle(guild_id: str) -> Result<bool, PlayerError>;
     fn set_repeat(guild_id: str, mode: RepeatMode) -> Result<(), PlayerError>;
     fn cycle_repeat(guild_id: str) -> Result<RepeatMode, PlayerError>;
     fn snapshot(guild_id: str) -> Option<PlaybackSnapshot>;
     fn lifetime_metrics(guild_id: str) -> PlaybackLifetimeMetrics;
     fn queue(guild_id: str) -> Option<MusicQueue>;
     fn queue_page(guild_id: str, offset: u64, limit: u64) -> Option<QueuePage>;
+    fn search_queue(guild_id: str, query: str, offset: u64, limit: u64) -> Option<QueueSearchPage>;
     fn history(guild_id: str) -> Vec<MusicTrack>;
+    fn history_page(guild_id: str, offset: u64, limit: u64) -> Option<QueuePage>;
+    fn player_diagnostics(guild_id: str) -> Option<MusicPlayerDiagnostics>;
+    fn playlist_create(name: str, owner_id: str) -> Result<Playlist, PlayerError>;
+    fn playlist_delete(playlist_id: str) -> Result<Playlist, PlayerError>;
+    fn playlist_add_track(playlist_id: str, move track: MusicTrack) -> Result<MusicTrack, PlayerError>;
+    fn playlist_remove_track(playlist_id: str, track_id: str) -> Result<MusicTrack, PlayerError>;
+    fn playlist_move_track(playlist_id: str, from: u64, to: u64) -> Result<(), PlayerError>;
+    fn playlist_search(playlist_id: str, query: str, offset: u64, limit: u64) -> Option<QueueSearchPage>;
+    fn playlists() -> Vec<Playlist>;
+    fn playlist_enqueue(guild_id: str, playlist_id: str) -> Result<Vec<MusicTrack>, PlayerError>;
     fn voice_status(guild_id: str) -> Option<VoiceStatus>;
     fn add_recognized_user(guild_id: str, user_id: str);
     fn remove_recognized_user(guild_id: str, user_id: str);
@@ -323,6 +338,14 @@ pub layer MusicRuntime.Live(move manager: VoiceManager, config: MusicRuntimeConf
         })
     }
 
+    fn next(guild_id: str, now_ms: u64) -> Result<MusicTrack, PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<MusicTrack, PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<MusicTrack, PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            let _ = VoiceManager.set_speaking_at(mut s.manager, guild_id, false, now_ms)
+            s.players.next(guild_id, now_ms)
+        })
+    }
+
     fn stop(guild_id: str, now_ms: u64) -> Result<(), PlayerError> {
         std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
             if s.closed { return .Err(.InvalidState) }
@@ -359,10 +382,30 @@ pub layer MusicRuntime.Live(move manager: VoiceManager, config: MusicRuntimeConf
         })
     }
 
+    fn set_guild_settings(guild_id: str, settings: GuildPlayerSettings) -> Result<(), PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            s.players.set_guild_settings(guild_id, settings)
+        })
+    }
+
+    fn guild_settings(guild_id: str) -> Option<GuildPlayerSettings> {
+        std.sync.Mutex.with<MusicRuntimeState, Option<GuildPlayerSettings>>(state, |mut s: MusicRuntimeState| -> Option<GuildPlayerSettings> {
+            s.players.guild_settings(guild_id)
+        })
+    }
+
     fn shuffle(guild_id: str) -> Result<(), PlayerError> {
         std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
             if s.closed { return .Err(.InvalidState) }
             s.players.shuffle(guild_id)
+        })
+    }
+
+    fn unshuffle(guild_id: str) -> Result<bool, PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<bool, PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<bool, PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            s.players.unshuffle(guild_id)
         })
     }
 
@@ -407,6 +450,78 @@ pub layer MusicRuntime.Live(move manager: VoiceManager, config: MusicRuntimeConf
     fn history(guild_id: str) -> Vec<MusicTrack> {
         std.sync.Mutex.with<MusicRuntimeState, Vec<MusicTrack>>(state, |mut s: MusicRuntimeState| -> Vec<MusicTrack> {
             s.players.history(guild_id)
+        })
+    }
+
+    fn search_queue(guild_id: str, query: str, offset: u64, limit: u64) -> Option<QueueSearchPage> {
+        std.sync.Mutex.with<MusicRuntimeState, Option<QueueSearchPage>>(state, |mut s: MusicRuntimeState| -> Option<QueueSearchPage> {
+            s.players.search_queue(guild_id, query, offset, limit)
+        })
+    }
+
+    fn history_page(guild_id: str, offset: u64, limit: u64) -> Option<QueuePage> {
+        std.sync.Mutex.with<MusicRuntimeState, Option<QueuePage>>(state, |mut s: MusicRuntimeState| -> Option<QueuePage> {
+            s.players.history_page(guild_id, offset, limit)
+        })
+    }
+
+    fn player_diagnostics(guild_id: str) -> Option<MusicPlayerDiagnostics> {
+        std.sync.Mutex.with<MusicRuntimeState, Option<MusicPlayerDiagnostics>>(state, |mut s: MusicRuntimeState| -> Option<MusicPlayerDiagnostics> {
+            s.players.player_diagnostics(guild_id)
+        })
+    }
+
+    fn playlist_create(name: str, owner_id: str) -> Result<Playlist, PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<Playlist, PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<Playlist, PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            s.players.create_playlist(name, owner_id)
+        })
+    }
+
+    fn playlist_delete(playlist_id: str) -> Result<Playlist, PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<Playlist, PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<Playlist, PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            s.players.delete_playlist(playlist_id)
+        })
+    }
+
+    fn playlist_add_track(playlist_id: str, move track: MusicTrack) -> Result<MusicTrack, PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<MusicTrack, PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<MusicTrack, PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            s.players.playlist_add_track(playlist_id, move track)
+        })
+    }
+
+    fn playlist_remove_track(playlist_id: str, track_id: str) -> Result<MusicTrack, PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<MusicTrack, PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<MusicTrack, PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            s.players.playlist_remove_track(playlist_id, track_id)
+        })
+    }
+
+    fn playlist_move_track(playlist_id: str, from: u64, to: u64) -> Result<(), PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            s.players.playlist_move_track(playlist_id, from, to)
+        })
+    }
+
+    fn playlist_search(playlist_id: str, query: str, offset: u64, limit: u64) -> Option<QueueSearchPage> {
+        std.sync.Mutex.with<MusicRuntimeState, Option<QueueSearchPage>>(state, |mut s: MusicRuntimeState| -> Option<QueueSearchPage> {
+            s.players.playlist_search(playlist_id, query, offset, limit)
+        })
+    }
+
+    fn playlists() -> Vec<Playlist> {
+        std.sync.Mutex.with<MusicRuntimeState, Vec<Playlist>>(state, |mut s: MusicRuntimeState| -> Vec<Playlist> {
+            s.players.playlists().list()
+        })
+    }
+
+    fn playlist_enqueue(guild_id: str, playlist_id: str) -> Result<Vec<MusicTrack>, PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<Vec<MusicTrack>, PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<Vec<MusicTrack>, PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            s.players.playlist_enqueue(guild_id, playlist_id)
         })
     }
 

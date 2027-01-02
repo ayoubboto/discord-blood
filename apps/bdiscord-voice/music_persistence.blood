@@ -1,0 +1,576 @@
+/// Queue persistence over the existing optional `bdiscord.StateBackend` service.
+///
+/// The queue document is versioned, bounded and strictly parsed; track sources are represented
+/// by metadata for synthetic, local-file and custom sources and by bounded hex payloads for
+/// in-memory bytes/PCM. No queue is persisted automatically unless the caller opts in through
+/// `MusicQueueStore.StateBackend` or the explicit player/manager helpers.
+namespace bdiscord_voice;
+
+pub const MUSIC_QUEUE_STATE_VERSION: u64 = 1u64;
+pub const DEFAULT_MUSIC_QUEUE_STATE_MAX_BYTES: u64 = 16_000u64;
+pub const MAX_MUSIC_QUEUE_STATE_BYTES: u64 = 1_048_576u64;
+
+@derive(Eq, Show)
+pub struct MusicQueuePersistenceConfig {
+    pub max_serialized_bytes: u64 = DEFAULT_MUSIC_QUEUE_STATE_MAX_BYTES,
+    pub default_ttl_ms: u64 = 0u64,
+    /// Explicit custom provider allowlist for restored queues. Empty by default: custom-provider
+    /// tracks are rejected on restore unless a provider id is named here.
+    pub allowed_custom_providers: Vec<str> = [],
+}
+
+pub fn MusicQueuePersistenceConfig.default() -> MusicQueuePersistenceConfig { MusicQueuePersistenceConfig {} }
+
+pub fn music_allowed_custom_providers_valid(providers: Vec<str>) -> bool {
+    if providers.len() > 64u64 { return false }
+    for i in 0..providers.len() {
+        let p = providers[i]
+        if p.len() == 0u64 || p.len() > 128u64 { return false }
+        for j in 0..p.len() {
+            let b = p.byte(j)
+            if b < 32u8 || b == 127u8 { return false }
+        }
+        for j in (i + 1u64)..providers.len() {
+            if providers[j] == p { return false }
+        }
+    }
+    true
+}
+
+pub fn MusicQueuePersistenceConfig.validate(c: MusicQueuePersistenceConfig) -> Result<(), PlayerError> {
+    if c.max_serialized_bytes < 256u64 || c.max_serialized_bytes > MAX_MUSIC_QUEUE_STATE_BYTES { return .Err(.InvalidState) }
+    if !music_allowed_custom_providers_valid(c.allowed_custom_providers) { return .Err(.InvalidState) }
+    .Ok(())
+}
+
+priv fn persist_hex_value(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - 48u8 }
+    if b >= 'a' && b <= 'f' { return b - 87u8 }
+    if b >= 'A' && b <= 'F' { return b - 55u8 }
+    255u8
+}
+
+priv fn persist_hex_encode(bytes: [u8]) -> str {
+    let out = std.text.with_capacity(bytes.len() * 2u64)
+    for i in 0..bytes.len() {
+        let v = bytes[i]
+        let hi = (v >> 4u8) & 0x0fu8
+        let lo = v & 0x0fu8
+        out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+        out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+    }
+    out
+}
+
+priv fn persist_hex_decode(text: str) -> Option<Vec<u8>> {
+    if text.len() % 2u64 != 0u64 { return .None }
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < text.len() {
+        let hi = persist_hex_value(text.byte(i))
+        let lo = persist_hex_value(text.byte(i + 1u64))
+        if hi == 255u8 || lo == 255u8 { return .None }
+        out.push_byte((hi << 4u8) | lo)
+        i += 2u64
+    }
+    .Some(out)
+}
+
+priv fn persist_i16_hex(samples: Vec<i16>) -> str {
+    let bytes: Vec<u8> = []
+    for i in 0..samples.len() {
+        let v = samples[i].to_u16()
+        bytes.push_byte((v & 0xffu16).to_u8())
+        bytes.push_byte(((v >> 8u16) & 0xffu16).to_u8())
+    }
+    persist_hex_encode(bytes.view_of())
+}
+
+priv fn persist_hex_i16(text: str) -> Option<Vec<i16>> {
+    let .Some(bytes) = persist_hex_decode(text) else { return .None }
+    if bytes.len() % 2u64 != 0u64 { return .None }
+    let out: Vec<i16> = []
+    let i = 0u64
+    while i < bytes.len() {
+        let lo = bytes[i].to_u16()
+        let hi = bytes[i + 1u64].to_u16()
+        out.push((lo | (hi << 8u16)).to_i16())
+        i += 2u64
+    }
+    .Some(out)
+}
+
+priv fn persist_parse_u64(text: str) -> Option<u64> {
+    if text.len() == 0u64 || text.len() > 20u64 { return .None }
+    let n = 0u64
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+        let d = (c - 48u8).to_u64()
+        if n > (std.u64.MAX - d) / 10u64 { return .None }
+        n = n * 10u64 + d
+    }
+    .Some(n)
+}
+
+priv fn persist_parse_i64(text: str) -> Option<i64> {
+    if text.len() == 0u64 || text.len() > 20u64 { return .None }
+    let sign = 1i64
+    let start = 0u64
+    if text.byte(0u64) == '-' { sign = -1i64; start = 1u64 }
+    if start >= text.len() { return .None }
+    let mag = persist_parse_u64(text[start..text.len()])?
+    if sign > 0i64 {
+        if mag > 9_223_372_036_854_775_807u64 { return .None }
+        return .Some(mag.to_i64())
+    }
+    if mag > 9_223_372_036_854_775_808u64 { return .None }
+    if mag == 9_223_372_036_854_775_808u64 { return .Some(-9_223_372_036_854_775_807i64 - 1i64) }
+    .Some(-mag.to_i64())
+}
+
+priv fn persist_field_str(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(f) = bdiscord.json_field(v, key) else { return .None }
+    match f {
+        std.json.Value.Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn persist_field_u64(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(f) = bdiscord.json_field(v, key) else { return .None }
+    match f {
+        std.json.Value.Number { value } => persist_parse_u64(value.text),
+        _ => .None,
+    }
+}
+
+priv fn persist_field_i64(v: std.json.Value, key: str) -> Option<i64> {
+    let .Some(f) = bdiscord.json_field(v, key) else { return .None }
+    match f {
+        std.json.Value.Number { value } => persist_parse_i64(value.text),
+        _ => .None,
+    }
+}
+
+priv fn persist_field_bool(v: std.json.Value, key: str) -> Option<bool> {
+    let .Some(f) = bdiscord.json_field(v, key) else { return .None }
+    match f {
+        std.json.Value.Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn persist_source_json(source: AudioSourceSpec) -> str {
+    match source {
+        .Synthetic { frames, tone_hz, amplitude } => "{\"kind\":\"synthetic\",\"frames\":${frames},\"tone_hz\":${tone_hz},\"amplitude\":${amplitude}}",
+        .WavFile { path } => "{\"kind\":\"wav_file\",\"path\":${bdiscord.json_string(path)}}",
+        .OggOpusFile { path } => "{\"kind\":\"ogg_opus_file\",\"path\":${bdiscord.json_string(path)}}",
+        .Custom { provider, source_id } => "{\"kind\":\"custom\",\"provider\":${bdiscord.json_string(provider)},\"source_id\":${bdiscord.json_string(source_id)}}",
+        .WavBytes { bytes } => "{\"kind\":\"wav_bytes\",\"bytes_hex\":${bdiscord.json_string(persist_hex_encode(bytes.view_of()))}}",
+        .OggOpusBytes { bytes } => "{\"kind\":\"ogg_opus_bytes\",\"bytes_hex\":${bdiscord.json_string(persist_hex_encode(bytes.view_of()))}}",
+        .Pcm { format, samples } => "{\"kind\":\"pcm\",\"sample_rate\":${format.sample_rate},\"channels\":${format.channels},\"bits_per_sample\":${format.bits_per_sample},\"samples_hex\":${bdiscord.json_string(persist_i16_hex(samples))}}",
+        .OpusFrames { frames } => {
+            let out = std.text.with_capacity(64u64 + frames.len() * 64u64)
+            out.push("{\"kind\":\"opus_frames\",\"frames\":[")
+            for i in 0..frames.len() {
+                if i > 0u64 { out.push(",") }
+                let f = frames[i]
+                out.push("{\"bytes_hex\":${bdiscord.json_string(persist_hex_encode(f.bytes.view_of()))},\"samples\":${f.samples}}")
+            }
+            out.push("]}")
+            out
+        },
+    }
+}
+
+pub fn music_track_persist_json(t: MusicTrack) -> str {
+    let out = std.text.with_capacity(256u64)
+    out.push("{\"id\":${bdiscord.json_string(t.id)},\"title\":${bdiscord.json_string(t.title)},\"artist\":${bdiscord.json_string(t.artist)},\"requester_id\":${bdiscord.json_string(t.requester_id)},\"duration_ms\":${t.duration_ms},\"seekable\":${if t.seekable { "true" } else { "false" }},\"source\":")
+    out.push(persist_source_json(t.source))
+    out.push("}")
+    out
+}
+
+priv fn persist_source_parse(src: std.json.Value, policy: MusicQueuePersistenceConfig) -> Option<AudioSourceSpec> {
+    if !(src is .Object) { return .None }
+    let .Some(kind) = persist_field_str(src, "kind") else { return .None }
+    if kind == "synthetic" {
+        let .Some(frames) = persist_field_u64(src, "frames") else { return .None }
+        let .Some(tone) = persist_field_u64(src, "tone_hz") else { return .None }
+        let .Some(amp) = persist_field_i64(src, "amplitude") else { return .None }
+        if tone > u32.MAX.to_u64() || amp < -32768i64 || amp > 32767i64 { return .None }
+        return .Some(AudioSourceSpec.Synthetic { frames, tone_hz: tone.to_u32(), amplitude: amp.to_i16() })
+    }
+    if kind == "wav_file" {
+        let .Some(path) = persist_field_str(src, "path") else { return .None }
+        if !music_local_source_path_ok(path) { return .None }
+        return .Some(AudioSourceSpec.WavFile { path })
+    }
+    if kind == "ogg_opus_file" {
+        let .Some(path) = persist_field_str(src, "path") else { return .None }
+        if !music_local_source_path_ok(path) { return .None }
+        return .Some(AudioSourceSpec.OggOpusFile { path })
+    }
+    if kind == "custom" {
+        let .Some(provider) = persist_field_str(src, "provider") else { return .None }
+        let .Some(source_id) = persist_field_str(src, "source_id") else { return .None }
+        if provider.len() == 0u64 || provider.len() > 128u64 || source_id.len() == 0u64 || source_id.len() > 512u64 { return .None }
+        for i in 0..provider.len() {
+            let b = provider.byte(i)
+            if b < 32u8 || b == 127u8 { return .None }
+        }
+        for i in 0..source_id.len() {
+            let b = source_id.byte(i)
+            if b < 32u8 || b == 127u8 { return .None }
+        }
+        if !music_custom_provider_allowed(provider, policy.allowed_custom_providers) { return .None }
+        return .Some(AudioSourceSpec.Custom { provider, source_id })
+    }
+    if kind == "wav_bytes" || kind == "ogg_opus_bytes" {
+        let .Some(hex) = persist_field_str(src, "bytes_hex") else { return .None }
+        let .Some(bytes) = persist_hex_decode(hex) else { return .None }
+        if bytes.len() > MAX_IN_MEMORY_AUDIO_BYTES { return .None }
+        if kind == "wav_bytes" { return .Some(AudioSourceSpec.WavBytes { bytes }) }
+        return .Some(AudioSourceSpec.OggOpusBytes { bytes })
+    }
+    if kind == "pcm" {
+        let .Some(rate) = persist_field_u64(src, "sample_rate") else { return .None }
+        let .Some(ch) = persist_field_u64(src, "channels") else { return .None }
+        let .Some(bits) = persist_field_u64(src, "bits_per_sample") else { return .None }
+        let .Some(hex) = persist_field_str(src, "samples_hex") else { return .None }
+        let .Some(samples) = persist_hex_i16(hex) else { return .None }
+        if rate > u32.MAX.to_u64() || ch > u16.MAX.to_u64() || bits > u16.MAX.to_u64() { return .None }
+        return .Some(AudioSourceSpec.Pcm {
+            format: PcmFormat { sample_rate: rate.to_u32(), channels: ch.to_u16(), bits_per_sample: bits.to_u16() },
+            samples,
+        })
+    }
+    if kind == "opus_frames" {
+        let .Some(fl) = bdiscord.json_field(src, "frames") else { return .None }
+        let .List { items } = fl else { return .None }
+        if items.len() == 0u64 || items.len() > MAX_IN_MEMORY_OPUS_FRAMES { return .None }
+        let frames: Vec<OpusFrame> = []
+        for i in 0..items.len() {
+            let fv = items.get(i).clone()
+            if !(fv is .Object) { return .None }
+            let .Some(hex) = persist_field_str(fv, "bytes_hex") else { return .None }
+            let .Some(samples) = persist_field_u64(fv, "samples") else { return .None }
+            if samples == 0u64 || samples > MAX_OPUS_FRAME_SAMPLES.to_u64() { return .None }
+            let .Some(bytes) = persist_hex_decode(hex) else { return .None }
+            let .Ok(frame) = OpusFrame.new(bytes, samples.to_u32()) else { return .None }
+            frames.push(frame)
+        }
+        return .Some(AudioSourceSpec.OpusFrames { frames })
+    }
+    .None
+}
+
+pub fn music_track_from_persist_json_with_policy(tv: std.json.Value, policy: MusicQueuePersistenceConfig) -> Option<MusicTrack> {
+    if !(tv is .Object) { return .None }
+    if MusicQueuePersistenceConfig.validate(policy) is .Err(_) { return .None }
+    let .Some(id) = persist_field_str(tv, "id") else { return .None }
+    let .Some(title) = persist_field_str(tv, "title") else { return .None }
+    let .Some(artist) = persist_field_str(tv, "artist") else { return .None }
+    let .Some(requester_id) = persist_field_str(tv, "requester_id") else { return .None }
+    let .Some(duration_ms) = persist_field_u64(tv, "duration_ms") else { return .None }
+    let .Some(seekable) = persist_field_bool(tv, "seekable") else { return .None }
+    let .Some(sv) = bdiscord.json_field(tv, "source") else { return .None }
+    let .Some(source) = persist_source_parse(sv, policy) else { return .None }
+    let track = MusicTrack { id, title, artist, requester_id, source, duration_ms, seekable }
+    if MusicTrack.validate(track) is .Err(_) { return .None }
+    .Some(track)
+}
+
+pub fn music_track_from_persist_json(tv: std.json.Value) -> Option<MusicTrack> {
+    music_track_from_persist_json_with_policy(tv, MusicQueuePersistenceConfig.default())
+}
+
+pub fn music_track_from_persist_text(text: str) -> Option<MusicTrack> {
+    let .Ok(v) = bdiscord.decode_json(text) else { return .None }
+    music_track_from_persist_json(v)
+}
+
+/// Serialize a queue with the default state-value budget.
+pub fn music_queue_encode(q: MusicQueue) -> Result<str, PlayerError> {
+    music_queue_encode_limited(q, DEFAULT_MUSIC_QUEUE_STATE_MAX_BYTES)
+}
+
+/// Serialize current, upcoming and history tracks into a bounded versioned JSON document.
+pub fn music_queue_encode_limited(q: MusicQueue, max_bytes: u64) -> Result<str, PlayerError> {
+    let out = std.text.with_capacity(512u64)
+    out.push("{\"version\":${MUSIC_QUEUE_STATE_VERSION},\"current\":")
+    match q.current() {
+        .Some(t) => out.push(music_track_persist_json(t)),
+        .None => out.push("null"),
+    }
+    out.push(",\"upcoming\":[")
+    let upcoming = q.upcoming()
+    for i in 0..upcoming.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(music_track_persist_json(upcoming[i]))
+        if out.len() > max_bytes { return .Err(.Capacity) }
+    }
+    out.push("],\"history\":[")
+    let history = q.history()
+    for i in 0..history.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(music_track_persist_json(history[i]))
+        if out.len() > max_bytes { return .Err(.Capacity) }
+    }
+    out.push("]}")
+    if out.len() > max_bytes { return .Err(.Capacity) }
+    .Ok(out)
+}
+
+pub fn music_queue_decode_limited_with_policy(text: str, max_bytes: u64, limit: u64, history_limit: u64, policy: MusicQueuePersistenceConfig) -> Result<MusicQueue, PlayerError> {
+    if MusicQueuePersistenceConfig.validate(policy) is .Err(_) { return .Err(.InvalidState) }
+    let effective_max = if policy.max_serialized_bytes < max_bytes { policy.max_serialized_bytes } else { max_bytes }
+    if text.len() == 0u64 || text.len() > effective_max { return .Err(.InvalidState) }
+    let .Ok(v) = bdiscord.decode_json(text) else { return .Err(.InvalidState) }
+    if !(v is .Object) { return .Err(.InvalidState) }
+    let .Some(version) = persist_field_u64(v, "version") else { return .Err(.InvalidState) }
+    if version != MUSIC_QUEUE_STATE_VERSION { return .Err(.InvalidState) }
+    let .Some(cur_field) = bdiscord.json_field(v, "current") else { return .Err(.InvalidState) }
+    let current: Option<MusicTrack> = match cur_field {
+        std.json.Value.Null => .None,
+        .Object => {
+            let .Some(t) = music_track_from_persist_json_with_policy(cur_field, policy) else { return .Err(.InvalidState) }
+            .Some(t)
+        },
+        _ => return .Err(.InvalidState),
+    }
+    let .Some(up_field) = bdiscord.json_field(v, "upcoming") else { return .Err(.InvalidState) }
+    let .List { items: up_items } = up_field else { return .Err(.InvalidState) }
+    if up_items.len() > MAX_MUSIC_QUEUE_LIMIT { return .Err(.QueueFull) }
+    let upcoming: Vec<MusicTrack> = []
+    for i in 0..up_items.len() {
+        let .Some(t) = music_track_from_persist_json_with_policy(up_items.get(i).clone(), policy) else { return .Err(.InvalidState) }
+        upcoming.push(t)
+    }
+    let .Some(hist_field) = bdiscord.json_field(v, "history") else { return .Err(.InvalidState) }
+    let .List { items: hist_items } = hist_field else { return .Err(.InvalidState) }
+    if hist_items.len() > MAX_MUSIC_QUEUE_LIMIT { return .Err(.QueueFull) }
+    let history: Vec<MusicTrack> = []
+    for i in 0..hist_items.len() {
+        let .Some(t) = music_track_from_persist_json_with_policy(hist_items.get(i).clone(), policy) else { return .Err(.InvalidState) }
+        history.push(t)
+    }
+    MusicQueue.restore_snapshot(limit, history_limit, current, upcoming, history)
+}
+
+pub fn music_queue_decode_limited(text: str, max_bytes: u64, limit: u64, history_limit: u64) -> Result<MusicQueue, PlayerError> {
+    let policy = MusicQueuePersistenceConfig { max_serialized_bytes: max_bytes }
+    music_queue_decode_limited_with_policy(text, max_bytes, limit, history_limit, policy)
+}
+
+pub fn music_queue_decode(text: str, limit: u64, history_limit: u64) -> Result<MusicQueue, PlayerError> {
+    music_queue_decode_limited(text, DEFAULT_MUSIC_QUEUE_STATE_MAX_BYTES, limit, history_limit)
+}
+
+pub fn music_queue_state_key(guild_id: str) -> Result<str, PlayerError> {
+    if !bdiscord.valid_id(guild_id) { return .Err(.InvalidState) }
+    let key = "music:queue:${guild_id}"
+    if key.len() == 0u64 || key.len() > 128u64 { return .Err(.InvalidState) }
+    .Ok(key)
+}
+
+priv fn persist_map_state_error(e: bdiscord.StateError) -> PlayerError {
+    if e.kind == "capacity" { return .Capacity }
+    if e.kind == "io" { return .Io }
+    if e.kind == "not_hydrated" { return .InvalidState }
+    .InvalidState
+}
+
+pub fn save_music_queue_state(guild_id: str, q: MusicQueue, now_ms: u64, ttl_ms: u64, max_bytes: u64) -> Result<(), PlayerError> needs { bdiscord.StateBackend } {
+    let key = music_queue_state_key(guild_id)?
+    let text = music_queue_encode_limited(q, max_bytes)?
+    match bdiscord.StateBackend.put(key, text, now_ms, ttl_ms) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(persist_map_state_error(e)),
+    }
+}
+
+pub fn load_music_queue_state_with_policy(guild_id: str, now_ms: u64, max_bytes: u64, limit: u64, history_limit: u64, policy: MusicQueuePersistenceConfig) -> Result<Option<MusicQueue>, PlayerError> needs { bdiscord.StateBackend } {
+    let key = music_queue_state_key(guild_id)?
+    match bdiscord.StateBackend.get(key, now_ms) {
+        .Ok(.Some(text)) => {
+            match music_queue_decode_limited_with_policy(text, max_bytes, limit, history_limit, policy) {
+                .Ok(q) => .Ok(.Some(q)),
+                .Err(e) => .Err(e),
+            }
+        },
+        .Ok(.None) => .Ok(.None),
+        .Err(e) => .Err(persist_map_state_error(e)),
+    }
+}
+
+pub fn load_music_queue_state(guild_id: str, now_ms: u64, max_bytes: u64, limit: u64, history_limit: u64) -> Result<Option<MusicQueue>, PlayerError> needs { bdiscord.StateBackend } {
+    let policy = MusicQueuePersistenceConfig { max_serialized_bytes: max_bytes }
+    load_music_queue_state_with_policy(guild_id, now_ms, max_bytes, limit, history_limit, policy)
+}
+
+pub fn clear_music_queue_state(guild_id: str) -> Result<bool, PlayerError> needs { bdiscord.StateBackend } {
+    let key = music_queue_state_key(guild_id)?
+    match bdiscord.StateBackend.remove(key) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(persist_map_state_error(e)),
+    }
+}
+
+/// Optional persistent store layer over the existing `bdiscord.StateBackend`. Consumers opt in
+/// by providing StateBackend (Memory/File/Journal/custom) and this service layer.
+pub service MusicQueueStore {
+    fn save_queue(guild_id: str, q: MusicQueue, now_ms: u64, ttl_ms: u64) -> Result<(), PlayerError>;
+    fn load_queue(guild_id: str, limit: u64, history_limit: u64, now_ms: u64) -> Result<Option<MusicQueue>, PlayerError>;
+    fn remove_queue(guild_id: str) -> Result<bool, PlayerError>;
+}
+
+priv fn persist_layer_config(config: MusicQueuePersistenceConfig) -> MusicQueuePersistenceConfig {
+    if MusicQueuePersistenceConfig.validate(config) is .Ok(_) { return config.clone() }
+    MusicQueuePersistenceConfig.default()
+}
+
+pub layer MusicQueueStore.StateBackend(config: MusicQueuePersistenceConfig): MusicQueueStore needs { bdiscord.StateBackend } {
+    let cfg: MusicQueuePersistenceConfig = persist_layer_config(config)
+    fn save_queue(guild_id: str, q: MusicQueue, now_ms: u64, ttl_ms: u64) -> Result<(), PlayerError> {
+        let ttl = if ttl_ms == 0u64 { cfg.default_ttl_ms } else { ttl_ms }
+        save_music_queue_state(guild_id, q, now_ms, ttl, cfg.max_serialized_bytes)
+    }
+    fn load_queue(guild_id: str, limit: u64, history_limit: u64, now_ms: u64) -> Result<Option<MusicQueue>, PlayerError> {
+        load_music_queue_state_with_policy(guild_id, now_ms, cfg.max_serialized_bytes, limit, history_limit, cfg)
+    }
+    fn remove_queue(guild_id: str) -> Result<bool, PlayerError> {
+        clear_music_queue_state(guild_id)
+    }
+}
+
+pub fn MusicPlayer.try_queue_state_json(p: MusicPlayer) -> Result<str, PlayerError> {
+    music_queue_encode(p.queue)
+}
+
+pub fn music_player_persistence_policy(p: MusicPlayer) -> MusicQueuePersistenceConfig {
+    MusicQueuePersistenceConfig {
+        max_serialized_bytes: MAX_MUSIC_QUEUE_STATE_BYTES,
+        default_ttl_ms: 0u64,
+        allowed_custom_providers: p.config.allowed_custom_providers.clone(),
+    }
+}
+
+/// Revalidate every retained track (path policy, structural validation and configured custom
+/// provider allowlist) before a restored queue may start playback.
+pub fn music_queue_authorized(q: MusicQueue, allowed_custom_providers: Vec<str>) -> bool {
+    match q.current() {
+        .Some(t) => {
+            if MusicTrack.validate(t) is .Err(_) || !MusicTrack.source_policy_ok(t, allowed_custom_providers) { return false }
+        },
+        .None => (),
+    }
+    let up = q.upcoming()
+    for i in 0..up.len() {
+        if MusicTrack.validate(up[i]) is .Err(_) || !MusicTrack.source_policy_ok(up[i], allowed_custom_providers) { return false }
+    }
+    let hist = q.history()
+    for i in 0..hist.len() {
+        if MusicTrack.validate(hist[i]) is .Err(_) || !MusicTrack.source_policy_ok(hist[i], allowed_custom_providers) { return false }
+    }
+    true
+}
+
+pub fn MusicPlayer.restored_pending_authorization(p: MusicPlayer) -> bool {
+    p.restored_pending_authorization
+}
+
+/// Explicit authorization gate for a restored queue. Revalidates every retained source against
+/// current structural/local-path/custom-provider policy; playback stays blocked until this
+/// succeeds.
+pub fn MusicPlayer.authorize_restored_queue(mut p: MusicPlayer) -> Result<bool, PlayerError> {
+    if p.destroyed { return .Err(.InvalidState) }
+    if !p.restored_pending_authorization { return .Ok(false) }
+    if !music_queue_authorized(p.queue, p.config.allowed_custom_providers) { return .Err(.InvalidTrack) }
+    p.restored_pending_authorization = false
+    p.last_error = ""
+    .Ok(true)
+}
+
+pub fn MusicPlayer.restore_queue_state_json(mut p: MusicPlayer, text: str, now_ms: u64) -> Result<bool, PlayerError> {
+    if p.destroyed { return .Err(.InvalidState) }
+    if p.engine.loaded() || p.state is .Playing || p.state is .Paused || p.state is .Buffering {
+        return .Err(.InvalidState)
+    }
+    let policy = music_player_persistence_policy(p)
+    let q = music_queue_decode_limited_with_policy(text, MAX_MUSIC_QUEUE_STATE_BYTES, p.config.queue_limit, p.config.history_limit, policy)?
+    p.queue = q
+    p.state = .Idle
+    p.last_error = ""
+    p.consecutive_failures = 0u64
+    p.pending_gapless_due_ms = .None
+    p.idle_since_ms = .Some(now_ms)
+    p.restored_pending_authorization = p.queue.current() is .Some(_) || p.queue.upcoming_len() > 0u64 || p.queue.history_len() > 0u64
+    .Ok(true)
+}
+
+pub fn MusicPlayer.save_queue(p: MusicPlayer, now_ms: u64, ttl_ms: u64) -> Result<(), PlayerError> needs { bdiscord.StateBackend } {
+    save_music_queue_state(p.guild_id, p.queue, now_ms, ttl_ms, DEFAULT_MUSIC_QUEUE_STATE_MAX_BYTES)
+}
+
+pub fn MusicPlayer.restore_queue(mut p: MusicPlayer, now_ms: u64) -> Result<bool, PlayerError> needs { bdiscord.StateBackend } {
+    if p.destroyed { return .Err(.InvalidState) }
+    if p.engine.loaded() || p.state is .Playing || p.state is .Paused || p.state is .Buffering {
+        return .Err(.InvalidState)
+    }
+    let policy = music_player_persistence_policy(p)
+    match load_music_queue_state_with_policy(p.guild_id, now_ms, DEFAULT_MUSIC_QUEUE_STATE_MAX_BYTES, p.config.queue_limit, p.config.history_limit, policy) {
+        .Ok(.Some(q)) => {
+            p.queue = q
+            p.state = .Idle
+            p.last_error = ""
+            p.consecutive_failures = 0u64
+            p.pending_gapless_due_ms = .None
+            p.idle_since_ms = .Some(now_ms)
+            p.restored_pending_authorization = p.queue.current() is .Some(_) || p.queue.upcoming_len() > 0u64 || p.queue.history_len() > 0u64
+            .Ok(true)
+        },
+        .Ok(.None) => .Ok(false),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn PlayerManager.save_queue(mut pm: PlayerManager, guild_id: str, now_ms: u64, ttl_ms: u64) -> Result<(), PlayerError> needs { bdiscord.StateBackend } {
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    match pm.players[i].save_queue(now_ms, ttl_ms) {
+        .Ok(_) => {
+            pm.diagnostics.queue_saves += 1u64
+            .Ok(())
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn PlayerManager.restore_queue(mut pm: PlayerManager, guild_id: str, now_ms: u64) -> Result<bool, PlayerError> needs { bdiscord.StateBackend } {
+    pm.ensure_player(guild_id)?
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    let res = pm.players[i].restore_queue(now_ms)
+    match res {
+        .Ok(restored) => {
+            if restored { pm.diagnostics.queue_restores += 1u64 }
+            manager_merge_player_events(mut pm, i)
+            .Ok(restored)
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn PlayerManager.restored_pending_authorization(pm: PlayerManager, guild_id: str) -> Option<bool> {
+    match player_index(pm, guild_id) {
+        .Some(i) => .Some(pm.players[i].restored_pending_authorization()),
+        .None => .None,
+    }
+}
+
+pub fn PlayerManager.authorize_restored_queue(mut pm: PlayerManager, guild_id: str) -> Result<bool, PlayerError> {
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    let res = pm.players[i].authorize_restored_queue()
+    manager_merge_player_events(mut pm, i)
+    res
+}

@@ -100,7 +100,19 @@ test "M5 MusicRuntime joins plays controls snapshots events diagnostics and shut
             assert started >= 1u64 && ended >= 1u64 && finished >= 1u64
             let .Some(page) = MusicRuntime.queue_page("700", 0u64, 5u64) else { assert false; return }
             assert page.total == 0u64
+            assert MusicRuntime.history_page("700", 0u64, 5u64) is .Some(hp) && hp.total >= 1u64
+            assert MusicRuntime.search_queue("700", "nothing", 0u64, 5u64) is .Some(sq) && sq.total == 0u64
+            assert MusicRuntime.unshuffle("700") is .Ok(false)
+            assert MusicRuntime.set_guild_settings("700", GuildPlayerSettings { volume: 0.75f32, repeat_mode: RepeatMode.Off, processing: AudioProcessingConfig { enabled: true, gain_db: 2.0f32 } }) is .Ok(_)
+            assert MusicRuntime.guild_settings("700") is .Some(gs) && gs.volume == 0.75f32 && gs.processing.enabled
             assert MusicRuntime.take_events().len() == evs.len()
+            let .Ok(pl) = MusicRuntime.playlist_create("Runtime Favorites", "100") else { assert false; return }
+            let .Ok(_) = MusicRuntime.playlist_add_track(pl.id, MusicTrack.synthetic("Runtime Fav", 960u64, 440u32, 3000i16)) else { assert false; return }
+            assert MusicRuntime.playlist_search(pl.id, "runtime", 0u64, 5u64) is .Some(ps) && ps.total == 1u64
+            assert MusicRuntime.playlists().len() == 1u64
+            assert MusicRuntime.playlist_enqueue("700", pl.id) is .Ok(_)
+            assert MusicRuntime.snapshot("700") is .Some(qs) && qs.queue_len == 1u64
+            assert MusicRuntime.player_diagnostics("700") is .Some(pd) && pd.guild_id == "700" && pd.queue_len == 1u64
             let d = MusicRuntime.shutdown(100u64)
             assert d.closed && d.players.players == 0u64 && d.voice.active_sessions == 0u64
         }

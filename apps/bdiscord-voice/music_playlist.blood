@@ -1,0 +1,215 @@
+/// Bounded reusable music playlists. Playlists store validated MusicTrack metadata and can be
+/// searched, reordered and copied into a guild queue without introducing a new persistence layer
+/// (playlist persistence composes with the optional MusicPersistence service in the same package).
+namespace bdiscord_voice;
+
+pub const MAX_PLAYLISTS: u64 = 64u64;
+pub const MAX_PLAYLIST_TRACKS: u64 = 200u64;
+pub const MAX_PLAYLIST_NAME_BYTES: u64 = 80u64;
+pub const DEFAULT_PLAYLIST_SOURCE_BYTES: u64 = 32u64 * 1024u64 * 1024u64;
+
+@derive(Eq, Show)
+pub struct Playlist {
+    pub id: str = "",
+    pub name: str = "",
+    pub owner_id: str = "",
+    pub tracks: Vec<MusicTrack> = [],
+    pub revision: u64 = 0u64,
+    priv next_track_id: u64 = 1u64,
+}
+
+priv fn playlist_valid_text(text: str, max_len: u64) -> bool {
+    let trimmed = text.trim()
+    if trimmed.len() == 0u64 || trimmed.len() > max_len { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+pub fn Playlist.track_count(p: Playlist) -> u64 { p.tracks.len() }
+pub fn Playlist.tracks(p: Playlist) -> Vec<MusicTrack> { p.tracks.clone() }
+
+pub fn Playlist.find_track(p: Playlist, track_id: str) -> Option<MusicTrack> {
+    for i in 0..p.tracks.len() {
+        if p.tracks[i].id == track_id { return .Some(p.tracks[i].clone()) }
+    }
+    .None
+}
+
+pub fn Playlist.source_bytes(p: Playlist) -> u64 {
+    let total = 0u64
+    for i in 0..p.tracks.len() { total += MusicTrack.source_bytes(p.tracks[i]) }
+    total
+}
+
+pub fn Playlist.json(p: Playlist) -> str {
+    "{\"id\":${bdiscord.json_string(p.id)},\"name\":${bdiscord.json_string(p.name)},\"owner_id\":${bdiscord.json_string(p.owner_id)},\"track_count\":${p.tracks.len()},\"revision\":${p.revision}}"
+}
+
+@derive(Eq, Show)
+pub struct PlaylistPage {
+    pub items: Vec<Playlist> = [],
+    pub offset: u64 = 0u64,
+    pub limit: u64 = 0u64,
+    pub total: u64 = 0u64,
+    pub has_more: bool = false,
+}
+
+pub fn PlaylistPage.json(p: PlaylistPage) -> str {
+    let out = std.text.with_capacity(128u64 + p.items.len() * 180u64)
+    out.push("{\"offset\":${p.offset},\"limit\":${p.limit},\"total\":${p.total},\"has_more\":${if p.has_more { "true" } else { "false" }},\"items\":[")
+    for i in 0..p.items.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(Playlist.json(p.items[i]))
+    }
+    out.push("]}")
+    out
+}
+
+@derive(Eq, Show)
+pub struct PlaylistLibrary {
+    priv next_id: u64 = 1u64,
+    priv playlists: Vec<Playlist> = [],
+    pub source_limit: u64 = DEFAULT_PLAYLIST_SOURCE_BYTES,
+}
+
+pub fn PlaylistLibrary.new() -> PlaylistLibrary { PlaylistLibrary {} }
+
+pub fn PlaylistLibrary.set_source_limit(mut lib: PlaylistLibrary, limit: u64) {
+    lib.source_limit = if limit == 0u64 || limit > MAX_MUSIC_SOURCE_BYTES_LIMIT { DEFAULT_PLAYLIST_SOURCE_BYTES } else { limit }
+}
+
+pub fn PlaylistLibrary.count(lib: PlaylistLibrary) -> u64 { lib.playlists.len() }
+
+priv fn playlist_index(lib: PlaylistLibrary, id: str) -> Option<u64> {
+    for i in 0..lib.playlists.len() {
+        if lib.playlists[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn PlaylistLibrary.get(lib: PlaylistLibrary, id: str) -> Option<Playlist> {
+    match playlist_index(lib, id) {
+        .Some(i) => .Some(lib.playlists[i].clone()),
+        .None => .None,
+    }
+}
+
+pub fn PlaylistLibrary.list(lib: PlaylistLibrary) -> Vec<Playlist> { lib.playlists.clone() }
+
+pub fn PlaylistLibrary.list_page(lib: PlaylistLibrary, offset: u64, limit: u64) -> PlaylistPage {
+    let lim = if limit == 0u64 || limit > MAX_QUEUE_PAGE_SIZE { MAX_QUEUE_PAGE_SIZE } else { limit }
+    let total = lib.playlists.len()
+    let items: Vec<Playlist> = []
+    let i = offset
+    while i < total && items.len() < lim {
+        items.push(lib.playlists[i].clone())
+        i += 1u64
+    }
+    PlaylistPage { items, offset, limit: lim, total, has_more: offset + items.len() < total }
+}
+
+pub fn PlaylistLibrary.create(mut lib: PlaylistLibrary, name: str, owner_id: str) -> Result<Playlist, PlayerError> {
+    if !playlist_valid_text(name, MAX_PLAYLIST_NAME_BYTES) { return .Err(.InvalidState) }
+    if owner_id.len() > 64u64 || (owner_id.len() > 0u64 && !playlist_valid_text(owner_id, 64u64)) { return .Err(.InvalidState) }
+    if lib.playlists.len() >= MAX_PLAYLISTS { return .Err(.Capacity) }
+    let id = "pl-${lib.next_id}"
+    lib.next_id += 1u64
+    let p = Playlist { id: id.clone(), name: name.trim().clone(), owner_id: owner_id.clone(), revision: 1u64 }
+    lib.playlists.push(p.clone())
+    .Ok(p)
+}
+
+pub fn PlaylistLibrary.delete(mut lib: PlaylistLibrary, id: str) -> Result<Playlist, PlayerError> {
+    let .Some(i) = playlist_index(lib, id) else { return .Err(.NotFound) }
+    let removed = std.mem.replace(mut lib.playlists[i], Playlist {})
+    let _ = lib.playlists.remove(i) catch { std.NotFound { .. } => return .Err(.NotFound) }
+    .Ok(removed)
+}
+
+pub fn PlaylistLibrary.rename(mut lib: PlaylistLibrary, id: str, name: str) -> Result<Playlist, PlayerError> {
+    if !playlist_valid_text(name, MAX_PLAYLIST_NAME_BYTES) { return .Err(.InvalidState) }
+    let .Some(i) = playlist_index(lib, id) else { return .Err(.NotFound) }
+    lib.playlists[i].name = name.trim().clone()
+    lib.playlists[i].revision += 1u64
+    .Ok(lib.playlists[i].clone())
+}
+
+pub fn PlaylistLibrary.add_track(mut lib: PlaylistLibrary, id: str, move track: MusicTrack) -> Result<MusicTrack, PlayerError> {
+    MusicTrack.validate(track)?
+    let .Some(i) = playlist_index(lib, id) else { return .Err(.NotFound) }
+    if lib.playlists[i].tracks.len() >= MAX_PLAYLIST_TRACKS { return .Err(.QueueFull) }
+    let add_bytes = MusicTrack.source_bytes(track)
+    if add_bytes > lib.source_limit || Playlist.source_bytes(lib.playlists[i]) > lib.source_limit - add_bytes { return .Err(.QueueFull) }
+    let stored = track
+    if stored.id.len() == 0u64 {
+        let chosen = false
+        while !chosen {
+            let candidate = "pt-${lib.playlists[i].next_track_id}"
+            lib.playlists[i].next_track_id += 1u64
+            if Playlist.find_track(lib.playlists[i], candidate) is .None {
+                stored.id = candidate
+                chosen = true
+            }
+        }
+    } else if Playlist.find_track(lib.playlists[i], stored.id) is .Some(_) {
+        return .Err(.InvalidTrack)
+    }
+    let result = stored.clone()
+    lib.playlists[i].tracks.push(stored)
+    lib.playlists[i].revision += 1u64
+    .Ok(result)
+}
+
+pub fn PlaylistLibrary.remove_track(mut lib: PlaylistLibrary, id: str, track_id: str) -> Result<MusicTrack, PlayerError> {
+    let .Some(i) = playlist_index(lib, id) else { return .Err(.NotFound) }
+    for j in 0..lib.playlists[i].tracks.len() {
+        if lib.playlists[i].tracks[j].id == track_id {
+            let .Some(removed) = lib.playlists[i].tracks.try_remove(j) else { return .Err(.NotFound) }
+            lib.playlists[i].revision += 1u64
+            return .Ok(removed)
+        }
+    }
+    .Err(.NotFound)
+}
+
+pub fn PlaylistLibrary.move_track(mut lib: PlaylistLibrary, id: str, from: u64, to: u64) -> Result<(), PlayerError> {
+    let .Some(i) = playlist_index(lib, id) else { return .Err(.NotFound) }
+    let n = lib.playlists[i].tracks.len()
+    if from >= n || to >= n { return .Err(.NotFound) }
+    if from == to { return .Ok(()) }
+    let .Some(track) = lib.playlists[i].tracks.try_remove(from) else { return .Err(.NotFound) }
+    let _ = lib.playlists[i].tracks.insert(to, track) catch { std.NotFound { .. } => return .Err(.InvalidState) }
+    lib.playlists[i].revision += 1u64
+    .Ok(())
+}
+
+pub fn PlaylistLibrary.search_tracks(lib: PlaylistLibrary, id: str, query: str, offset: u64, limit: u64) -> Option<QueueSearchPage> {
+    let .Some(i) = playlist_index(lib, id) else { return .None }
+    let lim = if limit == 0u64 || limit > MAX_QUEUE_PAGE_SIZE { MAX_QUEUE_PAGE_SIZE } else { limit }
+    let trimmed = query.trim()
+    if trimmed.len() > 120u64 { return .Some(QueueSearchPage { query: trimmed.clone(), offset, limit: lim }) }
+    let items: Vec<MusicTrack> = []
+    let total = 0u64
+    for j in 0..lib.playlists[i].tracks.len() {
+        let t = lib.playlists[i].tracks[j].clone()
+        if music_track_matches_query(t, trimmed) {
+            if total >= offset && items.len() < lim { items.push(t) }
+            total += 1u64
+        }
+    }
+    .Some(QueueSearchPage { query: trimmed.clone(), items, offset, limit: lim, total, has_more: offset + items.len() < total })
+}
+
+pub fn PlaylistLibrary.json(lib: PlaylistLibrary) -> str {
+    let out = std.text.with_capacity(64u64 + lib.playlists.len() * 160u64)
+    out.push("{\"count\":${lib.playlists.len()},\"playlists\":[")
+    for i in 0..lib.playlists.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(Playlist.json(lib.playlists[i]))
+    }
+    out.push("]}")
+    out
+}

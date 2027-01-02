@@ -216,8 +216,8 @@ test "v0.21 F4 overlapping crossfade mixes dual streams with envelopes events an
             }
         }
         assert ended_in
-        let final_snap = p.snapshot()
-        assert final_snap.crossfade_transitions == 1u64
+        let diag = p.diagnostics()
+        assert diag.crossfade_transitions == 1u64 && MusicPlayerDiagnostics.json(diag).contains("\"crossfade_transitions\":1")
         assert TestCodecCtl.max_active() >= 2u64 && TestCodecCtl.max_active() <= 4u64
         assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
     }
@@ -361,6 +361,7 @@ test "v0.21 F4 overlap crossfade survives voice reconnect pause and resumes clea
         pm.tick_voice(mut vm, 0u64)
         assert vm.diagnostics().media_frames_sent >= 1u64
         pm.tick_voice(mut vm, 20u64)
+        assert pm.restored_pending_authorization("968") is .Some(false)
         // Voice interruption pauses without dropping crossfade state.
         FakeVoiceCtl.push_transport_error()
         vm.pump_at_with_dave(25u64)

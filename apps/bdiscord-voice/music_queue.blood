@@ -28,6 +28,28 @@ pub fn QueuePage.json(p: QueuePage) -> str {
     out
 }
 
+/// Paginated queue search result across the current and upcoming tracks.
+@derive(Eq, Show)
+pub struct QueueSearchPage {
+    pub query: str = "",
+    pub items: Vec<MusicTrack> = [],
+    pub offset: u64 = 0u64,
+    pub limit: u64 = 0u64,
+    pub total: u64 = 0u64,
+    pub has_more: bool = false,
+}
+
+pub fn QueueSearchPage.json(p: QueueSearchPage) -> str {
+    let out = std.text.with_capacity(160u64 + p.items.len() * 160u64)
+    out.push("{\"query\":${bdiscord.json_string(p.query)},\"offset\":${p.offset},\"limit\":${p.limit},\"total\":${p.total},\"has_more\":${if p.has_more { "true" } else { "false" }},\"items\":[")
+    for i in 0..p.items.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(MusicTrack.json(p.items[i]))
+    }
+    out.push("]}")
+    out
+}
+
 pub struct MusicQueue {
     pub limit: u64 = DEFAULT_MUSIC_QUEUE_LIMIT,
     pub history_limit: u64 = DEFAULT_MUSIC_HISTORY_LIMIT,
@@ -38,6 +60,8 @@ pub struct MusicQueue {
     priv next_id: u64 = 1u64,
     priv has_custom_ids: bool = false,
     priv rng: u64 = 0x9e3779b97f4a7c15u64,
+    /// Pre-shuffle upcoming order retained until the upcoming queue is structurally edited.
+    priv pre_shuffle: Option<Vec<MusicTrack>> = .None,
 }
 
 pub fn MusicQueue.new(limit: u64, history_limit: u64) -> MusicQueue {
@@ -157,6 +181,7 @@ pub fn MusicQueue.enqueue(mut q: MusicQueue, move track: MusicTrack) -> Result<M
     if !queue_source_within_limit(q, MusicTrack.source_bytes(track)) { return .Err(.QueueFull) }
     let stored = queue_assign_id(mut q, move track)?
     let result = stored.clone()
+    q.pre_shuffle = .None
     if q.current is .None { q.current = .Some(stored) } else { q.upcoming.push(stored) }
     .Ok(result)
 }
@@ -198,6 +223,7 @@ pub fn MusicQueue.enqueue_many(mut q: MusicQueue, move tracks: Vec<MusicTrack>) 
     }
     q.next_id = next_id
     if batch_custom { q.has_custom_ids = true }
+    q.pre_shuffle = .None
     let out: Vec<MusicTrack> = []
     for i in 0..assigned.len() {
         let stored = assigned[i].clone()
@@ -214,6 +240,7 @@ pub fn MusicQueue.insert(mut q: MusicQueue, position: u64, move track: MusicTrac
     if !queue_source_within_limit(q, MusicTrack.source_bytes(track)) { return .Err(.QueueFull) }
     let stored = queue_assign_id(mut q, move track)?
     let result = stored.clone()
+    q.pre_shuffle = .None
     if q.current is .None && position == 0u64 {
         q.current = .Some(stored)
     } else {
@@ -228,6 +255,7 @@ pub fn MusicQueue.play_next(mut q: MusicQueue, move track: MusicTrack) -> Result
 }
 
 pub fn MusicQueue.remove(mut q: MusicQueue, id: str) -> Result<MusicTrack, PlayerError> {
+    q.pre_shuffle = .None
     if q.current is .Some(t) && t.id == id {
         let old = std.mem.take(mut q.current)
         let .Some(removed) = old else { return .Err(.NotFound) }
@@ -251,6 +279,7 @@ pub fn MusicQueue.move_track(mut q: MusicQueue, from: u64, to: u64) -> Result<()
     if from == to { return .Ok(()) }
     let .Some(track) = q.upcoming.try_remove(from) else { return .Err(.NotFound) }
     let _ = q.upcoming.insert(to, track) catch { std.NotFound { .. } => return .Err(.InvalidState) }
+    q.pre_shuffle = .None
     .Ok(())
 }
 
@@ -271,15 +300,33 @@ pub fn MusicQueue.clear(mut q: MusicQueue) {
     q.current = .None
     q.upcoming.clear()
     q.history.clear()
+    q.pre_shuffle = .None
 }
 
 pub fn MusicQueue.clear_upcoming(mut q: MusicQueue) -> u64 {
     let n = q.upcoming.len()
     q.upcoming.clear()
+    q.pre_shuffle = .None
     n
 }
 
+/// Restore the upcoming order saved by the most recent shuffle. Returns false when shuffle is
+/// not active or the queue was structurally edited since shuffling.
+pub fn MusicQueue.unshuffle(mut q: MusicQueue) -> bool {
+    let saved = std.mem.take(mut q.pre_shuffle)
+    match saved {
+        .Some(original) => {
+            q.upcoming = original
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn MusicQueue.shuffle_saved(q: MusicQueue) -> bool { q.pre_shuffle is .Some(_) }
+
 pub fn MusicQueue.advance(mut q: MusicQueue) -> Option<MusicTrack> {
+    q.pre_shuffle = .None
     let old = std.mem.take(mut q.current)
     match move old {
         .Some(t) => queue_push_history(mut q, move t),
@@ -296,6 +343,7 @@ pub fn MusicQueue.advance(mut q: MusicQueue) -> Option<MusicTrack> {
 
 /// Repeat-all rotation: move current to the end of upcoming and start the next track.
 pub fn MusicQueue.rotate(mut q: MusicQueue) -> Option<MusicTrack> {
+    q.pre_shuffle = .None
     let old = std.mem.take(mut q.current)
     match move old {
         .Some(t) => {
@@ -316,6 +364,7 @@ pub fn MusicQueue.rotate(mut q: MusicQueue) -> Option<MusicTrack> {
 pub fn MusicQueue.restart_current(q: MusicQueue) -> Option<MusicTrack> { q.current.clone() }
 
 pub fn MusicQueue.previous(mut q: MusicQueue) -> Option<MusicTrack> {
+    q.pre_shuffle = .None
     if q.history.len() == 0u64 { return .None }
     let .Some(prev) = q.history.try_pop() else { return .None }
     let old = std.mem.take(mut q.current)
@@ -335,6 +384,7 @@ pub fn MusicQueue.previous(mut q: MusicQueue) -> Option<MusicTrack> {
 pub fn MusicQueue.shuffle(mut q: MusicQueue) {
     let n = q.upcoming.len()
     if n < 2u64 { return }
+    if q.pre_shuffle is .None { q.pre_shuffle = .Some(q.upcoming.clone()) }
     let i = n - 1u64
     while i > 0u64 {
         q.rng = q.rng ^ (q.rng << 13u64)
@@ -369,9 +419,122 @@ pub fn MusicQueue.pagination(q: MusicQueue, offset: u64, limit: u64) -> QueuePag
     QueuePage { items, offset, limit: lim, total, has_more }
 }
 
+priv fn queue_snapshot_check(t: MusicTrack, seen: Vec<str>) -> Result<(), PlayerError> {
+    MusicTrack.validate(t)?
+    if t.id.len() == 0u64 || t.id.len() > 80u64 { return .Err(.InvalidTrack) }
+    for s in seen.view_of() { if s == t.id { return .Err(.InvalidTrack) } }
+    .Ok(())
+}
+
+/// Restore a validated queue snapshot (current, upcoming and history) under the supplied bounds.
+/// Preserves track ids while keeping id generation monotonic and duplicate-free.
+pub fn MusicQueue.restore_snapshot(limit: u64, history_limit: u64, current: Option<MusicTrack>, upcoming: Vec<MusicTrack>, history: Vec<MusicTrack>) -> Result<MusicQueue, PlayerError> {
+    if upcoming.len() + history.len() + (if current is .Some(_) { 1u64 } else { 0u64 }) > limit + history_limit {
+        return .Err(.QueueFull)
+    }
+    if upcoming.len() + (if current is .Some(_) { 1u64 } else { 0u64 }) > limit { return .Err(.QueueFull) }
+    if history.len() > history_limit { return .Err(.QueueFull) }
+    let q = MusicQueue.new(limit, history_limit)
+    let seen: Vec<str> = []
+    match current {
+        .Some(t) => {
+            queue_snapshot_check(t, seen)?
+            seen.push(t.id.clone())
+            if !queue_source_within_limit(q, MusicTrack.source_bytes(t)) { return .Err(.QueueFull) }
+            q.current = .Some(t.clone())
+        },
+        .None => (),
+    }
+    for i in 0..upcoming.len() {
+        let t = upcoming[i].clone()
+        queue_snapshot_check(t, seen)?
+        if !queue_source_within_limit(q, MusicTrack.source_bytes(t)) { return .Err(.QueueFull) }
+        seen.push(t.id.clone())
+        q.upcoming.push(t)
+    }
+    for i in 0..history.len() {
+        let t = history[i].clone()
+        queue_snapshot_check(t, seen)?
+        if !queue_source_within_limit(q, MusicTrack.source_bytes(t)) { return .Err(.QueueFull) }
+        seen.push(t.id.clone())
+        q.history.push(t)
+    }
+    if seen.len() > 0u64 { q.has_custom_ids = true }
+    .Ok(q)
+}
+
+pub fn MusicQueue.next_track(q: MusicQueue) -> Option<MusicTrack> {
+    if q.upcoming.len() == 0u64 { return .None }
+    .Some(q.upcoming[0u64].clone())
+}
+
+priv fn queue_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn queue_text_contains_ci(text: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    if needle.len() > text.len() { return false }
+    let max_start = text.len() - needle.len()
+    for start in 0..(max_start + 1u64) {
+        let ok = for j in 0..needle.len() {
+            if queue_ascii_lower(text.byte(start + j)) != queue_ascii_lower(needle.byte(j)) { break false }
+        } else { true }
+        if ok { return true }
+    }
+    false
+}
+
+pub fn music_track_matches_query(t: MusicTrack, query: str) -> bool {
+    queue_text_contains_ci(t.title, query) || queue_text_contains_ci(t.artist, query) || queue_text_contains_ci(t.id, query) || queue_text_contains_ci(t.requester_id, query)
+}
+
+/// Search current and upcoming tracks by title, artist, stable id or requester id, with bounded
+/// pagination. Query length is bounded and an empty query returns the queue page.
+pub fn MusicQueue.search(q: MusicQueue, query: str, offset: u64, limit: u64) -> QueueSearchPage {
+    let lim = if limit == 0u64 || limit > MAX_QUEUE_PAGE_SIZE { MAX_QUEUE_PAGE_SIZE } else { limit }
+    let trimmed = query.trim()
+    if trimmed.len() > 120u64 { return QueueSearchPage { query: trimmed.clone(), offset, limit: lim } }
+    let items: Vec<MusicTrack> = []
+    let total = 0u64
+    match q.current {
+        .Some(t) => {
+            if music_track_matches_query(t, trimmed) {
+                if total >= offset && items.len() < lim { items.push(t.clone()) }
+                total += 1u64
+            }
+        },
+        .None => (),
+    }
+    for i in 0..q.upcoming.len() {
+        let t = q.upcoming[i].clone()
+        if music_track_matches_query(t, trimmed) {
+            if total >= offset && items.len() < lim { items.push(t) }
+            total += 1u64
+        }
+    }
+    let has_more = offset + items.len() < total
+    QueueSearchPage { query: trimmed.clone(), items, offset, limit: lim, total, has_more }
+}
+
+/// Paginate prior playback history (oldest-to-newest), bounded by MAX_QUEUE_PAGE_SIZE.
+pub fn MusicQueue.history_page(q: MusicQueue, offset: u64, limit: u64) -> QueuePage {
+    let lim = if limit == 0u64 || limit > MAX_QUEUE_PAGE_SIZE { MAX_QUEUE_PAGE_SIZE } else { limit }
+    let total = q.history.len()
+    let items: Vec<MusicTrack> = []
+    if offset < total {
+        let i = offset
+        while i < total && items.len() < lim {
+            items.push(q.history[i].clone())
+            i += 1u64
+        }
+    }
+    QueuePage { items, offset, limit: lim, total, has_more: offset + items.len() < total }
+}
+
 pub fn MusicQueue.json(q: MusicQueue) -> str {
     let out = std.text.with_capacity(128u64 + q.upcoming.len() * 160u64)
-    out.push("{\"total\":${MusicQueue.total_len(q)},\"upcoming\":${q.upcoming.len()},\"history\":${q.history.len()},\"current\":")
+    out.push("{\"total\":${MusicQueue.total_len(q)},\"upcoming\":${q.upcoming.len()},\"history\":${q.history.len()},\"shuffle_saved\":${if q.pre_shuffle is .Some(_) { "true" } else { "false" }},\"current\":")
     match q.current {
         .Some(t) => out.push(MusicTrack.json(t)),
         .None => out.push("null"),

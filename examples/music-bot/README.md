@@ -86,8 +86,10 @@ provider sources.
 - Policy checks CONNECT/SPEAK, voice membership and same channel, requester ownership, DJ role,
   moderator permission, cooldown, per-user queue limit, destructive clear confirmation, panel
   stale generation and refresh throttling. Component custom IDs are never treated as authorization.
-- The Components V2 panel shows now-playing/queue state with Pause/Resume, Skip, Stop, Shuffle,
-  Repeat, Previous and Refresh buttons.
+- The Components V2 panel shows now-playing/queue state, processing state, shuffle-saved/idle/
+  gapless status with Pause/Resume, Skip, Stop, Shuffle/Unshuffle, Repeat label, Previous, History
+  (private recent-history feedback), and Refresh buttons. `/queue` accepts an optional `query`
+  for bounded queue search alongside page/limit pagination.
 
 ## Native dependencies and missing codecs
 
