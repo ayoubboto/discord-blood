@@ -1,0 +1,227 @@
+/// Gateway opcode 8 (Request Guild Members) admission guard.
+///
+/// Discord limits requests for the entire member list (`query` empty and `limit` 0 without
+/// `user_ids`) to one request per guild per bot every 30 seconds. Partial queries, positive
+/// limits and explicit `user_ids` requests are not subject to that limit and are never
+/// throttled here. The guard is per bot and keyed by guild ID; nonces are tracked only long
+/// enough to associate a `RATE_LIMITED` event with the guild that issued the request.
+namespace bdiscord;
+
+/// Official all-members request admission window: one request per guild per bot per 30 s.
+pub const GUILD_MEMBERS_ALL_RATE_LIMIT_MS: u64 = 30_000u64;
+/// Maximum active per-guild cooldown rows retained by one guard.
+pub const GUILD_MEMBERS_GUARD_CAP: u64 = 256u64;
+/// Maximum pending nonce associations retained by one guard.
+pub const GUILD_MEMBERS_GUARD_PENDING_CAP: u64 = 256u64;
+/// Pending nonces older than this are pruned even if no `RATE_LIMITED` event arrives.
+pub const GUILD_MEMBERS_GUARD_PENDING_TTL_MS: u64 = 60_000u64;
+
+priv struct GuildMembersCooldown {
+    priv guild: str = "",
+    priv until_ms: u64 = 0u64,
+}
+
+priv struct GuildMembersPending {
+    priv guild: str = "",
+    priv nonce: str = "",
+    priv admitted_ms: u64 = 0u64,
+}
+
+/// Result of checking one opcode 8 request. Contains no guild ID, nonce or payload data.
+@derive(std.Eq, std.Show)
+pub struct GuildMembersAdmission {
+    pub allowed: bool = false,
+    pub all_members: bool = false,
+    pub wait_ms: u64 = 0u64,
+    /// `admitted`, `partial`, `throttled`, `capacity` or `invalid`.
+    pub reason: str = "",
+}
+
+/// Bounded per-bot opcode 8 admission/backoff state. Value semantics match [[RateBook]]; no
+/// tokens, payloads, guild IDs or nonces are emitted by diagnostics.
+pub struct GuildMembersGuard {
+    priv cooldowns: Vec<GuildMembersCooldown> = [],
+    priv pending: Vec<GuildMembersPending> = [],
+    priv bot_until_ms: u64 = 0u64,
+    priv admitted_all: u64 = 0u64,
+    priv throttled: u64 = 0u64,
+    priv partial_requests: u64 = 0u64,
+    priv invalid_requests: u64 = 0u64,
+    priv rate_limited_events: u64 = 0u64,
+    priv backoffs_applied: u64 = 0u64,
+    priv nonce_matched: u64 = 0u64,
+    priv unresolved_rate_limits: u64 = 0u64,
+    priv ignored_rate_limits: u64 = 0u64,
+    priv capacity_failures: u64 = 0u64,
+}
+
+pub fn GuildMembersGuard.new() -> GuildMembersGuard {
+    GuildMembersGuard {}
+}
+
+/// Whether this request asks for ALL guild members (`query` empty, `limit` 0 and no `user_ids`).
+/// Partial queries, positive limits and explicit user-ID requests return false.
+pub fn guild_members_request_all_members(r: GuildMembersRequest) -> bool {
+    r.user_ids.len() == 0u64 && r.query.len() == 0u64 && r.limit == 0u64
+}
+
+priv fn gm_sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+priv fn gm_prune(mut g: GuildMembersGuard, now_ms: u64) {
+    let cooldowns: Vec<GuildMembersCooldown> = []
+    for i in 0..g.cooldowns.len() {
+        if g.cooldowns[i].until_ms > now_ms { cooldowns.push(g.cooldowns[i].clone()) }
+    }
+    g.cooldowns = cooldowns
+    let pending: Vec<GuildMembersPending> = []
+    for i in 0..g.pending.len() {
+        let expires = gm_sat_add(g.pending[i].admitted_ms, GUILD_MEMBERS_GUARD_PENDING_TTL_MS)
+        if now_ms <= expires { pending.push(g.pending[i].clone()) }
+    }
+    g.pending = pending
+}
+
+priv fn gm_block_until(g: GuildMembersGuard, guild: str) -> u64 {
+    let until: u64 = if g.bot_until_ms > 0u64 { g.bot_until_ms } else { 0u64 }
+    for i in 0..g.cooldowns.len() {
+        if g.cooldowns[i].guild == guild && g.cooldowns[i].until_ms > until {
+            until = g.cooldowns[i].until_ms
+        }
+    }
+    until
+}
+
+priv fn gm_set_cooldown(mut g: GuildMembersGuard, guild: str, until_ms: u64) -> bool {
+    for i in 0..g.cooldowns.len() {
+        if g.cooldowns[i].guild == guild {
+            if until_ms > g.cooldowns[i].until_ms { g.cooldowns[i].until_ms = until_ms }
+            return true
+        }
+    }
+    if g.cooldowns.len() >= GUILD_MEMBERS_GUARD_CAP { return false }
+    g.cooldowns.push(GuildMembersCooldown { guild: guild.clone(), until_ms: until_ms })
+    true
+}
+
+priv fn gm_remember_nonce(mut g: GuildMembersGuard, guild: str, nonce: str, now_ms: u64) {
+    if nonce.len() == 0u64 { return }
+    for i in 0..g.pending.len() {
+        if g.pending[i].nonce == nonce {
+            g.pending[i].guild = guild.clone()
+            g.pending[i].admitted_ms = now_ms
+            return
+        }
+    }
+    if g.pending.len() >= GUILD_MEMBERS_GUARD_PENDING_CAP {
+        let kept: Vec<GuildMembersPending> = []
+        for i in 1..g.pending.len() { kept.push(g.pending[i].clone()) }
+        g.pending = kept
+    }
+    g.pending.push(GuildMembersPending { guild: guild.clone(), nonce: nonce.clone(), admitted_ms: now_ms })
+}
+
+priv fn gm_take_nonce(mut g: GuildMembersGuard, nonce: str) -> Option<str> {
+    if nonce.len() == 0u64 { return .None }
+    let found: Option<str> = .None
+    let kept: Vec<GuildMembersPending> = []
+    for i in 0..g.pending.len() {
+        if found is .None && g.pending[i].nonce == nonce {
+            found = .Some(g.pending[i].guild.clone())
+        } else {
+            kept.push(g.pending[i].clone())
+        }
+    }
+    g.pending = kept
+    found
+}
+
+/// Check and admit one opcode 8 request at `now_ms`. All-members requests consume a per-guild
+/// 30-second admission window on success; partial requests are always allowed and never consume
+/// or consult that window. Invalid requests are rejected without consuming capacity.
+pub fn GuildMembersGuard.admit(mut g: GuildMembersGuard, r: GuildMembersRequest, now_ms: u64) -> GuildMembersAdmission {
+    gm_prune(mut g, now_ms)
+    let all_members = guild_members_request_all_members(r)
+    if guild_members_request_payload(r) is .Err(_) {
+        g.invalid_requests += 1u64
+        return GuildMembersAdmission { allowed: false, all_members: all_members, wait_ms: 0u64, reason: "invalid" }
+    }
+    if !all_members {
+        g.partial_requests += 1u64
+        return GuildMembersAdmission { allowed: true, all_members: false, wait_ms: 0u64, reason: "partial" }
+    }
+    let until = gm_block_until(g, r.guild)
+    if until > now_ms {
+        g.throttled += 1u64
+        return GuildMembersAdmission { allowed: false, all_members: true, wait_ms: until - now_ms, reason: "throttled" }
+    }
+    let end = gm_sat_add(now_ms, GUILD_MEMBERS_ALL_RATE_LIMIT_MS)
+    if !gm_set_cooldown(mut g, r.guild, end) {
+        g.capacity_failures += 1u64
+        return GuildMembersAdmission { allowed: false, all_members: true, wait_ms: 1u64, reason: "capacity" }
+    }
+    g.admitted_all += 1u64
+    gm_remember_nonce(mut g, r.guild, r.nonce, now_ms)
+    GuildMembersAdmission { allowed: true, all_members: true, wait_ms: 0u64, reason: "admitted" }
+}
+
+/// Apply a Gateway `RATE_LIMITED` event to this guard. Only opcode 8 events affect member
+/// requests. `meta.guild_id` selects the guild; when it is absent, the event nonce resolves the
+/// pending admitted request. An unresolved opcode 8 event conservatively pauses all-members
+/// requests bot-wide until `retry_after` elapses. Existing cooldowns are never shortened.
+pub fn GuildMembersGuard.observe_rate_limited(mut g: GuildMembersGuard, r: RateLimited, now_ms: u64) -> bool {
+    if r.opcode != 8u64 {
+        g.ignored_rate_limits += 1u64
+        return false
+    }
+    gm_prune(mut g, now_ms)
+    g.rate_limited_events += 1u64
+    let delay = if r.retry_after_ms > 0u64 { r.retry_after_ms } else { GUILD_MEMBERS_ALL_RATE_LIMIT_MS }
+    let until = gm_sat_add(now_ms, delay)
+    let resolved_nonce = gm_take_nonce(mut g, r.nonce)
+    if resolved_nonce is .Some(_) { g.nonce_matched += 1u64 }
+    let guild = if valid_id(r.guild) {
+        r.guild.clone()
+    } else if resolved_nonce is .Some(resolved) {
+        resolved
+    } else {
+        ""
+    }
+    if guild.len() > 0u64 && gm_set_cooldown(mut g, guild, until) {
+        g.backoffs_applied += 1u64
+        return true
+    }
+    if guild.len() > 0u64 { g.capacity_failures += 1u64 }
+    g.unresolved_rate_limits += 1u64
+    if until > g.bot_until_ms { g.bot_until_ms = until }
+    g.backoffs_applied += 1u64
+    true
+}
+
+/// Remaining wait in milliseconds for one request at `now_ms`; always 0 for partial requests.
+pub fn GuildMembersGuard.wait_ms(g: GuildMembersGuard, r: GuildMembersRequest, now_ms: u64) -> u64 {
+    if !guild_members_request_all_members(r) || !valid_id(r.guild) { return 0u64 }
+    let until = gm_block_until(g, r.guild)
+    if until > now_ms { until - now_ms } else { 0u64 }
+}
+
+/// Identifier-free diagnostics: counters, active/pending counts and bot-wide wait only. Guild
+/// IDs, nonces, request queries and payloads are never emitted.
+pub fn GuildMembersGuard.diagnostics_json(g: GuildMembersGuard, now_ms: u64) -> str {
+    let active: u64 = 0u64
+    for i in 0..g.cooldowns.len() {
+        if g.cooldowns[i].until_ms > now_ms { active += 1u64 }
+    }
+    let pending: u64 = 0u64
+    for i in 0..g.pending.len() {
+        if now_ms <= gm_sat_add(g.pending[i].admitted_ms, GUILD_MEMBERS_GUARD_PENDING_TTL_MS) { pending += 1u64 }
+    }
+    let bot_wait = if g.bot_until_ms > now_ms { g.bot_until_ms - now_ms } else { 0u64 }
+    let out: str = std.text.with_capacity(384u64)
+    out.push("{\"admitted\":${g.admitted_all},\"throttled\":${g.throttled},\"partial\":${g.partial_requests},\"invalid\":${g.invalid_requests}")
+    out.push(",\"rate_limited\":${g.rate_limited_events},\"backoffs\":${g.backoffs_applied},\"nonce_matched\":${g.nonce_matched}")
+    out.push(",\"unresolved\":${g.unresolved_rate_limits},\"ignored\":${g.ignored_rate_limits},\"capacity_failures\":${g.capacity_failures}")
+    out.push(",\"guilds_active\":${active},\"pending\":${pending},\"bot_waiting\":${if bot_wait > 0u64 { "true" } else { "false" }},\"bot_wait_ms\":${bot_wait}}")
+    out
+}

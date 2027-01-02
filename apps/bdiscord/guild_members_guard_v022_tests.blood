@@ -1,0 +1,135 @@
+namespace bdiscord;
+
+// v0.22 focused Gateway opcode 8 admission/backoff regressions.
+
+priv fn v022_gm_all(guild: str) -> GuildMembersRequest {
+    let r = GuildMembersRequest.new(guild)
+    r.query("", 0u64)
+    r
+}
+
+priv fn v022_gm_query(guild: str, query: str, limit: u64) -> GuildMembersRequest {
+    let r = GuildMembersRequest.new(guild)
+    r.query(query, limit)
+    r
+}
+
+priv fn v022_gm_users(guild: str, ids: Vec<str>) -> GuildMembersRequest {
+    let r = GuildMembersRequest.new(guild)
+    r.users(ids)
+    r
+}
+
+priv fn v022_gm_nonce(guild: str, nonce: str) -> GuildMembersRequest {
+    let r = GuildMembersRequest.new(guild)
+    r.nonce(nonce)
+    r
+}
+
+test "v022 opcode 8 guard throttles only all-members requests per guild" {
+    let g = GuildMembersGuard.new()
+    let all_default = GuildMembersRequest.new("1")
+    let query = v022_gm_query("1", "ali", 5u64)
+    let positive = v022_gm_query("1", "", 5u64)
+    let users = v022_gm_users("1", ["2"])
+    assert guild_members_request_all_members(all_default)
+    assert !guild_members_request_all_members(query)
+    assert !guild_members_request_all_members(positive)
+    assert !guild_members_request_all_members(users)
+    let all = v022_gm_nonce("1", "n1")
+    let a = g.admit(all, 1_000u64)
+    assert a.allowed && a.all_members && a.reason == "admitted" && a.wait_ms == 0u64
+    assert g.wait_ms(all, 1_000u64) == 30_000u64
+    let denied = g.admit(all, 10_000u64)
+    assert !denied.allowed && denied.all_members && denied.reason == "throttled" && denied.wait_ms == 21_000u64
+    // Different guild has its own per-guild window.
+    let other_req = v022_gm_all("2")
+    let other = g.admit(other_req, 1_000u64)
+    assert other.allowed && other.all_members
+    // Partial queries, positive limits and explicit user ids are never throttled.
+    let partial = g.admit(query, 1_000u64)
+    assert partial.allowed && !partial.all_members && partial.reason == "partial" && partial.wait_ms == 0u64
+    let positive_result = g.admit(positive, 1_000u64)
+    assert positive_result.allowed && !positive_result.all_members
+    let users_result = g.admit(users, 1_000u64)
+    assert users_result.allowed && !users_result.all_members
+    assert g.wait_ms(query, 1_000u64) == 0u64
+    assert g.wait_ms(users, 1_000u64) == 0u64
+    // Exact boundary: admitted at 1_000 ms, next all-members at 31_000 ms.
+    assert g.wait_ms(all, 30_999u64) == 1u64
+    let again = g.admit(all, 31_000u64)
+    assert again.allowed && again.all_members
+    let bad_req = GuildMembersRequest.new("bad")
+    let bad = g.admit(bad_req, 1_000u64)
+    assert !bad.allowed && bad.reason == "invalid"
+    let diag = g.diagnostics_json(31_000u64)
+    let .Ok(v) = decode_json(diag) else { assert false; return }
+    assert json_number(v, "admitted") == "3" && json_number(v, "throttled") == "1"
+    assert json_number(v, "partial") == "3" && json_number(v, "invalid") == "1"
+    assert json_number(v, "guilds_active") == "1"
+}
+
+test "v022 opcode 8 guard handles RATE_LIMITED guild and nonce metadata" {
+    let g = GuildMembersGuard.new()
+    let r1 = v022_gm_nonce("111", "nonce-one")
+    let r2 = v022_gm_nonce("222", "nonce-two")
+    let r3 = v022_gm_nonce("333", "nonce-three")
+    let n1 = g.admit(r1, 1_000u64)
+    let n2 = g.admit(r2, 1_000u64)
+    let n3 = g.admit(r3, 1_000u64)
+    assert n1.allowed && n2.allowed && n3.allowed
+    let .Ok(v) = decode_json(r#"{"opcode":8,"retry_after":45.5,"meta":{"guild_id":"222","nonce":"nonce-two"}}"#) else { assert false; return }
+    let .Some(rl) = RateLimited.parse(v) else { assert false; return }
+    assert g.observe_rate_limited(rl, 5_000u64)
+    let g222 = v022_gm_all("222")
+    let g111 = v022_gm_all("111")
+    let g333 = v022_gm_all("333")
+    let g444 = v022_gm_all("444")
+    assert g.wait_ms(g222, 5_000u64) == 45_500u64
+    assert g.wait_ms(g111, 5_000u64) == 26_000u64
+    // A nonce resolves the guild when meta.guild_id is absent.
+    let nonce_only = RateLimited { opcode: 8u64, retry_after_ms: 40_000u64, guild: "", nonce: "nonce-three" }
+    assert g.observe_rate_limited(nonce_only, 5_000u64)
+    assert g.wait_ms(g333, 5_000u64) == 40_000u64
+    // An unresolved opcode 8 event conservatively pauses all-members requests bot-wide.
+    let unresolved = RateLimited { opcode: 8u64, retry_after_ms: 20_000u64, guild: "", nonce: "missing" }
+    assert g.observe_rate_limited(unresolved, 5_000u64)
+    assert g.wait_ms(g444, 5_000u64) == 20_000u64
+    let partial_req = v022_gm_query("444", "ali", 5u64)
+    assert g.wait_ms(partial_req, 5_000u64) == 0u64
+    // Non-opcode-8 rate limits are ignored and do not extend opcode 8 cooldowns.
+    let other = RateLimited { opcode: 4u64, retry_after_ms: 60_000u64, guild: "111", nonce: "" }
+    assert !g.observe_rate_limited(other, 5_000u64)
+    assert g.wait_ms(g111, 5_000u64) == 26_000u64
+    let partial = g.admit(partial_req, 5_000u64)
+    assert partial.allowed && !partial.all_members
+    let diag = g.diagnostics_json(5_000u64)
+    let .Ok(dv) = decode_json(diag) else { assert false; return }
+    assert json_number(dv, "rate_limited") == "3" && json_number(dv, "backoffs") == "3"
+    assert json_number(dv, "nonce_matched") == "2" && json_number(dv, "unresolved") == "1"
+    assert json_number(dv, "ignored") == "1" && json_number(dv, "bot_wait_ms") == "20000"
+    assert !diag.contains("111") && !diag.contains("222") && !diag.contains("nonce-one")
+}
+
+test "v022 opcode 8 guard bounds rows and diagnostics stay identifier-free" {
+    let g = GuildMembersGuard.new()
+    for i in 1..=256u64 {
+        let r = v022_gm_nonce("${i}", "nonce-${i}")
+        let a = g.admit(r, 0u64)
+        assert a.allowed && a.all_members
+    }
+    let overflow_req = v022_gm_all("999")
+    let overflow = g.admit(overflow_req, 1_000u64)
+    assert !overflow.allowed && overflow.reason == "capacity" && overflow.wait_ms == 1u64
+    let diag = g.diagnostics_json(1_000u64)
+    let .Ok(v) = decode_json(diag) else { assert false; return }
+    assert json_number(v, "admitted") == "256" && json_number(v, "capacity_failures") == "1"
+    assert json_number(v, "guilds_active") == "256" && json_number(v, "pending") == "256"
+    assert !diag.contains("nonce-1") && !diag.contains("\"guild\":\"")
+    // Expired cooldown rows are pruned, freeing capacity for a new guild.
+    let after = g.admit(overflow_req, 30_000u64)
+    assert after.allowed && after.all_members
+    let diag2 = g.diagnostics_json(30_000u64)
+    let .Ok(v2) = decode_json(diag2) else { assert false; return }
+    assert json_number(v2, "guilds_active") == "1"
+}

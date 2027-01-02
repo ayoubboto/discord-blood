@@ -9,7 +9,7 @@ Coverage rechecked against the official Discord Gateway event list on 2027-01-02
 | Event(s) | Intent mapping | Parsed event / typed accessor | Cache / notes |
 | --- | --- | --- | --- |
 | `HELLO`, `READY`, `RESUMED`, `RECONNECT`, `INVALID_SESSION` | none | lifecycle fields; `READY` populates `user_id`/`user` | `READY` clears the Gateway cache and name cache |
-| `RATE_LIMITED` | none | `Event.rate_limited()` → `RateLimited` (`opcode`, `retry_after_ms`, `meta` guild/nonce) | no cache |
+| `RATE_LIMITED` | none | `Event.rate_limited()` → `RateLimited` (`opcode`, `retry_after_ms`, `meta` guild/nonce) | no cache; opcode 8 events feed `GuildMembersGuard.observe_rate_limited` |
 | `GUILD_CREATE`, `GUILD_UPDATE`, `GUILD_DELETE` | `GUILDS` | `guild`, `guild_data` (`Guild`) | guild snapshot; `GUILD_CREATE` refreshes that guild slice and seeds channels/roles/members; `GUILD_UPDATE` merges partial fields; `GUILD_DELETE` removes that guild's cached slice and messages |
 | `GUILD_ROLE_CREATE`, `GUILD_ROLE_UPDATE`, `GUILD_ROLE_DELETE` | `GUILDS` | `id`, `role_data` (`Role`), `text` name | role snapshot keyed by guild/role; updates merge partial fields; delete strips the role id from cached members |
 | `CHANNEL_CREATE`, `CHANNEL_UPDATE`, `CHANNEL_DELETE` | `GUILDS` | `channel`, `guild`, `channel_data` (`Channel`) | channel snapshot keyed by guild/channel; updates merge partial fields; delete also clears channel messages, child threads/messages and channel voice states |
@@ -23,7 +23,7 @@ Coverage rechecked against the official Discord Gateway event list on 2027-01-02
 | `VOICE_CHANNEL_START_TIME_UPDATE` | `GUILDS` | `Event.voice_channel_start_time()` → `VoiceChannelStartTimeUpdate` | no snapshot |
 | `CHANNEL_INFO` | none in SDK mapping | `Event.channel_info()` → `ChannelInfo` (`channels` with `status`/`voice_start_time`) | no snapshot |
 | `GUILD_MEMBER_ADD`, `GUILD_MEMBER_UPDATE`, `GUILD_MEMBER_REMOVE` | `GUILD_MEMBERS` (privileged) | `user_id`, `user`, `member_data` (`Member`) | member snapshot keyed by guild/user; updates merge partial fields; removal also clears that guild's presence and voice state |
-| `GUILD_MEMBERS_CHUNK` | `GUILD_MEMBERS` (privileged) | `Event.guild_members_chunk()` → `GuildMembersChunk` (`members`, `chunk_index`, `chunk_count`, `nonce`, `not_found`, `presences`) | seeds member snapshots; request via `GuildMembersRequest` / `guild_members_request_payload` (opcode 8) |
+| `GUILD_MEMBERS_CHUNK` | `GUILD_MEMBERS` (privileged) | `Event.guild_members_chunk()` → `GuildMembersChunk` (`members`, `chunk_index`, `chunk_count`, `nonce`, `not_found`, `presences`) | seeds member snapshots; request via `GuildMembersRequest` / `guild_members_request_payload` (opcode 8) after `GuildMembersGuard.admit` |
 | `GUILD_AUDIT_LOG_ENTRY_CREATE` | `GUILD_MODERATION` | `Event.audit_entry()` → `AuditEntry` | no snapshot |
 | `GUILD_BAN_ADD`, `GUILD_BAN_REMOVE` | `GUILD_MODERATION` | `guild`, `ban_data` (`Ban`), `user_id`, `user` | no snapshot |
 | `GUILD_EMOJIS_UPDATE`, `GUILD_STICKERS_UPDATE` | `GUILD_EXPRESSIONS` | `emojis_data` / `stickers_data` typed lists | no snapshot |
@@ -49,6 +49,32 @@ Coverage rechecked against the official Discord Gateway event list on 2027-01-02
 | `ENTITLEMENT_CREATE`, `ENTITLEMENT_UPDATE`, `ENTITLEMENT_DELETE` | none | `id`, `user_id`, `guild`, `entitlement_data` | no snapshot |
 | `SUBSCRIPTION_CREATE`, `SUBSCRIPTION_UPDATE`, `SUBSCRIPTION_DELETE` | none | `id`, `user_id`, `subscription_data` | no snapshot |
 | `USER_UPDATE` | none | `Event.user_snapshot()` → `User` | no snapshot |
+
+## Opcode 8 all-members guard
+
+Discord limits the opcode 8 request for the entire member list (`query` empty, `limit` 0 and no
+`user_ids`) to one request per guild per bot every 30 seconds. `GuildMembersGuard` provides
+bounded per-bot admission state:
+
+- `GuildMembersGuard.new()` creates the per-bot guard; `GuildMembersGuard.admit(request, now_ms)`
+  returns a `GuildMembersAdmission` (`allowed`, `all_members`, `wait_ms`, `reason`).
+- `guild_members_request_all_members(request)` identifies the guarded all-members form. Partial
+  queries, positive limits and explicit `user_ids` requests are always admitted with reason
+  `partial` and never consume or consult the 30-second window; `GuildMembersGuard.wait_ms` also
+  returns 0 for them.
+- Successful all-members admission records a 30-second per-guild window and tracks an optional
+  nonce; a second all-members request for that guild before the boundary is refused with
+  `reason = "throttled"` and the remaining `wait_ms`. Invalid requests fail without consuming
+  capacity, and the per-guild and pending-nonce tables are bounded to 256 rows.
+- `GuildMembersGuard.observe_rate_limited(rate_limited, now_ms)` handles opcode 8
+  `RATE_LIMITED` events only. It uses `meta.guild_id` when present, otherwise resolves the guild
+  from the pending `meta.nonce`; an unresolved opcode 8 event conservatively applies a bot-wide
+  all-members backoff (partial requests remain unthrottled). Existing cooldowns are never
+  shortened. Non-opcode-8 events are ignored.
+- `GuildMembersGuard.diagnostics_json(now_ms)` exposes identifier-free counters (`admitted`,
+  `throttled`, `partial`, `invalid`, `rate_limited`, `backoffs`, `nonce_matched`, `unresolved`,
+  `ignored`, `capacity_failures`), active/pending counts and `bot_waiting`/`bot_wait_ms`. Guild
+  IDs, nonces, queries and payloads are never emitted.
 
 ## Cache consistency and partial updates (v0.19.0-preview)
 
@@ -84,5 +110,6 @@ The transport uses `http.WsConn`. Its documented API does not expose zlib/zstd W
 ## Verification
 
 - `apps/bdiscord/m4_v016_tests.blood` covers the M4 typed models/accessors, unknown-event capture, intent metadata/filtering, cache updates/invalidation and opcode 8 member-request validation/encoding.
+- `apps/bdiscord/guild_members_guard_v022_tests.blood` adds focused v0.22 regressions for the per-guild 30-second all-members admission window, partial-query exemption, `RATE_LIMITED` `meta.guild_id`/`meta.nonce` handling, opcode filtering, bounded rows and identifier-free diagnostics.
 - v0.19.0-preview adds `apps/bdiscord/gateway_cache_tests.blood` for bounded partial merges, scoped `GUILD_DELETE` invalidation, deletion consistency and eviction-before-delete coverage (cached message guild/parent scope metadata removes stale messages even after channel/thread cache eviction while preserving other guilds and bounded caps); the existing cache and event tests remain unchanged. No authenticated live Gateway session was run for v0.18 or v0.19.0-preview.
 - `apps/bdiscord-bench/bench.blood` includes the M4 `bench_gateway_ingest_message` and `bench_gateway_event_parse_chunk` benchmarks; the current workspace benchmark inventory is recorded in `PERFORMANCE.md`.
