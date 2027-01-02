@@ -1,0 +1,144 @@
+namespace bdiscord;
+
+// v0.22 focused OAuth2 lifecycle regressions: local request scope enforcement, refresh
+// scope-sufficiency, bounded StateBackend persistence/legacy migration and refresh scheduling.
+
+priv fn v022_oauth_client() -> OAuth2Client {
+    match OAuth2Client.new("332269999912132097", "client-secret", "https://example.com/cb") {
+        .Ok(c) => c,
+        .Err(_) => OAuth2Client {},
+    }
+}
+
+priv fn v022_oauth_token_json(access: str, refresh: str, expires_in: u64, scope: str) -> str {
+    let out = std.text.with_capacity(192u64 + access.len() + refresh.len() + scope.len())
+    out.push("{\"access_token\":${json_string(access)},\"token_type\":\"Bearer\",\"expires_in\":${expires_in}")
+    if refresh.len() > 0u64 { out.push(",\"refresh_token\":${json_string(refresh)}") }
+    if scope.len() > 0u64 { out.push(",\"scope\":${json_string(scope)}") }
+    out.push("}")
+    out
+}
+
+priv fn v022_oauth_config() -> StateBackendConfig {
+    StateBackendConfig { max_entries: 32u64, max_key_bytes: 128u64, max_value_bytes: 16_384u64, max_total_bytes: 131_072u64 }
+}
+
+test "v022 oauth2 local request guard enforces expiry refresh and scopes before HTTP" {
+    let .Ok(token) = OAuth2Token.parse_response(v022_oauth_token_json("access-secret", "refresh-secret", 3600u64, "identify guilds"), 0u64) else { assert false; return }
+    assert token.require_scopes([OAuth2Scope.Identify]).is_ok()
+    let .Err(scope_err) = token.require_scopes([OAuth2Scope.Identify, OAuth2Scope.Email]) else { assert false; return }
+    assert scope_err.kind == "oauth2" && scope_err.error == "insufficient_scope"
+    assert scope_err.message.contains("email") && !scope_err.message.contains("access-secret")
+    assert token.check_request([OAuth2Scope.Guilds], 0u64, 60_000u64).is_ok()
+    let .Err(expired_err) = token.check_request([OAuth2Scope.Identify], 3_600_000u64, 0u64) else { assert false; return }
+    assert expired_err.error == "invalid_token" && expired_err.message.contains("expired")
+    let .Err(refresh_err) = token.check_request([OAuth2Scope.Identify], 3_540_000u64, 60_000u64) else { assert false; return }
+    assert refresh_err.error == "invalid_token" && refresh_err.message.contains("needs refresh")
+    let .Ok(scoped_api) = token.rest_for_scopes([OAuth2Scope.Identify], 0u64, 60_000u64) else { assert false; return }
+    assert Rest.is_bearer(scoped_api)
+
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/api/v10/users/@me", 200, r#"{"id":"1"}"#)
+        let .Ok(reply) = token.request_scoped([OAuth2Scope.Identify], "GET", "/users/@me", "", 0u64, 60_000u64) else { assert false; return }
+        assert reply.status == 200u16 && http.ClientStubCtrl.request_count() == 1u64
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].headers.get("authorization") == .Some("Bearer access-secret")
+        // Missing scope or expired/refresh-due token fails locally without HTTP.
+        assert token.request_scoped([OAuth2Scope.Email], "GET", "/users/@me", "", 0u64, 60_000u64).is_err()
+        assert token.request_scoped([OAuth2Scope.Identify], "GET", "/users/@me", "", 3_600_000u64, 0u64).is_err()
+        assert token.request_scoped([OAuth2Scope.Identify], "GET", "/users/@me", "", 3_540_000u64, 60_000u64).is_err()
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "v022 oauth2 token store is bounded versioned and safely migrates legacy tokens" {
+    provide { StateBackend.Memory(v022_oauth_config()) } {
+        let .Ok(_) = StateBackend.hydrate(0u64) else { assert false; return }
+        assert oauth2_token_store_key("account-1") == .Ok("oauth2:token:account-1")
+        assert oauth2_token_store_key("").is_err()
+        assert oauth2_token_store_key("bad/key").is_err()
+        assert oauth2_token_store_key("bad key").is_err()
+        assert oauth2_token_store_key("bad:key").is_err()
+        assert oauth2_token_store_key(std.text.repeat("a", OAUTH2_TOKEN_STORE_MAX_KEY_CHARS + 1u64)).is_err()
+        assert StateBackend.len() == .Ok(0u64)
+
+        let .Ok(token) = OAuth2Token.parse_response(v022_oauth_token_json("access-store-secret", "refresh-store-secret", 3600u64, "identify guilds"), 100u64) else { assert false; return }
+        assert oauth2_token_store_save("account-1", token, 100u64, 0u64).is_ok()
+        let .Ok(.Some(raw)) = StateBackend.get("oauth2:token:account-1", 100u64) else { assert false; return }
+        assert raw.contains("\"version\":1") && raw.contains("access-store-secret") && raw.contains("refresh-store-secret")
+        let .Ok(.Some(loaded)) = oauth2_token_store_load("account-1", 200u64) else { assert false; return }
+        assert loaded.access_token() == "access-store-secret" && loaded.refresh_token() == .Some("refresh-store-secret")
+        assert loaded.scope == "identify guilds" && loaded.obtained_at_ms == 100u64 && loaded.expires_at_ms == 3_600_100u64
+        let shown = "${loaded}"
+        assert !shown.contains("access-store-secret") && !shown.contains("refresh-store-secret")
+
+        // TTL is honored by the underlying StateBackend.
+        assert oauth2_token_store_save("ephemeral", token, 0u64, 1_000u64).is_ok()
+        assert oauth2_token_store_load("ephemeral", 999u64) is .Ok(.Some(_))
+        assert oauth2_token_store_load("ephemeral", 1_000u64) == .Ok(.None)
+
+        // Legacy unversioned Discord token-response JSON loads read-only and anchors at now_ms.
+        let legacy = v022_oauth_token_json("legacy-access", "legacy-refresh", 10u64, "identify")
+        assert StateBackend.put("oauth2:token:legacy", legacy, 0u64, 0u64).is_ok()
+        let .Ok(.Some(migrated)) = oauth2_token_store_load("legacy", 500u64) else { assert false; return }
+        assert migrated.access_token() == "legacy-access" && migrated.obtained_at_ms == 500u64 && migrated.expires_at_ms == 10_500u64
+        assert StateBackend.get("oauth2:token:legacy", 500u64) == .Ok(.Some(legacy))
+        assert oauth2_token_store_save("legacy", migrated, 500u64, 0u64).is_ok()
+        let .Ok(.Some(upgraded)) = StateBackend.get("oauth2:token:legacy", 500u64) else { assert false; return }
+        assert upgraded.contains("\"version\":1") && upgraded.contains("legacy-access")
+
+        // Unsupported versions and corrupt records fail closed without overwriting or echoing data.
+        let future = "{\"version\":2,\"access_token\":\"future-secret\"}"
+        assert StateBackend.put("oauth2:token:future", future, 0u64, 0u64).is_ok()
+        let .Err(version_err) = oauth2_token_store_load("future", 0u64) else { assert false; return }
+        assert version_err.kind == "parse" && !version_err.message.contains("future-secret")
+        assert StateBackend.get("oauth2:token:future", 0u64) == .Ok(.Some(future))
+        let corrupt = "{\"version\":1,\"access_token\":\"corrupt-secret\",\"token_type\":\"Bearer\",\"expires_in\":1,\"obtained_at_ms\":0,\"expires_at_ms\":999999999}"
+        assert StateBackend.put("oauth2:token:corrupt", corrupt, 0u64, 0u64).is_ok()
+        let .Err(corrupt_err) = oauth2_token_store_load("corrupt", 0u64) else { assert false; return }
+        assert corrupt_err.kind == "parse" && !corrupt_err.message.contains("corrupt-secret")
+        assert StateBackend.get("oauth2:token:corrupt", 0u64) == .Ok(.Some(corrupt))
+
+        assert oauth2_token_store_remove("account-1") == .Ok(true)
+        assert oauth2_token_store_remove("account-1") == .Ok(false)
+        assert oauth2_token_store_load("account-1", 200u64) == .Ok(.None)
+    }
+}
+
+test "v022 oauth2 refresh checks scope sufficiency and lifecycle schedules refresh safely" {
+    let .Ok(token) = OAuth2Token.parse_response(v022_oauth_token_json("access-old", "refresh-old", 3600u64, "identify guilds"), 0u64) else { assert false; return }
+    assert token.refresh_due_at_ms(60_000u64) == .Some(3_540_000u64)
+    assert !token.refresh_due(3_539_999u64, 60_000u64) && token.refresh_due(3_540_000u64, 60_000u64)
+    assert token.refresh_delay_ms(0u64, 60_000u64) == 3_540_000u64
+    assert token.refresh_delay_ms(3_600_000u64, 60_000u64) == 0u64
+    let .Ok(no_refresh) = OAuth2Token.parse_response(v022_oauth_token_json("access-only", "", 3600u64, "identify"), 0u64) else { assert false; return }
+    assert no_refresh.refresh_due_at_ms(60_000u64) is .None && !no_refresh.refresh_due(3_600_000u64, 60_000u64)
+    assert no_refresh.refresh_delay_ms(0u64, 60_000u64) == 0u64
+
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, StateBackend.Memory(v022_oauth_config()) } {
+        let .Ok(_) = StateBackend.hydrate(0u64) else { assert false; return }
+        let client = v022_oauth_client()
+        assert oauth2_token_lifecycle_ensure("missing", client, [OAuth2Scope.Identify], 0u64, 60_000u64, 0u64) == .Ok(.None)
+        assert oauth2_token_store_save("account", token, 0u64, 0u64).is_ok()
+        // A downgraded refresh response is rejected and the stored record stays unchanged.
+        http.ClientStubCtrl.on_post("/api/oauth2/token", 200, v022_oauth_token_json("access-downgraded", "refresh-downgraded", 3600u64, "identify"))
+        let .Err(downgraded) = oauth2_token_lifecycle_ensure("account", client, [OAuth2Scope.Identify, OAuth2Scope.Guilds], 3_540_000u64, 60_000u64, 0u64) else { assert false; return }
+        assert downgraded.error == "insufficient_scope" && http.ClientStubCtrl.request_count() == 1u64
+        let .Ok(.Some(raw_after_failure)) = StateBackend.get("oauth2:token:account", 3_540_000u64) else { assert false; return }
+        assert raw_after_failure.contains("access-old") && raw_after_failure.contains("refresh-old")
+        assert !raw_after_failure.contains("access-downgraded") && !raw_after_failure.contains("refresh-downgraded")
+
+        // Successful refresh omits scope in the response; previous scope is preserved and the
+        // required-scope check succeeds; only then is the stored record replaced.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/api/oauth2/token", 200, v022_oauth_token_json("access-refreshed", "refresh-refreshed", 7200u64, ""))
+        let .Ok(.Some(refreshed)) = oauth2_token_lifecycle_ensure("account", client, [OAuth2Scope.Identify, OAuth2Scope.Guilds], 3_600_000u64, 60_000u64, 0u64) else { assert false; return }
+        assert refreshed.access_token() == "access-refreshed" && refreshed.refresh_token() == .Some("refresh-refreshed")
+        assert refreshed.scope == "identify guilds" && refreshed.has_scope(OAuth2Scope.Guilds)
+        let .Ok(.Some(stored_new)) = oauth2_token_store_load("account", 3_600_000u64) else { assert false; return }
+        assert stored_new.access_token() == "access-refreshed" && stored_new.refresh_token() == .Some("refresh-refreshed")
+        assert stored_new.scope == "identify guilds"
+    }
+}

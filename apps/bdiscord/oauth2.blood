@@ -855,6 +855,105 @@ pub fn OAuth2Token.parse_response(body: str, now_ms: u64) -> Result<OAuth2Token,
     oauth2_token_from_response(body, now_ms, "")
 }
 
+/// Validate and serialize one token for the versioned StateBackend token store. The returned
+/// text contains secrets and must only be passed to the store, never logged or shown.
+priv fn oauth2_token_store_serialize(t: OAuth2Token) -> Result<str, OAuth2Error> {
+    if t.access_token.len() == 0u64 || t.access_token.len() > 4096u64 || has_control_chars(t.access_token) {
+        return .Err(OAuth2Error { kind: "parse", message: "invalid OAuth2 access token for storage" })
+    }
+    if t.refresh_token.len() > 4096u64 || has_control_chars(t.refresh_token) {
+        return .Err(OAuth2Error { kind: "parse", message: "invalid OAuth2 refresh token for storage" })
+    }
+    if t.token_type != "Bearer" {
+        return .Err(OAuth2Error { kind: "parse", message: "unsupported OAuth2 token type for storage" })
+    }
+    let scope = match oauth2_validate_scope_text(t.scope) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let expected_at = if t.expires_in > (std.u64.MAX - t.obtained_at_ms) / 1000u64 {
+        std.u64.MAX
+    } else {
+        t.obtained_at_ms + t.expires_in * 1000u64
+    }
+    if t.expires_at_ms != expected_at {
+        return .Err(OAuth2Error { kind: "parse", message: "inconsistent OAuth2 token expiry for storage" })
+    }
+    let out = std.text.with_capacity(256u64 + t.access_token.len() + t.refresh_token.len() + scope.len())
+    out.push("{\"version\":${OAUTH2_TOKEN_STORE_VERSION},\"access_token\":")
+    out.push(json_string(t.access_token))
+    out.push(",\"refresh_token\":")
+    out.push(json_string(t.refresh_token))
+    out.push(",\"token_type\":${json_string(t.token_type)},\"scope\":${json_string(scope)}")
+    out.push(",\"expires_in\":${t.expires_in},\"obtained_at_ms\":${t.obtained_at_ms},\"expires_at_ms\":${t.expires_at_ms}}")
+    if out.len() > OAUTH2_TOKEN_STORE_MAX_BYTES {
+        return .Err(OAuth2Error { kind: "validation", message: "OAuth2 token exceeds token store bound" })
+    }
+    .Ok(out)
+}
+
+/// Parse a versioned stored token. Unversioned legacy Discord token-response JSON is accepted
+/// read-only and anchored at `now_ms` so callers can migrate it without overwriting silently.
+priv fn oauth2_token_store_parse(text: str, now_ms: u64) -> Result<OAuth2Token, OAuth2Error> {
+    if text.len() > OAUTH2_TOKEN_STORE_MAX_BYTES {
+        return .Err(OAuth2Error { kind: "parse", message: "OAuth2 token store value exceeds bound" })
+    }
+    let .Ok(v) = decode_json(text) else { return .Err(OAuth2Error { kind: "parse", message: "malformed OAuth2 token store value" }) }
+    if !(v is .Object) { return .Err(OAuth2Error { kind: "parse", message: "malformed OAuth2 token store value" }) }
+    if json_field(v, "version") is .None {
+        return oauth2_token_from_response(text, now_ms, "")
+    }
+    let version_text = json_number(v, "version")
+    if version_text.len() == 0u64 || version_text != "${OAUTH2_TOKEN_STORE_VERSION}" {
+        return .Err(OAuth2Error { kind: "parse", message: "unsupported OAuth2 token store version" })
+    }
+    let access = json_str(v, "access_token")
+    let refresh = json_str(v, "refresh_token")
+    let token_type = json_str(v, "token_type")
+    if access.len() == 0u64 || access.len() > 4096u64 || has_control_chars(access) {
+        return .Err(OAuth2Error { kind: "parse", message: "OAuth2 token store value missing access_token" })
+    }
+    if refresh.len() > 4096u64 || has_control_chars(refresh) {
+        return .Err(OAuth2Error { kind: "parse", message: "OAuth2 token store value has invalid refresh_token" })
+    }
+    if token_type != "Bearer" {
+        return .Err(OAuth2Error { kind: "parse", message: "unsupported OAuth2 token store token_type" })
+    }
+    let scope = match oauth2_validate_scope_text(json_str(v, "scope")) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let expires_text = json_number(v, "expires_in")
+    let obtained_text = json_number(v, "obtained_at_ms")
+    let expires_at_text = json_number(v, "expires_at_ms")
+    if expires_text.len() == 0u64 || obtained_text.len() == 0u64 || expires_at_text.len() == 0u64 {
+        return .Err(OAuth2Error { kind: "parse", message: "OAuth2 token store value missing expiry fields" })
+    }
+    let expires_in = strict_decimal(expires_text)
+    let obtained_at_ms = strict_decimal(obtained_text)
+    let expires_at_ms = strict_decimal(expires_at_text)
+    if "${expires_in}" != expires_text || "${obtained_at_ms}" != obtained_text || "${expires_at_ms}" != expires_at_text {
+        return .Err(OAuth2Error { kind: "parse", message: "invalid OAuth2 token expiry fields" })
+    }
+    let expected_at = if expires_in > (std.u64.MAX - obtained_at_ms) / 1000u64 {
+        std.u64.MAX
+    } else {
+        obtained_at_ms + expires_in * 1000u64
+    }
+    if expires_at_ms != expected_at {
+        return .Err(OAuth2Error { kind: "parse", message: "inconsistent OAuth2 token store expiry" })
+    }
+    .Ok(OAuth2Token {
+        access_token: access,
+        refresh_token: refresh,
+        token_type: token_type,
+        scope: scope,
+        expires_in: expires_in,
+        obtained_at_ms: obtained_at_ms,
+        expires_at_ms: expires_at_ms,
+    })
+}
+
 priv fn oauth2_form_encode(fields: Vec<(str, str)>) -> str {
     let out = std.text.with_capacity(fields.len() * 48u64)
     for i in 0..fields.len() {
@@ -981,12 +1080,25 @@ pub fn OAuth2Client.refresh_token_text(c: OAuth2Client, refresh_token: str) -> R
     oauth2_token_request(c, form, auth, now_ms, refresh_token)
 }
 
-/// Refresh an existing token object using its refresh token.
+/// Refresh an existing token object using its refresh token. If Discord omits `scope` in the
+/// refreshed response, the previous token's validated scope is preserved (RFC 6749 behavior).
 pub fn OAuth2Client.refresh_token(c: OAuth2Client, token: OAuth2Token) -> Result<OAuth2Token, OAuth2Error> needs { http.Client, std.sys.Clock } {
-    match token.refresh_token() {
-        .Some(refresh) => c.refresh_token_text(refresh),
-        .None => .Err(OAuth2Error.validation("token has no refresh_token")),
+    let .Some(refresh) = token.refresh_token() else {
+        return .Err(OAuth2Error.validation("token has no refresh_token"))
     }
+    let refreshed = match c.refresh_token_text(refresh) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    if refreshed.scope.len() == 0u64 && token.scope.len() > 0u64 {
+        let out = refreshed
+        out.scope = match oauth2_validate_scope_text(token.scope) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(out)
+    }
+    .Ok(refreshed)
 }
 
 /// Client-credentials grant. Requires a confidential client (client secret); uses HTTP Basic

@@ -64,6 +64,29 @@ bearer REST clients from user or application tokens. No bot token is read or sen
   or raw response bodies; `Show` applies bounded sanitize/redact/truncate helpers (redaction occurs
   **before** truncation so a credential near a size boundary is never left partially visible).
   Interpreters include `is_validation`, `is_auth`, `is_transport` and `is_rate_limit`.
+- **Local scope/request guard:** `OAuth2Token.require_scopes(required)` checks the token's granted
+  scopes locally and fails with `kind = "oauth2"`, `error = "insufficient_scope"` when a scope is
+  missing. `OAuth2Token.check_request(required, now_ms, skew_ms)` additionally rejects expired or
+  refresh-due tokens; `rest_for_scopes(...)` builds a bearer `Rest` client only after that guard
+  passes, and `request_scoped(token, required, method, path, body, now_ms, skew_ms)` performs one
+  REST request after enforcing expiry/refresh/scope locally (no HTTP on failure). Callers supply
+  the scopes required by each request; these helpers never mix in bot-token clients.
+- **Refresh scope sufficiency and scheduling:** `OAuth2Client.refresh_token_for_scopes(client,
+  token, required)` refreshes and fails closed with `insufficient_scope` if the new token lacks
+  any required scope; when Discord omits `scope` in a refresh response, `refresh_token(token)`
+  preserves the previous validated scope. `OAuth2Token.refresh_due_at_ms(skew_ms)`,
+  `refresh_due(now_ms, skew_ms)` and `refresh_delay_ms(now_ms, skew_ms)` compute refresh
+  scheduling for tokens that have both an expiry and a refresh token.
+- **Bounded token store/lifecycle over `StateBackend`:** `oauth2_token_store_key(session)`
+  validates a short ASCII session key and adds the `oauth2:token:` prefix (keys and values are
+  bounded, including `OAUTH2_TOKEN_STORE_MAX_BYTES`); `oauth2_token_store_save`,
+  `oauth2_token_store_load` and `oauth2_token_store_remove` persist versioned records with
+  redacted errors and `Show`. `oauth2_token_lifecycle_ensure(session, client, required, now_ms,
+  skew_ms, ttl_ms)` loads a stored token, refreshes when due while checking required scopes,
+  persists only a successful refresh, and otherwise enforces the local request guard. Unversioned
+  legacy Discord token-response JSON is readable for safe migration anchored at `now_ms` without
+  being overwritten; saving explicitly upgrades it to the versioned format, and unsupported
+  versions or corrupt records fail closed without overwriting data or echoing stored values.
 - **Current authorization/application endpoints:** `Rest.oauth2_authorization()` calls
   `GET /oauth2/@me` with a Bearer client (`Rest.new_bearer` / `OAuth2Token.rest()`), returning
   typed `OAuth2Authorization` (`application_id`, `application_name`, `application_icon`,
@@ -115,8 +138,11 @@ See `examples/oauth2-tour` for a deterministic offline example using the RFC 763
 - `applications.commands.update` is a client-credentials-only scope and is rejected by the
   authorization URL builder.
 - No OAuth2 authorization-code exchange, client credentials, refresh or revocation request is
-  retried automatically; inspect `OAuth2Error.retry_ms` for 429 handling. Callers own secure token
-  storage and refresh scheduling (`needs_refresh`).
+  retried automatically; inspect `OAuth2Error.retry_ms` for 429 handling. Callers choose and secure
+  the `StateBackend` (Memory/File/Journal/custom) and remain responsible for its access controls:
+  stored token records contain the bearer tokens needed to use them and are never logged or shown
+  by these helpers. Refresh scheduling can use the `refresh_due*` helpers or
+  `oauth2_token_lifecycle_ensure`; tokens without a refresh token are never scheduled for refresh.
 - OAuth2 user tokens integrate with existing bearer REST helpers such as
   `Rest.new_bearer`, role connection endpoints and pagination helpers; bot tokens remain on
   `Rest.new` and are never mixed into `OAuth2Client`.
@@ -131,3 +157,9 @@ helper cases, `/oauth2/@me` and `/oauth2/applications/@me` endpoints with bot/be
 redaction-before-truncation boundary hardening, confidential and public code exchange, token
 refresh with refresh-token fallback, client-credentials scope serialization, revocation/error
 redaction, token response validation, expiry/refresh boundaries and bearer REST separation.
+
+`apps/bdiscord/oauth2_lifecycle_v022_tests.blood` adds focused v0.22 offline regressions for local
+per-request expiry/refresh/scope enforcement (including no-HTTP failures), bounded versioned
+`StateBackend` save/load/remove and TTL behavior, read-only legacy token migration, fail-closed
+unsupported-version/corrupt records without overwriting, refresh scope sufficiency with
+scope-preservation on omitted scope, refresh scheduling and lifecycle refresh store atomicity.
