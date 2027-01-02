@@ -14,6 +14,7 @@
  *   - current-facing publication status wording and publication date;
  *   - documented published baseline totals/badge/docs consistency;
  *   - immediate previous published version references and scaffold/history mapping;
+ *   - current API documentation stability/deprecation posture and stale limitation totals;
  *   - release-notes Markdown links (existence and link-text/target version agreement).
  *
  * Historical records (older release notes, docs/history, M7 planning guides and historical
@@ -525,6 +526,62 @@ function checkCountsAndBadge(root, identity, baseline, source, releasePrep, erro
   }
 }
 
+function extractMarkdownSection(text, heading) {
+  const headingRx = new RegExp(`^## ${escapeRegExp(heading)}\\s*$`, 'm');
+  const match = headingRx.exec(text);
+  if (!match) return null;
+  const rest = text.slice(match.index + match[0].length);
+  const next = rest.search(/^## /m);
+  return next === -1 ? rest : rest.slice(0, next);
+}
+
+function checkApiDocsPosture(root, counts, errors) {
+  const api = readText(root, 'docs/API.md');
+  if (api === null) return;
+  const stability = extractMarkdownSection(api, 'Public API stability and deprecation policy');
+  if (stability === null) {
+    errors.push('api docs: docs/API.md must include "## Public API stability and deprecation policy"');
+  } else {
+    if (!/stability tiers/i.test(stability)) {
+      errors.push('api docs: stability section must document stability tiers');
+    }
+    if (!/deprecation policy/i.test(stability)) {
+      errors.push('api docs: stability section must document a deprecation policy');
+    }
+    if (!/additive/i.test(stability) || !/defaulted fields/i.test(stability)) {
+      errors.push('api docs: stability section must document additive compatibility and defaulted fields');
+    }
+  }
+  const limits = extractMarkdownSection(api, 'Current status and known limitations');
+  if (limits === null) {
+    errors.push('api docs: docs/API.md must include "## Current status and known limitations"');
+    return;
+  }
+  if (!limits.includes(`${counts.total}/${counts.total} unique tests`)) {
+    errors.push(`api docs: current limitations must state the documented published baseline unique total ${counts.total}/${counts.total}`);
+  }
+  if (!limits.includes(`${counts.pure}/${counts.pure} pure/offline`) || !limits.includes(`${counts.native}/${counts.native} strict native`)) {
+    errors.push(
+      `api docs: current limitations must state ${counts.pure}/${counts.pure} pure/offline and ${counts.native}/${counts.native} strict native`,
+    );
+  }
+  const currentSuite = limits.match(/current suite passes[^0-9]{0,20}(\d+)\/(\d+)/i);
+  if (currentSuite && (Number(currentSuite[1]) !== counts.total || Number(currentSuite[2]) !== counts.total)) {
+    errors.push(
+      `api docs: stale current-suite total ${currentSuite[1]}/${currentSuite[2]} in current limitations (expected ${counts.total}/${counts.total})`,
+    );
+  }
+  if (/\b736\/736\b/.test(limits)) {
+    errors.push('api docs: stale v0.16-era 736/736 test claim in current limitations');
+  }
+  const staleDeferred = limits.match(
+    /does not implement[^\n.]*(?:OAuth2 role connections|guild widget PNG|outgoing webhook events|target_users_file)/i,
+  );
+  if (staleDeferred) {
+    errors.push(`api docs: current limitations still claim deferred/unimplemented feature: ${staleDeferred[0].trim().slice(0, 180)}`);
+  }
+}
+
 function checkReleaseNoteLinks(root, identity, errors) {
   const { tag, currentNotesRel } = identity;
   const currentNotesTarget = currentNotesRel;
@@ -598,6 +655,7 @@ export function validateReleaseDocs(root = ROOT, options = {}) {
   const baselineCounts = parsePublishedBaselineCounts(root, identity, errors);
   const documented = baselineCounts ?? sourceCounts;
   checkCountsAndBadge(root, identity, documented, sourceCounts, releasePrep, errors);
+  checkApiDocsPosture(root, documented, errors);
   checkReleaseNoteLinks(root, identity, errors);
 
   const summary = {
@@ -627,8 +685,8 @@ function printHelp() {
       'documented published baseline and that source test declarations are not below that baseline.',
       '--release-prep additionally requires source test declarations to exactly match the documented',
       'counts (fail on stale release-preparation totals). Also detects stale publication status,',
-      'incorrect previous versions, API posture drift and incorrect or missing release-note links.',
-      'Read-only.',
+      'incorrect previous versions, API documentation/stability posture drift and incorrect or missing',
+      'release-note links. Read-only.',
     ].join('\n'),
   );
 }
