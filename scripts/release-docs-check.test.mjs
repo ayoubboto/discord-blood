@@ -52,7 +52,27 @@ function replaceIn(root, relPath, from, to) {
   writeFileSync(abs, before.replace(from, to), 'utf8');
 }
 
-test('validates the current repository docs and reconciles the offline badge', (t) => {
+const POST_BASELINE_TEST_FILES = [
+  'apps/bdiscord/rate_limit_scope_v022_tests.blood',
+  'apps/bdiscord/guild_members_guard_v022_tests.blood',
+  'apps/bdiscord/oauth2_lifecycle_v022_tests.blood',
+];
+
+function removePostBaselineTests(root) {
+  for (const rel of POST_BASELINE_TEST_FILES) {
+    rmSync(join(root, rel), { force: true });
+  }
+}
+
+function addExtraPureTests(root, n = 2) {
+  const lines = ['namespace bdiscord;', ''];
+  for (let i = 1; i <= n; i += 1) {
+    lines.push(`test "release-docs fixture extra ${i}" { assert true }`);
+  }
+  writeFileSync(join(root, 'apps/bdiscord/release_docs_extra_tests.blood'), `${lines.join('\n')}\n`, 'utf8');
+}
+
+test('validates development docs against the documented published baseline and badge', (t) => {
   const root = createFixture(t);
   const result = validateReleaseDocs(root);
   assert.deepEqual(result.errors, []);
@@ -62,7 +82,73 @@ test('validates the current repository docs and reconciles the offline badge', (
   assert.equal(result.summary.tests.pure, 1111);
   assert.equal(result.summary.tests.native, 22);
   assert.equal(result.summary.badge, 'offline-tests-1111.svg');
+  assert.equal(result.summary.releasePrep, false);
+  assert.equal(result.summary.mode, 'development');
+  assert.ok(result.summary.sourceTests.total >= result.summary.tests.total);
+  assert.ok(result.summary.sourceTests.pure >= result.summary.tests.pure);
+  assert.ok(result.summary.sourceTests.native >= result.summary.tests.native);
+  assert.equal(result.summary.sourceTests.total, result.summary.sourceTests.pure + result.summary.sourceTests.native);
   assert.match(result.summary.publishedDate, /^\d{4}-\d{2}-\d{2}$/);
+});
+
+test('development state accepts extra source tests while checking documented baseline consistency', (t) => {
+  const root = createFixture(t);
+  addExtraPureTests(root, 2);
+  const withExtra = validateReleaseDocs(root);
+  assert.deepEqual(withExtra.errors, []);
+  assert.equal(withExtra.summary.tests.total, 1133);
+  assert.equal(withExtra.summary.mode, 'development');
+  assert.ok(withExtra.summary.sourceTests.total >= withExtra.summary.tests.total);
+  assert.equal(withExtra.summary.sourceTests.total, withExtra.summary.sourceTests.pure + withExtra.summary.sourceTests.native);
+  // Removing the synthetic file confirms the +2 pure-test contribution and that the
+  // development tree still validates against the documented baseline.
+  rmSync(join(root, 'apps/bdiscord/release_docs_extra_tests.blood'), { force: true });
+  const withoutExtra = validateReleaseDocs(root);
+  assert.deepEqual(withoutExtra.errors, []);
+  assert.equal(withExtra.summary.sourceTests.total, withoutExtra.summary.sourceTests.total + 2);
+  assert.equal(withExtra.summary.sourceTests.pure, withoutExtra.summary.sourceTests.pure + 2);
+});
+
+test('release-prep mode rejects source counts that do not match documented totals', (t) => {
+  const root = createFixture(t);
+  addExtraPureTests(root, 2);
+  const result = validateReleaseDocs(root, { releasePrep: true });
+  assert.ok(result.errors.length > 0);
+  assert.ok(result.errors.some((error) => /test totals \(release-prep\): source declarations .* do not match documented counts/i.test(error)));
+  assert.equal(result.summary.releasePrep, true);
+  assert.equal(result.summary.mode, 'release-prep');
+});
+
+test('release-prep mode passes when source inventory matches the documented baseline', (t) => {
+  const root = createFixture(t);
+  removePostBaselineTests(root);
+  const result = validateReleaseDocs(root, { releasePrep: true });
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.summary.tests.total, 1133);
+  assert.equal(result.summary.tests.pure, 1111);
+  assert.equal(result.summary.tests.native, 22);
+  assert.equal(result.summary.sourceTests.total, 1133);
+  assert.equal(result.summary.sourceTests.pure, 1111);
+  assert.equal(result.summary.sourceTests.native, 22);
+  assert.equal(result.summary.mode, 'release-prep');
+});
+
+test('detects source test inventory below the published baseline', (t) => {
+  const root = createFixture(t);
+  removePostBaselineTests(root);
+  replaceIn(
+    root,
+    'apps/bdiscord/limits_tests.blood',
+    'test "merged rate books carry global and per-route cooldowns to another client"',
+    '// removed test "merged rate books carry global and per-route cooldowns to another client"',
+  );
+  const result = validateReleaseDocs(root);
+  assert.ok(result.errors.length > 0);
+  assert.ok(
+    result.errors.some(
+      (error) => /test inventory: source declarations 1132 total = 1110 pure\/offline \+ 22 strict native are below published baseline 1133 total = 1111 pure\/offline \+ 22 strict native/i.test(error),
+    ),
+  );
 });
 
 test('detects stale publication status wording', (t) => {
@@ -84,19 +170,12 @@ test('detects stale publication status wording', (t) => {
   assert.ok(result.errors.some((error) => /stale publication-status|publication status/i.test(error)));
 });
 
-test('detects stale test totals in README and TESTING table', (t) => {
+test('detects stale test totals in README against the published baseline', (t) => {
   const root = createFixture(t);
   replaceIn(root, 'README.md', '1133/1133 unique tests', '1100/1100 unique tests');
-  replaceIn(
-    root,
-    'docs/TESTING.md',
-    '| Published `v0.21.0-preview` | **1133** | **1111** | **22** |',
-    '| Published `v0.21.0-preview` | **1100** | **1078** | **22** |',
-  );
   const result = validateReleaseDocs(root);
   assert.ok(result.errors.length > 0);
-  assert.ok(result.errors.some((error) => /test totals:/i.test(error)));
-  assert.ok(result.errors.some((error) => /stale\/incorrect unique test total 1100\/1100/i.test(error)));
+  assert.ok(result.errors.some((error) => /README\.md:16: stale\/incorrect unique test total 1100\/1100 unique tests \(expected 1133\/1133\)/i.test(error)));
 });
 
 test('detects offline badge mismatch against the pure/offline inventory', (t) => {

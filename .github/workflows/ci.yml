@@ -275,7 +275,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Check Blood compiler badge matches the approved template and CI pin
         run: node scripts/blood-badge.mjs --check
-      - name: Check release documentation publication status, totals, previous versions and links
+      - name: Check release documentation publication status, documented baseline totals, previous versions and links
         run: node scripts/release-docs-check.mjs --check
       - name: Test release documentation validation check
         run: node --test scripts/release-docs-check.test.mjs
