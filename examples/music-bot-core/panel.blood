@@ -34,6 +34,14 @@ pub fn music_panel_text(guild_id: str, snap: Option<bdiscord_voice.PlaybackSnaps
                 },
                 .None => out.push("Now playing: nothing\n"),
             }
+            if s.processing.enabled {
+                out.push("Processing: on | gain=${s.processing.gain_db}dB fade=${s.processing.fade_in_ms}/${s.processing.fade_out_ms}ms crossfade=${s.processing.crossfade_ms}ms clipping=${if s.processing.clipping_prevention { "soft" } else { "hard" }} | blocks=${s.processing_stats.blocks_processed}\n")
+            } else {
+                out.push("Processing: off (fast path)\n")
+            }
+            let shuffle_state = if s.shuffle_saved { "saved (Unshuffle available)" } else { "not saved" }
+            let idle_state = if s.idle { "idle" } else { "active" }
+            out.push("Shuffle: ${shuffle_state} | Player: ${idle_state} | Gapless transitions: ${s.gapless_transitions}\n")
         },
         .None => out.push("State: no player for this guild\n"),
     }
@@ -73,6 +81,14 @@ pub fn music_panel_build(cfg: MusicBotConfig, guild_id: str, snap: Option<bdisco
         .Some(s) => s.state is bdiscord_voice.PlaybackState.Paused,
         .None => false,
     }
+    let shuffle_label = match snap {
+        .Some(s) => if s.shuffle_saved { "Unshuffle" } else { "Shuffle" },
+        .None => "Shuffle",
+    }
+    let repeat_label = match snap {
+        .Some(s) => "Repeat: ${s.repeat_mode.name()}",
+        .None => "Repeat",
+    }
     let row = bdiscord.RowBuilder.new()
     if paused {
         row.button(music_panel_custom_id(guild_id, gen, "resume"), "Resume", 3u64)
@@ -81,11 +97,12 @@ pub fn music_panel_build(cfg: MusicBotConfig, guild_id: str, snap: Option<bdisco
     }
     row.button(music_panel_custom_id(guild_id, gen, "skip"), "Skip", 2u64)
     row.button(music_panel_custom_id(guild_id, gen, "stop"), "Stop", 4u64)
-    row.button(music_panel_custom_id(guild_id, gen, "shuffle"), "Shuffle", 2u64)
-    row.button(music_panel_custom_id(guild_id, gen, "repeat"), "Repeat", 2u64)
+    row.button(music_panel_custom_id(guild_id, gen, "shuffle"), shuffle_label, 2u64)
+    row.button(music_panel_custom_id(guild_id, gen, "repeat"), repeat_label, 2u64)
     p.action_row(row)
     let row2 = bdiscord.RowBuilder.new()
     row2.button(music_panel_custom_id(guild_id, gen, "previous"), "Previous", 2u64)
+    row2.button(music_panel_custom_id(guild_id, gen, "history"), "History", 2u64)
     row2.button(music_panel_custom_id(guild_id, gen, "refresh"), "Refresh", 2u64)
     p.action_row(row2)
     let _ = cfg

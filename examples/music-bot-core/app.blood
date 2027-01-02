@@ -296,25 +296,47 @@ priv fn music_bot_handle_slash(
         let page_num = args.page ?? 1u64
         let limit = args.limit ?? config.queue_page_size
         let offset = (page_num - 1u64) * limit
-        let out = std.text.with_capacity(384u64)
-        match bdiscord_voice.MusicRuntime.queue_page(guild, offset, limit) {
-            .Some(p) => {
-                if p.total == 0u64 {
-                    out.push("Queue is empty.")
-                } else {
-                    out.push("Queue page ${page_num} (${p.offset + 1u64}-${p.offset + p.items.len()} of ${p.total}):\n")
-                    for i in 0..p.items.len() {
-                        let idx = p.offset + i
-                        let t = p.items[i]
-                        out.push("${idx + 1u64}. [${t.id}] ${t.title}")
-                        if t.artist.len() > 0u64 { out.push(" - ${t.artist}") }
-                        if t.requester_id.len() > 0u64 { out.push(" <@${t.requester_id}>") }
-                        out.push("\n")
+        let query = args.query ?? ""
+        let out = std.text.with_capacity(512u64)
+        if query.trim().len() > 0u64 {
+            match bdiscord_voice.MusicRuntime.search_queue(guild, query, offset, limit) {
+                .Some(sp) => {
+                    if sp.total == 0u64 {
+                        out.push("No queue tracks match \"${sp.query}\".")
+                    } else {
+                        out.push("Queue search \"${sp.query}\" (${sp.offset + 1u64}-${sp.offset + sp.items.len()} of ${sp.total}):\n")
+                        for i in 0..sp.items.len() {
+                            let t = sp.items[i]
+                            out.push("${sp.offset + i + 1u64}. [${t.id}] ${t.title}")
+                            if t.artist.len() > 0u64 { out.push(" - ${t.artist}") }
+                            if t.requester_id.len() > 0u64 { out.push(" <@${t.requester_id}>") }
+                            out.push("\n")
+                        }
+                        if sp.has_more { out.push("Next page: /queue query=\"${sp.query}\" page=${page_num + 1u64}") }
                     }
-                    if p.has_more { out.push("Next page: /queue page ${page_num + 1u64}") }
-                }
-            },
-            .None => out.push("Queue is empty."),
+                },
+                .None => out.push("Queue is empty."),
+            }
+        } else {
+            match bdiscord_voice.MusicRuntime.queue_page(guild, offset, limit) {
+                .Some(p) => {
+                    if p.total == 0u64 {
+                        out.push("Queue is empty.")
+                    } else {
+                        out.push("Queue page ${page_num} (${p.offset + 1u64}-${p.offset + p.items.len()} of ${p.total}):\n")
+                        for i in 0..p.items.len() {
+                            let idx = p.offset + i
+                            let t = p.items[i]
+                            out.push("${idx + 1u64}. [${t.id}] ${t.title}")
+                            if t.artist.len() > 0u64 { out.push(" - ${t.artist}") }
+                            if t.requester_id.len() > 0u64 { out.push(" <@${t.requester_id}>") }
+                            out.push("\n")
+                        }
+                        if p.has_more { out.push("Next page: /queue page ${page_num + 1u64}") }
+                    }
+                },
+                .None => out.push("Queue is empty."),
+            }
         }
         if config.policy.command_cooldown_ms > 0u64 { music_bot_record_action(state, key, now) }
         return .Ok(bdiscord.reply(out))
@@ -470,6 +492,7 @@ priv fn music_bot_component_action(action: str) -> Result<bdiscord_voice.MusicAc
     if action == "previous" { return .Ok(bdiscord_voice.MusicAction.Previous) }
     if action == "shuffle" { return .Ok(bdiscord_voice.MusicAction.Shuffle) }
     if action == "repeat" { return .Ok(bdiscord_voice.MusicAction.Repeat) }
+    if action == "history" { return .Ok(bdiscord_voice.MusicAction.History) }
     if action == "refresh" { return .Ok(bdiscord_voice.MusicAction.Refresh) }
     .Err(bdiscord.CommandError.validation("action", "Unknown panel action."))
 }
@@ -547,9 +570,20 @@ priv fn music_bot_handle_component(
             .Err(e) => return .Err(music_bot_error(e)),
         }
     } else if action is bdiscord_voice.MusicAction.Shuffle {
-        match bdiscord_voice.MusicRuntime.shuffle(guild) {
-            .Ok(_) => (),
-            .Err(e) => return .Err(music_bot_error(e)),
+        let saved = match bdiscord_voice.MusicRuntime.queue(guild) {
+            .Some(q) => q.shuffle_saved(),
+            .None => false,
+        }
+        if saved {
+            match bdiscord_voice.MusicRuntime.unshuffle(guild) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(music_bot_error(e)),
+            }
+        } else {
+            match bdiscord_voice.MusicRuntime.shuffle(guild) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(music_bot_error(e)),
+            }
         }
     } else if action is bdiscord_voice.MusicAction.Repeat {
         match bdiscord_voice.MusicRuntime.cycle_repeat(guild) {
@@ -558,6 +592,22 @@ priv fn music_bot_handle_component(
         }
     }
     if config.policy.command_cooldown_ms > 0u64 { music_bot_record_action(state, key, ctx.now_ms) }
+    if action is bdiscord_voice.MusicAction.History {
+        let hist = bdiscord_voice.MusicRuntime.history(guild)
+        let out = std.text.with_capacity(256u64)
+        out.push("Recent playback history (${hist.len()}):\n")
+        if hist.len() == 0u64 { out.push("No tracks have finished yet.") }
+        let start = if hist.len() > 5u64 { hist.len() - 5u64 } else { 0u64 }
+        let i = start
+        while i < hist.len() {
+            let t = hist[i]
+            out.push("- [${t.id}] ${t.title}")
+            if t.artist.len() > 0u64 { out.push(" - ${t.artist}") }
+            out.push("\n")
+            i += 1u64
+        }
+        return .Ok(music_bot_private_feedback(out))
+    }
     .Ok(music_bot_panel_update(config, guild))
 }
 

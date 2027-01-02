@@ -1,0 +1,79 @@
+/// Per-guild player settings layered over a PlayerManager's default MusicPlayerConfig.
+namespace bdiscord_voice;
+
+pub const MAX_GUILD_PLAYER_SETTINGS: u64 = 256u64;
+
+@derive(Eq, Show)
+pub struct GuildPlayerSettings {
+    pub volume: f32 = 1.0f32,
+    pub repeat_mode: RepeatMode = RepeatMode.Off,
+    pub idle_timeout_ms: u64 = DEFAULT_MUSIC_IDLE_TIMEOUT_MS,
+    pub auto_disconnect_idle: bool = true,
+    pub paused_timeout_ms: u64 = 0u64,
+    pub disconnect_when_alone: bool = false,
+    pub alone_timeout_ms: u64 = 0u64,
+    pub processing: AudioProcessingConfig = AudioProcessingConfig {},
+}
+
+pub fn GuildPlayerSettings.default() -> GuildPlayerSettings { GuildPlayerSettings {} }
+
+pub fn GuildPlayerSettings.from_config(c: MusicPlayerConfig) -> GuildPlayerSettings {
+    GuildPlayerSettings {
+        volume: c.volume,
+        repeat_mode: c.repeat_mode,
+        idle_timeout_ms: c.idle_timeout_ms,
+        auto_disconnect_idle: c.auto_disconnect_idle,
+        paused_timeout_ms: c.paused_timeout_ms,
+        disconnect_when_alone: c.disconnect_when_alone,
+        alone_timeout_ms: c.alone_timeout_ms,
+        processing: c.processing.clone(),
+    }
+}
+
+pub fn GuildPlayerSettings.validate(s: GuildPlayerSettings) -> Result<(), PlayerError> {
+    if !(s.volume >= 0.0f32 && s.volume <= 2.0f32) { return .Err(.InvalidVolume) }
+    if s.idle_timeout_ms > 86_400_000u64 || s.paused_timeout_ms > 86_400_000u64 || s.alone_timeout_ms > 86_400_000u64 { return .Err(.InvalidState) }
+    if s.disconnect_when_alone && s.alone_timeout_ms == 0u64 { return .Err(.InvalidState) }
+    if AudioProcessingConfig.validate(s.processing) is .Err(_) { return .Err(.InvalidState) }
+    .Ok(())
+}
+
+pub fn GuildPlayerSettings.json(s: GuildPlayerSettings) -> str {
+    "{\"volume\":${s.volume},\"repeat\":${bdiscord.json_string(s.repeat_mode.name())},\"idle_timeout_ms\":${s.idle_timeout_ms},\"auto_disconnect_idle\":${if s.auto_disconnect_idle { "true" } else { "false" }},\"paused_timeout_ms\":${s.paused_timeout_ms},\"disconnect_when_alone\":${if s.disconnect_when_alone { "true" } else { "false" }},\"alone_timeout_ms\":${s.alone_timeout_ms},\"processing\":${AudioProcessingConfig.json(s.processing)}}"
+}
+
+pub fn MusicPlayer.guild_settings(p: MusicPlayer) -> GuildPlayerSettings {
+    GuildPlayerSettings {
+        volume: p.volume,
+        repeat_mode: p.repeat_mode,
+        idle_timeout_ms: p.config.idle_timeout_ms,
+        auto_disconnect_idle: p.config.auto_disconnect_idle,
+        paused_timeout_ms: p.config.paused_timeout_ms,
+        disconnect_when_alone: p.config.disconnect_when_alone,
+        alone_timeout_ms: p.config.alone_timeout_ms,
+        processing: p.processing.clone(),
+    }
+}
+
+/// Apply validated per-guild settings to a player. Volume/repeat apply immediately; processing
+/// changes are picked up on the next tick/pump so active playback remains resource-safe.
+pub fn MusicPlayer.apply_guild_settings(mut p: MusicPlayer, settings: GuildPlayerSettings) -> Result<(), PlayerError> {
+    if p.destroyed { return .Err(.InvalidState) }
+    GuildPlayerSettings.validate(settings)?
+    p.volume = settings.volume
+    let _ = p.engine.set_volume(settings.volume)
+    p.repeat_mode = settings.repeat_mode
+    p.config.volume = settings.volume
+    p.config.repeat_mode = settings.repeat_mode
+    p.config.idle_timeout_ms = settings.idle_timeout_ms
+    p.config.auto_disconnect_idle = settings.auto_disconnect_idle
+    p.config.paused_timeout_ms = settings.paused_timeout_ms
+    p.config.disconnect_when_alone = settings.disconnect_when_alone
+    p.config.alone_timeout_ms = settings.alone_timeout_ms
+    p.config.processing = settings.processing.clone()
+    p.processing = settings.processing.clone()
+    p.processing_dirty = true
+    if p.state is .Playing { p.paused_since_ms = .None }
+    if !settings.disconnect_when_alone { p.alone_since_ms = .None }
+    .Ok(())
+}

@@ -1,0 +1,300 @@
+/// v0.21 music framework, playlist, persistence, per-guild settings, inactivity and diagnostics tests.
+namespace bdiscord_voice;
+
+priv fn fw_track(title: str, frames: u64) -> MusicTrack {
+    MusicTrack.synthetic(title, frames, 440u32, 6000i16)
+}
+
+test "v0.21 queue search pagination history and shuffle restore" {
+    let q = MusicQueue.new(10u64, 4u64)
+    let .Ok(t1) = q.enqueue(fw_track("Alpha Song", 960u64)) else { assert false; return }
+    let a = fw_track("Beta", 960u64)
+    a.artist = "ArtistA"
+    a.requester_id = "42"
+    let .Ok(t2) = q.enqueue(a) else { assert false; return }
+    let .Ok(t3) = q.enqueue(fw_track("Alphabet", 960u64)) else { assert false; return }
+    let .Ok(t4) = q.enqueue(fw_track("Gamma", 960u64)) else { assert false; return }
+    let s1 = q.search("alpha", 0u64, 1u64)
+    assert s1.total == 2u64 && s1.items.len() == 1u64 && s1.has_more && s1.items[0u64].title == "Alpha Song"
+    let s2 = q.search("ALPHA", 1u64, 1u64)
+    assert s2.total == 2u64 && s2.items.len() == 1u64 && !s2.has_more && s2.items[0u64].title == "Alphabet"
+    let by_artist = q.search("artista", 0u64, 5u64)
+    assert by_artist.total == 1u64 && by_artist.items[0u64].id == t2.id
+    let by_requester = q.search("42", 0u64, 5u64)
+    assert by_requester.total == 1u64 && by_requester.items[0u64].title == "Beta"
+    let by_id = q.search(t3.id, 0u64, 5u64)
+    assert by_id.total == 1u64 && by_id.items[0u64].id == t3.id
+    let all = q.search("", 0u64, 25u64)
+    assert all.total == 4u64 && all.items.len() == 4u64 && !all.has_more
+    assert q.search("missing", 0u64, 5u64).total == 0u64
+    let huge = std.text.repeat("x", 121u64)
+    assert q.search(huge, 0u64, 5u64).total == 0u64
+    assert q.next_track() is .Some(t) && t.id == t2.id
+    assert q.advance() is .Some(t) && t.id == t2.id
+    assert q.advance() is .Some(t) && t.id == t3.id
+    assert q.history_len() == 2u64 && q.history()[0u64].id == t1.id
+    let hp = q.history_page(0u64, 1u64)
+    assert hp.total == 2u64 && hp.items.len() == 1u64 && hp.has_more && hp.items[0u64].id == t1.id
+    let hp2 = q.history_page(1u64, 10u64)
+    assert hp2.items.len() == 1u64 && !hp2.has_more && hp2.items[0u64].id == t2.id
+    assert t4.id.len() > 0u64
+
+    // Shuffle can be toggled off to restore the pre-shuffle upcoming order; edits invalidate it.
+    let q2 = MusicQueue.new(10u64, 4u64)
+    for i in 0..5u64 { let _ = q2.enqueue(fw_track("s-${i}", 960u64)) }
+    let before: Vec<str> = []
+    for t in q2.upcoming() { before.push(t.id.clone()) }
+    assert !q2.shuffle_saved()
+    q2.shuffle()
+    assert q2.shuffle_saved()
+    assert q2.unshuffle()
+    assert !q2.shuffle_saved()
+    let restored = q2.upcoming()
+    for i in 0..before.len() { assert restored[i].id == before[i] }
+    assert !q2.unshuffle()
+    q2.shuffle()
+    let _ = q2.enqueue(fw_track("extra", 960u64))
+    assert !q2.shuffle_saved() && !q2.unshuffle()
+}
+
+test "v0.21 playlist creation management search and bounds" {
+    let lib = PlaylistLibrary.new()
+    let .Ok(p1) = lib.create("Road Trip", "100") else { assert false; return }
+    let .Ok(p2) = lib.create("Focus", "200") else { assert false; return }
+    assert p1.id == "pl-1" && p2.id == "pl-2" && lib.count() == 2u64
+    assert lib.create("", "100") is .Err(PlayerError.InvalidState)
+    assert lib.rename("pl-1", "Long Drive") is .Ok(r) && r.name == "Long Drive"
+    let .Ok(t1) = lib.add_track("pl-1", fw_track("Morning", 960u64)) else { assert false; return }
+    let t2 = fw_track("Night", 960u64)
+    t2.artist = "Ambient Artist"
+    let .Ok(t2s) = lib.add_track("pl-1", t2.clone()) else { assert false; return }
+    assert t1.id == "pt-1" && t2s.id == "pt-2"
+    let dup = fw_track("Dup", 960u64)
+    dup.id = t1.id.clone()
+    assert lib.add_track("pl-1", dup) is .Err(PlayerError.InvalidTrack)
+    let .Ok(t3) = lib.add_track("pl-1", fw_track("Dawn", 960u64)) else { assert false; return }
+    assert lib.move_track("pl-1", 2u64, 0u64) is .Ok(_)
+    assert lib.get("pl-1") is .Some(p) && p.tracks[0u64].id == t3.id && p.tracks[2u64].id == t2s.id
+    let search = lib.search_tracks("pl-1", "ambient", 0u64, 5u64)
+    assert search is .Some(s) && s.total == 1u64 && s.items[0u64].title == "Night"
+    let by_title = lib.search_tracks("pl-1", "morning", 0u64, 5u64)
+    assert by_title is .Some(s) && s.total == 1u64
+    let page = lib.list_page(0u64, 1u64)
+    assert page.total == 2u64 && page.items.len() == 1u64 && page.has_more
+    let .Ok(_) = lib.remove_track("pl-1", t3.id) else { assert false; return }
+    assert lib.get("pl-1") is .Some(p) && p.track_count() == 2u64
+    assert lib.remove_track("pl-1", "missing") is .Err(PlayerError.NotFound)
+    assert lib.move_track("pl-1", 9u64, 0u64) is .Err(PlayerError.NotFound)
+    assert lib.delete("pl-2") is .Ok(_) && lib.get("pl-2") is .None && lib.count() == 1u64
+    assert lib.delete("pl-2") is .Err(PlayerError.NotFound)
+    assert lib.add_track("pl-1", fw_track("Bad", 0u64)) is .Err(PlayerError.InvalidTrack)
+
+    // Bounded playlist count and source budget.
+    let bounded = PlaylistLibrary.new()
+    bounded.set_source_limit(16u64)
+    let wav = MusicTrack { title: "bytes", source: AudioSourceSpec.WavBytes { bytes: Vec.filled(12u64, 1u8) } }
+    let wav2 = MusicTrack { title: "bytes2", source: AudioSourceSpec.WavBytes { bytes: Vec.filled(12u64, 2u8) } }
+    let .Ok(_) = bounded.create("small", "1") else { assert false; return }
+    assert bounded.add_track("pl-1", wav) is .Ok(_)
+    assert bounded.add_track("pl-1", wav2) is .Err(PlayerError.QueueFull)
+    let count_lib = PlaylistLibrary.new()
+    for i in 0..MAX_PLAYLISTS { assert count_lib.create("p-${i}", "1") is .Ok(_) }
+    assert count_lib.create("too many", "1") is .Err(PlayerError.Capacity)
+}
+
+test "v0.21 queue persistence encode decode state backend and invalid input handling" {
+    let q = MusicQueue.new(20u64, 6u64)
+    let pcm_source = AudioSourceSpec.Pcm { format: PcmFormat { sample_rate: 48000u32, channels: 2u16, bits_per_sample: 16u16 }, samples: [100i16, -100i16, 200i16, -200i16] }
+    let .Ok(_) = q.enqueue(fw_track("Synthetic", 1920u64)) else { assert false; return }
+    let file_track = MusicTrack { id: "file-1", title: "File", artist: "A", requester_id: "7", source: AudioSourceSpec.wav_file("C:/songs/authorized.wav"), duration_ms: 1234u64, seekable: true }
+    let .Ok(_) = q.enqueue(file_track) else { assert false; return }
+    let custom = MusicTrack { id: "custom-1", title: "Custom", source: AudioSourceSpec.Custom { provider: "local", source_id: "clip-9" }, seekable: true }
+    let .Ok(_) = q.enqueue(custom) else { assert false; return }
+    let pcm_track = MusicTrack { id: "pcm-1", title: "Pcm", source: pcm_source, duration_ms: 1u64, seekable: true }
+    let .Ok(_) = q.enqueue(pcm_track) else { assert false; return }
+    let wav_bytes = MusicTrack { id: "wavb-1", title: "WavBytes", source: AudioSourceSpec.WavBytes { bytes: [1u8, 2u8, 3u8, 4u8] } }
+    let .Ok(_) = q.enqueue(wav_bytes) else { assert false; return }
+    let ogg_bytes = MusicTrack { id: "oggb-1", title: "OggBytes", source: AudioSourceSpec.OggOpusBytes { bytes: [5u8, 6u8, 7u8] } }
+    let .Ok(_) = q.enqueue(ogg_bytes) else { assert false; return }
+    let .Ok(f1) = OpusFrame.new([0xF8u8, 9u8], 960u32) else { assert false; return }
+    let frames: Vec<OpusFrame> = [f1]
+    let opus_frames = MusicTrack { id: "opf-1", title: "OpusFrames", source: AudioSourceSpec.OpusFrames { frames }, duration_ms: 20u64, seekable: true }
+    let .Ok(_) = q.enqueue(opus_frames) else { assert false; return }
+    let _ = q.advance()
+    let _ = q.advance()
+    assert q.history_len() == 2u64 && q.upcoming_len() == 4u64
+    let .Ok(text) = music_queue_encode(q) else { assert false; return }
+    let .Ok(restored) = music_queue_decode(text, 20u64, 6u64) else { assert false; return }
+    assert restored.current_id() == "custom-1" && restored.history_len() == 2u64 && restored.upcoming_len() == 4u64
+    assert restored.history()[0u64].title == "Synthetic" && restored.history()[1u64].id == "file-1"
+    assert restored.find("pcm-1") is .Some(t) && t.source is .Pcm { samples, .. } && samples.len() == 4u64 && samples[0u64] == 100i16 && samples[3u64] == -200i16
+    assert restored.find("wavb-1") is .Some(t) && t.source is .WavBytes { bytes } && bytes == [1u8, 2u8, 3u8, 4u8]
+    assert restored.find("oggb-1") is .Some(t) && t.source is .OggOpusBytes { bytes } && bytes == [5u8, 6u8, 7u8]
+    assert restored.find("opf-1") is .Some(t) && t.source is .OpusFrames { frames } && frames.len() == 1u64 && frames[0u64].samples == 960u32
+    assert music_queue_encode_limited(q, 64u64) is .Err(PlayerError.Capacity)
+    assert music_queue_decode_limited(text, 100u64, 20u64, 6u64) is .Err(PlayerError.InvalidState)
+    let truncated = text[0u64..(text.len() - 1u64)]
+    assert music_queue_decode(truncated, 20u64, 6u64) is .Err(PlayerError.InvalidState)
+    assert music_queue_decode("{\"version\":2,\"current\":null,\"upcoming\":[],\"history\":[]}", 20u64, 6u64) is .Err(PlayerError.InvalidState)
+    let bad_kind = "{\"version\":1,\"current\":{\"id\":\"x\",\"title\":\"X\",\"artist\":\"\",\"requester_id\":\"\",\"duration_ms\":0,\"seekable\":false,\"source\":{\"kind\":\"remote_url\",\"url\":\"https://invalid\"}},\"upcoming\":[],\"history\":[]}"
+    assert music_queue_decode(bad_kind, 20u64, 6u64) is .Err(PlayerError.InvalidState)
+    assert music_queue_decode(text, 20u64, 1u64) is .Err(PlayerError.QueueFull)
+
+    let state_cfg = bdiscord.StateBackendConfig { max_entries: 64u64, max_value_bytes: 65_536u64, max_total_bytes: 262_144u64 }
+    provide {
+        bdiscord.StateBackend.Memory(state_cfg),
+        MusicQueueStore.StateBackend(MusicQueuePersistenceConfig { max_serialized_bytes: 16_000u64, default_ttl_ms: 0u64 }),
+    } {
+        assert bdiscord.StateBackend.hydrate(0u64) is .Ok(_)
+        assert save_music_queue_state("930", q, 0u64, 0u64, DEFAULT_MUSIC_QUEUE_STATE_MAX_BYTES) is .Ok(_)
+        let loaded = load_music_queue_state("930", 0u64, DEFAULT_MUSIC_QUEUE_STATE_MAX_BYTES, 20u64, 6u64)
+        assert loaded is .Ok(.Some(lq)) && lq.current_id() == "custom-1" && lq.upcoming_len() == 4u64
+        assert clear_music_queue_state("930") is .Ok(true)
+        assert load_music_queue_state("930", 0u64, DEFAULT_MUSIC_QUEUE_STATE_MAX_BYTES, 20u64, 6u64) is .Ok(.None)
+        assert save_music_queue_state("not-a-snowflake", q, 0u64, 0u64, DEFAULT_MUSIC_QUEUE_STATE_MAX_BYTES) is .Err(PlayerError.InvalidState)
+
+        assert MusicQueueStore.save_queue("932", q, 0u64, 0u64) is .Ok(_)
+        let stored = MusicQueueStore.load_queue("932", 20u64, 6u64, 0u64)
+        assert stored is .Ok(.Some(sq)) && sq.current_id() == "custom-1" && sq.history_len() == 2u64
+        assert MusicQueueStore.remove_queue("932") is .Ok(true)
+        assert MusicQueueStore.load_queue("932", 20u64, 6u64, 0u64) is .Ok(.None)
+
+        // Owner/manager integration: restore into a fresh manager and save through it.
+        assert save_music_queue_state("933", q, 0u64, 0u64, DEFAULT_MUSIC_QUEUE_STATE_MAX_BYTES) is .Ok(_)
+        let pm = PlayerManager.new(MusicPlayerConfig { queue_limit: 20u64, history_limit: 6u64 })
+        assert pm.restore_queue("933", 5u64) is .Ok(true)
+        let .Some(snap) = pm.player_snapshot("933") else { assert false; return }
+        assert snap.queue_len == 5u64 && snap.history_len == 2u64 && snap.current is .Some(t) && t.id == "custom-1"
+        assert pm.diagnostics().queue_restores == 1u64
+        assert pm.save_queue("933", 6u64, 0u64) is .Ok(_)
+        assert pm.diagnostics().queue_saves == 1u64
+        assert pm.restore_queue("999", 6u64) is .Ok(false)
+    }
+}
+
+test "v0.21 per-guild player settings permissions and diagnostics" {
+    assert GuildPlayerSettings.validate(GuildPlayerSettings.default()) is .Ok(_)
+    assert GuildPlayerSettings.validate(GuildPlayerSettings { volume: 3.0f32 }) is .Err(PlayerError.InvalidVolume)
+    assert GuildPlayerSettings.validate(GuildPlayerSettings { disconnect_when_alone: true, alone_timeout_ms: 0u64 }) is .Err(PlayerError.InvalidState)
+    let base_cfg = MusicPlayerConfig { volume: 0.8f32, repeat_mode: RepeatMode.One, idle_timeout_ms: 5000u64, auto_disconnect_idle: true }
+    let pm = PlayerManager.new(base_cfg)
+    let custom = GuildPlayerSettings {
+        volume: 0.5f32, repeat_mode: RepeatMode.All, idle_timeout_ms: 1234u64, auto_disconnect_idle: true,
+        paused_timeout_ms: 456u64, disconnect_when_alone: true, alone_timeout_ms: 789u64,
+        processing: AudioProcessingConfig { enabled: true, gain_db: 3.0f32, fade_in_ms: 10u64, clipping_prevention: true },
+    }
+    assert pm.set_guild_settings("940", custom) is .Ok(_)
+    assert pm.guild_settings("940") is .Some(s) && s.volume == 0.5f32 && s.processing.enabled
+    assert pm.create_player("940") is .Ok(_) && pm.create_player("941") is .Ok(_)
+    let .Some(s940) = pm.player_snapshot("940") else { assert false; return }
+    let .Some(s941) = pm.player_snapshot("941") else { assert false; return }
+    assert s940.volume == 0.5f32 && s940.repeat_mode is .All && s940.processing.enabled && s940.processing.gain_db == 3.0f32
+    assert s941.volume == 0.8f32 && s941.repeat_mode is .One && !s941.processing.enabled
+    let .Some(settings941) = pm.guild_settings("941") else { assert false; return }
+    assert settings941.idle_timeout_ms == 5000u64 && settings941.paused_timeout_ms == 0u64
+    assert pm.set_guild_settings("940", GuildPlayerSettings { volume: 3.0f32 }) is .Err(PlayerError.InvalidVolume)
+    assert pm.set_guild_settings("940", GuildPlayerSettings { disconnect_when_alone: true, alone_timeout_ms: 0u64 }) is .Err(PlayerError.InvalidState)
+    assert pm.set_guild_settings("not-a-guild", custom) is .Err(PlayerError.InvalidState)
+    assert pm.set_volume("940", 0.75f32) is .Ok(_)
+    assert pm.guild_settings("940") is .Some(s) && s.volume == 0.75f32
+    assert pm.set_repeat("940", RepeatMode.Off) is .Ok(_)
+    assert pm.guild_settings("940") is .Some(s) && s.repeat_mode is .Off && s.processing.enabled
+    assert pm.clear_guild_settings("940")
+    let .Some(after_clear) = pm.guild_settings("940") else { assert false; return }
+    assert after_clear.volume == 0.8f32 && after_clear.repeat_mode is .One && !after_clear.processing.enabled
+    assert !pm.clear_guild_settings("940")
+
+    // Per-guild playlists live on the manager and copy tracks into the queue.
+    let .Ok(pl) = pm.create_playlist("Favorites", "100") else { assert false; return }
+    let .Ok(pt) = pm.playlist_add_track(pl.id, fw_track("Fav One", 1920u64)) else { assert false; return }
+    assert pm.playlist_enqueue("942", pl.id) is .Ok(stored) && stored.len() == 1u64 && stored[0u64].title == "Fav One"
+    assert pm.playlist_search(pl.id, "fav", 0u64, 5u64) is .Some(s) && s.total == 1u64
+    assert pm.diagnostics().playlists == 1u64
+    let .Some(player_diag) = pm.player_diagnostics("942") else { assert false; return }
+    assert player_diag.guild_id == "942" && player_diag.queue_len == 1u64 && player_diag.upcoming_len == 0u64
+    assert MusicPlayerDiagnostics.json(player_diag).contains("\"processing\":") && MusicPlayerDiagnostics.json(player_diag).contains("\"metrics\":")
+    assert pt.title == "Fav One"
+
+    // DJ/moderator controls for settings, diagnostics and new actions.
+    let member = MusicActor { guild_id: "10", user_id: "100", voice_channel_id: "voice-1", permissions: PERMISSION_CONNECT | PERMISSION_SPEAK, role_ids: [] }
+    let dj = MusicActor { guild_id: "10", user_id: "101", voice_channel_id: "voice-1", permissions: PERMISSION_CONNECT | PERMISSION_SPEAK, role_ids: ["dj-role"] }
+    let moderator = MusicActor { guild_id: "10", user_id: "102", voice_channel_id: "voice-1", permissions: PERMISSION_CONNECT | PERMISSION_SPEAK | bdiscord.PERM_MANAGE_MESSAGES, role_ids: [] }
+    let policy = MusicPolicy { dj_role_id: "dj-role", moderator_permission: bdiscord.PERM_MANAGE_MESSAGES }
+    assert policy.authorize(member, .Search, "", "voice-1", 0u64, 10u64, false) is .Ok(_)
+    assert policy.authorize(member, .History, "", "voice-1", 0u64, 10u64, false) is .Ok(_)
+    assert policy.authorize(member, .Playlist, "", "voice-1", 0u64, 10u64, false) is .Ok(_)
+    assert policy.authorize(member, .Next, "100", "voice-1", 0u64, 10u64, false) is .Ok(_)
+    assert policy.authorize(member, .Next, "999", "voice-1", 0u64, 10u64, false) is .Err(PlayerError.Unauthorized)
+    assert policy.authorize(member, .Settings, "", "voice-1", 0u64, 10u64, false) is .Err(PlayerError.Unauthorized)
+    assert policy.authorize(dj, .Settings, "", "voice-1", 0u64, 10u64, false) is .Ok(_)
+    assert policy.authorize(dj, .Diagnostics, "", "voice-1", 0u64, 10u64, false) is .Ok(_)
+    assert policy.authorize(member, .Diagnostics, "", "voice-1", 0u64, 10u64, false) is .Err(PlayerError.Unauthorized)
+    assert policy.authorize(moderator, .Next, "999", "voice-1", 0u64, 10u64, false) is .Ok(_)
+    assert policy.can_change_settings(dj) && !policy.can_change_settings(member)
+}
+
+test "v0.21 inactivity policies paused and alone disconnect with clean resources" {
+    provide { std.sys.SystemFs, FakeVoiceTransport, FakeVoiceUdp, bdiscord_voice.DaveProvider.Unavailable, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        TestSinkCtl.reset()
+        TestCodecCtl.reset()
+        let vm = VoiceManager.new(VoiceConfig { media_transport_enabled: true })
+        connect_ready_plain(mut vm, "950", "9500", 950u32, "aead_aes256_gcm_rtpsize", 0u16, 0u64)
+        assert vm.set_audio_ready("950", true) is .Ok(_)
+        let cfg = MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64 }, paused_timeout_ms: 100u64, idle_timeout_ms: 10_000u64 }
+        let pm = PlayerManager.new(cfg)
+        assert pm.play("950", fw_track("paused-policy", 1920u64), 0u64) is .Ok(_)
+        pm.tick_voice(mut vm, 0u64)
+        assert pm.pause("950", 10u64) is .Ok(_)
+        pm.tick_voice(mut vm, 50u64)
+        assert vm.status("950") is .Some(st) && st.phase is .Ready
+        pm.tick_voice(mut vm, 110u64)
+        assert vm.status("950") is .None
+        let snap_ok = match pm.player_snapshot("950") {
+            .Some(snap) => snap.state is .Stopped && snap.queue_len == 0u64 && !snap.connected,
+            .None => false,
+        }
+        assert snap_ok
+        let evs = pm.events()
+        let paused_disconnect = false
+        for e in evs.view_of() {
+            if e is .PlayerDisconnected { reason, .. } {
+                if reason == "inactive_paused" { paused_disconnect = true }
+            }
+        }
+        assert paused_disconnect && pm.diagnostics().inactivity_disconnects >= 1u64
+        assert FakeUdpCtl.active() == 0u64
+        pm.shutdown(130u64)
+        let _ = vm.shutdown_with_dave(140u64)
+
+        let vm2 = VoiceManager.new(VoiceConfig { media_transport_enabled: true })
+        connect_ready_plain(mut vm2, "951", "9510", 951u32, "aead_aes256_gcm_rtpsize", 0u16, 0u64)
+        assert vm2.set_audio_ready("951", true) is .Ok(_)
+        let cfg2 = MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64 }, disconnect_when_alone: true, alone_timeout_ms: 100u64, idle_timeout_ms: 10_000u64 }
+        let pm2 = PlayerManager.new(cfg2)
+        assert pm2.play("951", fw_track("alone-policy", 1920u64), 0u64) is .Ok(_)
+        pm2.tick_voice(mut vm2, 0u64)
+        pm2.tick_voice(mut vm2, 99u64)
+        assert vm2.status("951") is .Some(st) && st.phase is .Ready
+        pm2.tick_voice(mut vm2, 100u64)
+        assert vm2.status("951") is .None
+        let evs2 = pm2.events()
+        let alone_disconnect = false
+        for e in evs2.view_of() {
+            if e is .PlayerDisconnected { reason, .. } {
+                if reason == "alone" { alone_disconnect = true }
+            }
+        }
+        assert alone_disconnect && pm2.diagnostics().inactivity_disconnects >= 1u64
+        let snap2_ok = match pm2.player_snapshot("951") {
+            .Some(snap2) => snap2.state is .Stopped && snap2.queue_len == 0u64,
+            .None => false,
+        }
+        assert snap2_ok
+        assert FakeUdpCtl.active() == 0u64
+        pm2.shutdown(120u64)
+        let _ = vm2.shutdown_with_dave(130u64)
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+    }
+}

@@ -21,15 +21,26 @@ pub struct PlayerManagerDiagnostics {
     pub disconnects: u64 = 0u64,
     pub players_destroyed: u64 = 0u64,
     pub ticks: u64 = 0u64,
+    pub playlists: u64 = 0u64,
+    pub guild_settings_overrides: u64 = 0u64,
+    pub queue_saves: u64 = 0u64,
+    pub queue_restores: u64 = 0u64,
+    pub idle_disconnects: u64 = 0u64,
+    pub inactivity_disconnects: u64 = 0u64,
 }
 
 pub fn PlayerManagerDiagnostics.json(d: PlayerManagerDiagnostics) -> str {
-    "{\"players\":${d.players},\"playing\":${d.playing},\"paused\":${d.paused},\"queued_tracks\":${d.queued_tracks},\"events_pending\":${d.events_pending},\"event_history_limit\":${d.event_history_limit},\"max_players\":${d.max_players},\"tracks_started\":${d.tracks_started},\"tracks_ended\":${d.tracks_ended},\"tracks_failed\":${d.tracks_failed},\"tracks_skipped\":${d.tracks_skipped},\"queue_finished\":${d.queue_finished},\"disconnects\":${d.disconnects},\"players_destroyed\":${d.players_destroyed},\"ticks\":${d.ticks}}"
+    "{\"players\":${d.players},\"playing\":${d.playing},\"paused\":${d.paused},\"queued_tracks\":${d.queued_tracks},\"events_pending\":${d.events_pending},\"event_history_limit\":${d.event_history_limit},\"max_players\":${d.max_players},\"tracks_started\":${d.tracks_started},\"tracks_ended\":${d.tracks_ended},\"tracks_failed\":${d.tracks_failed},\"tracks_skipped\":${d.tracks_skipped},\"queue_finished\":${d.queue_finished},\"disconnects\":${d.disconnects},\"players_destroyed\":${d.players_destroyed},\"ticks\":${d.ticks},\"playlists\":${d.playlists},\"guild_settings_overrides\":${d.guild_settings_overrides},\"queue_saves\":${d.queue_saves},\"queue_restores\":${d.queue_restores},\"idle_disconnects\":${d.idle_disconnects},\"inactivity_disconnects\":${d.inactivity_disconnects}}"
 }
 
 priv struct GuildLifetimeMetricsRecord {
     guild_id: str = "",
     lifetime: PlaybackLifetimeMetrics = PlaybackLifetimeMetrics {},
+}
+
+priv struct GuildPlayerSettingsRecord {
+    guild_id: str = "",
+    settings: GuildPlayerSettings = GuildPlayerSettings {},
 }
 
 pub struct PlayerManager {
@@ -41,6 +52,8 @@ pub struct PlayerManager {
     // Bounded per-guild lifetime counters retained after player destruction so final session
     // diagnostics do not lose overruns/timing evidence at stop/leave/shutdown.
     priv retired_lifetimes: Vec<GuildLifetimeMetricsRecord> = [],
+    priv guild_settings: Vec<GuildPlayerSettingsRecord> = [],
+    priv playlists: PlaylistLibrary = PlaylistLibrary {},
 }
 
 pub fn PlayerManager.new(config: MusicPlayerConfig) -> PlayerManager {
@@ -112,7 +125,12 @@ priv fn manager_push_event(mut pm: PlayerManager, move e: PlayerEvent) {
     else if kind == "track_failed" { pm.diagnostics.tracks_failed += 1u64 }
     else if kind == "track_skipped" { pm.diagnostics.tracks_skipped += 1u64 }
     else if kind == "queue_finished" { pm.diagnostics.queue_finished += 1u64 }
-    else if kind == "player_disconnected" { pm.diagnostics.disconnects += 1u64 }
+    else if kind == "player_disconnected" {
+        pm.diagnostics.disconnects += 1u64
+        let reason = PlayerEvent.disconnect_reason(e)
+        if reason == "idle" { pm.diagnostics.idle_disconnects += 1u64 }
+        else if reason == "inactive_paused" || reason == "alone" { pm.diagnostics.inactivity_disconnects += 1u64 }
+    }
     else if kind == "player_destroyed" { pm.diagnostics.players_destroyed += 1u64 }
     if pm.events.len() >= pm.config.event_history_limit { pm.events.drop_front(1u64) }
     pm.events.push(move e)
@@ -125,12 +143,81 @@ priv fn manager_merge_player_events(mut pm: PlayerManager, idx: u64) {
     }
 }
 
+priv fn manager_settings_record_index(pm: PlayerManager, guild_id: str) -> Option<u64> {
+    for i in 0..pm.guild_settings.len() {
+        if pm.guild_settings[i].guild_id == guild_id { return .Some(i) }
+    }
+    .None
+}
+
 pub fn PlayerManager.create_player(mut pm: PlayerManager, guild_id: str) -> Result<(), PlayerError> {
     if !bdiscord.valid_id(guild_id) { return .Err(.InvalidState) }
     if player_index(pm, guild_id) is .Some(_) { return .Err(.DuplicatePlayer) }
     if pm.players.len() >= pm.max_players { return .Err(.Capacity) }
-    pm.players.push(MusicPlayer.new(pm.config, guild_id))
+    let p = MusicPlayer.new(pm.config, guild_id)
+    match manager_settings_record_index(pm, guild_id) {
+        .Some(i) => {
+            let settings = pm.guild_settings[i].settings.clone()
+            p.apply_guild_settings(settings)?
+        },
+        .None => (),
+    }
+    pm.players.push(p)
     .Ok(())
+}
+
+pub fn PlayerManager.guild_settings(pm: PlayerManager, guild_id: str) -> Option<GuildPlayerSettings> {
+    match manager_settings_record_index(pm, guild_id) {
+        .Some(i) => return .Some(pm.guild_settings[i].settings.clone()),
+        .None => (),
+    }
+    match player_index(pm, guild_id) {
+        .Some(i) => .Some(pm.players[i].guild_settings()),
+        .None => .None,
+    }
+}
+
+pub fn PlayerManager.set_guild_settings(mut pm: PlayerManager, guild_id: str, settings: GuildPlayerSettings) -> Result<(), PlayerError> {
+    GuildPlayerSettings.validate(settings)?
+    if !bdiscord.valid_id(guild_id) { return .Err(.InvalidState) }
+    match player_index(pm, guild_id) {
+        .Some(i) => pm.players[i].apply_guild_settings(settings)?,
+        .None => (),
+    }
+    match manager_settings_record_index(pm, guild_id) {
+        .Some(i) => { pm.guild_settings[i].settings = settings.clone() },
+        .None => {
+            if pm.guild_settings.len() >= MAX_GUILD_PLAYER_SETTINGS { pm.guild_settings.drop_front(1u64) }
+            pm.guild_settings.push(GuildPlayerSettingsRecord { guild_id: guild_id.clone(), settings: settings.clone() })
+        },
+    }
+    .Ok(())
+}
+
+pub fn PlayerManager.clear_guild_settings(mut pm: PlayerManager, guild_id: str) -> bool {
+    match manager_settings_record_index(pm, guild_id) {
+        .Some(i) => {
+            let _ = pm.guild_settings.try_remove(i)
+            match player_index(pm, guild_id) {
+                .Some(pi) => {
+                    let defaults = GuildPlayerSettings.from_config(pm.config)
+                    let _ = pm.players[pi].apply_guild_settings(defaults)
+                },
+                .None => (),
+            }
+            true
+        },
+        .None => false,
+    }
+}
+
+priv fn manager_sync_settings_record(mut pm: PlayerManager, guild_id: str) {
+    let .Some(i) = player_index(pm, guild_id) else { return }
+    let current = pm.players[i].guild_settings()
+    match manager_settings_record_index(pm, guild_id) {
+        .Some(ri) => { pm.guild_settings[ri].settings = current },
+        .None => (),
+    }
 }
 
 pub fn PlayerManager.ensure_player(mut pm: PlayerManager, guild_id: str) -> Result<(), PlayerError> {
@@ -276,7 +363,71 @@ pub fn PlayerManager.seek(mut pm: PlayerManager, guild_id: str, position_ms: u64
 
 pub fn PlayerManager.set_volume(mut pm: PlayerManager, guild_id: str, volume: f32) -> Result<(), PlayerError> {
     let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
-    pm.players[i].set_volume(volume)
+    let result = pm.players[i].set_volume(volume)
+    if result is .Ok(_) { manager_sync_settings_record(mut pm, guild_id) }
+    result
+}
+
+pub fn PlayerManager.search_queue(pm: PlayerManager, guild_id: str, query: str, offset: u64, limit: u64) -> Option<QueueSearchPage> {
+    let .Some(i) = player_index(pm, guild_id) else { return .None }
+    .Some(pm.players[i].queue().search(query, offset, limit))
+}
+
+pub fn PlayerManager.history_page(pm: PlayerManager, guild_id: str, offset: u64, limit: u64) -> Option<QueuePage> {
+    let .Some(i) = player_index(pm, guild_id) else { return .None }
+    .Some(pm.players[i].queue().history_page(offset, limit))
+}
+
+pub fn PlayerManager.next(mut pm: PlayerManager, guild_id: str, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    let result = pm.players[i].next(now_ms)
+    manager_merge_player_events(mut pm, i)
+    result
+}
+
+pub fn PlayerManager.unshuffle(mut pm: PlayerManager, guild_id: str) -> Result<bool, PlayerError> {
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    .Ok(pm.players[i].unshuffle())
+}
+
+pub fn PlayerManager.playlists(pm: PlayerManager) -> PlaylistLibrary { pm.playlists.clone() }
+
+pub fn PlayerManager.create_playlist(mut pm: PlayerManager, name: str, owner_id: str) -> Result<Playlist, PlayerError> {
+    PlaylistLibrary.create(mut pm.playlists, name, owner_id)
+}
+
+pub fn PlayerManager.delete_playlist(mut pm: PlayerManager, playlist_id: str) -> Result<Playlist, PlayerError> {
+    PlaylistLibrary.delete(mut pm.playlists, playlist_id)
+}
+
+pub fn PlayerManager.rename_playlist(mut pm: PlayerManager, playlist_id: str, name: str) -> Result<Playlist, PlayerError> {
+    PlaylistLibrary.rename(mut pm.playlists, playlist_id, name)
+}
+
+pub fn PlayerManager.playlist_add_track(mut pm: PlayerManager, playlist_id: str, move track: MusicTrack) -> Result<MusicTrack, PlayerError> {
+    PlaylistLibrary.add_track(mut pm.playlists, playlist_id, move track)
+}
+
+pub fn PlayerManager.playlist_remove_track(mut pm: PlayerManager, playlist_id: str, track_id: str) -> Result<MusicTrack, PlayerError> {
+    PlaylistLibrary.remove_track(mut pm.playlists, playlist_id, track_id)
+}
+
+pub fn PlayerManager.playlist_move_track(mut pm: PlayerManager, playlist_id: str, from: u64, to: u64) -> Result<(), PlayerError> {
+    PlaylistLibrary.move_track(mut pm.playlists, playlist_id, from, to)
+}
+
+pub fn PlayerManager.playlist_search(pm: PlayerManager, playlist_id: str, query: str, offset: u64, limit: u64) -> Option<QueueSearchPage> {
+    PlaylistLibrary.search_tracks(pm.playlists, playlist_id, query, offset, limit)
+}
+
+pub fn PlayerManager.playlist_page(pm: PlayerManager, offset: u64, limit: u64) -> PlaylistPage {
+    PlaylistLibrary.list_page(pm.playlists, offset, limit)
+}
+
+pub fn PlayerManager.playlist_enqueue(mut pm: PlayerManager, guild_id: str, playlist_id: str) -> Result<Vec<MusicTrack>, PlayerError> {
+    let .Some(playlist) = PlaylistLibrary.get(pm.playlists, playlist_id) else { return .Err(.NotFound) }
+    let tracks = playlist.tracks.clone()
+    pm.enqueue_many(guild_id, move tracks)
 }
 
 pub fn PlayerManager.processing_config(pm: PlayerManager, guild_id: str) -> Option<AudioProcessingConfig> {
@@ -286,12 +437,15 @@ pub fn PlayerManager.processing_config(pm: PlayerManager, guild_id: str) -> Opti
 
 pub fn PlayerManager.set_processing(mut pm: PlayerManager, guild_id: str, config: AudioProcessingConfig) -> Result<(), PlayerError> needs { AudioCodecContexts } {
     let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
-    pm.players[i].set_processing(config)
+    let result = pm.players[i].set_processing(config)
+    if result is .Ok(_) { manager_sync_settings_record(mut pm, guild_id) }
+    result
 }
 
 pub fn PlayerManager.set_repeat(mut pm: PlayerManager, guild_id: str, mode: RepeatMode) -> Result<(), PlayerError> {
     let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
     pm.players[i].set_repeat(mode)
+    manager_sync_settings_record(mut pm, guild_id)
     .Ok(())
 }
 
@@ -394,6 +548,8 @@ pub fn PlayerManager.diagnostics(pm: PlayerManager) -> PlayerManagerDiagnostics 
     d.events_pending = pm.events.len()
     d.event_history_limit = pm.config.event_history_limit
     d.max_players = pm.max_players
+    d.playlists = pm.playlists.count()
+    d.guild_settings_overrides = pm.guild_settings.len()
     d
 }
 

@@ -14,8 +14,8 @@ pub struct MusicActor {
 
 @derive(Copy, Eq, Show)
 pub enum MusicAction {
-    Join, Leave, Play, Pause, Resume, Skip, Previous, Stop, Seek, Volume, Shuffle, Repeat,
-    Queue, NowPlaying, Remove, Move, Clear, Refresh, Panel,
+    Join, Leave, Play, Pause, Resume, Skip, Next, Previous, Stop, Seek, Volume, Shuffle, Repeat,
+    Queue, Search, History, NowPlaying, Remove, Move, Clear, Refresh, Panel, Settings, Diagnostics, Playlist,
 }
 
 pub fn MusicAction.name(a: MusicAction) -> str {
@@ -26,6 +26,7 @@ pub fn MusicAction.name(a: MusicAction) -> str {
         .Pause => "pause",
         .Resume => "resume",
         .Skip => "skip",
+        .Next => "next",
         .Previous => "previous",
         .Stop => "stop",
         .Seek => "seek",
@@ -33,12 +34,17 @@ pub fn MusicAction.name(a: MusicAction) -> str {
         .Shuffle => "shuffle",
         .Repeat => "repeat",
         .Queue => "queue",
+        .Search => "search",
+        .History => "history",
         .NowPlaying => "now_playing",
         .Remove => "remove",
         .Move => "move",
         .Clear => "clear",
         .Refresh => "refresh",
         .Panel => "panel",
+        .Settings => "settings",
+        .Diagnostics => "diagnostics",
+        .Playlist => "playlist",
     }
 }
 
@@ -75,6 +81,10 @@ pub fn MusicPolicy.is_requester_track(actor: MusicActor, target_requester_id: st
     actor.user_id.len() > 0u64 && actor.user_id == target_requester_id
 }
 
+pub fn MusicPolicy.can_change_settings(p: MusicPolicy, actor: MusicActor) -> bool {
+    MusicPolicy.is_moderator_or_dj(p, actor)
+}
+
 pub fn MusicPolicy.authorize(
     p: MusicPolicy,
     actor: MusicActor,
@@ -98,8 +108,8 @@ pub fn MusicPolicy.authorize(
     let moderator = MusicPolicy.is_moderator_or_dj(p, actor)
     let owns_target = p.allow_requester_track_control && MusicPolicy.is_requester_track(actor, target_requester_id)
     match action {
-        .Join | .Play | .Queue | .NowPlaying | .Panel | .Refresh => .Ok(()),
-        .Pause | .Resume | .Skip | .Previous | .Seek => {
+        .Join | .Play | .Queue | .Search | .History | .NowPlaying | .Panel | .Refresh | .Playlist => .Ok(()),
+        .Pause | .Resume | .Skip | .Next | .Previous | .Seek => {
             if moderator || owns_target { .Ok(()) } else { .Err(.Unauthorized) }
         },
         .Stop => {
@@ -108,7 +118,7 @@ pub fn MusicPolicy.authorize(
         .Remove | .Move => {
             if moderator || owns_target { .Ok(()) } else { .Err(.Unauthorized) }
         },
-        .Volume | .Shuffle | .Repeat => {
+        .Volume | .Shuffle | .Repeat | .Settings | .Diagnostics => {
             if moderator { .Ok(()) } else { .Err(.Unauthorized) }
         },
         .Clear => {

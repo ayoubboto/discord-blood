@@ -1,4 +1,6 @@
-# Offline music player, queue and controls (0.17.0 M5 + M5.7)
+# Offline music player, queue and controls (0.17.0 M5 + M5.7 + 0.21.0)
+
+> **v0.21.0 additions (unreleased):** playlists, queue persistence over existing `StateBackend`, queue search/history pagination, restoreable shuffle, per-guild settings, paused/alone inactivity policy, extended permissions, consolidated diagnostics and processing/crossfade integration are documented in [V021-AUDIO-PROCESSING.md](V021-AUDIO-PROCESSING.md) and [V021-MUSIC.md](V021-MUSIC.md). See [V021-AUDIO-ENGINE.md](V021-AUDIO-ENGINE.md) for streaming Ogg boundary correction, seek/position and gapless scheduling changes.
 
 `bdiscord_voice` now includes a bounded, deterministic music layer built on the M4.1 streaming
 engine: `MusicQueue`, `MusicTrack`, `MusicPlayer`, `MusicPlayerConfig`, `PlaybackSnapshot`,

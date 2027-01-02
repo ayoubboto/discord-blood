@@ -42,7 +42,7 @@ pub struct Stop {
 }
 
 /// Show a page of the music queue.
-@derive(Copy, bdiscord.Command)
+@derive(bdiscord.Command)
 pub struct Queue {
     /// One-based page number.
     @bdiscord.Command(min: 1, max: 1000)
@@ -50,6 +50,9 @@ pub struct Queue {
     /// Page size from 1 to 25.
     @bdiscord.Command(min: 1, max: 25)
     pub limit: Option<u64>,
+    /// Optional title/artist/id search query.
+    @bdiscord.Command(min_length: 1, max_length: 120)
+    pub query: Option<str>,
 }
 
 /// Show the currently playing track and playback state.

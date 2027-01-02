@@ -1,0 +1,83 @@
+/// Consolidated, bounded playback diagnostics for the music framework.
+namespace bdiscord_voice;
+
+@derive(Eq, Show)
+pub struct MusicPlayerDiagnostics {
+    pub guild_id: str = "",
+    pub state: PlaybackState = .Idle,
+    pub current_title: str = "",
+    pub current_id: str = "",
+    pub position_ms: u64 = 0u64,
+    pub duration_ms: u64 = 0u64,
+    pub volume: f32 = 1.0f32,
+    pub repeat: RepeatMode = RepeatMode.Off,
+    pub connected: bool = false,
+    pub idle: bool = true,
+    pub idle_since_ms: u64 = 0u64,
+    pub paused_since_ms: u64 = 0u64,
+    pub session_generation: u64 = 0u64,
+    pub queue_len: u64 = 0u64,
+    pub upcoming_len: u64 = 0u64,
+    pub history_len: u64 = 0u64,
+    pub shuffle_saved: bool = false,
+    pub consecutive_failures: u64 = 0u64,
+    pub gapless_transitions: u64 = 0u64,
+    pub pending_events: u64 = 0u64,
+    pub last_error: str = "",
+    pub processing: AudioProcessingConfig = AudioProcessingConfig {},
+    pub processing_stats: AudioProcessingStats = AudioProcessingStats {},
+    pub metrics: PlaybackMetrics = PlaybackMetrics {},
+    pub lifetime: PlaybackLifetimeMetrics = PlaybackLifetimeMetrics {},
+}
+
+pub fn MusicPlayerDiagnostics.json(d: MusicPlayerDiagnostics) -> str {
+    let out = std.text.with_capacity(768u64)
+    out.push("{\"guild_id\":${bdiscord.json_string(d.guild_id)},\"state\":${bdiscord.json_string(d.state.name())},\"current_title\":${bdiscord.json_string(d.current_title)},\"current_id\":${bdiscord.json_string(d.current_id)},\"position_ms\":${d.position_ms},\"duration_ms\":${d.duration_ms},\"volume\":${d.volume},\"repeat\":${bdiscord.json_string(d.repeat.name())},\"connected\":${if d.connected { "true" } else { "false" }},\"idle\":${if d.idle { "true" } else { "false" }},\"idle_since_ms\":${d.idle_since_ms},\"paused_since_ms\":${d.paused_since_ms},\"session_generation\":${d.session_generation},\"queue_len\":${d.queue_len},\"upcoming_len\":${d.upcoming_len},\"history_len\":${d.history_len},\"shuffle_saved\":${if d.shuffle_saved { "true" } else { "false" }},\"consecutive_failures\":${d.consecutive_failures},\"gapless_transitions\":${d.gapless_transitions},\"pending_events\":${d.pending_events},\"last_error\":${bdiscord.json_string(d.last_error)},\"processing\":${AudioProcessingConfig.json(d.processing)},\"processing_stats\":${AudioProcessingStats.json(d.processing_stats)},\"metrics\":${PlaybackMetrics.json(d.metrics)},\"lifetime\":${PlaybackLifetimeMetrics.json(d.lifetime)}}")
+    out
+}
+
+pub fn MusicPlayer.diagnostics(p: MusicPlayer) -> MusicPlayerDiagnostics {
+    let title = ""
+    let id = ""
+    match p.queue.current() {
+        .Some(t) => {
+            title = t.title.clone()
+            id = t.id.clone()
+        },
+        .None => (),
+    }
+    MusicPlayerDiagnostics {
+        guild_id: p.guild_id.clone(),
+        state: p.state,
+        current_title: title,
+        current_id: id,
+        position_ms: p.position_ms(),
+        duration_ms: p.duration_ms(),
+        volume: p.volume,
+        repeat: p.repeat_mode,
+        connected: p.connected,
+        idle: p.idle_since_ms is .Some(_) && p.queue.is_empty(),
+        idle_since_ms: p.idle_since_ms ?? 0u64,
+        paused_since_ms: p.paused_since_ms ?? 0u64,
+        session_generation: p.session_generation,
+        queue_len: p.queue.total_len(),
+        upcoming_len: p.queue.upcoming_len(),
+        history_len: p.queue.history_len(),
+        shuffle_saved: p.queue.shuffle_saved(),
+        consecutive_failures: p.consecutive_failures,
+        gapless_transitions: p.gapless_transitions,
+        pending_events: p.events.len(),
+        last_error: p.last_error.clone(),
+        processing: p.processing.clone(),
+        processing_stats: p.engine.processing_stats(),
+        metrics: p.engine.metrics(),
+        lifetime: p.engine.lifetime_metrics(),
+    }
+}
+
+pub fn PlayerManager.player_diagnostics(pm: PlayerManager, guild_id: str) -> Option<MusicPlayerDiagnostics> {
+    match player_index(pm, guild_id) {
+        .Some(i) => .Some(pm.players[i].diagnostics()),
+        .None => .None,
+    }
+}

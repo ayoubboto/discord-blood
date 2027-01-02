@@ -147,6 +147,13 @@ pub fn PlayerEvent.kind(e: PlayerEvent) -> str {
     }
 }
 
+pub fn PlayerEvent.disconnect_reason(e: PlayerEvent) -> str {
+    match e {
+        .PlayerDisconnected { reason, .. } => reason.clone(),
+        _ => "",
+    }
+}
+
 pub fn PlayerEvent.guild_id(e: PlayerEvent) -> str {
     match e {
         .TrackQueued { guild_id, .. } | .TrackStarted { guild_id, .. } | .TrackEnded { guild_id, .. }

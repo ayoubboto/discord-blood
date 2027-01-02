@@ -18,6 +18,11 @@ pub struct MusicPlayerConfig {
     pub idle_timeout_ms: u64 = DEFAULT_MUSIC_IDLE_TIMEOUT_MS,
     pub auto_disconnect_idle: bool = true,
     pub max_consecutive_failures: u64 = DEFAULT_MUSIC_MAX_FAILURES,
+    /// Disconnect a paused player after this many ms (0 disables the policy).
+    pub paused_timeout_ms: u64 = 0u64,
+    /// Disconnect when no other recognized voice participants are present for alone_timeout_ms.
+    pub disconnect_when_alone: bool = false,
+    pub alone_timeout_ms: u64 = 0u64,
     /// Keep automatic track transitions aligned to the prior track's exact end boundary.
     pub gapless_transitions: bool = true,
     /// Per-guild audio processing pipeline (disabled by default to preserve fast paths).
@@ -32,7 +37,8 @@ pub fn MusicPlayerConfig.validate(c: MusicPlayerConfig) -> Result<(), PlayerErro
     if c.history_limit > MAX_MUSIC_QUEUE_LIMIT { return .Err(.InvalidState) }
     if c.max_queue_source_bytes == 0u64 || c.max_queue_source_bytes > MAX_MUSIC_SOURCE_BYTES_LIMIT { return .Err(.InvalidState) }
     if c.event_history_limit == 0u64 || c.event_history_limit > 1024u64 { return .Err(.InvalidState) }
-    if c.idle_timeout_ms > 86_400_000u64 { return .Err(.InvalidState) }
+    if c.idle_timeout_ms > 86_400_000u64 || c.paused_timeout_ms > 86_400_000u64 || c.alone_timeout_ms > 86_400_000u64 { return .Err(.InvalidState) }
+    if c.disconnect_when_alone && c.alone_timeout_ms == 0u64 { return .Err(.InvalidState) }
     if c.max_consecutive_failures == 0u64 || c.max_consecutive_failures > 32u64 { return .Err(.InvalidState) }
     match AudioProcessingConfig.validate(c.processing) {
         .Ok(_) => (),
@@ -68,6 +74,10 @@ pub struct PlaybackSnapshot {
     pub lifetime: PlaybackLifetimeMetrics = PlaybackLifetimeMetrics {},
     pub processing: AudioProcessingConfig = AudioProcessingConfig {},
     pub processing_stats: AudioProcessingStats = AudioProcessingStats {},
+    pub shuffle_saved: bool = false,
+    pub idle_since_ms: u64 = 0u64,
+    pub paused_since_ms: u64 = 0u64,
+    pub gapless_transitions: u64 = 0u64,
 }
 
 pub fn PlaybackSnapshot.json(s: PlaybackSnapshot) -> str {
@@ -79,7 +89,7 @@ pub fn PlaybackSnapshot.json(s: PlaybackSnapshot) -> str {
     }
     out.push(",\"position_ms\":${s.position_ms},\"duration_ms\":${s.duration_ms},\"volume\":${s.volume},\"repeat\":${bdiscord.json_string(s.repeat_mode.name())}")
     out.push(",\"queue_len\":${s.queue_len},\"upcoming_len\":${s.upcoming_len},\"history_len\":${s.history_len}")
-    out.push(",\"connected\":${if s.connected { "true" } else { "false" }},\"session_generation\":${s.session_generation},\"idle\":${if s.idle { "true" } else { "false" }},\"error\":${bdiscord.json_string(s.error)},\"metrics\":${PlaybackMetrics.json(s.metrics)},\"lifetime\":${PlaybackLifetimeMetrics.json(s.lifetime)},\"processing\":${AudioProcessingConfig.json(s.processing)},\"processing_stats\":${AudioProcessingStats.json(s.processing_stats)}}")
+    out.push(",\"connected\":${if s.connected { "true" } else { "false" }},\"session_generation\":${s.session_generation},\"idle\":${if s.idle { "true" } else { "false" }},\"idle_since_ms\":${s.idle_since_ms},\"paused_since_ms\":${s.paused_since_ms},\"shuffle_saved\":${if s.shuffle_saved { "true" } else { "false" }},\"gapless_transitions\":${s.gapless_transitions},\"error\":${bdiscord.json_string(s.error)},\"metrics\":${PlaybackMetrics.json(s.metrics)},\"lifetime\":${PlaybackLifetimeMetrics.json(s.lifetime)},\"processing\":${AudioProcessingConfig.json(s.processing)},\"processing_stats\":${AudioProcessingStats.json(s.processing_stats)}}")
     out
 }
 
@@ -96,6 +106,8 @@ pub struct MusicPlayer {
     priv last_generation: u64 = 0u64,
     priv last_now_ms: u64 = 0u64,
     priv idle_since_ms: Option<u64> = .None,
+    priv paused_since_ms: Option<u64> = .None,
+    priv alone_since_ms: Option<u64> = .None,
     priv consecutive_failures: u64 = 0u64,
     priv destroyed: bool = false,
     priv last_error: str = "",
@@ -246,6 +258,22 @@ pub fn MusicPlayer.queue_page(p: MusicPlayer, offset: u64, limit: u64) -> QueueP
     p.queue.pagination(offset, limit)
 }
 
+pub fn MusicPlayer.search_queue(p: MusicPlayer, query: str, offset: u64, limit: u64) -> QueueSearchPage {
+    p.queue.search(query, offset, limit)
+}
+
+pub fn MusicPlayer.history_page(p: MusicPlayer, offset: u64, limit: u64) -> QueuePage {
+    p.queue.history_page(offset, limit)
+}
+
+pub fn MusicPlayer.unshuffle(mut p: MusicPlayer) -> bool {
+    p.queue.unshuffle()
+}
+
+pub fn MusicPlayer.next(mut p: MusicPlayer, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
+    p.skip(now_ms)
+}
+
 pub fn MusicPlayer.snapshot(p: MusicPlayer) -> PlaybackSnapshot {
     PlaybackSnapshot {
         guild_id: p.guild_id.clone(),
@@ -266,6 +294,10 @@ pub fn MusicPlayer.snapshot(p: MusicPlayer) -> PlaybackSnapshot {
         lifetime: p.engine.lifetime_metrics(),
         processing: p.processing.clone(),
         processing_stats: p.engine.processing_stats(),
+        shuffle_saved: p.queue.shuffle_saved(),
+        idle_since_ms: p.idle_since_ms ?? 0u64,
+        paused_since_ms: p.paused_since_ms ?? 0u64,
+        gapless_transitions: p.gapless_transitions,
     }
 }
 
@@ -441,6 +473,7 @@ priv fn music_start_current(mut p: MusicPlayer, now_ms: u64) -> Result<MusicTrac
         .None => (),
     }
     p.state = .Playing
+    p.paused_since_ms = .None
     p.consecutive_failures = 0u64
     p.idle_since_ms = .None
     p.resume_after_reconnect = false
@@ -536,6 +569,7 @@ pub fn MusicPlayer.pause(mut p: MusicPlayer, now_ms: u64) -> Result<(), PlayerEr
         .Err(_) => return .Err(.NotPlaying),
     }
     p.state = .Paused
+    p.paused_since_ms = .Some(now_ms)
     let id = p.queue.current_id()
     music_emit(mut p, PlayerEvent.PlaybackPaused { guild_id: p.guild_id.clone(), track_id: id })
     .Ok(())
@@ -550,6 +584,7 @@ pub fn MusicPlayer.resume(mut p: MusicPlayer, now_ms: u64) -> Result<(), PlayerE
         match p.engine.resume(now_ms) {
             .Ok(_) => {
                 p.state = .Playing
+                p.paused_since_ms = .None
                 p.resume_after_reconnect = false
                 p.voice_lost_at_ms = .None
                 let id = p.queue.current_id()
@@ -727,6 +762,28 @@ pub fn MusicPlayer.tick(mut p: MusicPlayer, now_ms: u64) -> PlaybackPumpReport n
     report
 }
 
+priv fn music_disconnect_inactive(mut p: MusicPlayer, mut manager: VoiceManager, now_ms: u64, reason: str) needs { VoiceTransport, VoiceUdp, DaveProvider, AudioStreamProvider, AudioCodecContexts } {
+    let had_current = p.queue.current() is .Some(_)
+    let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms)
+    match VoiceManager.leave_at_with_dave(mut manager, p.guild_id, now_ms) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    p.connected = false
+    p.engine.stop(now_ms)
+    p.engine.destroy()
+    p.queue.clear()
+    p.state = .Stopped
+    p.paused_since_ms = .None
+    p.alone_since_ms = .None
+    p.resume_after_reconnect = false
+    p.voice_lost_at_ms = .None
+    p.pending_gapless_due_ms = .None
+    p.idle_since_ms = .Some(now_ms)
+    music_emit(mut p, PlayerEvent.PlayerDisconnected { guild_id: p.guild_id.clone(), reason: reason.clone() })
+    if had_current { music_emit(mut p, PlayerEvent.QueueFinished { guild_id: p.guild_id.clone() }) }
+}
+
 pub fn MusicPlayer.tick_voice(mut p: MusicPlayer, mut manager: VoiceManager, now_ms: u64) -> PlaybackPumpReport needs { VoiceTransport, VoiceUdp, DaveProvider, AudioStreamProvider, AudioCodecContexts, std.tasks.Tasks } {
     p.last_now_ms = now_ms
     if p.destroyed { return PlaybackPumpReport { state: p.state } }
@@ -838,6 +895,37 @@ pub fn MusicPlayer.tick_voice(mut p: MusicPlayer, mut manager: VoiceManager, now
         }
     } else {
         p.voice_lost_at_ms = .None
+    }
+    // Inactivity policies: paused timeout and alone-in-channel timeout.
+    if p.connected && p.state is .Paused && p.config.paused_timeout_ms > 0u64 {
+        let started = match p.paused_since_ms {
+            .Some(v) => v,
+            .None => {
+                p.paused_since_ms = .Some(now_ms)
+                now_ms
+            },
+        }
+        if now_ms >= started && now_ms - started >= p.config.paused_timeout_ms {
+            music_disconnect_inactive(mut p, mut manager, now_ms, "inactive_paused")
+            return PlaybackPumpReport { state: p.state, underruns: p.engine.metrics().underruns, overruns: p.engine.metrics().overruns }
+        }
+    }
+    if p.connected && p.config.disconnect_when_alone && p.config.alone_timeout_ms > 0u64 {
+        if VoiceManager.recognized_user_count(manager, p.guild_id) == 0u64 {
+            let started = match p.alone_since_ms {
+                .Some(v) => v,
+                .None => {
+                    p.alone_since_ms = .Some(now_ms)
+                    now_ms
+                },
+            }
+            if now_ms >= started && now_ms - started >= p.config.alone_timeout_ms {
+                music_disconnect_inactive(mut p, mut manager, now_ms, "alone")
+                return PlaybackPumpReport { state: p.state, underruns: p.engine.metrics().underruns, overruns: p.engine.metrics().overruns }
+            }
+        } else {
+            p.alone_since_ms = .None
+        }
     }
     if p.queue.current() is .Some(_) && p.state is .Playing {
         let _ = music_refresh_processing(mut p)
