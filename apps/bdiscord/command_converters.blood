@@ -1,0 +1,143 @@
+/// Helper-based typed option converters and reusable argument validation for Blood 0.0.30,
+/// where derive attributes cannot express custom converter types.
+namespace bdiscord;
+
+/// One named custom option converter. The parse function receives the raw option text and
+/// returns a normalized string value or a short developer-facing error detail. Details are
+/// embedded in a bounded `CommandError.validation` message; raw option values are not echoed.
+pub struct CommandConverter {
+    pub name: str = "",
+    pub parse: fn(str) -> Result<str, str>,
+}
+
+/// Construct a validated custom converter for use with [[CommandOptions.converted]].
+pub fn command_converter(name: str, parse: fn(str) -> Result<str, str>) -> Result<CommandConverter, str> {
+    if !valid_key(name) { return .Err("converter name must be 1-32 lowercase letters, digits, '-' or '_'") }
+    .Ok(CommandConverter { name: name.clone(), parse: parse })
+}
+
+priv fn command_convert_trimmed_value(raw: str) -> Result<str, str> {
+    let value = raw.trim().clone()
+    if value.len() == 0u64 { return .Err("value must not be empty") }
+    .Ok(value)
+}
+
+priv fn command_convert_lowercase_value(raw: str) -> Result<str, str> {
+    let value = raw.trim().clone()
+    if value.len() == 0u64 { return .Err("value must not be empty") }
+    .Ok(std.text.lower(value))
+}
+
+priv fn command_convert_snowflake_value(raw: str) -> Result<str, str> {
+    let value = raw.trim().clone()
+    if !valid_id(value) { return .Err("value must be a Discord snowflake id") }
+    .Ok(value)
+}
+
+pub fn command_parse_duration_ms(raw: str) -> Result<str, str> {
+    let text = raw.trim().clone()
+    if text.len() < 2u64 { return .Err("duration must use a numeric value followed by s, m, h or d") }
+    let last = text.byte(text.len() - 1u64)
+    let unit_ms: u64 = if last == 's' || last == 'S' { 1_000u64 }
+        else if last == 'm' || last == 'M' { 60_000u64 }
+        else if last == 'h' || last == 'H' { 3_600_000u64 }
+        else if last == 'd' || last == 'D' { 86_400_000u64 }
+        else { return .Err("duration unit must be s, m, h or d") }
+    let digits = text[0u64..text.len() - 1u64].clone()
+    let amount = strict_decimal(digits)
+    if digits.len() == 0u64 || "${amount}" != digits || amount == 0u64 {
+        return .Err("duration must be a positive whole number with unit s, m, h or d")
+    }
+    if amount > std.u64.MAX / unit_ms { return .Err("duration is out of range") }
+    .Ok("${amount * unit_ms}")
+}
+
+pub fn command_parse_trimmed(raw: str) -> Result<str, str> { command_convert_trimmed_value(raw) }
+pub fn command_parse_lowercase(raw: str) -> Result<str, str> { command_convert_lowercase_value(raw) }
+pub fn command_parse_snowflake(raw: str) -> Result<str, str> { command_convert_snowflake_value(raw) }
+
+/// Built-in reusable converters. They use the same helper API as application-defined converters.
+pub fn command_converter_trimmed() -> CommandConverter {
+    CommandConverter { name: "trimmed", parse: command_parse_trimmed }
+}
+
+pub fn command_converter_lowercase() -> CommandConverter {
+    CommandConverter { name: "lowercase", parse: command_parse_lowercase }
+}
+
+pub fn command_converter_snowflake() -> CommandConverter {
+    CommandConverter { name: "snowflake", parse: command_parse_snowflake }
+}
+
+pub fn command_converter_duration_ms() -> CommandConverter {
+    CommandConverter { name: "duration_ms", parse: command_parse_duration_ms }
+}
+
+priv fn command_conversion_error(key: str, detail: str) -> CommandError {
+    let cleaned = truncate_chars(redact_sensitive_text(sanitize_terminal(detail)), 160u64)
+    let message = if cleaned.len() == 0u64 {
+        "Invalid option: ${key}"
+    } else {
+        "Invalid option `${key}`: ${cleaned}"
+    }
+    CommandError.validation(key, message)
+}
+
+/// Decode a required option through a custom converter. Converter errors become field-scoped
+/// validation errors with bounded, sanitized detail and never include the raw option value.
+pub fn CommandOptions.converted(o: CommandOptions, key: str, converter: CommandConverter) -> Result<str, CommandError> {
+    if !option_present(o.event, key) {
+        return .Err(CommandError.validation(key, "Missing option: ${key}"))
+    }
+    let raw = o.event.option(key)
+    let parse = converter.parse
+    let parsed: Result<str, str> = parse(raw.clone())
+    match parsed {
+        .Ok(value) => {
+            let owned: str = value.clone()
+            if owned.len() == 0u64 {
+                .Err(CommandError.validation(key, "Option must not be empty: ${key}"))
+            } else {
+                .Ok(owned)
+            }
+        },
+        .Err(detail) => {
+            let owned: str = detail.clone()
+            .Err(command_conversion_error(key, owned))
+        },
+    }
+}
+
+/// Decode an optional option through a custom converter; absent options return `.Ok(.None)`.
+pub fn CommandOptions.optional_converted(o: CommandOptions, key: str, converter: CommandConverter) -> Result<Option<str>, CommandError> {
+    if !option_present(o.event, key) { return .Ok(.None) }
+    match o.converted(key, converter) {
+        .Ok(value) => .Ok(.Some(value)),
+        .Err(err) => .Err(err),
+    }
+}
+
+pub fn CommandContext.option_converted(ctx: CommandContext, name: str, converter: CommandConverter) -> Result<str, CommandError> {
+    ctx.options.converted(name, converter)
+}
+
+pub fn CommandContext.option_opt_converted(ctx: CommandContext, name: str, converter: CommandConverter) -> Result<Option<str>, CommandError> {
+    ctx.options.optional_converted(name, converter)
+}
+
+/// Reusable integer range validator for manual option handling; returns a field-scoped
+/// validation error when outside the inclusive bounds.
+pub fn command_validate_range(key: str, value: i64, min: i64, max: i64) -> Result<i64, CommandError> {
+    if min > max { return .Err(CommandError.validation(key, "Invalid option bounds: ${key}")) }
+    if value < min { return .Err(CommandError.validation(key, "Option `${key}` must be at least ${min}")) }
+    if value > max { return .Err(CommandError.validation(key, "Option `${key}` must be at most ${max}")) }
+    .Ok(value)
+}
+
+/// Reusable inclusive unsigned range validator for manual option handling/custom converters.
+pub fn command_validate_u64_range(key: str, value: u64, min: u64, max: u64) -> Result<u64, CommandError> {
+    if min > max { return .Err(CommandError.validation(key, "Invalid option bounds: ${key}")) }
+    if value < min { return .Err(CommandError.validation(key, "Option `${key}` must be at least ${min}")) }
+    if value > max { return .Err(CommandError.validation(key, "Option `${key}` must be at most ${max}")) }
+    .Ok(value)
+}
