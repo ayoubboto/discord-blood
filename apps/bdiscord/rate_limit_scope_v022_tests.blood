@@ -1,0 +1,106 @@
+namespace bdiscord;
+
+// v0.22 focused rate-limit correctness regressions: X-RateLimit-Scope behavior,
+// sanitized interaction/webhook route and major keys, per-webhook-ID isolation and
+// shared-state/rolling-generation adoption.
+
+test "v022 rate limit scope applies user shared and global correctly" {
+    let book = RateBook { global_limit: 0u64 }
+    book.observe("GET", "/channels/1/messages", RestReply { status: 429u16, bucket: "U", scope: "user", retry_after_ms: 500u64 }, 100u64)
+    assert book.wait_ms("GET", "/channels/1/messages", 100u64) == 500u64
+    assert book.wait_ms("GET", "/channels/2/messages", 100u64) == 0u64
+    assert !book.global_waiting(100u64)
+    book.observe("POST", "/channels/2/messages", RestReply { status: 429u16, bucket: "S", scope: "shared", retry_after_ms: 700u64 }, 100u64)
+    assert book.wait_ms("POST", "/channels/2/messages", 100u64) == 700u64
+    assert book.wait_ms("POST", "/channels/3/messages", 100u64) == 0u64
+    assert !book.global_waiting(100u64)
+    // Scope global alone must pause all routes even when global header/body flags are absent.
+    book.observe("GET", "/channels/3/messages", RestReply { status: 429u16, bucket: "G", scope: "global", retry_after_ms: 1_000u64 }, 100u64)
+    assert book.global_waiting(100u64) && book.global_waiting(1_099u64) && !book.global_waiting(1_100u64)
+    assert book.wait_ms("GET", "/users/@me", 100u64) == 1_000u64
+    assert book.wait_ms("GET", "/channels/1/messages", 100u64) == 1_000u64
+    let next = RateBook { global_limit: 0u64 }
+    let r = next.reserve("GET", "/channels/4/messages", 0u64, 0u64)
+    assert r.granted
+    next.complete(r, RestReply { status: 429u16, bucket: "G2", scope: "global", retry_after_ms: 900u64 }, 100u64)
+    assert next.global_waiting(100u64) && !next.global_waiting(1_000u64)
+    assert next.wait_ms("GET", "/users/@me", 100u64) == 900u64
+}
+
+test "v022 webhook and interaction keys omit tokens and isolate webhook IDs" {
+    let interaction_path = "/interactions/456/secret-interaction-token/callback"
+    assert route_key("POST", interaction_path) == "POST/interactions/:id/:token/callback"
+    assert !route_key("POST", interaction_path).contains("secret-interaction-token")
+    let hook_path = "/webhooks/111/secret-webhook-token/messages/@original"
+    assert route_key("PATCH", hook_path) == "PATCH/webhooks/111/:token/messages/@original"
+    assert route_key("GET", "/webhooks/111/secret-webhook-token") == "GET/webhooks/111/:token"
+    assert route_key("GET", "/webhooks/111") == "GET/webhooks/111"
+    assert major_key(hook_path) == "webhooks/111"
+    assert !route_key("PATCH", hook_path).contains("secret-webhook-token")
+
+    let book = RateBook { global_limit: 0u64 }
+    book.observe("PATCH", hook_path, RestReply { status: 429u16, bucket: "W", scope: "user", retry_after_ms: 500u64 }, 100u64)
+    assert book.routes.get(route_key("PATCH", hook_path), 100u64) is .Some("webhooks/111#W")
+    assert book.wait_ms("PATCH", hook_path, 100u64) == 500u64
+    // Same webhook ID and route shape is one bucket even with a different token...
+    assert book.wait_ms("PATCH", "/webhooks/111/another-webhook-token/messages/@original", 100u64) == 500u64
+    // ...while a different webhook ID has its own bucket.
+    assert book.wait_ms("PATCH", "/webhooks/222/secret-webhook-token/messages/@original", 100u64) == 0u64
+    let shown = ""
+    std.Show.show(book, mut shown)
+    assert !shown.contains("secret-webhook-token") && !shown.contains("another-webhook-token")
+
+    let interactions = RateBook { global_limit: 0u64 }
+    interactions.observe("POST", interaction_path, RestReply { status: 429u16, bucket: "I", scope: "shared", retry_after_ms: 300u64 }, 100u64)
+    assert interactions.wait_ms("POST", "/interactions/456/other-interaction-token/callback", 100u64) == 300u64
+    assert interactions.wait_ms("POST", "/interactions/789/other-interaction-token/callback", 100u64) == 300u64
+    let ishown = ""
+    std.Show.show(interactions, mut ishown)
+    assert !ishown.contains("secret-interaction-token") && !ishown.contains("other-interaction-token")
+}
+
+test "v022 scoped rate limits persist across shared snapshots and provider adoption" {
+    let a = RateLimitState.shared()
+    provide { RateLimits.Shared(a) } {
+        RateLimits.observe("PATCH", "/webhooks/111/token-a/messages/@original", RestReply { status: 429u16, bucket: "W", scope: "user", retry_after_ms: 500u64 }, 100u64)
+        RateLimits.observe("POST", "/interactions/42/token-i/callback", RestReply { status: 429u16, bucket: "I", scope: "shared", retry_after_ms: 300u64 }, 100u64)
+        RateLimits.observe("GET", "/channels/1/messages", RestReply { status: 429u16, bucket: "G", scope: "global", retry_after_ms: 1_000u64 }, 100u64)
+        let snap = RateLimits.snapshot()
+        let b = RateLimitState.shared()
+        provide { RateLimits.Shared(b) } {
+            assert RateLimits.wait("PATCH", "/webhooks/111/token-a/messages/@original", 100u64) == 0u64
+            RateLimits.adopt(snap, 100u64)
+            assert RateLimits.wait("PATCH", "/webhooks/111/token-b/messages/@original", 100u64) == 500u64
+            assert RateLimits.wait("PATCH", "/webhooks/222/token-a/messages/@original", 100u64) == 0u64
+            assert RateLimits.wait("POST", "/interactions/43/token-j/callback", 100u64) == 300u64
+            assert RateLimits.global_waiting("/channels/1/messages", 100u64)
+            assert RateLimits.wait("GET", "/channels/9/messages", 100u64) == 1_000u64
+        }
+    }
+
+    let store = SharedRateLimitStore.new()
+    let handle = SharedRateLimitStore.share(store)
+    provide { RateLimitProvider.Memory(move store), RateLimits.Provider } {
+        let rw = RateLimits.reserve("PATCH", "/webhooks/111/token-a/messages/@original", 100u64, 0u64)
+        assert rw.granted
+        RateLimits.complete(rw, RestReply { status: 429u16, bucket: "W", scope: "user", retry_after_ms: 500u64 }, 100u64)
+        let rb = RateLimits.reserve("GET", "/channels/1/messages", 100u64, 0u64)
+        assert rb.granted
+        RateLimits.complete(rb, RestReply { status: 429u16, bucket: "G", scope: "global", retry_after_ms: 1_000u64 }, 100u64)
+        let snap = RateLimits.snapshot()
+        assert RateLimits.wait("PATCH", "/webhooks/111/token-b/messages/@original", 100u64) == 500u64
+        assert RateLimits.wait("PATCH", "/webhooks/222/token-a/messages/@original", 100u64) == 0u64
+        assert RateLimits.global_waiting("/channels/1/messages", 100u64)
+        let store2 = SharedRateLimitStore.new()
+        let handle2 = SharedRateLimitStore.share(store2)
+        provide { RateLimitProvider.Memory(move store2), RateLimits.Provider } {
+            RateLimits.adopt(snap, 100u64)
+            assert RateLimits.wait("PATCH", "/webhooks/111/token-b/messages/@original", 100u64) == 500u64
+            assert RateLimits.wait("PATCH", "/webhooks/222/token-a/messages/@original", 100u64) == 0u64
+            assert RateLimits.global_waiting("/channels/1/messages", 100u64)
+            assert RateLimits.wait("GET", "/channels/9/messages", 100u64) == 1_000u64
+        }
+        SharedRateLimitStore.close(move handle2)
+    }
+    SharedRateLimitStore.close(move handle)
+}

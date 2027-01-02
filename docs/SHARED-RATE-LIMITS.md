@@ -12,7 +12,12 @@ from the existing SDK rate-limit implementation (`rate_limits.blood`, `limits.bl
   and webhook edits never consume interaction capacity.
 - **Sanitized keys and bounds:** existing bounded route/deadline caches, bucket/in-flight caps,
   route keys, bucket mappings and header facts are reused without storing path query strings,
-  webhook secrets, tokens or payloads.
+  webhook secrets, tokens or payloads. Interaction callbacks share a sanitized route shape with
+  `:id`/`:token` placeholders; webhook routes retain the webhook ID for per-webhook bucketing
+  while replacing the token with `:token`.
+- **Scope handling:** `X-RateLimit-Scope: global` pauses the whole book (like the global
+  header/body flags), while `user` and `shared` 429s remain scoped to their observed
+  bucket/resource; bot, interaction and webhook books remain isolated.
 - **Global and route accounting:** the existing 50 requests/s global pacing window,
   route/bucket remaining/reset deadlines, 429/global handling and per-route probe behavior are
   preserved inside the provider.
@@ -81,9 +86,9 @@ sleep-count assertions (including no sleep after the final permitted attempt).
   only (deterministic simulation of multiple logical workers). Core does not claim production
   cross-process rate limiting without a real verified external provider package implementing
   `RateLimitProvider` over shared storage.
-- `X-RateLimit-Scope` (`user`/`global`/`shared`) parsing remains available in the existing
-  `RateLimit` header model, but full scope-specific book behavior and per-webhook-ID route keys
-  remain tracked own-SDK follow-up work; the shared provider preserves the current `RateBook`
-  semantics rather than claiming those extensions.
+- `X-RateLimit-Scope` (`user`/`global`/`shared`) is acted on by the existing `RateBook`
+  semantics: `global` pauses the book, `user`/`shared` pause the observed bucket/resource, and
+  per-webhook-ID bucket keys isolate webhook resources without retaining tokens. The shared
+  provider preserves the same `RateBook` semantics in its single-process reference store.
 - No mandatory Redis, database, network service or native dependency is added; no live Discord
   operation or credential access is used by the tests.
