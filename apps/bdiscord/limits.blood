@@ -61,6 +61,10 @@ pub struct RateReservation {
     pub epoch: u64 = 0u64,
     pub window_start_ms: u64 = 0u64,
     pub deadline_ms: u64 = 0u64,
+    /// True when an optional shared provider failed closed instead of granting/coordinating.
+    /// Callers must not send HTTP when this is true; provider failures are not cached as local
+    /// cooldowns and do not consume local capacity.
+    pub provider_failed: bool = false,
 }
 
 pub const RATE_BUCKET_CAP: u64 = 256u64;

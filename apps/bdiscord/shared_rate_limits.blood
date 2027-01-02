@@ -1,0 +1,279 @@
+/// Shared rate-limit foundation. The semantics are derived exclusively from the existing SDK
+/// `RateLimits`/`RateLimitState`/`RateBook` implementation (categories, sanitized route keys,
+/// global pacing, route buckets, reservation epochs and complete/ambiguous/cancel rules) and
+/// Discord's documented global/route limits. The reference store coordinates handles in one
+/// process for deterministic simulation; real cross-process deployment requires an external
+/// provider package implementing [[RateLimitProvider]]. The default [[RateLimits.Local]] and
+/// [[RateLimits.Shared]] paths remain unchanged.
+namespace bdiscord;
+
+/// Bounded delay returned by `wait` when a provider is unavailable. Reserve fails closed with
+/// `provider_failed`, so this is only a conservative retry hint and never authorizes a send.
+pub const SHARED_RATE_LIMIT_FAILURE_WAIT_MS: u64 = 1_000u64;
+/// Upper bound on one provider retry sleep; callers re-check deadline/attempt bounds afterwards.
+pub const SHARED_RATE_LIMIT_MAX_SLEEP_MS: u64 = 60_000u64;
+pub const SHARED_RATE_LIMIT_MAX_ATTEMPTS: u64 = 100u64;
+
+priv struct SharedRateLimitData {
+    pub book: RateLimitState = RateLimitState {},
+    pub fault: str = "",
+    pub reserved: u64 = 0u64,
+    pub denied: u64 = 0u64,
+    pub completed: u64 = 0u64,
+    pub ambiguous: u64 = 0u64,
+    pub cancelled: u64 = 0u64,
+    pub observed: u64 = 0u64,
+    pub adopted: u64 = 0u64,
+    pub failed: u64 = 0u64,
+    pub conflicts: u64 = 0u64,
+}
+
+/// Single-process reference shared rate-limit store. Handles share state only inside one
+/// process (deterministic simulation of logical workers), not a cross-process lock or database.
+pub struct SharedRateLimitStore {
+    priv state: std.sync.Shared<std.sync.Mutex<SharedRateLimitData>>,
+}
+
+pub fn SharedRateLimitStore.new() -> SharedRateLimitStore {
+    SharedRateLimitStore { state: std.sync.Shared.new_mutex<SharedRateLimitData>(SharedRateLimitData {}) }
+}
+
+pub fn SharedRateLimitStore.share(s: SharedRateLimitStore) -> SharedRateLimitStore {
+    SharedRateLimitStore { state: std.sync.Shared.share<std.sync.Mutex<SharedRateLimitData>>(s.state) }
+}
+
+pub fn SharedRateLimitStore.close(move s: SharedRateLimitStore) {
+    std.sync.Shared.release_mutex<SharedRateLimitData>(move s.state)
+}
+
+/// Deterministic fault injection for provider failure tests. Empty clears the fault.
+pub fn SharedRateLimitStore.set_fault(s: SharedRateLimitStore, fault: str) {
+    std.sync.Shared.with_mutex<SharedRateLimitData, ()>(s.state, |mut d: SharedRateLimitData| { d.fault = fault.clone() })
+}
+
+pub fn SharedRateLimitStore.fault(s: SharedRateLimitStore) -> str {
+    std.sync.Shared.with_mutex<SharedRateLimitData, str>(s.state, |mut d: SharedRateLimitData| -> str { d.fault.clone() })
+}
+
+priv fn srl_has_flight(book: RateBook, id: u64) -> bool {
+    for e in book.in_flight.view_of() {
+        if e.id == id { return true }
+    }
+    false
+}
+
+/// Atomically reserves one request against the shared books. Provider unavailability fails
+/// closed: no capacity is consumed and the reservation has `provider_failed=true` and
+/// `expired=true` so callers must not send HTTP. Grant/wait/expired semantics match
+/// [[RateBook.reserve]] for the `bot`, `interaction` and `webhook` categories.
+pub fn SharedRateLimitStore.reserve(s: SharedRateLimitStore, method: str, path: str, now: u64, deadline_ms: u64) -> RateReservation {
+    std.sync.Shared.with_mutex<SharedRateLimitData, RateReservation>(s.state, |mut d: SharedRateLimitData| -> RateReservation {
+        if d.fault.len() > 0u64 {
+            d.failed += 1u64
+            d.denied += 1u64
+            return RateReservation { granted: false, wait_ms: 0u64, global: false, expired: true, deadline_ms: deadline_ms, provider_failed: true }
+        }
+        let category = rate_limit_category(path)
+        let out = if category == "interaction" { d.book.interactions.reserve(method, path, now, deadline_ms) }
+            else if category == "webhook" { d.book.webhooks.reserve(method, path, now, deadline_ms) }
+            else { d.book.bot.reserve(method, path, now, deadline_ms) }
+        out.category = category
+        if out.granted { d.reserved += 1u64 } else { d.denied += 1u64 }
+        out
+    })
+}
+
+/// Completes a granted reservation with a confirmed reply. Never refunds capacity; provider
+/// failure is conservative (no mutation, false) and duplicate/unknown reservation IDs do not
+/// change accounting.
+pub fn SharedRateLimitStore.complete(s: SharedRateLimitStore, reservation: RateReservation, reply: RestReply, now: u64) -> bool {
+    std.sync.Shared.with_mutex<SharedRateLimitData, bool>(s.state, |mut d: SharedRateLimitData| -> bool {
+        if d.fault.len() > 0u64 { d.failed += 1u64; return false }
+        let category = if reservation.category.len() == 0u64 { "bot" } else { reservation.category.clone() }
+        let found = if category == "interaction" { srl_has_flight(d.book.interactions, reservation.id) }
+            else if category == "webhook" { srl_has_flight(d.book.webhooks, reservation.id) }
+            else { srl_has_flight(d.book.bot, reservation.id) }
+        if !found { d.conflicts += 1u64; return false }
+        if category == "interaction" { d.book.interactions.complete(reservation, reply, now) }
+        else if category == "webhook" { d.book.webhooks.complete(reservation, reply, now) }
+        else { d.book.bot.complete(reservation, reply, now) }
+        d.completed += 1u64
+        true
+    })
+}
+
+/// Completes a reservation after an ambiguous transport outcome. Never refunds capacity and
+/// releases only in-flight accounting; provider failure leaves state unchanged.
+pub fn SharedRateLimitStore.complete_ambiguous(s: SharedRateLimitStore, reservation: RateReservation, now: u64) -> bool {
+    std.sync.Shared.with_mutex<SharedRateLimitData, bool>(s.state, |mut d: SharedRateLimitData| -> bool {
+        if d.fault.len() > 0u64 { d.failed += 1u64; return false }
+        let category = if reservation.category.len() == 0u64 { "bot" } else { reservation.category.clone() }
+        let found = if category == "interaction" { srl_has_flight(d.book.interactions, reservation.id) }
+            else if category == "webhook" { srl_has_flight(d.book.webhooks, reservation.id) }
+            else { srl_has_flight(d.book.bot, reservation.id) }
+        if !found { d.conflicts += 1u64; return false }
+        if category == "interaction" { d.book.interactions.complete_ambiguous(reservation, now) }
+        else if category == "webhook" { d.book.webhooks.complete_ambiguous(reservation, now) }
+        else { d.book.bot.complete_ambiguous(reservation, now) }
+        d.ambiguous += 1u64
+        true
+    })
+}
+
+/// Cancels a reservation only when no HTTP request was sent; this is the only refund path.
+/// Provider failure leaves capacity conservatively consumed.
+pub fn SharedRateLimitStore.cancel(s: SharedRateLimitStore, reservation: RateReservation, now: u64) -> bool {
+    std.sync.Shared.with_mutex<SharedRateLimitData, bool>(s.state, |mut d: SharedRateLimitData| -> bool {
+        if d.fault.len() > 0u64 { d.failed += 1u64; return false }
+        let category = if reservation.category.len() == 0u64 { "bot" } else { reservation.category.clone() }
+        let found = if category == "interaction" { srl_has_flight(d.book.interactions, reservation.id) }
+            else if category == "webhook" { srl_has_flight(d.book.webhooks, reservation.id) }
+            else { srl_has_flight(d.book.bot, reservation.id) }
+        if !found { d.conflicts += 1u64; return false }
+        if category == "interaction" { d.book.interactions.cancel(reservation, now) }
+        else if category == "webhook" { d.book.webhooks.cancel(reservation, now) }
+        else { d.book.bot.cancel(reservation, now) }
+        d.cancelled += 1u64
+        true
+    })
+}
+
+/// Records a header-only observation (legacy path). Provider failure is ignored conservatively.
+pub fn SharedRateLimitStore.observe(s: SharedRateLimitStore, method: str, path: str, reply: RestReply, now: u64) -> bool {
+    std.sync.Shared.with_mutex<SharedRateLimitData, bool>(s.state, |mut d: SharedRateLimitData| -> bool {
+        if d.fault.len() > 0u64 { d.failed += 1u64; return false }
+        let category = rate_limit_category(path)
+        if category == "interaction" { d.book.interactions.observe(method, path, reply, now) }
+        else if category == "webhook" { d.book.webhooks.observe(method, path, reply, now) }
+        else { d.book.bot.observe(method, path, reply, now) }
+        d.observed += 1u64
+        true
+    })
+}
+
+/// Wait hint in milliseconds. Provider failure returns a bounded conservative retry hint while
+/// `reserve` remains fail-closed (no HTTP may be sent).
+pub fn SharedRateLimitStore.wait(s: SharedRateLimitStore, method: str, path: str, now: u64) -> u64 {
+    std.sync.Shared.with_mutex<SharedRateLimitData, u64>(s.state, |mut d: SharedRateLimitData| -> u64 {
+        if d.fault.len() > 0u64 { return SHARED_RATE_LIMIT_FAILURE_WAIT_MS }
+        let category = rate_limit_category(path)
+        if category == "interaction" { d.book.interactions.wait_ms(method, path, now) }
+        else if category == "webhook" { d.book.webhooks.wait_ms(method, path, now) }
+        else { d.book.bot.wait_ms(method, path, now) }
+    })
+}
+
+pub fn SharedRateLimitStore.global_waiting(s: SharedRateLimitStore, path: str, now: u64) -> bool {
+    std.sync.Shared.with_mutex<SharedRateLimitData, bool>(s.state, |mut d: SharedRateLimitData| -> bool {
+        if d.fault.len() > 0u64 { return false }
+        let category = rate_limit_category(path)
+        if category == "interaction" { d.book.interactions.global_waiting(now) }
+        else if category == "webhook" { d.book.webhooks.global_waiting(now) }
+        else { d.book.bot.global_waiting(now) }
+    })
+}
+
+/// Read-only snapshot; safe for observability even while a fault is active.
+pub fn SharedRateLimitStore.snapshot(s: SharedRateLimitStore) -> RateLimitState {
+    std.sync.Shared.with_mutex<SharedRateLimitData, RateLimitState>(s.state, |mut d: SharedRateLimitData| -> RateLimitState { d.book.clone() })
+}
+
+/// Merges another snapshot without shortening existing cooldowns (same `RateBook.absorb` rules
+/// as local `adopt`). Provider failure leaves state unchanged.
+pub fn SharedRateLimitStore.adopt(s: SharedRateLimitStore, incoming: RateLimitState, now: u64) -> bool {
+    std.sync.Shared.with_mutex<SharedRateLimitData, bool>(s.state, |mut d: SharedRateLimitData| -> bool {
+        if d.fault.len() > 0u64 { d.failed += 1u64; return false }
+        d.book.bot.absorb(incoming.bot, now)
+        d.book.interactions.absorb(incoming.interactions, now)
+        d.book.webhooks.absorb(incoming.webhooks, now)
+        d.adopted += 1u64
+        true
+    })
+}
+
+/// Identifier-free diagnostics: provider kind, fault label, operation counters and bounded
+/// per-category counts/global-wait flags; never route keys, bucket hashes, tokens or payloads.
+pub fn SharedRateLimitStore.diagnostics_json(s: SharedRateLimitStore, now: u64) -> str {
+    std.sync.Shared.with_mutex<SharedRateLimitData, str>(s.state, |mut d: SharedRateLimitData| -> str {
+        let state_json = d.book.diagnostics_json(now)
+        let out: str = std.text.with_capacity(512u64)
+        out.push("{\"provider\":\"shared_rate_limit_memory\",\"fault\":${json_string(d.fault)}")
+        out.push(",\"ops\":{\"reserved\":${d.reserved},\"denied\":${d.denied},\"completed\":${d.completed},\"ambiguous\":${d.ambiguous},\"cancelled\":${d.cancelled},\"observed\":${d.observed},\"adopted\":${d.adopted},\"failed\":${d.failed},\"conflicts\":${d.conflicts}}")
+        out.push(",\"state\":${state_json}}")
+        out
+    })
+}
+
+/// Optional provider contract for shared rate-limit coordination. Core ships the deterministic
+/// in-memory reference provider; external stores implement this service in optional packages.
+pub shareable service RateLimitProvider {
+    fn reserve(method: str, path: str, now: u64, deadline_ms: u64) -> RateReservation;
+    fn complete(reservation: RateReservation, reply: RestReply, now: u64) -> bool;
+    fn complete_ambiguous(reservation: RateReservation, now: u64) -> bool;
+    fn cancel(reservation: RateReservation, now: u64) -> bool;
+    fn observe(method: str, path: str, reply: RestReply, now: u64) -> bool;
+    fn wait(method: str, path: str, now: u64) -> u64;
+    fn global_waiting(path: str, now: u64) -> bool;
+    fn snapshot() -> RateLimitState;
+    fn adopt(state: RateLimitState, now: u64) -> bool;
+    fn diagnostics_json(now: u64) -> str;
+}
+
+/// In-memory reference provider layer. Shares state only between tasks given the same store
+/// handle in one process; it is not a cross-process backend.
+pub layer RateLimitProvider.Memory(move store: SharedRateLimitStore): RateLimitProvider {
+    defer SharedRateLimitStore.close(move store)
+    fn reserve(method: str, path: str, now: u64, deadline_ms: u64) -> RateReservation { store.reserve(method, path, now, deadline_ms) }
+    fn complete(reservation: RateReservation, reply: RestReply, now: u64) -> bool { store.complete(reservation, reply, now) }
+    fn complete_ambiguous(reservation: RateReservation, now: u64) -> bool { store.complete_ambiguous(reservation, now) }
+    fn cancel(reservation: RateReservation, now: u64) -> bool { store.cancel(reservation, now) }
+    fn observe(method: str, path: str, reply: RestReply, now: u64) -> bool { store.observe(method, path, reply, now) }
+    fn wait(method: str, path: str, now: u64) -> u64 { store.wait(method, path, now) }
+    fn global_waiting(path: str, now: u64) -> bool { store.global_waiting(path, now) }
+    fn snapshot() -> RateLimitState { store.snapshot() }
+    fn adopt(state: RateLimitState, now: u64) -> bool { store.adopt(state, now) }
+    fn diagnostics_json(now: u64) -> str { store.diagnostics_json(now) }
+}
+
+/// Optional `RateLimits` layer backed by [[RateLimitProvider]]. Existing call sites and the
+/// local/shared-in-process layers remain unchanged; failures fail closed on reserve and are
+/// conservative on completion/cancel/observe.
+pub layer RateLimits.Provider: RateLimits needs { RateLimitProvider } {
+    fn wait(method: str, path: str, now: u64) -> u64 { RateLimitProvider.wait(method, path, now) }
+    fn observe(method: str, path: str, reply: RestReply, now: u64) { let _ = RateLimitProvider.observe(method, path, reply, now) }
+    fn global_waiting(path: str, now: u64) -> bool { RateLimitProvider.global_waiting(path, now) }
+    fn snapshot() -> RateLimitState { RateLimitProvider.snapshot() }
+    fn adopt(incoming: RateLimitState, now: u64) { let _ = RateLimitProvider.adopt(incoming, now) }
+    fn reserve(method: str, path: str, now: u64, deadline_ms: u64) -> RateReservation { RateLimitProvider.reserve(method, path, now, deadline_ms) }
+    fn complete(reservation: RateReservation, reply: RestReply, now: u64) { let _ = RateLimitProvider.complete(reservation, reply, now) }
+    fn complete_ambiguous(reservation: RateReservation, now: u64) { let _ = RateLimitProvider.complete_ambiguous(reservation, now) }
+    fn cancel(reservation: RateReservation, now: u64) { let _ = RateLimitProvider.cancel(reservation, now) }
+}
+
+/// Bounded-retry provider-aware reservation helper. Sleeps outside provider locks, clamps each
+/// sleep to [[SHARED_RATE_LIMIT_MAX_SLEEP_MS]], stops on grant/provider failure/expired/zero
+/// wait, respects the deadline, and caps attempts at
+/// [[SHARED_RATE_LIMIT_MAX_ATTEMPTS]]. Sleeps occur only between permitted attempts: after the
+/// final attempt returns an unsuccessful wait, the helper returns immediately without sleeping.
+/// `max_attempts=1` therefore performs exactly one reservation attempt and no sleep. A provider
+/// failure returns `provider_failed=true` and `expired=true`; callers must not send HTTP.
+pub fn shared_rate_limit_acquire(method: str, path: str, deadline_ms: u64, max_attempts: u64) -> RateReservation needs { RateLimits, std.sys.Clock } {
+    let attempts = if max_attempts == 0u64 { 1u64 } else if max_attempts > SHARED_RATE_LIMIT_MAX_ATTEMPTS { SHARED_RATE_LIMIT_MAX_ATTEMPTS } else { max_attempts }
+    let tried: u64 = 0u64
+    let last = RateReservation {}
+    while tried < attempts {
+        let now = std.sys.Clock.now() / 1_000_000u64
+        let r = RateLimits.reserve(method, path, now, deadline_ms)
+        last = r.clone()
+        tried += 1u64
+        if r.granted || r.provider_failed || r.expired || r.wait_ms == 0u64 { break }
+        if deadline_ms != 0u64 && (now >= deadline_ms || r.wait_ms >= deadline_ms - now) {
+            last = RateReservation { granted: false, wait_ms: r.wait_ms, global: r.global, expired: true, deadline_ms: deadline_ms, provider_failed: r.provider_failed }
+            break
+        }
+        if tried >= attempts { break }
+        let sleep_ms = if r.wait_ms > SHARED_RATE_LIMIT_MAX_SLEEP_MS { SHARED_RATE_LIMIT_MAX_SLEEP_MS } else { r.wait_ms }
+        std.time.sleep(std.time.millis(sleep_ms.to_i64()))
+    }
+    last
+}

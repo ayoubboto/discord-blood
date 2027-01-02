@@ -279,6 +279,16 @@ Feasible path:
 
 ## Relationship to the implemented second-batch foundation
 
+**Third-batch status note:** this section preserves the second-batch foundation gaps as
+architectural history. The lease-gated IDENTIFY configure/refresh/reserve operations,
+coordinator-fenced rolling-restart issuance, opt-in shared-state runtime integration and
+in-memory shared rate-limit provider foundation are now implemented and documented in
+[SHARED-STATE-FOUNDATION.md](SHARED-STATE-FOUNDATION.md),
+[SHARED-STATE-RUNTIME.md](SHARED-STATE-RUNTIME.md) and
+[SHARED-RATE-LIMITS.md](SHARED-RATE-LIMITS.md). Production cross-process providers, clock-skew
+enforcement beyond caller-supplied time, effectful shared runtime integration and compression
+are deferred.
+
 The second-batch foundation (`apps/bdiscord/shared_state.blood`,
 `apps/bdiscord/shared_state_tests.blood`, `docs/SHARED-STATE-FOUNDATION.md`) implements the
 single-process reference contract:
