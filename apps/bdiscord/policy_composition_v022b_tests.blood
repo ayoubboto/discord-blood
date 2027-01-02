@@ -1,0 +1,146 @@
+namespace bdiscord;
+
+// v0.22 second batch: composable checks, permission/ownership helpers and custom cooldown buckets.
+
+priv fn v022b_policy_handler(ctx: CommandContext, state: StateStore) -> Result<Reply, CommandError> {
+    let _ = state.len()
+    if ctx.option_matches_actor("target") { .Ok(reply("allowed owner")) } else { .Ok(reply("allowed")) }
+}
+
+priv fn v022b_policy_spec() -> ApplicationCommandSpec {
+    let spec = ApplicationCommandSpec.new(COMMAND_TYPE_CHAT_INPUT, "secure", "Secure command")
+    let target = ApplicationCommandOption.new(COMMAND_OPTION_USER, "target", "Target user")
+    target.required(true)
+    spec.option(target)
+    spec
+}
+
+priv fn v022b_policy_component(c: ComponentContext, s: StateStore) -> Result<Reply, CommandError> {
+    let _ = s.len()
+    .Ok(reply("component ${if c.owner_matches() { "owner" } else { "other" }}"))
+}
+
+test "v022b composable checks combine permissions context ownership and negation" {
+    let guild_event = Event {
+        kind: "slash",
+        name: "secure",
+        user_id: "5",
+        guild: "7",
+        permissions: PERM_MANAGE_MESSAGES,
+        keys: ["target"],
+        values: ["5"],
+    }
+    let all = Check.all([Check.guild_only(), Check.permission_all(PERM_MANAGE_MESSAGES)])
+    assert all.evaluate(guild_event.clone())
+    assert !all.evaluate(Event { kind: "slash", permissions: PERM_MANAGE_MESSAGES })
+    assert !all.evaluate(Event { kind: "slash", guild: "7" })
+    let any = Check.any([Check.dm_only(), Check.permission_any(PERM_MANAGE_CHANNELS)])
+    assert any.evaluate(Event { kind: "slash", guild: "" })
+    assert any.evaluate(Event { kind: "slash", guild: "7", permissions: PERM_MANAGE_CHANNELS })
+    assert !any.evaluate(Event { kind: "slash", guild: "7" })
+    assert Check.all([]).evaluate(guild_event.clone())
+    assert !Check.any([]).evaluate(guild_event.clone())
+    assert Check.not(Check.dm_only()).evaluate(guild_event.clone())
+    assert !Check.not(Check.guild_only()).evaluate(guild_event.clone())
+    let owner = Check.owner_option("target")
+    assert owner.evaluate(guild_event.clone())
+    let wrong_owner = guild_event.clone()
+    wrong_owner.values = ["6"]
+    assert !owner.evaluate(wrong_owner)
+    let nested = Check.all([Check.guild_only(), Check.any([Check.owner_option("target"), Check.permission_all(PERM_ADMINISTRATOR)])])
+    assert nested.evaluate(guild_event.clone())
+    let ctx = CommandContext { event: guild_event.clone(), command: "secure", options: CommandOptions { event: guild_event } }
+    assert ctx.option_matches_actor("target")
+    let ctx_other = CommandContext { event: Event { user_id: "5", keys: ["target"], values: ["6"] }, options: CommandOptions { event: Event { user_id: "5", keys: ["target"], values: ["6"] } } }
+    assert !ctx_other.option_matches_actor("target")
+}
+
+test "v022b command policy fluent checks and custom cooldown buckets apply in pure and effect paths" {
+    let bot = Client {}
+    let policy = CommandPolicy.new()
+        .guild_only()
+        .permission_all(PERM_MANAGE_MESSAGES)
+        .owner_option("target")
+        .cooldown(1000u64, "user")
+        .cooldown_bucket("ticket")
+    assert policy.cooldown.bucket == "ticket"
+    let module = CommandModule.new("mod")
+    let ok = module.command_spec_typed(v022b_policy_spec(), policy.clone(), v022b_policy_handler)
+    assert ok.is_ok()
+    assert bot.mount(module).is_ok()
+    let state = DispatchState.new()
+    let event = Event {
+        kind: "slash",
+        name: "secure",
+        user_id: "5",
+        guild: "7",
+        permissions: PERM_MANAGE_MESSAGES,
+        keys: ["target"],
+        values: ["5"],
+    }
+    let .Some(first) = bot.dispatch_at(mut state, event.clone(), 0u64) else { assert false; return }
+    assert first.data.contains("allowed owner")
+    assert state.cooldown_remaining(CooldownKey { command: "secure", scope: "user", guild: "7", actor: "5", bucket: "ticket" }, 100u64) == 900u64
+    assert state.cooldown_remaining(CooldownKey { command: "secure", scope: "user", guild: "7", actor: "5" }, 100u64) == 0u64
+    let .Some(blocked) = bot.dispatch_at(mut state, event.clone(), 100u64) else { assert false; return }
+    assert !blocked.data.contains("allowed owner")
+    assert state.reset_cooldown(CooldownKey { command: "secure", scope: "user", guild: "7", actor: "5", bucket: "ticket" })
+    assert state.reset_cooldown(CooldownKey { command: "secure", scope: "user", guild: "7", actor: "5", bucket: "ticket" }) == false
+    let .Some(after_reset) = bot.dispatch_at(mut state, event.clone(), 200u64) else { assert false; return }
+    assert after_reset.data.contains("allowed owner")
+
+    let effect_state = DispatchState.new()
+    let prepared = prepare_effectful(bot, mut effect_state, event.clone(), 1_000u64)
+    assert prepared.allowed && prepared.cooldown_key.contains("bucket:ticket")
+    let wrong_owner = Event {
+        kind: "slash",
+        name: "secure",
+        user_id: "5",
+        guild: "7",
+        permissions: PERM_MANAGE_MESSAGES,
+        keys: ["target"],
+        values: ["6"],
+    }
+    let denied = prepare_effectful(bot, mut effect_state, wrong_owner, 2_000u64)
+    assert !denied.allowed && denied.reason == "guard"
+    let dm = Event {
+        kind: "slash",
+        name: "secure",
+        user_id: "5",
+        permissions: PERM_MANAGE_MESSAGES,
+        keys: ["target"],
+        values: ["5"],
+    }
+    let dm_denied = prepare_effectful(bot, mut effect_state, dm, 3_000u64)
+    assert !dm_denied.allowed && dm_denied.reason == "guard"
+
+    let bad = CommandModule.new("badcooldown")
+    let bad_policy = CommandPolicy.new().cooldown(500u64, "user").cooldown_bucket("BAD SPACE")
+    assert bad.command_spec_typed(v022b_policy_spec(), bad_policy, v022b_policy_handler).is_err()
+    assert cooldown_bucket_valid("ticket") && cooldown_bucket_valid("") && !cooldown_bucket_valid("Bad")
+    assert !cooldown_bucket_valid(std.text.repeat("a", 33u64))
+}
+
+test "v022b component policy fluent checks ownership and custom bucket validation" {
+    let route = ComponentRoute.new("button", "ticket:{owner}", v022b_policy_component)
+    let policy = ComponentPolicy.new()
+        .owner_param("owner")
+        .permission_all(PERM_MANAGE_MESSAGES)
+        .guild_only()
+        .checks([Check.not(Check.dm_only())])
+        .cooldown(500u64, "user")
+        .cooldown_bucket("panel")
+    assert policy.cooldown.bucket == "panel"
+    let .Ok(configured) = route.with_policy(policy) else { assert false; return }
+    assert configured.checks.len() == 3u64 && configured.cooldown.bucket == "panel"
+    let bot = Client {}
+    assert bot.component_route(configured).is_ok()
+    let event = Event { kind: "button", name: "ticket:5", user_id: "5", guild: "7", permissions: PERM_MANAGE_MESSAGES }
+    let .Some(reply) = bot.dispatch(event) else { assert false; return }
+    assert reply.data.contains("component owner")
+    let denied = Event { kind: "button", name: "ticket:5", user_id: "6", guild: "7", permissions: PERM_MANAGE_MESSAGES }
+    assert bot.dispatch(denied) is .Some(_)
+    let bad_route = ComponentRoute.new("button", "bad:{owner}", v022b_policy_component)
+    let bad_policy = ComponentPolicy.new().cooldown(500u64, "user").cooldown_bucket("bad bucket")
+    assert bad_route.with_policy(bad_policy).is_err()
+}

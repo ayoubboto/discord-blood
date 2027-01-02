@@ -698,12 +698,13 @@ All additions are additive; existing 0.12.1 calls keep working. New public struc
 
 | API | Usage |
 | --- | --- |
-| `Check` (`permission_all`, `permission_any`, `guild_only`, `dm_only`, `custom`, `evaluate`) | Composable checks evaluated before guards/middleware/cooldown. |
+| `Check` (`permission_all`, `permission_any`, `app_permission_all`, `app_permission_any`, `guild_only`, `dm_only`, `custom`, `all`, `any`, `not`, `owner_option`, `evaluate`) | Composable checks evaluated before guards/middleware/cooldown; `all`/`any`/`not` are bounded to 16 children/depth 16 and `owner_option(name)` compares the named option to the invoking actor. |
 | `Middleware` (`name`, `run`) | Pure middleware receiving `CommandContext` and `StateStore`. |
-| `CommandPolicy` (`cooldown`, `checks`, `middleware`) | Route-level policy applied with `CommandModule.policy`. |
+| `CommandPolicy` (`cooldown`, `cooldown_bucket`, `checks`, `check`, `permission_all`, `permission_any`, `app_permission_all`, `app_permission_any`, `guild_only`, `dm_only`, `owner_option`, `middleware`) | Route-level policy applied with `CommandModule.policy`; fluent check/permission/ownership helpers share pure/effectful evaluation. |
+| `ComponentPolicy` (`permission_all`, `permission_any`, `app_permission_all`, `app_permission_any`, `guild_only`, `dm_only`, `owner_option`, `checks`, `cooldown_bucket`) | Fluent component-route policy helpers matching commands; ownership/permission fields and route checks are enforced before handlers. `CommandContext.option_matches_actor(name)` mirrors component owner matching for command options. |
 | `CommandModule.middleware`, `CommandModule.policy` | Module-wide middleware and per-command policy. |
 | `ModulePhase`, `ModuleEvent`, `ModuleHooks`, `CommandModule.on_load`, `CommandModule.on_unload` | Synchronous module lifecycle hooks; load failure aborts mount/replace; unload failure keeps the module mounted. |
-| `CooldownKey`, `DispatchState.cooldown_remaining`, `reset_cooldown`, `clear_cooldowns` | Cooldown introspection and reset. |
+| `CooldownKey`, `DispatchState.cooldown_remaining`, `reset_cooldown`, `clear_cooldowns` | Cooldown introspection and reset. `Cooldown.bucket`/`CooldownKey.bucket` add an optional 1-32 char `a-z0-9_-.` custom bucket suffix isolated within the selected scope/actor; empty preserves historical slots. `cooldown_bucket_valid`/`cooldown_valid` validate bucket keys and cooldown limits in registration and runtime. |
 
 ### Component routing and deferred plans
 
