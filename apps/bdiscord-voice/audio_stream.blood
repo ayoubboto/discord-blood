@@ -10,6 +10,10 @@ pub const STREAM_SOURCE_READ_FRAMES: u64 = 2048u64;
 pub const STREAM_WAV_HEADER_LIMIT: u64 = 65536u64;
 pub const STREAM_MAX_SOURCE_FRAMES: u64 = 48_000u64 * 3600u64; // 1 hour bound for streaming sources
 pub const STREAM_MAX_OGG_PACKET_BYTES: u64 = 1024u64 * 1024u64; // bounded reassembly for one Ogg packet
+/// Bounds for the blocking local Ogg metadata probe used to derive exact duration/seek
+/// information. Files/times beyond these limits fail closed with `BufferFull`/`TimedOut`.
+pub const STREAM_OGG_METADATA_SCAN_MAX_BYTES: u64 = 64u64 * 1024u64 * 1024u64;
+pub const STREAM_OGG_METADATA_SCAN_TIMEOUT_MS: u64 = 2_000u64;
 /// Maximum simultaneously open built-in stream slots. Matches the official libopus explicit
 /// context table (63) so one provider slot can hold at most one isolated codec context.
 pub const MAX_STREAM_PROVIDER_SLOTS: u64 = 63u64;
@@ -124,6 +128,7 @@ priv struct StreamSlot {
     synth_tone_hz: u32 = 440u32,
     synth_amplitude: i16 = 8000i16,
     // Ogg file incremental state
+    file_path: str = "",
     ogg_pos: u64 = 0u64,
     ogg_serial: u32 = 0u32,
     ogg_expected_seq: u32 = 0u32,
@@ -384,6 +389,7 @@ priv fn stream_open_ogg_file(mut slot: StreamSlot, path: str) -> Result<(), Play
         .None => (),
     }
     slot.file_len = stat.len
+    slot.file_path = path.clone()
     slot.kind = "ogg_opus_file"
     slot.ogg_pos = 0u64
     slot.ogg_pages = 0u64
@@ -648,11 +654,21 @@ priv fn stream_ogg_next_frame(mut slot: StreamSlot) -> Result<Option<OpusFrame>,
 
 /// Bounded linear metadata probe for an Ogg Opus file. It validates the stream and discovers
 /// exact playable sample/duration information needed for seeking, then resets the parser to the
-/// start without retaining audio. Memory use is bounded by one Ogg page and one packet.
-priv fn stream_ogg_ensure_metadata(mut slot: StreamSlot) -> Result<(), PlaybackError> needs { std.sys.Fs } {
+/// start without retaining audio. Memory use is bounded by one Ogg page and one packet; scan
+/// bytes and wall time are guarded so a huge/corrupt file cannot stall a caller indefinitely.
+/// This probe is synchronous/blocking for a single local file; callers should account for its
+/// bounded cost (the provider runs it outside its global slot mutex).
+priv fn stream_ogg_ensure_metadata_bounded(mut slot: StreamSlot, max_bytes: u64, max_time_ms: u64) -> Result<(), PlaybackError> needs { std.sys.Fs } {
     if slot.ogg_metadata_ready { return .Ok(()) }
+    if slot.file_len > max_bytes { stream_ogg_reset_parser(mut slot); return .Err(.BufferFull) }
+    let start_ns = std.perf.now_ns()
     stream_ogg_reset_parser(mut slot)
     loop {
+        if slot.ogg_pos > max_bytes { stream_ogg_reset_parser(mut slot); return .Err(.BufferFull) }
+        if max_time_ms == 0u64 || std.perf.now_ns() - start_ns >= max_time_ms * 1_000_000u64 {
+            stream_ogg_reset_parser(mut slot)
+            return .Err(.TimedOut)
+        }
         match stream_ogg_next_frame(mut slot) {
             .Ok(.Some(_)) => (),
             .Ok(.None) => break,
@@ -673,6 +689,10 @@ priv fn stream_ogg_ensure_metadata(mut slot: StreamSlot) -> Result<(), PlaybackE
     slot.ogg_metadata_ready = true
     stream_ogg_reset_parser(mut slot)
     .Ok(())
+}
+
+priv fn stream_ogg_ensure_metadata(mut slot: StreamSlot) -> Result<(), PlaybackError> needs { std.sys.Fs } {
+    stream_ogg_ensure_metadata_bounded(mut slot, STREAM_OGG_METADATA_SCAN_MAX_BYTES, STREAM_OGG_METADATA_SCAN_TIMEOUT_MS)
 }
 
 priv fn stream_ensure_source(mut slot: StreamSlot, want_idx: u64) -> Result<(), PlaybackError> needs { std.sys.Fs } {
@@ -950,18 +970,56 @@ pub layer AudioStreamProvider.Builtin: AudioStreamProvider needs { std.sys.Fs, A
     }
 
     fn info(handle: u64) -> Result<AudioStreamInfo, PlaybackError> {
-        std.sync.Mutex.with<StreamProviderState, Result<AudioStreamInfo, PlaybackError>>(state, |mut s: StreamProviderState| -> Result<AudioStreamInfo, PlaybackError> {
+        // Check whether an Ogg metadata probe is needed and snapshot the path under the lock.
+        let pending_scan = std.sync.Mutex.with<StreamProviderState, Result<Option<str>, PlaybackError>>(state, |mut s: StreamProviderState| -> Result<Option<str>, PlaybackError> {
             let .Some(i) = stream_find(s.slots, handle) else { return .Err(.InvalidState) }
             if s.slots[i].kind == "ogg_opus_file" && !s.slots[i].ogg_metadata_ready {
-                let slot = std.mem.replace(mut s.slots[i], StreamSlot {})
-                let res = stream_ogg_ensure_metadata(mut slot)
-                let old = std.mem.replace(mut s.slots[i], move slot)
-                stream_dispose_slot(move old)
+                return .Ok(.Some(s.slots[i].file_path.clone()))
+            }
+            .Ok(.None)
+        })
+        let .Ok(scan_path) = pending_scan else { return .Err(.InvalidState) }
+        match scan_path {
+            .Some(path) => {
+                // The bounded linear metadata scan runs outside the provider mutex so unrelated
+                // stream handles remain responsive; it uses its own descriptor and only publishes
+                // results if the original handle is still open afterwards.
+                let opened: Result<std.os.Fd, PlaybackError> = try { .Ok(std.sys.Fs.open(path, .Read)?) } catch { std.sys.IoError { .. } => .Err(.Io) }
+                let .Ok(fd) = opened else { return .Err(.Io) }
+                let st: Result<std.sys.Stat, PlaybackError> = try { .Ok(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .Err(.Io) }
+                let .Ok(stat) = st else { std.sys.Fs.close_quiet(move fd); return .Err(.Io) }
+                let temp = StreamSlot {
+                    fd: .Some(fd), file_len: stat.len, file_path: path.clone(),
+                    kind: "ogg_opus_file",
+                }
+                let res = stream_ogg_ensure_metadata_bounded(mut temp, STREAM_OGG_METADATA_SCAN_MAX_BYTES, STREAM_OGG_METADATA_SCAN_TIMEOUT_MS)
+                let scanned_total = temp.out_total_frames
+                let scanned_duration = temp.duration_ms
+                let scanned_seekable = temp.seekable
+                stream_dispose_slot(move temp)
                 match res {
                     .Ok(_) => (),
                     .Err(e) => return .Err(e),
                 }
-            }
+                let published = std.sync.Mutex.with<StreamProviderState, Result<(), PlaybackError>>(state, |mut s: StreamProviderState| -> Result<(), PlaybackError> {
+                    let .Some(i) = stream_find(s.slots, handle) else { return .Err(.InvalidState) }
+                    if !s.slots[i].ogg_metadata_ready {
+                        s.slots[i].out_total_frames = scanned_total
+                        s.slots[i].duration_ms = scanned_duration
+                        s.slots[i].seekable = scanned_seekable
+                        s.slots[i].ogg_metadata_ready = true
+                    }
+                    .Ok(())
+                })
+                match published {
+                    .Ok(_) => (),
+                    .Err(e) => return .Err(e),
+                }
+            },
+            .None => (),
+        }
+        std.sync.Mutex.with<StreamProviderState, Result<AudioStreamInfo, PlaybackError>>(state, |mut s: StreamProviderState| -> Result<AudioStreamInfo, PlaybackError> {
+            let .Some(i) = stream_find(s.slots, handle) else { return .Err(.InvalidState) }
             .Ok(stream_slot_info(s.slots[i]))
         })
     }
@@ -1086,13 +1144,57 @@ priv fn stream_seek_slot(mut slot: StreamSlot, position_ms: u64) -> Result<(), P
             slot.samples_emitted = slot.out_total_frames
             slot.ended = true
         } else {
+            // Retain a bounded pre-roll of skipped packets (including pre-skip leading packets)
+            // and attach it to the first frame after the seek target so stateful decoders are
+            // primed before decoding the target frame. Newer pre-roll is preferred if the bound
+            // is reached; the initial pre-skip packets are retained for near-start seeks.
+            let primer: Vec<Vec<u8>> = []
+            let primer_bytes = 0u64
+            let primer_max = STREAM_MAX_OGG_PACKET_BYTES * 4u64
             let found = false
             loop {
                 match stream_ogg_next_frame(mut slot)? {
                     .Some(f) => {
                         if slot.samples_emitted < target_samples {
+                            for lp in f.leading_packets.view_of() {
+                                if lp.len() > 0u64 && lp.len() <= primer_max {
+                                    primer.push(lp.clone())
+                                    primer_bytes += lp.len()
+                                    while primer_bytes > primer_max && primer.len() > 0u64 {
+                                        let .Some(old) = primer.try_remove(0u64) else { break }
+                                        primer_bytes -= old.len()
+                                    }
+                                }
+                            }
+                            if f.bytes.len() > 0u64 && f.bytes.len() <= primer_max {
+                                primer.push(f.bytes.clone())
+                                primer_bytes += f.bytes.len()
+                                while primer_bytes > primer_max && primer.len() > 0u64 {
+                                    let .Some(old) = primer.try_remove(0u64) else { break }
+                                    primer_bytes -= old.len()
+                                }
+                            }
                             slot.samples_emitted += f.samples.to_u64()
                         } else {
+                            if primer.len() > 0u64 {
+                                let merged: Vec<Vec<u8>> = []
+                                let merged_bytes = 0u64
+                                for lp in f.leading_packets.view_of() {
+                                    if lp.len() > 0u64 && lp.len() <= primer_max {
+                                        merged.push(lp.clone())
+                                        merged_bytes += lp.len()
+                                    }
+                                }
+                                for pp in primer.view_of() {
+                                    merged.push(pp.clone())
+                                    merged_bytes += pp.len()
+                                }
+                                while merged_bytes > primer_max && merged.len() > 0u64 {
+                                    let .Some(old) = merged.try_remove(0u64) else { break }
+                                    merged_bytes -= old.len()
+                                }
+                                f.leading_packets = merged
+                            }
                             slot.frames_pending.push(f)
                             found = true
                             break

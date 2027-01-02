@@ -61,7 +61,7 @@ pub fn MusicPlayer.apply_guild_settings(mut p: MusicPlayer, settings: GuildPlaye
     if p.destroyed { return .Err(.InvalidState) }
     GuildPlayerSettings.validate(settings)?
     p.volume = settings.volume
-    let _ = p.engine.set_volume(settings.volume)
+    let _ = p.engine.set_volume_deferred(settings.volume)
     p.repeat_mode = settings.repeat_mode
     p.config.volume = settings.volume
     p.config.repeat_mode = settings.repeat_mode

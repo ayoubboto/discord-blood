@@ -43,9 +43,14 @@ pub struct AudioProcessingConfig {
     pub gain_db: f32 = 0.0f32,
     pub fade_in_ms: u64 = 0u64,
     pub fade_out_ms: u64 = 0u64,
-    /// Boundary crossfade envelope used by automatic music track transitions (fade-out on the
-    /// outgoing tail and fade-in on the incoming head when a following track exists).
+    /// Automatic music transition duration. With `overlap_crossfade = false` this is a
+    /// non-overlapping boundary fade envelope (outgoing tail fade-out + incoming head fade-in).
+    /// With `overlap_crossfade = true` it drives the dual-stream overlapping crossfade mixer.
     pub crossfade_ms: u64 = 0u64,
+    /// Opt-in genuine overlapping crossfade for automatic music transitions (dual decoder lanes
+    /// mixed sample-aligned with linear gain envelopes and clipping prevention). Default false
+    /// preserves the non-overlapping boundary fade and original fast paths.
+    pub overlap_crossfade: bool = false,
     pub bass_db: f32 = 0.0f32,
     pub treble_db: f32 = 0.0f32,
     pub bass_cutoff_hz: u32 = 200u32,
@@ -76,7 +81,7 @@ pub fn AudioProcessingConfig.active(c: AudioProcessingConfig) -> bool { c.enable
 
 pub fn AudioProcessingConfig.json(c: AudioProcessingConfig) -> str {
     let out = std.text.with_capacity(192u64)
-    out.push("{\"enabled\":${if c.enabled { "true" } else { "false" }},\"gain_db\":${c.gain_db},\"fade_in_ms\":${c.fade_in_ms},\"fade_out_ms\":${c.fade_out_ms},\"crossfade_ms\":${c.crossfade_ms},\"bass_db\":${c.bass_db},\"treble_db\":${c.treble_db},\"bass_cutoff_hz\":${c.bass_cutoff_hz},\"treble_cutoff_hz\":${c.treble_cutoff_hz},\"clipping_prevention\":${if c.clipping_prevention { "true" } else { "false" }},\"equalizer\":[")
+    out.push("{\"enabled\":${if c.enabled { "true" } else { "false" }},\"gain_db\":${c.gain_db},\"fade_in_ms\":${c.fade_in_ms},\"fade_out_ms\":${c.fade_out_ms},\"crossfade_ms\":${c.crossfade_ms},\"overlap_crossfade\":${if c.overlap_crossfade { "true" } else { "false" }},\"bass_db\":${c.bass_db},\"treble_db\":${c.treble_db},\"bass_cutoff_hz\":${c.bass_cutoff_hz},\"treble_cutoff_hz\":${c.treble_cutoff_hz},\"clipping_prevention\":${if c.clipping_prevention { "true" } else { "false" }},\"equalizer\":[")
     for i in 0..c.equalizer.len() {
         if i > 0u64 { out.push(",") }
         let b = c.equalizer[i]
@@ -141,6 +146,20 @@ priv fn audio_soft_limit(x: f32) -> f32 {
 
 priv fn audio_clamped_i16(x: f32) -> i16 {
     if x > 32767.0f32 { 32767i16 } else if x < -32768.0f32 { -32768i16 } else { x.to_i16() }
+}
+
+/// Apply the configured clipping policy to a single mixed/output sample. Returns
+/// `(sample, peak_limited, clipped)` so the overlap mixer can account for protection decisions.
+pub fn audio_mix_limit_sample(value: f32, clipping_prevention: bool) -> (i16, bool, bool) {
+    let abs = if value < 0.0f32 { -value } else { value }
+    if clipping_prevention {
+        if abs > AUDIO_SOFT_LIMIT_THRESHOLD {
+            return (audio_clamped_i16(audio_soft_limit(value)), true, false)
+        }
+        return (audio_clamped_i16(value), false, false)
+    }
+    let clipped = value > 32767.0f32 || value < -32768.0f32
+    (audio_clamped_i16(value), false, clipped)
 }
 
 @derive(Copy, Eq, Show)

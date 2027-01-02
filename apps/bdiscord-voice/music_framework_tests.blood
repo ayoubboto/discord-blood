@@ -45,10 +45,13 @@ test "v0.21 queue search pagination history and shuffle restore" {
     let before: Vec<str> = []
     for t in q2.upcoming() { before.push(t.id.clone()) }
     assert !q2.shuffle_saved()
+    assert q2.json().contains("\"shuffle_saved\":false")
     q2.shuffle()
     assert q2.shuffle_saved()
+    assert q2.json().contains("\"shuffle_saved\":true")
     assert q2.unshuffle()
     assert !q2.shuffle_saved()
+    assert q2.json().contains("\"shuffle_saved\":false")
     let restored = q2.upcoming()
     for i in 0..before.len() { assert restored[i].id == before[i] }
     assert !q2.unshuffle()
@@ -124,7 +127,13 @@ test "v0.21 queue persistence encode decode state backend and invalid input hand
     let _ = q.advance()
     assert q.history_len() == 2u64 && q.upcoming_len() == 4u64
     let .Ok(text) = music_queue_encode(q) else { assert false; return }
-    let .Ok(restored) = music_queue_decode(text, 20u64, 6u64) else { assert false; return }
+    // Default decode policy rejects custom-provider tracks unless explicitly allowlisted.
+    assert music_queue_decode(text, 20u64, 6u64) is .Err(PlayerError.InvalidState)
+    let allow_policy = MusicQueuePersistenceConfig {
+        max_serialized_bytes: DEFAULT_MUSIC_QUEUE_STATE_MAX_BYTES, default_ttl_ms: 0u64,
+        allowed_custom_providers: ["local"],
+    }
+    let .Ok(restored) = music_queue_decode_limited_with_policy(text, DEFAULT_MUSIC_QUEUE_STATE_MAX_BYTES, 20u64, 6u64, allow_policy) else { assert false; return }
     assert restored.current_id() == "custom-1" && restored.history_len() == 2u64 && restored.upcoming_len() == 4u64
     assert restored.history()[0u64].title == "Synthetic" && restored.history()[1u64].id == "file-1"
     assert restored.find("pcm-1") is .Some(t) && t.source is .Pcm { samples, .. } && samples.len() == 4u64 && samples[0u64] == 100i16 && samples[3u64] == -200i16
@@ -138,17 +147,24 @@ test "v0.21 queue persistence encode decode state backend and invalid input hand
     assert music_queue_decode("{\"version\":2,\"current\":null,\"upcoming\":[],\"history\":[]}", 20u64, 6u64) is .Err(PlayerError.InvalidState)
     let bad_kind = "{\"version\":1,\"current\":{\"id\":\"x\",\"title\":\"X\",\"artist\":\"\",\"requester_id\":\"\",\"duration_ms\":0,\"seekable\":false,\"source\":{\"kind\":\"remote_url\",\"url\":\"https://invalid\"}},\"upcoming\":[],\"history\":[]}"
     assert music_queue_decode(bad_kind, 20u64, 6u64) is .Err(PlayerError.InvalidState)
-    assert music_queue_decode(text, 20u64, 1u64) is .Err(PlayerError.QueueFull)
+    let tampered_url = "{\"version\":1,\"current\":{\"id\":\"x\",\"title\":\"X\",\"artist\":\"\",\"requester_id\":\"\",\"duration_ms\":0,\"seekable\":false,\"source\":{\"kind\":\"wav_file\",\"path\":\"http://example.invalid/a.wav\"}},\"upcoming\":[],\"history\":[]}"
+    assert music_queue_decode_limited_with_policy(tampered_url, DEFAULT_MUSIC_QUEUE_STATE_MAX_BYTES, 20u64, 6u64, allow_policy) is .Err(PlayerError.InvalidState)
+    let tampered_ctrl = "{\"version\":1,\"current\":{\"id\":\"x\",\"title\":\"X\",\"artist\":\"\",\"requester_id\":\"\",\"duration_ms\":0,\"seekable\":false,\"source\":{\"kind\":\"ogg_opus_file\",\"path\":\"C:/songs/a\\u0001.ogg\"}},\"upcoming\":[],\"history\":[]}"
+    assert music_queue_decode_limited_with_policy(tampered_ctrl, DEFAULT_MUSIC_QUEUE_STATE_MAX_BYTES, 20u64, 6u64, allow_policy) is .Err(PlayerError.InvalidState)
+    assert music_queue_decode_limited_with_policy(text, DEFAULT_MUSIC_QUEUE_STATE_MAX_BYTES, 20u64, 1u64, allow_policy) is .Err(PlayerError.QueueFull)
+    assert MusicTrack.validate(MusicTrack { title: "bad-url", source: AudioSourceSpec.wav_file("http://example.invalid/x.wav") }) is .Err(PlayerError.InvalidTrack)
+    assert MusicTrack.validate(MusicTrack { title: "bad-option", source: AudioSourceSpec.wav_file("-input.wav") }) is .Err(PlayerError.InvalidTrack)
 
     let state_cfg = bdiscord.StateBackendConfig { max_entries: 64u64, max_value_bytes: 65_536u64, max_total_bytes: 262_144u64 }
     provide {
         bdiscord.StateBackend.Memory(state_cfg),
-        MusicQueueStore.StateBackend(MusicQueuePersistenceConfig { max_serialized_bytes: 16_000u64, default_ttl_ms: 0u64 }),
+        MusicQueueStore.StateBackend(MusicQueuePersistenceConfig { max_serialized_bytes: 16_000u64, default_ttl_ms: 0u64, allowed_custom_providers: ["local"] }),
     } {
         assert bdiscord.StateBackend.hydrate(0u64) is .Ok(_)
         assert save_music_queue_state("930", q, 0u64, 0u64, DEFAULT_MUSIC_QUEUE_STATE_MAX_BYTES) is .Ok(_)
-        let loaded = load_music_queue_state("930", 0u64, DEFAULT_MUSIC_QUEUE_STATE_MAX_BYTES, 20u64, 6u64)
+        let loaded = load_music_queue_state_with_policy("930", 0u64, DEFAULT_MUSIC_QUEUE_STATE_MAX_BYTES, 20u64, 6u64, allow_policy)
         assert loaded is .Ok(.Some(lq)) && lq.current_id() == "custom-1" && lq.upcoming_len() == 4u64
+        assert load_music_queue_state("930", 0u64, DEFAULT_MUSIC_QUEUE_STATE_MAX_BYTES, 20u64, 6u64) is .Err(PlayerError.InvalidState)
         assert clear_music_queue_state("930") is .Ok(true)
         assert load_music_queue_state("930", 0u64, DEFAULT_MUSIC_QUEUE_STATE_MAX_BYTES, 20u64, 6u64) is .Ok(.None)
         assert save_music_queue_state("not-a-snowflake", q, 0u64, 0u64, DEFAULT_MUSIC_QUEUE_STATE_MAX_BYTES) is .Err(PlayerError.InvalidState)
@@ -161,14 +177,53 @@ test "v0.21 queue persistence encode decode state backend and invalid input hand
 
         // Owner/manager integration: restore into a fresh manager and save through it.
         assert save_music_queue_state("933", q, 0u64, 0u64, DEFAULT_MUSIC_QUEUE_STATE_MAX_BYTES) is .Ok(_)
-        let pm = PlayerManager.new(MusicPlayerConfig { queue_limit: 20u64, history_limit: 6u64 })
+        let pm = PlayerManager.new(MusicPlayerConfig { queue_limit: 20u64, history_limit: 6u64, allowed_custom_providers: ["local"] })
         assert pm.restore_queue("933", 5u64) is .Ok(true)
         let .Some(snap) = pm.player_snapshot("933") else { assert false; return }
         assert snap.queue_len == 5u64 && snap.history_len == 2u64 && snap.current is .Some(t) && t.id == "custom-1"
+        assert pm.restored_pending_authorization("933") is .Some(true)
         assert pm.diagnostics().queue_restores == 1u64
         assert pm.save_queue("933", 6u64, 0u64) is .Ok(_)
         assert pm.diagnostics().queue_saves == 1u64
         assert pm.restore_queue("999", 6u64) is .Ok(false)
+        assert pm.authorize_restored_queue("933") is .Ok(true)
+        assert pm.restored_pending_authorization("933") is .Some(false)
+        assert pm.authorize_restored_queue("933") is .Ok(false)
+    }
+}
+
+test "v0.21 restored queue requires explicit authorization before start or resume" {
+    provide {
+        std.sys.SystemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin,
+        bdiscord.StateBackend.Memory(bdiscord.StateBackendConfig { max_entries: 32u64, max_value_bytes: 65_536u64, max_total_bytes: 262_144u64 }),
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        assert bdiscord.StateBackend.hydrate(0u64) is .Ok(_)
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        let saved = MusicQueue.new(10u64, 4u64)
+        let .Ok(_) = saved.enqueue(fw_track("restored-song", 1920u64)) else { assert false; return }
+        assert save_music_queue_state("934", saved, 0u64, 0u64, DEFAULT_MUSIC_QUEUE_STATE_MAX_BYTES) is .Ok(_)
+        let pm = PlayerManager.new(MusicPlayerConfig { queue_limit: 10u64, history_limit: 4u64, audio: AudioPlayerConfig { max_frames_per_pump: 1u64 } })
+        assert pm.restore_queue("934", 5u64) is .Ok(true)
+        assert pm.restored_pending_authorization("934") is .Some(true)
+        // Restore does not auto-play; every start/resume/navigation path is gated until authorized.
+        assert pm.player_snapshot("934") is .Some(s) && s.state == PlaybackState.Idle && s.current is .Some(t) && t.title == "restored-song"
+        assert pm.start_queued("934", 10u64) is .Err(PlayerError.Unauthorized)
+        assert pm.resume("934", 10u64) is .Err(PlayerError.Unauthorized)
+        assert pm.skip("934", 10u64) is .Err(PlayerError.Unauthorized)
+        assert pm.previous("934", 10u64) is .Err(PlayerError.Unauthorized)
+        assert pm.authorize_restored_queue("934") is .Ok(true)
+        assert pm.restored_pending_authorization("934") is .Some(false)
+        assert pm.start_queued("934", 20u64) is .Ok(track) && track.title == "restored-song"
+        assert pm.stop("934", 30u64) is .Ok(_)
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+
+        // Tampered persisted source is rejected before it can enter the queue.
+        let p = MusicPlayer.new(MusicPlayerConfig { queue_limit: 10u64 }, "935")
+        let bad = "{\"version\":1,\"current\":{\"id\":\"x\",\"title\":\"X\",\"artist\":\"\",\"requester_id\":\"\",\"duration_ms\":0,\"seekable\":false,\"source\":{\"kind\":\"wav_file\",\"path\":\"http://example.invalid/a.wav\"}},\"upcoming\":[],\"history\":[]}"
+        assert p.restore_queue_state_json(bad, 0u64) is .Err(PlayerError.InvalidState)
+        assert p.queue_len() == 0u64 && !p.restored_pending_authorization()
     }
 }
 

@@ -534,7 +534,7 @@ pub fn MusicQueue.history_page(q: MusicQueue, offset: u64, limit: u64) -> QueueP
 
 pub fn MusicQueue.json(q: MusicQueue) -> str {
     let out = std.text.with_capacity(128u64 + q.upcoming.len() * 160u64)
-    out.push("{\"total\":${MusicQueue.total_len(q)},\"upcoming\":${q.upcoming.len()},\"history\":${q.history.len()},\"current\":")
+    out.push("{\"total\":${MusicQueue.total_len(q)},\"upcoming\":${q.upcoming.len()},\"history\":${q.history.len()},\"shuffle_saved\":${if q.pre_shuffle is .Some(_) { "true" } else { "false" }},\"current\":")
     match q.current {
         .Some(t) => out.push(MusicTrack.json(t)),
         .None => out.push("null"),
