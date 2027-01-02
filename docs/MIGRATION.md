@@ -1,8 +1,27 @@
 # Migration guide
 
-## Migrating to v0.20.0-preview (Blood 0.0.30)
+## Migrating to v0.21.0-preview (Blood 0.0.30; release candidate)
 
-The **`v0.20.0-preview`** pre-release requires **Blood 0.0.30**; the previous published `v0.19.0-preview` and `v0.18.0-preview` remain on Blood 0.0.30 and `v0.17.0-preview` remains on Blood 0.0.29. Release features, examples, verification and limitations: [release-notes-0.20.0-preview.md](release-notes-0.20.0-preview.md).
+The **`v0.21.0-preview`** release candidate requires **Blood 0.0.30**; the previous published `v0.20.0-preview`, `v0.19.0-preview` and `v0.18.0-preview` remain on Blood 0.0.30 and `v0.17.0-preview` remains on Blood 0.0.29. Release features, examples, verification and limitations: [release-notes-0.21.0-preview.md](release-notes-0.21.0-preview.md).
+
+- **Toolchain and lockfile:** keep verified official **Blood 0.0.30** and the existing `package.lock` (`c28f09053cb2` / Blood 0.0.30 official `.Blood` packages). No compiler migration, `std/`/`pkg/` API migration, lockfile change or automatic symbol rewrite is required.
+- **Consumer upgrade steps:**
+  1. Change your `bdiscord` dependency and any optional `bdiscord_*` packages to the same `v0.21.0-preview` tag.
+  2. Refresh the lockfile with `blood pkg update` and `blood pkg lock`.
+  3. Run `blood check`, `blood lint`, `blood test --engine native --skip-tag native` and `blood build --dev`.
+- **Source compatibility (additive):** existing core REST/Gateway/command/deployment/CLI/simulator/HTTP-interactions/Webhook-Events/OAuth2/pagination/cache/rate-limit APIs and existing `bdiscord_voice` playback/music APIs remain source-compatible. v0.20 runtime/shared-coordination behavior and defaults are preserved. New voice/audio/music features are additive and opt-in where behavior changes: streaming Ogg boundary repacking/seek/gapless timing, disabled-by-default 48 kHz processing (`AudioProcessingConfig`), opt-in genuine overlapping dual-lane crossfade with 4-context worst-case capacity, playlists, explicit opt-in queue persistence with restore authorization, queue search/history/restoreable shuffle, per-guild settings, paused/alone inactivity policies, consolidated diagnostics, bounded metadata extraction, `AudioSourceProvider.Local`, and optional `Ffmpeg.probe_metadata`.
+- **Behavior and scope boundaries to review:**
+  - Streaming Ogg partial-boundary volume conversion now repacks into aligned reference frames and preserves exact playable duration metadata instead of failing closed; existing full-frame and unity-volume fast paths are preserved.
+  - Processing is disabled by default; overlapping crossfade requires `enabled = true`, `overlap_crossfade = true` and `crossfade_ms > 0`. Runtime capacity recomputes the effective player limit from the configured cap and current overlap budget; enabling overlap when active players already exceed the provider's context budget fails closed with `.Capacity` (`set_processing` rolls back transactionally).
+  - Queue persistence is explicit/opt-in over existing `StateBackend` value limits; file paths and custom-provider ids are validated, and a restored queue never auto-plays until `authorize_restored_queue` succeeds. Playlists are in-memory per manager.
+  - Metadata extraction and `AudioSourceProvider.Local` are bounded local/in-memory layers; timeout/cancellation is cooperative and custom remote providers own fetching/authorization/bounds. FFmpeg/ffprobe metadata probing is optional and not bundled.
+  - Audio processing uses stateful shelf filters (not high-order biquad peaks); no audiophile equalization/loudness claim is made. No five-silence-frame playback-break transmission, external HTTP(S)/SSRF provider, DAVE send-boundary change or audio receive/recording is added.
+  - `bdiscord new` now defaults to `v0.21.0-preview` and documents Blood 0.0.30 or newer for the default; historical `v0.20.0-preview`, `v0.19.0-preview` and `v0.18.0-preview` map to Blood 0.0.30.
+- **Verification:** Windows x86-64 offline under Blood 0.0.30: **38-package** check ok, 0 lint findings, **1133/1133 unique tests passed** (**1111/1111 pure/offline** + **22/22 strict native**; **33** new pure/offline regression tests over the 1078-pure/1100-unique v0.20 baseline, **0** removed), **87/87 benchmark availability** plus same-host measured comparison vs v0.20 (median -0.03%, host variance, no speedup claim), CLI/showcase/tours/simulator, scaffold/deploy fixtures, fresh core/voice/legacy-`Command`/Opus/DAVE/FFmpeg consumers, production preflight **11/11 positive** with fail-closed negatives, isolated private standalone bot copy **76/76** bot-owned tests, 6-guild overlap stress and repeated playback/seek/skip/cancel cleanup regressions, archive extraction/smoke, documentation and hygiene checks pass. Strict native tests and provider consumers ran in an isolated temporary copy with hash-verified official libdave 1.3.0 and libopus 1.6.1 plus FFmpeg 9.0.1 (providers not bundled). No live Discord operation was performed under Blood 0.0.29 or Blood 0.0.30; Linux/macOS and GitHub Actions remain unverified. Candidate awaits owner approval before merge/tag/publication.
+
+## Migrating to v0.20.0-preview (Blood 0.0.30; previous published, historical)
+
+The published **`v0.20.0-preview`** pre-release requires **Blood 0.0.30**; the previous published `v0.19.0-preview` and `v0.18.0-preview` remain on Blood 0.0.30 and `v0.17.0-preview` remains on Blood 0.0.29. Release features, examples, verification and limitations: [release-notes-0.20.0-preview.md](release-notes-0.20.0-preview.md).
 
 - **Toolchain and lockfile:** keep verified official **Blood 0.0.30** and the existing `package.lock` (`c28f09053cb2` / Blood 0.0.30 official `.Blood` packages). No compiler migration, `std/`/`pkg/` API migration, lockfile change or automatic symbol rewrite is required.
 - **Consumer upgrade steps:**

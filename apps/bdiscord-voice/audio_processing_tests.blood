@@ -252,6 +252,8 @@ test "v0.21 F4 overlap crossfade short track clamping clipping and repeat" {
         let .Ok(limited) = test_audio_decode(TestSinkCtl.payload_at(1u64).view_of(), 960u32) else { assert false; return }
         assert limited[960u64] <= 32767i16 && limited[960u64] < 30000i16 && limited[960u64] > 24000i16
         assert limited[961u64] <= 32767i16 && limited[961u64] < 30000i16 && limited[961u64] > 24000i16
+        // Mixed-frame limiter counters are merged into the promoted lane processor stats.
+        assert pc.processing_stats().peak_limited_samples > 0u64 && pc.processing_stats().clipped_samples == 0u64
         let _ = pc.tick(40u64)
         let _ = pc.tick(60u64)
         assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
@@ -267,6 +269,7 @@ test "v0.21 F4 overlap crossfade short track clamping clipping and repeat" {
         assert ph.tick(20u64).frames_sent == 1u64
         let .Ok(hard) = test_audio_decode(TestSinkCtl.payload_at(1u64).view_of(), 960u32) else { assert false; return }
         assert hard[960u64] >= 31500i16 && hard[960u64] <= 32767i16
+        assert ph.processing_stats().peak_limited_samples == 0u64 && ph.processing_stats().clipped_samples == 0u64
         let _ = ph.tick(40u64)
         let _ = ph.tick(60u64)
         assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()

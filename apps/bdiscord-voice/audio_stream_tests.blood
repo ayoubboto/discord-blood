@@ -656,6 +656,38 @@ test "v0.21 F5 streaming set_volume unity closes codec and restores fast path" {
     }
 }
 
+test "v0.21 release cancel_crossfade_to_next clears prepared mixed frame" {
+    provide { std.sys.MemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        let out_pcm: Vec<i16> = []
+        for _ in 0..2880u64 { out_pcm.push(4000i16); out_pcm.push(4000i16) }
+        let in_pcm: Vec<i16> = []
+        for _ in 0..1920u64 { in_pcm.push(8000i16); in_pcm.push(8000i16) }
+        let .Ok(out_frames) = test_audio_encode(out_pcm.view_of(), 960u32) else { assert false; return }
+        let .Ok(in_frames) = test_audio_encode(in_pcm.view_of(), 960u32) else { assert false; return }
+        let p = StreamingAudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64, max_catchup_ms: 200u64 })
+        assert p.set_processing(AudioProcessingConfig { enabled: true, crossfade_ms: 40u64, overlap_crossfade: true, clipping_prevention: true }) is .Ok(_)
+        assert p.load_source(AudioSourceSpec.OpusFrames { frames: out_frames }) is .Ok(_)
+        assert p.play(0u64) is .Ok(_)
+        assert p.pump(0u64, .None).frames_sent == 1u64
+        assert p.begin_crossfade(AudioSourceSpec.OpusFrames { frames: in_frames }, 40u64) is .Ok(_)
+        TestSinkCtl.set_backpressure_every(2u64)
+        let blocked = p.pump(20u64, .None)
+        assert blocked.frames_sent == 0u64 && p.in_crossfade() && p.prepared is .Some(_)
+        p.cancel_crossfade_to_next()
+        assert !p.in_crossfade() && p.prepared is .None
+        assert p.position_samples() == 960u64
+        TestSinkCtl.set_backpressure_every(0u64)
+        let done = p.pump(20u64, .None)
+        assert done.state == PlaybackState.Completed && done.frames_sent == 1u64
+        assert TestSinkCtl.payload_count() == 2u64
+        let .Ok(stale_check) = test_audio_decode(TestSinkCtl.payload_at(1u64).view_of(), 960u32) else { assert false; return }
+        assert stale_check[0u64] == 8000i16 && stale_check[1u64] == 8000i16
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+    }
+}
+
 test "v0.21 streaming sample-accurate scheduling avoids fractional frame drift" {
     provide { std.sys.MemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
         TestSinkCtl.reset()

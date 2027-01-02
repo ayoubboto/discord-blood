@@ -1,13 +1,58 @@
-## v0.20.0-preview release verification (Windows x86-64, Blood 0.0.30, offline)
+## v0.21.0-preview release-candidate verification (Windows x86-64, Blood 0.0.30, offline)
 
-> **Status:** `v0.20.0-preview` is published as the current GitHub pre-release on Blood 0.0.30. The previous published `v0.19.0-preview` and `v0.18.0-preview` pre-releases remain on Blood 0.0.30; the sections below remain the preserved published evidence for those releases.
+> **Status:** `v0.21.0-preview` is the release candidate prepared for GitHub pre-release on Blood 0.0.30 and awaits owner approval; it is not yet merged, tagged or published. The previous published `v0.20.0-preview`, `v0.19.0-preview` and `v0.18.0-preview` pre-releases remain on Blood 0.0.30; the sections below remain the preserved published evidence for those releases.
+
+| Line | Unique tests | Pure/offline | Strict native | Notes |
+| --- | --- | --- | --- | --- |
+| Published `v0.20.0-preview` (baseline) | **1100** | **1078** | **22** | 89 new pure/offline tests over the 1011-test v0.19 baseline; 87 benchmarks preserved |
+| `v0.21.0-preview` release candidate | **1133** | **1111** | **22** | **33** new pure/offline tests over the 1100-test v0.20 baseline; **0** baseline tests removed; **87** benchmarks preserved; **1133/1133 unique tests passed** = **1111/1111 pure/offline** + **22/22 strict native** |
+
+### Source inventory and accounting
+
+- **Inventory method:** listed the same CI package selectors and reconciled direct `test` declarations on the release tree: **1111 pure/offline + 22 strict native = 1133 unique tests**. The 33 new pure/offline tests cover streaming Ogg boundary repack/seek/cleanup, sample-accurate scheduling/gapless transitions, processing/crossfade paths, metadata extraction, bounded `AudioSourceProvider` handles/custom forwarding, playlists/queue persistence/restore authorization/search/history/shuffle/settings/inactivity/diagnostics, runtime overlap capacity, and release stress/cleanup cycles. No baseline tests were removed.
+- **Accurate result statement:** all **1133/1133 unique workspace tests passed** on the release tree under Blood 0.0.30 on Windows x86-64: **1111/1111 pure/offline** + **22/22 strict native**. Strict native execution used hash-verified official libdave 1.3.0 and libopus 1.6.1 (providers remain ignored local dependencies and are not committed or bundled) plus FFmpeg 9.0.1.
+- **Per-package source declarations:** `apps/bdiscord` **900 pure**, `apps/bdiscord-voice` **148 pure** (+33 over v0.20's 115), `apps/hello` **17 pure**, `examples/music-bot` **7 pure**, `examples/music-bot-production` **27 pure + 1 strict native**, `examples/m52-help` **1 pure**, voice examples **6 pure** (commands 2, runtime 2, recovery 1, audio 1), provider packages **5 pure + 21 strict native** (`bdiscord-voice-dave` 1 pure + 6 native, `bdiscord-voice-opus` 2 pure + 8 native, `bdiscord-voice-ffmpeg` 1 pure + 1 native, `bdiscord-voice-interop` 1 pure + 1 native, `bdiscord-voice-workload` 5 native). **`examples/music-bot-core` contains zero direct test declarations**; all other apps/examples packages also contain zero direct test declarations. Totals: **1111 pure + 22 strict native = 1133 unique tests**.
+- **Isolated standalone bot accounting:** the isolated private standalone bot copy used for this verification contains **76** bot-owned tests; all **76/76** passed with check ok, 0 lint findings, build and offline demo exit 0. Earlier release records describing a 67-test copy are preserved as historical; the copy's private source is not included in release archives.
+
+### Release verification (Windows x86-64, Blood 0.0.30)
+
+| Check | Result |
+| --- | --- |
+| Toolchain | Official Blood 0.0.30 Windows x86-64 archive verified; `blood --version` = `blood 0.0.30 (#29ac5249, store vintage #0a10e4f8)` |
+| Workspace check / lint | Full **38-package** `blood check` ok; `blood lint` **0 findings**; `package.lock` unchanged official `.Blood` packages at `c28f09053cb2` (Blood 0.0.30) |
+| Pure/offline lane (`--engine native --skip-tag native`) | **1111/1111 passing** (`listed=0 picked=1111 executed=1111 passed=1111 failed=0 skipped=0 refused=0`) |
+| Strict native lane (`--tag native`) | **22/22 passed** (`listed=0 picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0`): libdave 6, libopus 8, FFmpeg 1, interop 1, workload 5, production 1; official libdave 1.3.0 SHA-256 `1764d01a717acc27e6f89d168b26674289999b36ff4690fd963e8c4acf84602e` (x64, 1,921,024 bytes) and official libopus 1.6.1 SHA-256 `00fdbcf1b0397c0c56d92cda3df15e84f89644cdb777be75c9858c543b83b4be` (x64, 532,480 bytes) verified; FFmpeg 9.0.1 on PATH; cleanup assertions passed |
+| Benchmarks | **87/87 available** (`ok=true`; 57 core + 30 voice/DAVE/audio/music; single-sample availability run `--samples 1 --min-ms 1 --json`). Same-host measured comparison against `v0.20.0-preview` commit `f603192` (`--samples 3 --min-ms 20 --json`, 87/87 compared): median per-benchmark delta **-0.03%** (43 faster / 44 slower; host variance, no speedup claim), allocations unchanged 84/87, expected increases in 3 music snapshot/diagnostics/shuffle benchmarks (`bench_music_queue_shuffle_move`, `bench_music_snapshot_json`, `bench_voice_music_runtime_diagnostics_json`) from new fields; `bench_voice_opus_frames_track` allocations/copies unchanged with higher heap bytes per iteration |
+| CLI / showcase / simulator | `blood build --dev apps/bdiscord-cli` and `apps/hello` pass; `bdiscord --version` prints `bdiscord 0.21.0`; `showcase --demo` exit 0; commands/dx/feature/management tours exit 0; music-bot simulator all 20 flags true (`media_frames=8`, `udp_packets=9`, `active_udp=0`, `active_voice=0`); OAuth2 offline tour exit 0 and outputs RFC 7636 PKCE S256 challenge/scopes; HTTP interactions example without `DISCORD_PUBLIC_KEY` exits 2 without opening a socket; `m52` `try` (explicit command), `inspect` and `doctor` pass |
+| Scaffold / deploy fixtures | `bdiscord new` dry-run and file creation validate offline; generated manifest pins `v0.21.0-preview` and README requires Blood 0.0.30 or newer for default and maps historical `v0.20.0-preview`/`v0.19.0-preview`/`v0.18.0-preview` to Blood 0.0.30 (older historical mappings and custom-tag guidance preserved); `bdiscord deploy --remote "[]"` read-only preview passes; missing `--commands-file` fails exit 2 |
+| Production preflight | **11/11 positive** under Blood 0.0.30 with `core/voice/production 0.21.0`, verified official libopus 1.6.1 and libdave 1.3.0; missing expected commit and wrong/unavailable compiler negatives fail closed (exit 1) |
+| Fresh isolated consumers | Against a local snapshot commit tagged `v0.21.0-preview-ci` (`BLOOD_PKG_ALLOW_LOCAL=1`): core **6** deps, check/lint, pure **1/1**, build, run exits 2 `Set DISCORD_BOT_TOKEN`; voice **7** deps, check/lint, pure **1/1**, build, run `voice-consumer-ok=true valid=true`; legacy manual `Command` trait consumer (only `command_spec`/`from_context`) **6** deps, check/lint, pure **1/1**, build, run `legacy-command-ok=true`; Opus/DAVE/FFmpeg **8** deps each, check/lint, native/pure **1/1** each, build, run: Opus `available=true integrity=true version=1.6.1 active=0`, DAVE `available=true integrity=true protocol=1 active=0` (native logs discarded), FFmpeg `available=true missing_fail_closed=true` |
+| Isolated standalone bot | Isolated private checkout **76/76** bot-owned pure tests, check ok, 0 lint findings, build and offline demo exit 0 in an isolated temporary copy (private source not included in public release); original bot files untouched |
+| Stress and cleanup regressions | `apps/bdiscord-voice/release_v021_tests.blood`: 6-guild overlapping playback stress (≤4 codec contexts per guild, 12 tracks started/ended, all completed, clean shutdown with 0 active/opened=closed) and 10 repeated playback/seek/skip/stop cycles plus 10 streaming cancellation cycles (0 leaked codec contexts); focused processing/crossfade/seek/metadata/queue tests passed |
+| Documentation / hygiene | Markdown UTF-8 and relative link/asset validation pass; badge SVG/XML parse and benchmark JSON parse; `scripts/blood-badge.mjs --check` preserves approved red Blood 0.0.30 badge; no tracked credentials, private identifiers, personal paths or binaries; public archives exclude private tooling, credentials and provider binaries |
+| Archives | `tools/package-public.ps1 -Version 0.21.0-preview` built source zip/tar.gz; Windows x86-64 archive includes `bdiscord.exe` reporting `bdiscord 0.21.0`, `showcase.exe --demo` exit 0, source workspace, docs, examples, licenses and `PACKAGE-README.txt`; fresh extraction check/lint/build/smoke and SHA-256 checksum verification pass |
+| Live Discord / OAuth2 / endpoints | **No live Discord, OAuth2, webhook-registration, URL-registration or endpoint-delivery operation** was performed under Blood 0.0.29 or Blood 0.0.30; historical live evidence remains M7-B (Blood 0.0.26) and M7-C Phase C (Blood 0.0.28) only |
+
+### Release changes
+
+- **Version alignment:** release-facing `bdiscord`, CLI, showcase, core/voice benchmark packages, optional voice/audio/music packages and applicable release-facing examples (`examples/music-bot*`, `examples/voice-*`) are `0.21.0`; independent helper/demo/benchmark manifests retain `0.1.0`; `apps/bdiscord/main.blood` `VERSION_TRIPLE = "0.21.0"`; production preflight expects `0.21.0`; `bdiscord new` defaults to `v0.21.0-preview` with Blood 0.0.30 or newer for default and Blood 0.0.30 for historical `v0.20.0-preview`/`v0.19.0-preview`/`v0.18.0-preview`; `tools/package-public.ps1` defaults to `0.21.0-preview`; CI consumer tag is `v0.21.0-preview-ci`; README version badge is `version-v0.21.0-preview.svg` and test badge is `offline-tests-1111.svg` (1111/1111 pure/offline passing, alt text records 1133/1133 unique tests passed including 22 strict native); approved README design/logo/red Blood badge/assets preserved.
+- **Feature coverage:** 33 new regression tests and accompanying feature guides cover streaming Ogg boundary repack/seek/gapless scheduling, processing/crossfade paths, metadata extraction and source-provider bounds, bounded music playlists/persistence/restore authorization/search/history/shuffle/settings/inactivity/diagnostics, runtime overlap capacity and release stress/cleanup cycles. Review corrections F1–F10 and three non-blocking hardening items (dynamic overlap capacity/transactional settings, prepared mixed-frame clearing, limiter stats merge) are covered by focused regressions. Existing tests and APIs remain preserved.
+- **Scope boundaries:** processing and overlapping crossfade are disabled by default and existing fast paths are preserved; queue persistence is explicit/opt-in and restore requires authorization; metadata extraction is local/in-memory only, timeout/cancellation is cooperative, and FFmpeg/ffprobe probing is optional/unbundled; no five-silence-frame playback-break transmission, external HTTP(S)/SSRF provider, DAVE send-boundary changes or inbound audio receive/recording is added; core v0.20 runtime/shared-coordination limits remain.
+- **Documentation:** added [release-notes-0.21.0-preview.md](release-notes-0.21.0-preview.md) and badges `version-v0.21.0-preview.svg`/`offline-tests-1111.svg`; updated README, CHANGELOG, INSTALL, MIGRATION, API, COMPATIBILITY, PLATFORM-SUPPORT, PERFORMANCE, QUICKSTART, index, ROADMAP, V1-BACKLOG, SECURITY, CONTRIBUTING, THREAT-MODEL, voice/music/source guides, examples and release artifacts without redesigning the README.
+- **Artifacts:** `discord-blood-0.21.0-preview-source.zip`/`.tar.gz`, `discord-blood-0.21.0-preview-windows-x86_64.zip`, `SHA256SUMS` and `SHA256SUMS.txt` built from the final release commit outside temporary directories; fresh extraction passed check/lint/build/smoke and checksum verification before publication.
+
+---
+
+## v0.20.0-preview release verification (Windows x86-64, Blood 0.0.30, offline; preserved historical evidence)
+
+> **Status:** `v0.20.0-preview` is the previous published GitHub pre-release on Blood 0.0.30. The previous published `v0.19.0-preview` and `v0.18.0-preview` pre-releases remain on Blood 0.0.30; the sections below remain the preserved published evidence for those releases.
 
 | Line | Unique tests | Pure/offline | Strict native | Notes |
 | --- | --- | --- | --- | --- |
 | Previous published `v0.19.0-preview` (baseline) | **1011** | **989** | **22** | 56 new pure/offline tests over the 955-test v0.18 baseline; 87 benchmarks preserved |
 | Published `v0.20.0-preview` | **1100** | **1078** | **22** | **89** new pure/offline tests over the 1011-test v0.19 baseline; **0** baseline tests removed; **87** benchmarks preserved; **1100/1100 unique tests passed** = **1078/1078 pure/offline** + **22/22 strict native** |
 
-### Source inventory and accounting
+### Source inventory and accounting (v0.20.0-preview historical)
 
 - **Inventory method:** listed the same CI package selectors and reconciled direct `test` declarations on the release tree: **1078 pure/offline + 22 strict native = 1100 unique tests**. The 89 new pure/offline tests cover Gateway reliability/failure classification and outbound pacing, advanced sharding health/lifecycle and graceful shutdown accounting, controlled pure and effectful rolling restarts with readiness/budget/worker cleanup, cache eviction policies and queue accounting, bounded handler queues/workers and slow-handler metrics, opt-in session recovery, unified runtime diagnostics, shared-state leases/fencing/IDENTIFY/rolling issuance, shared runtime safe-until/renewal/issuance gates and shared rate-limit reservation/reconciliation/retry/fault behavior. No baseline tests were removed.
 - **Accurate result statement:** all **1100/1100 unique workspace tests passed** on the release tree under Blood 0.0.30 on Windows x86-64: **1078/1078 pure/offline** + **22/22 strict native**. Strict native execution used an isolated temporary copy with hash-verified official libdave 1.3.0 and libopus 1.6.1 (providers remain ignored local dependencies and are not committed or bundled) plus FFmpeg 9.0.1.
@@ -149,7 +194,7 @@
 
 ### Offline verification (no credentials)
 
-Run from the workspace root with Blood 0.0.30 (for the published `v0.20.0-preview` or previous published `v0.19.0-preview`/`v0.18.0-preview`; `v0.17.0-preview` requires Blood 0.0.29) and a native linker toolchain:
+Run from the workspace root with Blood 0.0.30 (for the `v0.21.0-preview` release candidate or previous published `v0.20.0-preview`/`v0.19.0-preview`/`v0.18.0-preview`; `v0.17.0-preview` requires Blood 0.0.29) and a native linker toolchain:
 
 ```sh
 blood check apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-bench
@@ -186,7 +231,7 @@ This is the **historical v0.17.0-preview release verification record** on releas
 `feat/voice-audio-0.17.0`, based on `develop/0.17.0` at `8ce1147deb8089b308d81c9fe77462048d684e0b` and
 cleanly merged with `origin/main` (`b346894aba08133944fa62a6eaaf44ca5bde6a47`) at `4f0edd6`.
 Release preparation aligns core SDK/CLI/showcase/core-benchmark and optional voice/audio/music
-package versions to `0.17.0`; `v0.17.0-preview` is published as the current GitHub pre-release.
+package versions to `0.17.0`; `v0.17.0-preview` was published as the GitHub pre-release at that checkpoint.
 Cross-reference: [release-notes-0.17.0-preview.md](release-notes-0.17.0-preview.md).
 Local rollback branch `rollback/develop-0.17.0-blood-0.0.28` preserves `8ce1147`; `develop/0.17.0`
 remains at `8ce1147`. The previous `v0.16.0-preview` release remains on Blood

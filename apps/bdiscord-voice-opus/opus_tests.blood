@@ -347,7 +347,7 @@ test "libopus Ogg accurate decode reads files and fails closed on missing file c
 }
 
 @tag("native")
-test "libopus partial-trim Ogg track volume repacks and streaming partial volume fails closed" {
+test "libopus partial-trim Ogg track volume repacks and streaming partial volume completes" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, LibOpusShim } {
         let cfg = official_config()
         provide { LibOpus.Live(cfg), bdiscord_voice.AudioSink.Null, bdiscord_voice.AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
@@ -360,7 +360,8 @@ test "libopus partial-trim Ogg track volume repacks and streaming partial volume
             let .Ok(handle) = bdiscord_voice.AudioCodecContexts.contexts_open() else { assert false; return }
             assert track.apply_volume_with_context(0.5f32, handle) is .Ok(_)
             assert !track.metadata_only_trim && track.frame_trim_starts.len() == 0u64 && track.leading_frames.len() == 0u64
-            assert track.total_samples == track.frames.len() * 960u64 && track.frames.len() >= 2u64
+            // Playable duration is 1600 - 312 pre-skip = 1288 samples; repacking keeps exact metadata.
+            assert track.total_samples == 1288u64 && track.frames.len() >= 2u64
             bdiscord_voice.AudioCodecContexts.contexts_close(handle)
 
             let player = bdiscord_voice.AudioPlayer.new(bdiscord_voice.AudioPlayerConfig { volume: 0.5f32, max_frames_per_pump: 4u64 })
@@ -373,16 +374,20 @@ test "libopus partial-trim Ogg track volume repacks and streaming partial volume
             assert done.state == bdiscord_voice.PlaybackState.Completed && player.metrics().frames_played >= 2u64
             player.destroy(40u64)
 
-            // Streaming partial-trim Ogg volume conversion fails closed with UnsupportedFormat.
+            // Streaming partial-trim Ogg volume conversion repacks exact playable PCM and completes.
             std.test.with_temp_dir("bdiscord-opus-ogg-vol-", |dir| {
                 let path = "${dir}/partial.ogg"
                 std.sys.Fs.write(path, ogg.clone()) catch { std.sys.IoError { .. } => { assert false; return } }
                 let sp = bdiscord_voice.StreamingAudioPlayer.new(bdiscord_voice.AudioPlayerConfig { volume: 0.5f32, max_frames_per_pump: 1u64 })
                 assert sp.load_source(bdiscord_voice.AudioSourceSpec.ogg_opus_file(path)) is .Ok(_)
+                assert sp.duration_ms() == 27u64 && sp.info().total_samples == 1288u64
                 assert sp.play(0u64) is .Ok(_)
-                let failed = sp.pump(0u64, .None)
-                assert failed.state == bdiscord_voice.PlaybackState.Failed && sp.metrics().frames_dropped >= 1u64
-                assert !sp.loaded()
+                let first = sp.pump(0u64, .None)
+                assert first.frames_sent == 1u64 && sp.metrics().frames_dropped == 0u64
+                let done_stream = sp.pump(20u64, .None)
+                assert done_stream.state == bdiscord_voice.PlaybackState.Completed && done_stream.frames_sent == 1u64
+                assert sp.position_samples() == 1288u64 && sp.metrics().frames_played == 2u64
+                assert sp.metrics().frames_dropped == 0u64 && !sp.loaded()
                 let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => { assert false } }
             })?;
             let info = LibOpusDiagnostics.info()

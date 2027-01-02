@@ -5,7 +5,7 @@
 /// with bounded output/time and fails closed when the program is missing or decoding fails.
 Package {
     name: "bdiscord_voice_ffmpeg"
-    version: "0.20.0"
+    version: "0.21.0"
     src: "."
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [

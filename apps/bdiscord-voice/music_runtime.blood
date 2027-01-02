@@ -45,8 +45,12 @@ pub fn music_effective_max_players_for_contexts(configured: u64, contexts_capaci
 
 /// Provider-aware limit honoring opt-in overlapping crossfade context budget (4 contexts vs 2).
 pub fn music_effective_max_players_for_config(configured: u64, contexts_capacity: u64, player: MusicPlayerConfig) -> u64 {
-    let overlap = player.processing.enabled && player.processing.overlap_crossfade && player.processing.crossfade_ms > 0u64
-    let worst = if overlap { MUSIC_PLAYER_OVERLAP_WORST_CASE_CONTEXTS } else { MUSIC_PLAYER_WORST_CASE_CONTEXTS }
+    let worst = if audio_processing_overlap_active(player.processing) { MUSIC_PLAYER_OVERLAP_WORST_CASE_CONTEXTS } else { MUSIC_PLAYER_WORST_CASE_CONTEXTS }
+    music_effective_max_players_for_contexts(configured, contexts_capacity, worst)
+}
+
+pub fn music_effective_max_players_for_overlap(configured: u64, contexts_capacity: u64, overlap_active: bool) -> u64 {
+    let worst = if overlap_active { MUSIC_PLAYER_OVERLAP_WORST_CASE_CONTEXTS } else { MUSIC_PLAYER_WORST_CASE_CONTEXTS }
     music_effective_max_players_for_contexts(configured, contexts_capacity, worst)
 }
 
@@ -122,7 +126,22 @@ pub service MusicRuntime {
 priv struct MusicRuntimeState {
     manager: VoiceManager,
     players: PlayerManager,
+    configured_max_players: u64 = DEFAULT_MAX_MUSIC_PLAYERS,
     closed: bool = false,
+}
+
+/// Re-evaluate the provider-aware player limit from the runtime's configured cap and the current
+/// overlap context budget. Called at creation, before joins/ensure_player, and after runtime
+/// processing/settings changes so enabling the opt-in overlap crossfade later cannot overcommit
+/// codec contexts. Returns Capacity if active players already exceed the new budget.
+priv fn music_runtime_recompute_limit(mut s: MusicRuntimeState) -> Result<(), PlayerError> needs { AudioCodecContexts } {
+    let effective = music_effective_max_players_for_overlap(
+        s.configured_max_players,
+        AudioCodecContexts.contexts_capacity(),
+        s.players.overlap_processing_active(),
+    )
+    if s.players.player_count() > effective { return .Err(.Capacity) }
+    s.players.set_max_players_limit(effective)
 }
 
 priv fn music_map_voice_error(e: VoiceError) -> PlayerError {
@@ -137,7 +156,7 @@ priv fn music_map_voice_error(e: VoiceError) -> PlayerError {
 
 priv fn music_runtime_shutdown_state(move state: std.sync.Mutex<MusicRuntimeState>) needs { VoiceTransport, VoiceUdp, DaveProvider, AudioStreamProvider, AudioCodecContexts } {
     let inner = std.sync.Mutex.into_inner(move state)
-    let MusicRuntimeState { manager, players, closed: _closed } = move inner
+    let MusicRuntimeState { manager, players, configured_max_players: _configured_max_players, closed: _closed } = move inner
     let players_mut = players
     players_mut.shutdown(0u64)
     let _ = VoiceManager.shutdown_with_dave(move manager, 0u64)
@@ -149,6 +168,7 @@ priv fn music_runtime_state_new(move manager: VoiceManager, config: MusicRuntime
     std.sync.Mutex.new(MusicRuntimeState {
         manager: move manager,
         players: PlayerManager.new_with_limit(validated.player, effective_max),
+        configured_max_players: validated.max_players,
     })
 }
 
@@ -164,6 +184,7 @@ pub layer MusicRuntime.Live(move manager: VoiceManager, config: MusicRuntimeConf
                 .None => false,
             }
             if cancelled { return .Err(.Cancelled) }
+            if music_runtime_recompute_limit(mut s) is .Err(_) { return .Err(.Capacity) }
             let had_session = VoiceManager.status(s.manager, guild_id) is .Some(_)
             if !s.players.has_player(guild_id) && s.players.player_count() >= s.players.max_players() {
                 return .Err(.Capacity)
@@ -212,6 +233,7 @@ pub layer MusicRuntime.Live(move manager: VoiceManager, config: MusicRuntimeConf
     fn ensure_player(guild_id: str) -> Result<(), PlayerError> {
         std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
             if s.closed { return .Err(.InvalidState) }
+            music_runtime_recompute_limit(mut s)?
             s.players.ensure_player(guild_id)
         })
     }
@@ -372,7 +394,17 @@ pub layer MusicRuntime.Live(move manager: VoiceManager, config: MusicRuntimeConf
     fn set_processing(guild_id: str, config: AudioProcessingConfig) -> Result<(), PlayerError> {
         std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
             if s.closed { return .Err(.InvalidState) }
-            s.players.set_processing(guild_id, config)
+            let .Some(previous) = s.players.processing_config(guild_id) else { return .Err(.NotFound) }
+            let result = s.players.set_processing(guild_id, config)
+            if result is .Err(e) { return .Err(e) }
+            if music_runtime_recompute_limit(mut s) is .Err(_) {
+                // Roll back the processing change if enabling overlap would overcommit the
+                // provider's explicit codec-context budget for the active players.
+                let _ = s.players.set_processing(guild_id, previous)
+                let _ = music_runtime_recompute_limit(mut s)
+                return .Err(.Capacity)
+            }
+            .Ok(())
         })
     }
 
@@ -385,7 +417,15 @@ pub layer MusicRuntime.Live(move manager: VoiceManager, config: MusicRuntimeConf
     fn set_guild_settings(guild_id: str, settings: GuildPlayerSettings) -> Result<(), PlayerError> {
         std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
             if s.closed { return .Err(.InvalidState) }
-            s.players.set_guild_settings(guild_id, settings)
+            GuildPlayerSettings.validate(settings)?
+            let overlap_prospective = audio_processing_overlap_active(settings.processing)
+                || s.players.overlap_processing_active_excluding(guild_id)
+            let effective_prospective = music_effective_max_players_for_overlap(
+                s.configured_max_players, AudioCodecContexts.contexts_capacity(), overlap_prospective)
+            if s.players.player_count() > effective_prospective { return .Err(.Capacity) }
+            let result = s.players.set_guild_settings(guild_id, settings)
+            if result is .Err(e) { return .Err(e) }
+            music_runtime_recompute_limit(mut s)
         })
     }
 

@@ -53,6 +53,10 @@ priv struct CrossfadeState {
     fade_position_samples: u64 = 0u64,
     out_total_samples: u64 = 0u64,
     fading_out: bool = false,
+    /// Mixed-frame clipping/limiting counters retained until the incoming lane is promoted so
+    /// they can be merged into the promoted processor statistics.
+    mix_peak_limited_samples: u64 = 0u64,
+    mix_clipped_samples: u64 = 0u64,
 }
 
 pub struct StreamingAudioPlayer {
@@ -581,7 +585,15 @@ pub fn StreamingAudioPlayer.cancel_crossfade_to_next(mut p: StreamingAudioPlayer
 
 priv fn stream_player_finish_crossfade(mut p: StreamingAudioPlayer) needs { AudioStreamProvider, AudioCodecContexts } {
     if !p.xfade.active { return }
+    // Discard any prepared mixed frame that has not been accepted; it belongs to the outgoing
+    // crossfade context and must not be delivered after promotion.
+    let old_prepared = std.mem.take(mut p.prepared)
+    match old_prepared { .Some(_) => (), .None => () }
+    let mix_limited = p.xfade.mix_peak_limited_samples
+    let mix_clipped = p.xfade.mix_clipped_samples
     let lane = std.mem.replace(mut p.xfade.next, CrossfadeLane {})
+    lane.processor.stats.peak_limited_samples += mix_limited
+    lane.processor.stats.clipped_samples += mix_clipped
     let old_stream = std.mem.take(mut p.stream)
     match old_stream {
         .Some(h) => AudioStreamProvider.close(h),
@@ -640,8 +652,8 @@ priv fn stream_crossfade_prepare_frame(mut p: StreamingAudioPlayer, context: u64
             let sum = a * gain_out + b * gain_in
             let (v, limited, clipped) = audio_mix_limit_sample(sum, clip_prevent)
             mixed[at] = v
-            if limited { p.processor.stats.peak_limited_samples += 1u64 }
-            if clipped { p.processor.stats.clipped_samples += 1u64 }
+            if limited { p.xfade.mix_peak_limited_samples += 1u64 }
+            if clipped { p.xfade.mix_clipped_samples += 1u64 }
         }
     }
     p.xfade.fade_position_samples += chunk
