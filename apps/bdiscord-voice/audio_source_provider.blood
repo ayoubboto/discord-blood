@@ -258,24 +258,47 @@ pub layer AudioSourceProvider.Local(config: AudioSourceProviderConfig): AudioSou
 }
 
 /// Bounded end-to-end source read through the provider seam: opens with timeout/cancellation,
-/// extracts metadata, pulls at most max_frames frames and always closes the handle on every exit.
+/// derives metadata (for custom providers from `stream_info` when the layer has no local
+/// metadata extractor), pulls at most max_frames frames and always closes the handle on every
+/// exit. Timeout/cancellation on the underlying provider calls are cooperative: checked before
+/// and after each call (and between metadata file chunks), not preemptively mid-call.
 pub fn audio_source_read_bounded(move spec: AudioSourceSpec, config: AudioSourceProviderConfig, metadata_config: AudioMetadataConfig, max_frames: u64, cancel: Option<std.tasks.CancelToken>) -> Result<AudioSourceReadSummary, PlaybackError> needs { AudioSourceProvider, std.tasks.Tasks } {
     AudioSourceProviderConfig.validate(config)?
     AudioMetadataConfig.validate(metadata_config)?
     if cancel is .Some(t) {
         if t.is_cancelled() { return .Err(.Cancelled) }
     }
-    let metadata = AudioSourceProvider.metadata(move spec.clone(), metadata_config, cancel)?
     let options = AudioSourceOpenOptions { timeout_ms: config.timeout_ms, max_frames_per_read: config.max_frames_per_read }
-    let handle = match AudioSourceProvider.open(move spec, options, cancel) {
+    let handle = match AudioSourceProvider.open(move spec.clone(), options, cancel) {
         .Ok(h) => h,
         .Err(e) => return .Err(e),
     }
-    let summary = AudioSourceReadSummary { metadata, seekable: false }
+    let summary = AudioSourceReadSummary { seekable: false }
     let failed: Option<PlaybackError> = .None
+    let is_custom = spec is .Custom { .. }
+    if is_custom {
+        // Custom provider metadata is provider-owned: prefer an explicit provider metadata
+        // result, otherwise derive it from the opened stream info after open.
+        match AudioSourceProvider.metadata(move spec.clone(), metadata_config, cancel) {
+            .Ok(m) => { summary.metadata = m },
+            .Err(e) => {
+                if e is .UnsupportedFormat {
+                    match AudioSourceProvider.stream_info(handle, cancel) {
+                        .Ok(info) => { summary.metadata = AudioMetadata.from_stream_info(info) },
+                        .Err(e2) => { failed = .Some(e2) },
+                    }
+                } else { failed = .Some(e) }
+            },
+        }
+    } else {
+        match AudioSourceProvider.metadata(move spec.clone(), metadata_config, cancel) {
+            .Ok(m) => { summary.metadata = m },
+            .Err(e) => { failed = .Some(e) },
+        }
+    }
     let ended = false
     let guard = 0u64
-    while !ended && summary.frames_read < max_frames && guard < 100_000u64 && failed is .None {
+    while failed is .None && !ended && summary.frames_read < max_frames && guard < 100_000u64 {
         let remaining = max_frames - summary.frames_read
         let want = if remaining < config.max_frames_per_read { remaining } else { config.max_frames_per_read }
         match AudioSourceProvider.next_frames(handle, want, cancel) {
@@ -293,9 +316,11 @@ pub fn audio_source_read_bounded(move spec: AudioSourceSpec, config: AudioSource
         }
         guard += 1u64
     }
-    match AudioSourceProvider.stream_info(handle, cancel) {
-        .Ok(info) => { summary.seekable = info.seekable },
-        .Err(e) => { if failed is .None { failed = .Some(e) } },
+    if failed is .None {
+        match AudioSourceProvider.stream_info(handle, cancel) {
+            .Ok(info) => { summary.seekable = info.seekable },
+            .Err(e) => { failed = .Some(e) },
+        }
     }
     AudioSourceProvider.close(handle)
     match failed {

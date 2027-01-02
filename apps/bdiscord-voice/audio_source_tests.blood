@@ -107,6 +107,19 @@ test "v0.21 audio metadata extraction for synthetic PCM WAV Ogg Opus tags and fr
     let wav = wav_pcm16(48000u32, 2u16, stream_test_pcm_frames(4800u64))
     let .Ok(mw) = extract_audio_metadata_memory(cfg, AudioSourceSpec.WavBytes { bytes: wav.clone() }, .None) else { assert false; return }
     assert mw.source_kind == "wav" && mw.codec == "pcm_s16" && mw.duration_ms == 100u64 && mw.sample_rate == 48000u32 && mw.source_sample_rate == 48000u32 && mw.channels == 2u16 && mw.bits_per_sample == 16u16 && mw.size_bytes == wav.len()
+    // F10: WAV metadata reports the actual PCM bit-depth family.
+    let wav24 = build_wav(1u16, 2u16, 48000u32, 24u16, Vec.filled(600u64, 1u8), false)
+    let .Ok(m24) = extract_audio_metadata_memory(cfg, AudioSourceSpec.WavBytes { bytes: wav24 }, .None) else { assert false; return }
+    assert m24.codec == "pcm_s24" && m24.bits_per_sample == 24u16 && m24.total_samples == 100u64
+    let wav32 = build_wav(1u16, 2u16, 48000u32, 32u16, Vec.filled(800u64, 1u8), false)
+    let .Ok(m32) = extract_audio_metadata_memory(cfg, AudioSourceSpec.WavBytes { bytes: wav32 }, .None) else { assert false; return }
+    assert m32.codec == "pcm_s32" && m32.bits_per_sample == 32u16 && m32.total_samples == 100u64
+    let wav8 = build_wav(1u16, 2u16, 48000u32, 8u16, Vec.filled(200u64, 128u8), false)
+    let .Ok(m8) = extract_audio_metadata_memory(cfg, AudioSourceSpec.WavBytes { bytes: wav8 }, .None) else { assert false; return }
+    assert m8.codec == "pcm_u8" && m8.bits_per_sample == 8u16
+    let wavf = build_wav(3u16, 2u16, 48000u32, 32u16, Vec.filled(800u64, 0u8), false)
+    let .Ok(mf32) = extract_audio_metadata_memory(cfg, AudioSourceSpec.WavBytes { bytes: wavf }, .None) else { assert false; return }
+    assert mf32.codec == "pcm_f32" && mf32.bits_per_sample == 32u16
 
     let ogg = src_tagged_ogg()
     assert is_local_audio_path("fixture.wav") && !is_local_audio_path("http://example.invalid/a.wav") && !is_local_audio_path("file:fixture.wav") && !is_local_audio_path("-i") && !is_local_audio_path("concat:a|b")
@@ -137,13 +150,20 @@ test "v0.21 metadata local files cancellation bounds and stream info integration
         let cfg = AudioMetadataConfig.default()
         let wav = wav_pcm16(48000u32, 2u16, stream_test_pcm_frames(9600u64))
         let ogg = src_tagged_ogg()
+        let big_wav = wav_pcm16(48000u32, 2u16, stream_test_pcm_frames(100_000u64))
+        assert big_wav.len() > 262_144u64
         std.test.with_temp_dir("bdiscord-source-meta-", |dir| {
             let wav_path = "${dir}/fixture.wav"
             let ogg_path = "${dir}/tagged.ogg"
+            let big_path = "${dir}/chunked.wav"
             std.sys.Fs.write(wav_path, wav.clone()) catch { std.sys.IoError { .. } => { assert false; return } }
             std.sys.Fs.write(ogg_path, ogg.clone()) catch { std.sys.IoError { .. } => { assert false; return } }
+            std.sys.Fs.write(big_path, big_wav) catch { std.sys.IoError { .. } => { assert false; return } }
             let .Ok(mw) = extract_audio_metadata(cfg, AudioSourceSpec.wav_file(wav_path), .None) else { assert false; return }
             assert mw.source_kind == "wav_file" && mw.duration_ms == 200u64 && mw.channels == 2u16 && mw.seekable
+            // F9: multi-chunk local read works and descriptor cleanup is intact.
+            let .Ok(mbig) = extract_audio_metadata(cfg, AudioSourceSpec.wav_file(big_path), .None) else { assert false; return }
+            assert mbig.source_kind == "wav_file" && mbig.total_samples == 100_000u64 && mbig.duration_ms == 2083u64
             let .Ok(mo) = extract_audio_metadata(cfg, AudioSourceSpec.ogg_opus_file(ogg_path), .None) else { assert false; return }
             assert mo.source_kind == "ogg_opus_file" && mo.title == "Tagged Track" && mo.duration_ms == 34u64 && mo.seekable && mo.size_bytes == ogg.len()
             assert extract_audio_metadata(cfg, AudioSourceSpec.wav_file("${dir}/missing.wav"), .None) is .Err(PlaybackError.Io)
@@ -171,6 +191,7 @@ test "v0.21 metadata local files cancellation bounds and stream info integration
             let _ = sp.stop(0u64)
             let _ = std.sys.Fs.remove(wav_path) catch { std.sys.IoError { .. } => { assert false } }
             let _ = std.sys.Fs.remove(ogg_path) catch { std.sys.IoError { .. } => { assert false } }
+            let _ = std.sys.Fs.remove(big_path) catch { std.sys.IoError { .. } => { assert false } }
         })?;
     }
 }
@@ -301,5 +322,13 @@ test "v0.21 extensible source provider forwards custom specs and cleans handles"
         assert AudioSourceProvider.open(AudioSourceSpec.Custom { provider: "unknown", source_id: "clip-1" }, AudioSourceOpenOptions.default(), .None) is .Err(PlaybackError.InvalidAudio)
         // Local metadata extraction remains fail-closed for application-owned custom sources.
         assert AudioSourceProvider.metadata(AudioSourceSpec.Custom { provider: "app-owned", source_id: "clip-1" }, AudioMetadataConfig.default(), .None) is .Err(PlaybackError.UnsupportedFormat)
+        // F8: bounded end-to-end helper works for custom sources by deriving metadata from
+        // stream_info after open and always closes the provider handle.
+        let cfg = AudioSourceProviderConfig { max_handles: 1u64, timeout_ms: 500u64, max_frames_per_read: 4u64, max_metadata_file_bytes: 1_048_576u64 }
+        let .Ok(summary) = audio_source_read_bounded(AudioSourceSpec.Custom { provider: "app-owned", source_id: "clip-1" }, cfg, AudioMetadataConfig.default(), 4u64, .None) else { assert false; return }
+        assert summary.frames_read == 1u64 && summary.samples_read == 960u64 && summary.bytes_read == 2u64 && summary.ended && summary.chunks == 1u64 && !summary.seekable
+        assert summary.metadata.source_kind == "custom_test" && summary.metadata.codec == "opus" && summary.metadata.total_samples == 960u64 && summary.metadata.duration_ms == 20u64
+        let .Ok(h2) = AudioSourceProvider.open(AudioSourceSpec.Custom { provider: "app-owned", source_id: "clip-1" }, AudioSourceOpenOptions.default(), .None) else { assert false; return }
+        AudioSourceProvider.close(h2)
     }
 }

@@ -29,6 +29,20 @@ consolidated diagnostics. Existing queue/player APIs remain source-compatible.
 - `MusicPlayer.save_queue`/`restore_queue`, `PlayerManager.save_queue`/`restore_queue`,
   `MusicQueue.restore_snapshot`, queue actions are bounded by the player's queue/history limits;
   restore is rejected while playback is active. Manager diagnostics track queue saves/restores.
+- **Restore validation and authorization:** restored `WavFile`/`OggOpusFile` paths must satisfy the
+  local-path policy (`music_local_source_path_ok`: relative or drive-rooted local paths only;
+  URLs/schemes, option-like leading dashes and control bytes are rejected). Custom-provider sources
+  are rejected by default and accepted on restore only when the provider id is explicitly listed in
+  `MusicQueuePersistenceConfig.allowed_custom_providers` and/or
+  `MusicPlayerConfig.allowed_custom_providers` (bounded to 64 clean unique ids). Invalid or tampered
+  tracks fail the decode closed with `InvalidState`.
+- Restore still never auto-plays: a non-empty restored queue sets
+  `restored_pending_authorization` and blocks `start_queued`, `resume`, `skip`, `previous` and
+  current-track start with `PlayerError.Unauthorized` until
+  `MusicPlayer.authorize_restored_queue` (or manager equivalent) revalidates every retained source
+  against the current structural/local-path/custom-provider policy. `start_queued` also rechecks
+  source policy for custom providers. `PlayerManager.restored_pending_authorization` and
+  `authorize_restored_queue` expose the gate to callers.
 
 ## Navigation, search, shuffle and repeat
 
@@ -39,8 +53,9 @@ consolidated diagnostics. Existing queue/player APIs remain source-compatible.
   `MusicPlayer.next`/`PlayerManager.next`/`MusicRuntime.next` expose explicit next navigation
   alongside skip/previous.
 - `MusicQueue.shuffle` retains the pre-shuffle order; `unshuffle` restores it while unedited, and
-  structural edits invalidate the saved order. Queue JSON/snapshot expose `shuffle_saved`; the
-  music-bot panel Shuffle button toggles Unshuffle and the History button returns recent history.
+  structural edits invalidate the saved order. `MusicQueue.json`, `PlaybackSnapshot.json` and
+  diagnostics expose `shuffle_saved`; the music-bot panel Shuffle button toggles Unshuffle and the
+  History button returns recent history.
 - Panel improvements show processing state/stats, shuffle saved state, idle state, gapless count,
   dynamic repeat label and History button; `/queue` supports optional search query.
 
@@ -69,14 +84,17 @@ consolidated diagnostics. Existing queue/player APIs remain source-compatible.
   processing/stats, timing metrics and lifetime counters with JSON.
 - `PlayerManagerDiagnostics` adds playlist count, guild settings overrides, queue save/restore
   counters, idle disconnect and inactivity disconnect counters.
-- `PlaybackSnapshot` adds shuffle_saved, idle/paused timestamps and gapless transition count.
+- `PlaybackSnapshot` adds shuffle_saved, idle/paused timestamps, gapless transition count and
+  `crossfade_transitions` (also in diagnostics JSON).
 
 ## Verification and limitations
 
 - New `music_framework_tests.blood` covers queue search/history/unshuffle, playlist management and
-  bounds, persistence encode/decode, StateBackend memory roundtrip, invalid input fail-closed,
-  manager restore/save, per-guild settings and validation, policy actions, diagnostics and paused/
-  alone inactivity disconnect cleanup. `music_tests.blood` adds gapless transition coverage.
+  bounds, persistence encode/decode, StateBackend memory roundtrip, invalid input fail-closed
+  (including tampered URL/control-character paths and unallowlisted custom providers), restore
+  authorization gate/revalidation, manager restore/save, per-guild settings and validation, policy
+  actions, diagnostics and paused/alone inactivity disconnect cleanup. `music_tests.blood` adds
+  gapless transition coverage; `audio_processing_tests.blood` adds overlapping crossfade coverage.
 - Queue persistence is explicit/opt-in; automatic save on every mutation is intentionally not
   imposed on consumers, and StateBackend single-writer limitations remain as documented by the
   core SDK. Playlists are in-memory per manager and not automatically persisted.

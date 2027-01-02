@@ -236,6 +236,50 @@ pub fn MusicTrack.source_bytes(t: MusicTrack) -> u64 {
     }
 }
 
+/// Local audio path policy shared by live tracks and restored queue snapshots: relative or
+/// drive-rooted local paths only; URLs/schemes, option-like leading dashes and control bytes are
+/// rejected. Kept independent from the optional metadata/provider layer so music framework
+/// validation has no extra dependency.
+pub fn music_local_source_path_ok(path: str) -> bool {
+    if path.len() == 0u64 || path.len() > 4096u64 { return false }
+    if path.starts_with("-") { return false }
+    if path.contains("://") { return false }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+        if b == 58u8 {
+            let drive = i == 1u64 && path.len() > 2u64 && (path.byte(2u64) == 92u8 || path.byte(2u64) == 47u8)
+            if !drive { return false }
+        }
+    }
+    true
+}
+
+priv fn music_text_clean_bounded(s: str, max_len: u64) -> bool {
+    if s.len() == 0u64 || s.len() > max_len { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+pub fn music_custom_provider_allowed(provider: str, allowed_custom_providers: Vec<str>) -> bool {
+    for allowed in allowed_custom_providers.view_of() {
+        if allowed == provider { return true }
+    }
+    false
+}
+
+/// Source policy check beyond structural validation: custom providers are accepted only when the
+/// caller explicitly allowlisted them (default reject).
+pub fn MusicTrack.source_policy_ok(t: MusicTrack, allowed_custom_providers: Vec<str>) -> bool {
+    match t.source {
+        .Custom { provider, .. } => music_custom_provider_allowed(provider, allowed_custom_providers),
+        _ => true,
+    }
+}
+
 pub fn MusicTrack.validate(t: MusicTrack) -> Result<(), PlayerError> {
     let title = t.title.trim()
     if title.len() == 0u64 || title.len() > 200u64 { return .Err(.InvalidTrack) }
@@ -254,8 +298,12 @@ pub fn MusicTrack.validate(t: MusicTrack) -> Result<(), PlayerError> {
     }
     match t.source {
         .Synthetic { frames, .. } => if frames == 0u64 || frames > STREAM_MAX_SOURCE_FRAMES { return .Err(.InvalidTrack) },
-        .WavFile { path } | .OggOpusFile { path } => if path.len() == 0u64 || path.len() > 4096u64 { return .Err(.InvalidTrack) },
-        .Custom { provider, source_id } => if provider.len() == 0u64 || source_id.len() == 0u64 { return .Err(.InvalidTrack) },
+        .WavFile { path } | .OggOpusFile { path } => {
+            if !music_local_source_path_ok(path) { return .Err(.InvalidTrack) }
+        },
+        .Custom { provider, source_id } => {
+            if !music_text_clean_bounded(provider, 128u64) || !music_text_clean_bounded(source_id, 512u64) { return .Err(.InvalidTrack) }
+        },
         .Pcm { format, samples } => {
             if format.bits_per_sample != 16u16 || format.channels == 0u16 || format.channels > 2u16 || format.sample_rate == 0u32 { return .Err(.InvalidTrack) }
             if samples.len() == 0u64 || samples.len() % format.channels.to_u64() != 0u64 { return .Err(.InvalidTrack) }

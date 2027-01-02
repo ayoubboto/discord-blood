@@ -322,9 +322,20 @@ priv fn meta_wav_from_bytes(bytes: [u8], config: AudioMetadataConfig, kind: str,
     let frame_bytes = w.channels.to_u64() * (w.bits / 8u16).to_u64()
     if frame_bytes == 0u64 || w.data_len % frame_bytes != 0u64 { return .Err(.InvalidAudio) }
     let frames = w.data_len / frame_bytes
+    let codec = if w.fmt_code == 3u16 {
+        "pcm_f32"
+    } else {
+        match w.bits {
+            8u16 => "pcm_u8",
+            16u16 => "pcm_s16",
+            24u16 => "pcm_s24",
+            32u16 => "pcm_s32",
+            _ => "pcm_s16",
+        }
+    }
     .Ok(AudioMetadata {
         source_kind: kind.clone(),
-        codec: if w.fmt_code == 3u16 { "pcm_f32" } else { "pcm_s16" },
+        codec: codec.clone(),
         duration_ms: (frames * 1000u64 + w.sample_rate.to_u64() / 2u64) / w.sample_rate.to_u64(),
         sample_rate: AUDIO_SAMPLE_RATE,
         source_sample_rate: w.sample_rate,
@@ -391,9 +402,47 @@ pub fn extract_audio_metadata_memory(config: AudioMetadataConfig, spec: AudioSou
     .Ok(meta)
 }
 
+/// Read a local file in bounded chunks, checking cooperative timeout/cancellation between
+/// chunks. Memory is capped by config.max_file_bytes; descriptor cleanup happens on every path.
+priv fn meta_read_local_file_chunks(path: str, file_len: u64, start_ns: u64, config: AudioMetadataConfig, cancel: Option<std.tasks.CancelToken>) -> Result<Vec<u8>, PlaybackError> needs { std.sys.Fs, std.tasks.Tasks } {
+    let opened: Result<std.os.Fd, PlaybackError> = try { .Ok(std.sys.Fs.open(path, .Read)?) } catch { std.sys.IoError { .. } => .Err(.Io) }
+    let .Ok(fd) = opened else { return .Err(.Io) }
+    let out: Vec<u8> = []
+    let off = 0u64
+    let failed: Option<PlaybackError> = .None
+    let max_chunk = 262_144u64
+    while off < file_len && failed is .None {
+        match meta_check_abort(start_ns, config, cancel) {
+            .Ok(_) => (),
+            .Err(e) => { failed = .Some(e) },
+        }
+        if failed is .Some(_) { break }
+        let remaining = file_len - off
+        let want = if remaining < max_chunk { remaining } else { max_chunk }
+        let buf = std.bytes.Bytes.with_capacity(want)
+        let read_res: Result<u64, PlaybackError> = try { .Ok(std.sys.Fs.read_at(fd, off, want, mut buf)?) } catch { std.sys.IoError { .. } => .Err(.Io) }
+        let .Ok(n) = read_res else { failed = .Some(.Io); break }
+        if n != want { failed = .Some(.Io); break }
+        let part = std.bytes.Bytes.into_vec(move buf)
+        if part.len() != n { failed = .Some(.Io); break }
+        for i in 0..n { out.push(part[i]) }
+        if out.len() > config.max_file_bytes { failed = .Some(.BufferFull); break }
+        off += n
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match failed {
+        .Some(e) => .Err(e),
+        .None => {
+            if out.len() == 0u64 { return .Err(.InvalidAudio) }
+            .Ok(out)
+        },
+    }
+}
+
 /// Extract metadata for any local/in-memory source supported by the built-in extractor. Local
 /// files require a local filesystem path, are bounded by config.max_file_bytes and fail closed
-/// on URLs/protocols. Cancellation and timeout are checked before and after I/O.
+/// on URLs/protocols. Local file reads are chunked and cancellation/timeout are checked between
+/// chunks (cooperative: a single OS read/write/stat call cannot be preempted mid-call).
 pub fn extract_audio_metadata(config: AudioMetadataConfig, spec: AudioSourceSpec, cancel: Option<std.tasks.CancelToken>) -> Result<AudioMetadata, PlaybackError> needs { std.sys.Fs, std.tasks.Tasks } {
     AudioMetadataConfig.validate(config)?
     let start = meta_now_ns()
@@ -405,10 +454,7 @@ pub fn extract_audio_metadata(config: AudioMetadataConfig, spec: AudioSourceSpec
             let stat = match stat_res { .Ok(s) => s, .Err(e) => return .Err(e) }
             if stat.len == 0u64 { return .Err(.InvalidAudio) }
             if stat.len > config.max_file_bytes { return .Err(.BufferFull) }
-            let read_res: Result<Vec<u8>, PlaybackError> = try { .Ok(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .Err(.Io) }
-            let bytes = match read_res { .Ok(b) => b, .Err(e) => return .Err(e) }
-            if bytes.len() == 0u64 { return .Err(.InvalidAudio) }
-            if bytes.len() > config.max_file_bytes { return .Err(.BufferFull) }
+            let bytes = meta_read_local_file_chunks(path, stat.len, start, config, cancel)?
             meta_check_abort(start, config, cancel)?
             let meta = meta_wav_from_bytes(bytes.view_of(), config, "wav_file", true)?
             meta_check_abort(start, config, cancel)?
@@ -420,10 +466,7 @@ pub fn extract_audio_metadata(config: AudioMetadataConfig, spec: AudioSourceSpec
             let stat = match stat_res { .Ok(s) => s, .Err(e) => return .Err(e) }
             if stat.len == 0u64 { return .Err(.InvalidAudio) }
             if stat.len > config.max_file_bytes { return .Err(.BufferFull) }
-            let read_res: Result<Vec<u8>, PlaybackError> = try { .Ok(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .Err(.Io) }
-            let bytes = match read_res { .Ok(b) => b, .Err(e) => return .Err(e) }
-            if bytes.len() == 0u64 { return .Err(.InvalidAudio) }
-            if bytes.len() > config.max_file_bytes { return .Err(.BufferFull) }
+            let bytes = meta_read_local_file_chunks(path, stat.len, start, config, cancel)?
             meta_check_abort(start, config, cancel)?
             let meta = meta_ogg_opus_from_bytes(bytes.view_of(), config, "ogg_opus_file", true)?
             meta_check_abort(start, config, cancel)?
