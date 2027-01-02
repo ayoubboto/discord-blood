@@ -69,10 +69,13 @@ error label. It contains no tokens, transcripts or identifiers.
   clear readiness) prevent the coordinator from starting another batch until shards recover.
 - Only the targeted shard's socket exits for an individual restart; heartbeat/session control
   for other shards continues. Existing per-shard failure retry/fatal handling is retained.
-- Before starting a replacement generation the task refreshes the shared IDENTIFY budget from
-  discovery using the existing generation-safe `refresh_gate`; fresh IDENTIFY still consumes
-  permits and respects 5100 ms per-bucket spacing. RESUME remains exempt. `acquire_identify`
-  now sleeps in short slices so it re-checks the clock cooperatively during cooldown waits.
+- Before issuing a restart batch the coordinator refreshes the shared IDENTIFY budget once from
+  discovery using the existing generation-safe `refresh_gate`; the batch's shards then start
+  replacement generations and consume fresh permits with 5100 ms per-bucket spacing. A single
+  coordinator refresh avoids concurrent per-shard gate refresh generation races that could
+  abandon a restarted shard without a replacement session; refresh failure fails closed with
+  `identify_refresh_failed`. RESUME remains exempt. `acquire_identify` now sleeps in short
+  slices so it re-checks the clock cooperatively during cooldown waits.
 - Pre-cancelled controls stop before opening sockets; external cancellation during rolling
   stops shard tasks with bounded shutdown and reports `cancelled`. Operation timeout or
   readiness failure stops the control and reports `timed_out`/`failed` with an error label.
@@ -89,14 +92,23 @@ readiness timeout calculations, RunControl per-shard restart/readiness isolation
 readiness gating, a two-shard controlled rolling restart with readiness confirmation and budget
 refresh/generation accounting, default readiness with narrow concurrency, delayed initial
 readiness with stagger/drain and rolling-phase operation timeout checks, disconnect readiness
-clearing, readiness timeout fail-closed behavior and pre-cancelled control. A test transport
-advances simulated time deterministically without opening sockets.
+clearing, readiness timeout fail-closed behavior and pre-cancelled control. It also covers a
+four-shard `batch_size = 2`, `max_unavailable = 2` rolling restart with constrained
+`max_concurrency = 2`, verifying every targeted shard restarts exactly once, readiness is
+re-established, availability stays bounded, per-shard IDENTIFY counts are exact and the batch
+budget refresh/generation accounting is consistent. A test transport advances simulated time
+deterministically without opening sockets.
 
 `rolling_effectful_tests.blood` covers effectful rolling restart execution with per-shard
 HandlerRuntime instances, readiness/budget accounting, factory entry point, worker cleanup
 counters, fail-closed readiness timeout, pre-cancelled control and shard-0
 BackgroundScheduler restart behavior with duplicate-worker prevention and background worker
-cleanup.
+cleanup. It also covers an eight-shard `batch_size = 4`, `max_unavailable = 4` effectful rolling
+restart with constrained `max_concurrency = 2`, verifying every targeted shard restarts exactly
+once, readiness is re-established, availability stays bounded, all per-generation worker queues
+and counters clean up, per-shard IDENTIFY counts are exact and batch budget refresh/generation
+accounting is consistent. Both multi-shard regressions reproduce the concurrent per-shard
+`refresh_gate` generation race that the coordinator's single batch refresh fixes.
 
 ## Limits
 
