@@ -281,6 +281,14 @@ priv fn oauth2_error_from_response(status: u16, body: str, retry_ms: u64) -> OAu
     err
 }
 
+/// Convert a REST reply into a structured, redacted `OAuth2Error` preserving HTTP status, Discord
+/// error code, OAuth error code, safe message and retry delay. Intended for non-2xx replies; raw
+/// response bodies, tokens and client secrets are never retained.
+pub fn oauth2_error_from_rest_reply(r: RestReply) -> OAuth2Error {
+    let retry_ms = if r.status == 429u16 { r.retry_after_ms } else { 0u64 }
+    oauth2_error_from_response(r.status, r.body, retry_ms)
+}
+
 /// PKCE verifier/challenge pair using official Blood SHA-256 and base64url. The verifier is a
 /// secret retained by the caller between authorization and token exchange; `Show` redacts it.
 @derive(std.Eq)

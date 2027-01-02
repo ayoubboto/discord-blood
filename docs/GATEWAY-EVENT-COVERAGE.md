@@ -76,6 +76,17 @@ bounded per-bot admission state:
   `ignored`, `capacity_failures`), active/pending counts and `bot_waiting`/`bot_wait_ms`. Guild
   IDs, nonces, queries and payloads are never emitted.
 
+**Integration evaluation (v0.22 second batch):** the guard remains an explicit opt-in helper
+rather than automatic Gateway-loop wiring. The SDK has no automatic outbound opcode-8 send path:
+`guild_members_request_payload` encodes the frame and applications own transport/send timing
+(the Gateway bridge currently drains only voice opcode 4 frames), while `Event.rate_limited()`
+exposes opcode-8 `RATE_LIMITED` events to handlers. Automatic wiring would therefore require a new
+bridge/Gateway member-request API plus per-run guard ownership and nonce lifecycle; that is
+deferred to avoid changing transport behaviour. Callers should `admit` before sending a payload
+and pass opcode-8 `RateLimited` events to `observe_rate_limited`. The v0.22 second-batch tests
+verify the guarded admit-then-encode contract and the explicit backoff update without adding any
+automatic send path.
+
 ## Cache consistency and partial updates (v0.19.0-preview)
 
 - **Partial merges:** `GUILD_UPDATE`, `CHANNEL_UPDATE`, `THREAD_UPDATE`, `GUILD_ROLE_UPDATE`,

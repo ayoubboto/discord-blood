@@ -492,6 +492,16 @@ pub fn CommandContext.focused_option_declared(ctx: CommandContext) -> bool {
     false
 }
 
+/// Plain autocomplete choices filtered by the current focused partial value.
+pub fn CommandContext.suggestions_matching(ctx: CommandContext, items: Vec<str>) -> Reply {
+    suggestions_matching(items, ctx.focused_value())
+}
+
+/// Display-name/value autocomplete choices filtered by the current focused partial value.
+pub fn CommandContext.suggestions_pairs_matching(ctx: CommandContext, items: Vec<(str, str)>) -> Reply {
+    suggestions_pairs_matching(items, ctx.focused_value())
+}
+
 priv fn autocomplete_route_options_valid(options: Vec<str>) -> bool {
     for i in 0..options.len() {
         if !valid_key(options[i]) { return false }
@@ -1067,6 +1077,13 @@ pub fn ComponentContext.required_param(c: ComponentContext, name: str) -> Result
 pub fn ComponentContext.owner_matches(c: ComponentContext) -> bool {
     if c.owner_param.len() == 0u64 { return true }
     if c.param(c.owner_param) is .Some(owner) { return owner == c.event.user_id }
+    false
+}
+
+/// Whether component parameter `name` is present and equals the invoking actor id.
+pub fn ComponentContext.param_matches_actor(c: ComponentContext, name: str) -> bool {
+    if !valid_id(c.event.user_id) { return false }
+    if c.param(name) is .Some(value) { return value == c.event.user_id }
     false
 }
 
