@@ -908,6 +908,8 @@ pub struct ComponentRoute {
     pub defer_ephemeral: bool = false,
     /// Module failure renderer copied by `Client.mount`; `.None` falls back to the client handler.
     pub failure_handler: Option<fn(CommandFailure) -> str> = .None,
+    /// False while the owning module is disabled; direct (unowned) routes default enabled.
+    pub enabled: bool = true,
 }
 
 pub fn ComponentRoute.new(kind: str, pattern: str, handler: fn(ComponentContext, StateStore) -> Result<Reply, CommandError>) -> ComponentRoute {

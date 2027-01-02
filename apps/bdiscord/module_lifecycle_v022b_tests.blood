@@ -1,0 +1,167 @@
+namespace bdiscord;
+
+// v0.22 second batch: module enable/disable, lifecycle hooks, dependencies and shutdown cleanup.
+
+priv fn v022b_ml_post(e: Event) -> Result<Reply,str> {
+    let _ = e
+    .Ok(reply("posted"))
+}
+
+priv fn v022b_ml_button(e: Event) -> Reply {
+    let _ = e
+    reply("handled")
+}
+
+priv fn v022b_ml_enable_ok(e: ModuleEvent) -> Result<(), str> {
+    if e.phase is .Load && !e.shutdown { return .Ok(()) }
+    .Err("wrong enable event")
+}
+
+priv fn v022b_ml_disable_ok(e: ModuleEvent) -> Result<(), str> {
+    if e.phase is .Unload && !e.shutdown { return .Ok(()) }
+    .Err("wrong disable event")
+}
+
+priv fn v022b_ml_enable_fail(e: ModuleEvent) -> Result<(), str> {
+    let _ = e
+    .Err("enable refused")
+}
+
+priv fn v022b_ml_disable_fail(e: ModuleEvent) -> Result<(), str> {
+    let _ = e
+    .Err("disable refused")
+}
+
+priv fn v022b_ml_shutdown_ok(e: ModuleEvent) -> Result<(), str> {
+    if e.phase is .Unload && e.shutdown { return .Ok(()) }
+    .Err("wrong shutdown event")
+}
+
+priv fn v022b_ml_shutdown_fail(e: ModuleEvent) -> Result<(), str> {
+    let _ = e
+    .Err("shutdown refused")
+}
+
+priv fn v022b_ml_unload_fail(e: ModuleEvent) -> Result<(), str> {
+    let _ = e
+    .Err("unload refused")
+}
+
+priv fn v022b_ml_reminder() -> Reminder {
+    Reminder { name: "timer", channel: "2", text: "ping", due_ms: 0u64, repeat_ms: 60_000u64 }
+}
+
+test "v022b module disable and enable gate routes components reminders and effects" {
+    let bot = Client {}
+    let m = CommandModule.new("team")
+    assert m.command(SlashBuilder.new("post", "Post"), Cooldown {}, v022b_ml_post).is_ok()
+    m.component("button", "notice", v022b_ml_button)
+    assert m.remind(v022b_ml_reminder())
+    m.on_enable(v022b_ml_enable_ok)
+    m.on_disable(v022b_ml_disable_ok)
+    assert bot.mount(m).is_ok()
+    let event = Event { kind: "slash", name: "post", user_id: "2", guild: "7" }
+    assert bot.dispatch(event.clone()) is .Some(_)
+    assert bot.dispatch(Event { kind: "button", name: "notice", user_id: "2" }) is .Some(_)
+    assert bot.set_module_enabled("team", false) == .Ok(true)
+    assert bot.set_module_enabled("team", false) == .Ok(false)
+    assert bot.module_hooks[0u64].enabled == false
+    assert bot.dispatch(event.clone()) is .None
+    assert bot.dispatch(Event { kind: "button", name: "notice", user_id: "2" }) is .None
+    let state = DispatchState.new()
+    assert !prepare_effectful(bot, mut state, event.clone(), 0u64).allowed
+    let jobs = std.sync.Channel.new<Delivery>(4)
+    assert bot.schedule.tick(0u64, jobs) == 0u64
+    assert bot.set_module_enabled("team", true) == .Ok(true)
+    assert bot.set_module_enabled("team", true) == .Ok(false)
+    assert bot.module_hooks[0u64].enabled
+    assert bot.dispatch(event.clone()) is .Some(_)
+    assert bot.dispatch(Event { kind: "button", name: "notice", user_id: "2" }) is .Some(_)
+    let state2 = DispatchState.new()
+    assert prepare_effectful(bot, mut state2, event, 1u64).allowed
+    assert bot.schedule.tick(0u64, jobs) == 1u64
+    let _ = std.sync.Channel.into_vec(move jobs)
+    assert bot.set_module_enabled("", true).is_err()
+    assert bot.set_module_enabled("missing", true).is_err()
+}
+
+test "v022b module enable and disable hook failures preserve prior state" {
+    let bot = Client {}
+    let failing_enable = CommandModule.new("enablefail")
+    failing_enable.component("button", "enablefail", v022b_ml_button)
+    failing_enable.on_enable(v022b_ml_enable_fail)
+    assert bot.mount(failing_enable).is_ok()
+    assert bot.set_module_enabled("enablefail", false) == .Ok(true)
+    assert bot.set_module_enabled("enablefail", true).is_err()
+    assert !bot.module_hooks[0u64].enabled
+    assert bot.dispatch(Event { kind: "button", name: "enablefail" }) is .None
+
+    let failing_disable = CommandModule.new("disablefail")
+    failing_disable.component("button", "disablefail", v022b_ml_button)
+    failing_disable.on_disable(v022b_ml_disable_fail)
+    assert bot.mount(failing_disable).is_ok()
+    assert bot.set_module_enabled("disablefail", false).is_err()
+    assert bot.module_hooks[1u64].enabled
+    assert bot.dispatch(Event { kind: "button", name: "disablefail" }) is .Some(_)
+}
+
+test "v022b module dependency validation gates mount enable disable and unmount" {
+    let bot = Client {}
+    let child_early = CommandModule.new("child")
+    child_early.component("button", "child-early", v022b_ml_button)
+    assert child_early.depends_on("base") == .Ok(())
+    assert bot.mount(child_early).is_err()
+
+    let base = CommandModule.new("base")
+    base.component("button", "base", v022b_ml_button)
+    assert bot.mount(base).is_ok()
+    let child = CommandModule.new("child")
+    child.component("button", "child", v022b_ml_button)
+    assert child.depends_on("base") == .Ok(())
+    assert bot.mount(child).is_ok()
+    assert bot.module_hooks[1u64].dependencies == ["base"]
+    let dup = CommandModule.new("dup-dep")
+    assert dup.depends_on("base") == .Ok(())
+    assert dup.depends_on("base").is_err()
+    let self_dep = CommandModule.new("self-dep")
+    assert self_dep.depends_on("self-dep").is_err()
+    let empty_dep = CommandModule.new("empty-dep")
+    assert empty_dep.depends_on("").is_err()
+
+    let duplicate = CommandModule.new("child")
+    duplicate.component("button", "child-dup", v022b_ml_button)
+    assert bot.mount(duplicate).is_err()
+
+    assert bot.set_module_enabled("base", false).is_err()
+    assert bot.set_module_enabled("child", false) == .Ok(true)
+    assert bot.set_module_enabled("base", false) == .Ok(true)
+    assert bot.set_module_enabled("child", true).is_err()
+    assert bot.set_module_enabled("base", true) == .Ok(true)
+    assert bot.set_module_enabled("child", true) == .Ok(true)
+    assert !bot.unmount("base")
+    assert bot.unmount("child")
+    assert bot.unmount("base")
+}
+
+test "v022b module shutdown runs cleanup hooks reverse with fallback and failure accounting" {
+    let bot = Client {}
+    let first = CommandModule.new("first")
+    first.component("button", "first", v022b_ml_button)
+    first.on_shutdown(v022b_ml_shutdown_ok)
+    first.on_unload(v022b_ml_unload_fail)
+    assert bot.mount(first).is_ok()
+    let second = CommandModule.new("second")
+    second.component("button", "second", v022b_ml_button)
+    second.on_unload(v022b_ml_shutdown_ok)
+    assert bot.mount(second).is_ok()
+    let third = CommandModule.new("third")
+    third.component("button", "third", v022b_ml_button)
+    third.on_shutdown(v022b_ml_shutdown_fail)
+    assert bot.mount(third).is_ok()
+    let report = bot.shutdown_modules()
+    assert report.attempted == 3u64 && report.succeeded == 2u64 && report.failed == 1u64
+    assert !report.ok()
+    let empty = Client {}
+    let clean = empty.shutdown_modules()
+    assert clean.attempted == 0u64 && clean.ok()
+}

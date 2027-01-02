@@ -93,7 +93,24 @@ pub struct ModuleHooks {
     pub name: str = "",
     pub load: Option<fn(ModuleEvent) -> Result<(), str>> = .None,
     pub unload: Option<fn(ModuleEvent) -> Result<(), str>> = .None,
+    pub enable: Option<fn(ModuleEvent) -> Result<(), str>> = .None,
+    pub disable: Option<fn(ModuleEvent) -> Result<(), str>> = .None,
+    /// Cleanup hook for client shutdown; when absent, `unload` is used as the cleanup fallback.
+    pub shutdown: Option<fn(ModuleEvent) -> Result<(), str>> = .None,
+    pub enabled: bool = true,
+    pub dependencies: Vec<str> = [],
 }
+
+/// Result counters for [[Client.shutdown_modules]]. Hook errors are counted without exposing
+/// arbitrary hook detail.
+@derive(Copy, std.Eq, std.Show)
+pub struct ModuleShutdownReport {
+    pub attempted: u64 = 0u64,
+    pub succeeded: u64 = 0u64,
+    pub failed: u64 = 0u64,
+}
+
+pub fn ModuleShutdownReport.ok(r: ModuleShutdownReport) -> bool { r.failed == 0u64 }
 
 /// A named, statically linked extension. Only mount after configuration.
 pub struct CommandModule {
@@ -106,6 +123,10 @@ pub struct CommandModule {
     priv failure_handler: Option<fn(CommandFailure) -> str> = .None,
     priv load_handler: Option<fn(ModuleEvent) -> Result<(), str>> = .None,
     priv unload_handler: Option<fn(ModuleEvent) -> Result<(), str>> = .None,
+    priv enable_handler: Option<fn(ModuleEvent) -> Result<(), str>> = .None,
+    priv disable_handler: Option<fn(ModuleEvent) -> Result<(), str>> = .None,
+    priv shutdown_handler: Option<fn(ModuleEvent) -> Result<(), str>> = .None,
+    priv dependencies: Vec<str> = [],
     priv invalid: bool = false,
 }
 
@@ -131,6 +152,43 @@ pub fn CommandModule.on_load(mut m: CommandModule, handler: fn(ModuleEvent) -> R
 /// Install a synchronous module unload hook. A failing unload keeps the module mounted.
 pub fn CommandModule.on_unload(mut m: CommandModule, handler: fn(ModuleEvent) -> Result<(), str>) {
     m.unload_handler = .Some(handler)
+}
+
+/// Install a synchronous enable hook. A failing enable keeps the module disabled.
+pub fn CommandModule.on_enable(mut m: CommandModule, handler: fn(ModuleEvent) -> Result<(), str>) {
+    m.enable_handler = .Some(handler)
+}
+
+/// Install a synchronous disable hook. A failing disable keeps the module enabled.
+pub fn CommandModule.on_disable(mut m: CommandModule, handler: fn(ModuleEvent) -> Result<(), str>) {
+    m.disable_handler = .Some(handler)
+}
+
+/// Install a client-shutdown cleanup hook. `on_unload` remains the fallback cleanup hook for
+/// explicit unmount/replace and for shutdown when no shutdown hook is configured.
+pub fn CommandModule.on_shutdown(mut m: CommandModule, handler: fn(ModuleEvent) -> Result<(), str>) {
+    m.shutdown_handler = .Some(handler)
+}
+
+/// Declare that this module requires another mounted, enabled module. Dependencies must be
+/// mounted before this module; duplicate/self/unknown dependencies fail mount.
+pub fn CommandModule.depends_on(mut m: CommandModule, dependency: str) -> Result<(), str> {
+    if !valid_key(dependency) || dependency == m.name {
+        m.invalid = true
+        return .Err("invalid module dependency")
+    }
+    for existing in m.dependencies.view_of() {
+        if existing == dependency {
+            m.invalid = true
+            return .Err("duplicate module dependency")
+        }
+    }
+    if m.dependencies.len() >= 16u64 {
+        m.invalid = true
+        return .Err("too many module dependencies")
+    }
+    m.dependencies.push(dependency.clone())
+    .Ok(())
 }
 
 /// Apply route-level checks, middleware and cooldown to one command in this module.
@@ -406,6 +464,20 @@ pub fn Client.mount(mut bot: Client,m: CommandModule) -> Result<(),str> {
     }
     for existing in bot.routes.view_of() { if existing.owner == m.name { return .Err("duplicate module") } }
     for existing in bot.component_routes.view_of() { if existing.owner == m.name { return .Err("duplicate module") } }
+    for existing in bot.module_hooks.view_of() { if existing.name == m.name { return .Err("duplicate module") } }
+    for dep in m.dependencies.view_of() {
+        let found = false
+        let enabled = false
+        for h in bot.module_hooks.view_of() {
+            if h.name == dep {
+                found = true
+                enabled = h.enabled
+                break
+            }
+        }
+        if !found { return .Err("missing module dependency: ${dep}") }
+        if !enabled { return .Err("disabled module dependency: ${dep}") }
+    }
     for i in 0..m.routes.len() {
         let next = m.routes[i].clone()
         for prev in staged.routes.view_of() {
@@ -448,12 +520,109 @@ pub fn Client.mount(mut bot: Client,m: CommandModule) -> Result<(),str> {
     bot.schedule = staged.schedule
     bot.routes = staged.routes
     bot.component_routes = staged.component_routes
-    bot.module_hooks.push(ModuleHooks { name: m.name.clone(), load: m.load_handler, unload: m.unload_handler })
+    bot.module_hooks.push(ModuleHooks {
+        name: m.name.clone(),
+        load: m.load_handler,
+        unload: m.unload_handler,
+        enable: m.enable_handler,
+        disable: m.disable_handler,
+        shutdown: m.shutdown_handler,
+        enabled: true,
+        dependencies: m.dependencies.clone(),
+    })
     .Ok(())
+}
+
+/// Enable or disable one mounted module. Disabling requires no enabled dependent module and
+/// activates the disable hook before gating owned routes, component routes and reminders;
+/// enabling validates dependencies and activates the enable hook before ungating them. Returns
+/// whether state changed. Hooks are synchronous and failures leave the prior state intact.
+pub fn Client.set_module_enabled(mut bot: Client, name: str, enabled: bool) -> Result<bool, str> {
+    if !valid_key(name) { return .Err("invalid module name") }
+    let idx: Option<u64> = .None
+    for i in 0..bot.module_hooks.len() {
+        if bot.module_hooks[i].name == name { idx = .Some(i); break }
+    }
+    let .Some(i) = idx else { return .Err("module not mounted") }
+    if bot.module_hooks[i].enabled == enabled { return .Ok(false) }
+    if enabled {
+        for dep in bot.module_hooks[i].dependencies.clone().view_of() {
+            let found = false
+            let dep_enabled = false
+            for h in bot.module_hooks.view_of() {
+                if h.name == dep {
+                    found = true
+                    dep_enabled = h.enabled
+                    break
+                }
+            }
+            if !found || !dep_enabled { return .Err("module dependency unavailable: ${dep}") }
+        }
+        if bot.module_hooks[i].enable is .Some(handler) {
+            let event = ModuleEvent { name: name.clone(), phase: ModulePhase.Load }
+            if handler(event) is .Err(_) { return .Err("module enable failed") }
+        }
+        bot.module_hooks[i].enabled = true
+        for j in 0..bot.routes.len() {
+            if bot.routes[j].owner == name { bot.routes[j].enabled = true }
+        }
+        for j in 0..bot.component_routes.len() {
+            if bot.component_routes[j].owner == name { bot.component_routes[j].enabled = true }
+        }
+        for j in 0..bot.schedule.items.len() {
+            if bot.schedule.items[j].owner == name { bot.schedule.items[j].enabled = true }
+        }
+        return .Ok(true)
+    }
+    for h in bot.module_hooks.view_of() {
+        if h.name != name && h.enabled && h.dependencies.contains(name) {
+            return .Err("module required by: ${h.name}")
+        }
+    }
+    if bot.module_hooks[i].disable is .Some(handler) {
+        let event = ModuleEvent { name: name.clone(), phase: ModulePhase.Unload }
+        if handler(event) is .Err(_) { return .Err("module disable failed") }
+    }
+    bot.module_hooks[i].enabled = false
+    for j in 0..bot.routes.len() {
+        if bot.routes[j].owner == name { bot.routes[j].enabled = false }
+    }
+    for j in 0..bot.component_routes.len() {
+        if bot.component_routes[j].owner == name { bot.component_routes[j].enabled = false }
+    }
+    for j in 0..bot.schedule.items.len() {
+        if bot.schedule.items[j].owner == name { bot.schedule.items[j].enabled = false }
+    }
+    .Ok(true)
+}
+
+/// Run cleanup hooks once for every mounted module in reverse mount order. `on_shutdown` is used
+/// when configured, otherwise `on_unload`; `ModuleEvent.shutdown` is true. Hook failures are
+/// counted and never prevent remaining cleanup or stop the caller.
+pub fn Client.shutdown_modules(bot: Client) -> ModuleShutdownReport {
+    let report = ModuleShutdownReport {}
+    let i = bot.module_hooks.len()
+    while i > 0u64 {
+        i -= 1u64
+        let hook = bot.module_hooks[i].clone()
+        let handler: Option<fn(ModuleEvent) -> Result<(), str>> = if hook.shutdown is .Some(h) { .Some(h) } else { hook.unload }
+        if handler is .Some(callback) {
+            report.attempted += 1u64
+            let event = ModuleEvent { name: hook.name.clone(), phase: ModulePhase.Unload, shutdown: true }
+            match callback(event) {
+                .Ok(_) => report.succeeded += 1u64,
+                .Err(_) => report.failed += 1u64,
+            }
+        }
+    }
+    report
 }
 
 pub fn Client.unmount(mut bot: Client,name: str) -> bool {
     if !valid_key(name) { return false }
+    for h in bot.module_hooks.view_of() {
+        if h.name != name && h.dependencies.contains(name) { return false }
+    }
     let kept: Vec<Route> = []
     for i in 0..bot.routes.len() { if bot.routes[i].owner != name { kept.push(bot.routes[i].clone()) } }
     let kept_components: Vec<ComponentRoute> = []
@@ -702,7 +871,7 @@ priv fn component_best_match(bot: Client, e: Event) -> Option<ComponentMatch> {
     let best_score: u64 = 0u64
     for i in 0..bot.component_routes.len() {
         let route = bot.component_routes[i].clone()
-        if route.kind != e.kind { continue }
+        if !route.enabled || route.kind != e.kind { continue }
         if component_match(route.pattern, e.name) is .Some(params) {
             let score = component_score(route.pattern)
             if best is .None || score > best_score {
@@ -1045,13 +1214,13 @@ priv fn Client.dispatch_inner(bot: Client,mut state: DispatchState,e: Event,now_
         // metadata is bounded to the actual subcommand/group path.
         let auto_precheck: Option<Route> = .None
         for r in bot.routes.view_of() {
-            if r.kind == "autocomplete" && r.key == e.name { auto_precheck = .Some(r.clone()); break }
+            if r.kind == "autocomplete" && r.key == e.name && r.enabled { auto_precheck = .Some(r.clone()); break }
         }
         if auto_precheck is .Some(ar) && !route_autocomplete_focus_valid(ar, e) {
             return .Some(suggestions([]))
         }
         for parent in bot.routes.view_of() {
-            if parent.kind == "slash" && parent.key == e.name {
+            if parent.kind == "slash" && parent.key == e.name && parent.enabled {
                 if !has_permission(e.permissions,parent.permission) || !permitted(parent,e) { return .Some(suggestions([])) }
                 for c in parent.checks.view_of() {
                     if !c.evaluate(e) { return .Some(suggestions([])) }
@@ -1074,7 +1243,7 @@ priv fn Client.dispatch_inner(bot: Client,mut state: DispatchState,e: Event,now_
         }
     }
     for r in bot.routes.view_of() {
-        if r.kind != e.kind || r.key != e.name { continue }
+        if !r.enabled || r.kind != e.kind || r.key != e.name { continue }
         if !has_permission(e.permissions,r.permission) { return rejected_with(bot,r.failure_handler,e,"permission","",0) }
         for c in r.checks.view_of() {
             if !c.evaluate(e) { return rejected_with(bot,r.failure_handler,e,"guard","",0) }
@@ -1324,14 +1493,14 @@ pub fn prepare_effectful(bot: Client, mut state: DispatchState, e: Event, now_ms
     if e.kind == "autocomplete" {
         let parent: Option<Route> = .None
         for r in bot.routes.view_of() {
-            if r.kind == "slash" && r.key == e.name { parent = .Some(r.clone()); break }
+            if r.kind == "slash" && r.key == e.name && r.enabled { parent = .Some(r.clone()); break }
         }
         let .Some(p) = parent else {
             return PreparedEffect { allowed: false, reason: "not_found", reply: rejected_with(bot, .None, e, "guard", "", 0) }
         }
         let auto: Option<Route> = .None
         for r in bot.routes.view_of() {
-            if r.kind == "autocomplete" && r.key == e.name { auto = .Some(r.clone()); break }
+            if r.kind == "autocomplete" && r.key == e.name && r.enabled { auto = .Some(r.clone()); break }
         }
         if auto is .Some(a) {
             if !route_autocomplete_focus_valid(a, e) {
@@ -1350,7 +1519,7 @@ pub fn prepare_effectful(bot: Client, mut state: DispatchState, e: Event, now_ms
     if e.kind == "slash" || e.kind == "user_command" || e.kind == "message_command" {
         let found: Option<Route> = .None
         for r in bot.routes.view_of() {
-            if r.kind == e.kind && r.key == e.name { found = .Some(r.clone()); break }
+            if r.kind == e.kind && r.key == e.name && r.enabled { found = .Some(r.clone()); break }
         }
         let .Some(route) = found else {
             return PreparedEffect { allowed: false, reason: "not_found", reply: rejected_with(bot, .None, e, "guard", "", 0) }
@@ -1363,7 +1532,7 @@ pub fn prepare_effectful(bot: Client, mut state: DispatchState, e: Event, now_ms
     if e.kind == "button" || e.kind == "select" || e.kind == "modal" {
         let exact: Option<Route> = .None
         for r in bot.routes.view_of() {
-            if r.kind == e.kind && r.key == e.name { exact = .Some(r.clone()); break }
+            if r.kind == e.kind && r.key == e.name && r.enabled { exact = .Some(r.clone()); break }
         }
         if exact is .Some(route) {
             let p = effect_policy(bot, mut state, e, now_ms, route.permission, route.checks, route.guards, route.middleware, route.failure_handler, route.cooldown, "", "")

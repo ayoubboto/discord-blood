@@ -702,7 +702,8 @@ All additions are additive; existing 0.12.1 calls keep working. New public struc
 | `Middleware` (`name`, `run`) | Pure middleware receiving `CommandContext` and `StateStore`. |
 | `CommandPolicy` (`cooldown`, `checks`, `middleware`) | Route-level policy applied with `CommandModule.policy`. |
 | `CommandModule.middleware`, `CommandModule.policy` | Module-wide middleware and per-command policy. |
-| `ModulePhase`, `ModuleEvent`, `ModuleHooks`, `CommandModule.on_load`, `CommandModule.on_unload` | Synchronous module lifecycle hooks; load failure aborts mount/replace; unload failure keeps the module mounted. |
+| `ModulePhase`, `ModuleEvent`, `ModuleHooks`, `CommandModule.on_load`, `CommandModule.on_unload` | Synchronous module lifecycle hooks; load failure aborts mount/replace; unload failure keeps the module mounted. `ModuleEvent.shutdown` is true during client-shutdown cleanup. |
+| `CommandModule.on_enable`, `on_disable`, `on_shutdown`, `depends_on`, `Client.set_module_enabled`, `Client.shutdown_modules`, `ModuleShutdownReport` | Additive v0.22 module lifecycle controls: enable/disable hooks gate owned routes, component routes and reminders (hook failure preserves prior state); dependencies must be mounted/enabled and block unsafe disable/unmount; shutdown runs cleanup in reverse mount order with shutdown hook/fallback unload accounting. |
 | `CooldownKey`, `DispatchState.cooldown_remaining`, `reset_cooldown`, `clear_cooldowns` | Cooldown introspection and reset. |
 
 ### Component routing and deferred plans
@@ -1223,7 +1224,9 @@ See the [workshop](WORKSHOP.md) for complete usage, registration modes and limit
 | `module.command(spec, cooldown, handler)` | Attach a SlashBuilder to an Event Ã¢â€ â€™ Result<Reply,str> handler. Check the result. |
 | `module.component(kind,key,handler)` | Add a button, select, modal or autocomplete route. |
 | `client.mount(module)` | Validate route collisions and the full command list before committing. |
-| `client.unmount(name)` | Remove the routes owned by a configured module. |
+| `client.unmount(name)` | Remove the routes owned by a configured module (fails while another mounted module depends on it). |
+| `client.set_module_enabled(name, bool)` | Toggle module dispatch gating with synchronous enable/disable hooks and dependency checks. |
+| `client.shutdown_modules()` | Run module cleanup hooks in reverse mount order at Gateway run shutdown. |
 | `client.subscribe(kind,key,observer)` | Return a handle for removing an observer with `unsubscribe`. |
 | `client.on_failure(handler)` | Map a CommandFailure to safe display text. |
 | `client.dispatch_at(mut state,event,now_ms)` | Dispatch with explicit local cooldown state. |

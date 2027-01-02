@@ -372,6 +372,8 @@ pub enum ModulePhase { Load, Unload }
 pub struct ModuleEvent {
     pub name: str = "",
     pub phase: ModulePhase = ModulePhase.Load,
+    /// True when an unload/cleanup hook is running because the client run is shutting down.
+    pub shutdown: bool = false,
 }
 
 /// Lifecycle notification. It carries no token, user, guild or channel identifiers.

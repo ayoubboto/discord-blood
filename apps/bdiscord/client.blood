@@ -552,6 +552,8 @@ pub struct Route {
     pub ack: AckStrategy = AckStrategy.Defer,
     /// Request a private deferred acknowledgement for this route.
     pub defer_ephemeral: bool = false,
+    /// False while the owning module is disabled; direct (unowned) routes default enabled.
+    pub enabled: bool = true,
 }
 
 pub struct Client {
