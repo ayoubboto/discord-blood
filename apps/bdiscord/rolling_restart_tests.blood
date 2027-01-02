@@ -344,3 +344,46 @@ test "v020 rolling restart respects pre-cancelled run control" {
         assert RtCtrl.connects() == 0u64
     }
 }
+
+test "v020 rolling restart batch two restarts every shard once with constrained identify concurrency" {
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    provide { std.sim.SimClockStore, std.sim.SimClock, RollingTestGateway(50_000_000u64, 0u64, 0u64), http.Client.Stub(move cfg), std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
+        http.ClientStubCtrl.on_get("/api/v10/gateway/bot", 200, m5v15_discovery(4u64, 8u64, 2u64))
+        std.sim.ClockCtrl.advance(10_000_000_000u64)
+        let bot = Client { intents: 1u64 }
+        let control = RunControl.new()
+        let rolling = RollingRestartExecutionConfig { batch_size: 2u64, max_unavailable: 2u64, readiness_timeout_ms: 9_000u64, operation_timeout_ms: 60_000u64, max_restart_failures: 1u64 }
+        let report = bot.run_shards_rolling_restart_controlled_with_transport("token", 40u64, ShardSupervisorConfig {}, rolling, control)
+        assert report.rolling.ok && !report.rolling.failed && !report.rolling.cancelled && !report.rolling.timed_out
+        assert report.rolling.error == "" && report.ok && report.shard_count == 4u64 && report.completed == 4u64
+        assert report.rolling.batches_planned == 2u64 && report.rolling.batches_completed == 2u64
+        assert report.rolling.restarts_requested == 4u64 && report.rolling.restarts_ready == 4u64
+        assert report.rolling.readiness_timeouts == 0u64 && report.rolling.restart_failures == 0u64
+        assert report.rolling.max_unavailable_observed == 2u64 && report.restarts == 4u64
+        assert report.health.len() == 4u64 && report.shards.len() == 4u64
+        for i in 0..4u64 {
+            assert report.shards[i].shard_id == i && report.shards[i].attempts == 2u64
+            assert report.health[i].healthy && report.health[i].attempts == 2u64 && report.health[i].restarts == 1u64
+            assert report.health[i].state is ShardLifecycleState.Ready
+        }
+        assert RtCtrl.connects() == 8u64 && RtCtrl.ready_emitted() == 8u64
+        let sent = RtCtrl.sent()
+        for i in 0..4u64 {
+            let identifies = 0u64
+            let marker = "\"shard\":[${i},4]"
+            for f in sent.view_of() {
+                if f.contains("\"op\":2") && f.contains(marker) { identifies += 1u64 }
+            }
+            assert identifies == 2u64
+        }
+        assert report.identify_budget.remaining == 6u64
+        assert report.identify_budget.generation == 10u64
+        assert report.identify_budget.max_concurrency == 2u64 && !report.identify_budget.exhausted
+        let diag = report.diagnostics_json()
+        let .Ok(v) = decode_json(diag) else { assert false; return }
+        let .Some(rv) = json_field(v, "rolling") else { assert false; return }
+        assert json_bool(rv, "ok") && json_number(rv, "batches_completed") == "2" && json_number(rv, "restarts_ready") == "4"
+        assert !diag.contains("transcript") && !diag.contains("token")
+    }
+}

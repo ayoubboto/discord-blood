@@ -94,7 +94,9 @@ priv fn rs_run_effectful_core(
                         if std.sys.Clock.now() >= run_deadline_ns { break }
                         if control.is_stopping() { break }
                         if control.shard_restart_requested(i) {
-                            if !rs_refresh_gate(token, plan.count, gate) { break }
+                            // The coordinator refreshes the shared IDENTIFY gate once before
+                            // issuing the batch; this shard consumes its fresh permit when it
+                            // starts the replacement generation.
                             continue
                         }
                         if final_report.retryable() && failure_attempts < config.max_restarts {
@@ -210,6 +212,17 @@ priv fn rs_run_effectful_core(
                             let batch_ok = false
                             let attempts = 0u64
                             while !batch_ok && !stop_coordinator {
+                                // Refresh the shared IDENTIFY budget once for the whole batch
+                                // before any replacement generation can reserve permits. Doing
+                                // this per shard raced on StartGate generation and could leave a
+                                // restarted shard abandoned without a replacement session.
+                                if !rs_refresh_gate(token, plan.count, gate) {
+                                    rolling_report.failed = true
+                                    rolling_report.error = "identify_refresh_failed"
+                                    let _ = control.stop()
+                                    stop_coordinator = true
+                                    break
+                                }
                                 for j in 0..due.len() {
                                     let id = due[j]
                                     // Request first (gating stale readiness), then clear any
