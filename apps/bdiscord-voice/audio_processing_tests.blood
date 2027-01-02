@@ -1,0 +1,495 @@
+/// v0.21 audio processing pipeline and per-guild settings regressions.
+namespace bdiscord_voice;
+
+priv fn proc_test_constant(frames: u64, value: i16) -> Vec<i16> {
+    let out: Vec<i16> = []
+    for _ in 0..frames { out.push(value); out.push(value) }
+    out
+}
+
+priv fn proc_abs_f32(v: f32) -> f32 { if v < 0.0f32 { -v } else { v } }
+
+test "v0.21 processing config validation conversion and disabled passthrough" {
+    assert AudioProcessingConfig.validate(AudioProcessingConfig.default()) is .Ok(_)
+    assert AudioProcessingConfig.validate(AudioProcessingConfig { gain_db: 30.0f32 }) is .Err(PlaybackError.InvalidAudio)
+    assert AudioProcessingConfig.validate(AudioProcessingConfig { bass_db: -30.0f32 }) is .Err(PlaybackError.InvalidAudio)
+    assert AudioProcessingConfig.validate(AudioProcessingConfig { fade_in_ms: MAX_AUDIO_FADE_MS + 1u64 }) is .Err(PlaybackError.InvalidAudio)
+    assert AudioProcessingConfig.validate(AudioProcessingConfig { fade_out_ms: 1_000_000u64 }) is .Err(PlaybackError.InvalidAudio)
+    assert AudioProcessingConfig.validate(AudioProcessingConfig { crossfade_ms: 1_000_000u64 }) is .Err(PlaybackError.InvalidAudio)
+    assert AudioProcessingConfig.validate(AudioProcessingConfig { bass_cutoff_hz: 10u32 }) is .Err(PlaybackError.InvalidAudio)
+    assert AudioProcessingConfig.validate(AudioProcessingConfig { treble_cutoff_hz: 30000u32 }) is .Err(PlaybackError.InvalidAudio)
+    let too_many: Vec<AudioEqualizerBand> = Vec.filled(MAX_AUDIO_EQ_BANDS + 1u64, AudioEqualizerBand.low_shelf(200u32, 3.0f32))
+    assert AudioProcessingConfig.validate(AudioProcessingConfig { equalizer: too_many }) is .Err(PlaybackError.InvalidAudio)
+    let bad_band: Vec<AudioEqualizerBand> = [AudioEqualizerBand.high_shelf(10u32, 3.0f32)]
+    assert AudioProcessingConfig.validate(AudioProcessingConfig { equalizer: bad_band }) is .Err(PlaybackError.InvalidAudio)
+
+    let l0 = audio_db_to_linear(0.0f32)
+    let l6 = audio_db_to_linear(6.0f32)
+    let lm6 = audio_db_to_linear(-6.0f32)
+    let l20 = audio_db_to_linear(20.0f32)
+    assert proc_abs_f32(l0 - 1.0f32) < 0.0001f32
+    assert proc_abs_f32(l6 - 1.99526f32) < 0.01f32
+    assert proc_abs_f32(lm6 - 0.50119f32) < 0.01f32
+    assert proc_abs_f32(l20 - 10.0f32) < 0.05f32
+    assert audio_shelf_alpha(200u32) > 0.0f32 && audio_shelf_alpha(4000u32) > audio_shelf_alpha(200u32)
+
+    let input: Vec<i16> = [1000i16, -2000i16, 3000i16, -4000i16]
+    let .Ok((same, stats)) = audio_processing_apply_track(AudioProcessingConfig { enabled: false, gain_db: 12.0f32, fade_in_ms: 10u64 }, input) else { assert false; return }
+    assert same == input && !stats.enabled && stats.samples_processed == 0u64 && stats.blocks_processed == 0u64
+    let cfg_json = AudioProcessingConfig.json(AudioProcessingConfig { enabled: true, gain_db: 3.0f32, equalizer: [AudioEqualizerBand.high_shelf(4000u32, -2.0f32)] })
+    assert cfg_json.contains("\"enabled\":true") && cfg_json.contains("high_shelf") && cfg_json.contains("\"gain_db\":3")
+}
+
+test "v0.21 processing gain fades clipping prevention and hard-clip fallback" {
+    // Fade-in 10 ms (480 samples) and fade-out 10 ms over a 20 ms constant 10000 track.
+    let cfg = AudioProcessingConfig { enabled: true, gain_db: 0.0f32, fade_in_ms: 10u64, fade_out_ms: 10u64, clipping_prevention: true }
+    let .Ok((out, stats)) = audio_processing_apply_track(cfg, proc_test_constant(960u64, 10000i16)) else { assert false; return }
+    assert out.len() == 1920u64 && stats.enabled && stats.blocks_processed == 1u64 && stats.samples_processed == 960u64
+    assert out[0u64] == 0i16 && out[1u64] == 0i16
+    let mid_in = out[240u64 * 2u64] // frame 240, half-way through fade-in
+    assert mid_in >= 4980i16 && mid_in <= 5020i16
+    let fade_start = out[720u64 * 2u64] // half-way through fade-out
+    assert fade_start >= 4960i16 && fade_start <= 5000i16
+    assert out[959u64 * 2u64] == 0i16 && out[959u64 * 2u64 + 1u64] == 0i16
+
+    // +6 dB boost with soft clipping keeps peaks bounded without hard clipping.
+    let gain_cfg = AudioProcessingConfig { enabled: true, gain_db: 6.0f32, clipping_prevention: true }
+    let .Ok((limited, lstats)) = audio_processing_apply_track(gain_cfg, proc_test_constant(480u64, 30000i16)) else { assert false; return }
+    assert limited[0u64] <= 32767i16 && limited[0u64] >= 30000i16 && limited[1u64] <= 32767i16 && limited[1u64] >= 30000i16
+    assert lstats.peak_limited_samples == 960u64 && lstats.clipped_samples == 0u64
+    // Disabling prevention falls back to deterministic hard clamping and counts clipped samples.
+    let hard_cfg = AudioProcessingConfig { enabled: true, gain_db: 6.0f32, clipping_prevention: false }
+    let .Ok((hard, hstats)) = audio_processing_apply_track(hard_cfg, proc_test_constant(480u64, 30000i16)) else { assert false; return }
+    assert hard[0u64] == 32767i16 && hard[1u64] == 32767i16 && hstats.clipped_samples == 960u64 && hstats.peak_limited_samples == 0u64
+}
+
+test "v0.21 processing equalizer bass treble and continuous filter state" {
+    // Low shelf +12 dB boosts constant low-frequency/DC content after settling.
+    let low_eq: Vec<AudioEqualizerBand> = [AudioEqualizerBand.low_shelf(200u32, 12.0f32)]
+    let low_cfg = AudioProcessingConfig { enabled: true, equalizer: low_eq }
+    let .Ok((low_out, _)) = audio_processing_apply_track(low_cfg, proc_test_constant(2048u64, 1000i16)) else { assert false; return }
+    let low_last = low_out[(2047u64 * 2u64)]
+    assert low_last > 3000i16 && low_last < 4500i16
+
+    // High shelf +12 dB leaves constant low-frequency content unchanged.
+    let high_eq: Vec<AudioEqualizerBand> = [AudioEqualizerBand.high_shelf(200u32, 12.0f32)]
+    let high_cfg = AudioProcessingConfig { enabled: true, equalizer: high_eq }
+    let .Ok((high_out, _)) = audio_processing_apply_track(high_cfg, proc_test_constant(2048u64, 1000i16)) else { assert false; return }
+    let high_last = high_out[(2047u64 * 2u64)]
+    assert high_last > 995i16 && high_last < 1005i16
+
+    // Bass control follows the same low-shelf path.
+    let bass_cfg = AudioProcessingConfig { enabled: true, bass_db: 12.0f32, bass_cutoff_hz: 200u32 }
+    let .Ok((bass_out, _)) = audio_processing_apply_track(bass_cfg, proc_test_constant(2048u64, 1000i16)) else { assert false; return }
+    assert bass_out[(2047u64 * 2u64)] > 3000i16
+
+    // Treble control boosts alternating high-frequency content.
+    let alt: Vec<i16> = []
+    for i in 0..1024u64 {
+        let v = if i % 2u64 == 0u64 { 1000i16 } else { -1000i16 }
+        alt.push(v); alt.push(v)
+    }
+    let treble_cfg = AudioProcessingConfig { enabled: true, treble_db: 12.0f32, treble_cutoff_hz: 4000u32 }
+    let .Ok((treble_out, tstats)) = audio_processing_apply_track(treble_cfg, alt) else { assert false; return }
+    let last_abs = if treble_out[(1023u64 * 2u64)] < 0i16 { -treble_out[(1023u64 * 2u64)] } else { treble_out[(1023u64 * 2u64)] }
+    assert last_abs > 2400i16 && tstats.peak_limited_samples == 0u64
+
+    // Splitting processing into blocks matches one contiguous pass exactly: filter memory carries
+    // across frame boundaries without clicks or reset artifacts.
+    let split_cfg = AudioProcessingConfig { enabled: true, equalizer: [AudioEqualizerBand.low_shelf(350u32, 9.0f32)], bass_db: 2.0f32 }
+    let whole_input = proc_test_constant(1280u64, 1200i16)
+    let .Ok((whole, _)) = audio_processing_apply_pcm(split_cfg, whole_input, 0u64, 1280u64) else { assert false; return }
+    let first: Vec<i16> = []
+    let second: Vec<i16> = []
+    for i in 0..1280u64 * 2u64 {
+        if i < 640u64 * 2u64 { first.push(whole_input[i]) } else { second.push(whole_input[i]) }
+    }
+    let proc = AudioProcessor.new(split_cfg)
+    proc.process_pcm(mut first, 0u64, 1280u64, 1.0f32)
+    proc.process_pcm(mut second, 640u64, 1280u64, 1.0f32)
+    for i in 0..second.len() { assert second[i] == whole[1280u64 + i] }
+}
+
+test "v0.21 streaming processing applies gain fades and cleanup without changing disabled fast path" {
+    provide { std.sys.MemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        let fast = StreamingAudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64 })
+        assert fast.load_source(AudioSourceSpec.synthetic(1920u64, 440u32, 6000i16)) is .Ok(_)
+        assert !fast.processing_active() && fast.processing_stats().blocks_processed == 0u64
+        assert fast.play(0u64) is .Ok(_)
+        assert fast.pump(0u64, .None).frames_sent == 1u64
+        assert !fast.codec_active() && fast.processing_stats().blocks_processed == 0u64
+        let .Ok(fast_pcm) = test_audio_decode(TestSinkCtl.payload_at(0u64).view_of(), 960u32) else { assert false; return }
+        assert fast_pcm[0u64] == 6000i16 && fast_pcm[1u64] == 3000i16
+        let _ = fast.stop(20u64)
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        let sp = StreamingAudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64 })
+        let cfg = AudioProcessingConfig { enabled: true, fade_in_ms: 20u64, clipping_prevention: true }
+        assert sp.set_processing(cfg) is .Ok(_) && sp.processing_active()
+        assert sp.load_source(AudioSourceSpec.synthetic(1920u64, 440u32, 6000i16)) is .Ok(_)
+        assert sp.play(0u64) is .Ok(_)
+        assert sp.pump(0u64, .None).frames_sent == 1u64 && sp.codec_active()
+        assert sp.processing_stats().blocks_processed == 1u64 && sp.processing_stats().samples_processed == 960u64
+        let .Ok(first_pcm) = test_audio_decode(TestSinkCtl.payload_at(0u64).view_of(), 960u32) else { assert false; return }
+        // Fade-in starts at exactly zero on the first sample, while later samples carry audio.
+        assert first_pcm[0u64] == 0i16 && first_pcm[1u64] == 0i16
+        assert first_pcm[960u64] != 0i16 || first_pcm[961u64] != 0i16
+        let done = sp.pump(20u64, .None)
+        assert done.state == PlaybackState.Completed && done.frames_sent == 1u64
+        assert sp.processing_stats().blocks_processed == 2u64 && sp.processing_stats().samples_processed == 1920u64
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+    }
+}
+
+priv fn overlap_constant_track(title: str, frame_count: u64, value: i16) -> Option<MusicTrack> {
+    let pcm: Vec<i16> = []
+    for _ in 0..(frame_count * 960u64) { pcm.push(value); pcm.push(value) }
+    let .Ok(frames) = test_audio_encode(pcm.view_of(), 960u32) else { return .None }
+    .Some(MusicTrack { title: title.clone(), source: AudioSourceSpec.OpusFrames { frames }, duration_ms: frame_count * 20u64, seekable: true })
+}
+
+priv fn overlap_cfg(crossfade_ms: u64, clip: bool, max_players: u64) -> MusicPlayerConfig {
+    let _ = max_players
+    MusicPlayerConfig {
+        audio: AudioPlayerConfig { max_frames_per_pump: 1u64, max_catchup_ms: 200u64 },
+        event_history_limit: 32u64,
+        processing: AudioProcessingConfig { enabled: true, crossfade_ms, overlap_crossfade: true, clipping_prevention: clip },
+    }
+}
+
+test "v0.21 F4 overlapping crossfade mixes dual streams with envelopes events and cleanup" {
+    provide { std.sys.SystemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        let cfg = overlap_cfg(40u64, true, 1u64)
+        let p = MusicPlayer.new(cfg, "960")
+        let .Some(out_track) = overlap_constant_track("outgoing", 3u64, 4000i16) else { assert false; return }
+        let .Some(in_track) = overlap_constant_track("incoming", 3u64, 8000i16) else { assert false; return }
+        let .Ok(out_stored) = p.play(out_track, 0u64) else { assert false; return }
+        let .Ok(in_stored) = p.enqueue(in_track) else { assert false; return }
+        let r0 = p.tick(0u64)
+        assert r0.frames_sent == 1u64 && p.current_id() == out_stored.id && p.position_ms() == 20u64
+        assert !p.engine.in_crossfade() && p.snapshot().crossfade_transitions == 0u64
+        // 20 ms: remaining equals the 40 ms crossfade window; queue/current advance at overlap start.
+        let r1 = p.tick(20u64)
+        assert r1.frames_sent == 1u64 && p.current_id() == in_stored.id && p.engine.in_crossfade()
+        let s1 = p.snapshot()
+        assert s1.current is .Some(t) && t.title == "incoming" && s1.crossfade_transitions == 1u64
+        let evs1 = p.take_events()
+        let ended_old = false
+        let started_new = false
+        for e in evs1.view_of() {
+            if PlayerEvent.kind(e) == "track_ended" {
+                match e { .TrackEnded { track_id, .. } => if track_id == out_stored.id { ended_old = true }, _ => () }
+            }
+            if PlayerEvent.kind(e) == "track_started" {
+                match e { .TrackStarted { track_id, .. } => if track_id == in_stored.id { started_new = true }, _ => () }
+            }
+        }
+        assert ended_old && started_new
+        // First mixed frame starts at incoming gain 0 (outgoing only); stays in crossfade.
+        let .Ok(mix1) = test_audio_decode(TestSinkCtl.payload_at(1u64).view_of(), 960u32) else { assert false; return }
+        assert mix1[0u64] == 4000i16 && mix1[1u64] == 4000i16
+        assert p.engine.in_crossfade()
+        // 40 ms: second mixed frame carries both streams (linear complementary envelopes).
+        let r2 = p.tick(40u64)
+        assert r2.frames_sent == 1u64 && !p.engine.in_crossfade() && p.position_samples() == 1920u64
+        let .Ok(mix2) = test_audio_decode(TestSinkCtl.payload_at(2u64).view_of(), 960u32) else { assert false; return }
+        assert mix2[0u64] >= 5800i16 && mix2[0u64] <= 6200i16 && mix2[1u64] >= 5800i16 && mix2[1u64] <= 6200i16
+        assert mix2[1918u64] >= 7900i16 && mix2[1919u64] >= 7900i16
+        // 60 ms: promoted incoming lane finishes the track as the sole audible stream.
+        let r3 = p.tick(60u64)
+        assert r3.frames_sent == 1u64 && p.state() == PlaybackState.Completed && p.current() is .None
+        let .Ok(tail) = test_audio_decode(TestSinkCtl.payload_at(3u64).view_of(), 960u32) else { assert false; return }
+        assert tail[0u64] == 8000i16 && tail[1u64] == 8000i16
+        let hist = p.history()
+        assert hist.len() == 2u64 && hist[0u64].title == "outgoing" && hist[1u64].title == "incoming"
+        let final_evs = p.take_events()
+        let ended_in = false
+        for e in final_evs.view_of() {
+            if PlayerEvent.kind(e) == "track_ended" {
+                match e { .TrackEnded { track_id, .. } => if track_id == in_stored.id { ended_in = true }, _ => () }
+            }
+        }
+        assert ended_in
+        let final_snap = p.snapshot()
+        assert final_snap.crossfade_transitions == 1u64
+        assert TestCodecCtl.max_active() >= 2u64 && TestCodecCtl.max_active() <= 4u64
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+    }
+}
+
+test "v0.21 F4 overlap crossfade short track clamping clipping and repeat" {
+    provide { std.sys.SystemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Short tracks: crossfade duration clamps to the shorter track (20 ms) and completes cleanly.
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        let p = MusicPlayer.new(overlap_cfg(100u64, true, 1u64), "961")
+        let .Some(short_out) = overlap_constant_track("short-out", 1u64, 4000i16) else { assert false; return }
+        let .Some(short_in) = overlap_constant_track("short-in", 1u64, 8000i16) else { assert false; return }
+        assert p.play(short_out, 0u64) is .Ok(_)
+        assert p.enqueue(short_in) is .Ok(_)
+        let sr = p.tick(0u64)
+        assert sr.frames_sent == 1u64 && p.state() == PlaybackState.Completed && p.snapshot().crossfade_transitions == 1u64
+        let .Ok(short_mix) = test_audio_decode(TestSinkCtl.payload_at(0u64).view_of(), 960u32) else { assert false; return }
+        assert short_mix[0u64] == 4000i16 && short_mix[1919u64] == 8000i16
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+
+        // Clipping prevention bounds the mixed peak; disabling it leaves the full-scale sum.
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        let pc = MusicPlayer.new(overlap_cfg(20u64, true, 1u64), "962")
+        let .Some(cout) = overlap_constant_track("clip-out", 2u64, 32000i16) else { assert false; return }
+        let .Some(cin) = overlap_constant_track("clip-in", 2u64, 32000i16) else { assert false; return }
+        assert pc.play(cout, 0u64) is .Ok(_)
+        assert pc.enqueue(cin) is .Ok(_)
+        assert pc.tick(0u64).frames_sent == 1u64
+        assert pc.tick(20u64).frames_sent == 1u64
+        let .Ok(limited) = test_audio_decode(TestSinkCtl.payload_at(1u64).view_of(), 960u32) else { assert false; return }
+        assert limited[960u64] <= 32767i16 && limited[960u64] < 30000i16 && limited[960u64] > 24000i16
+        assert limited[961u64] <= 32767i16 && limited[961u64] < 30000i16 && limited[961u64] > 24000i16
+        let _ = pc.tick(40u64)
+        let _ = pc.tick(60u64)
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        let ph = MusicPlayer.new(overlap_cfg(20u64, false, 1u64), "963")
+        let .Some(hout) = overlap_constant_track("hard-out", 2u64, 32000i16) else { assert false; return }
+        let .Some(hin) = overlap_constant_track("hard-in", 2u64, 32000i16) else { assert false; return }
+        assert ph.play(hout, 0u64) is .Ok(_)
+        assert ph.enqueue(hin) is .Ok(_)
+        assert ph.tick(0u64).frames_sent == 1u64
+        assert ph.tick(20u64).frames_sent == 1u64
+        let .Ok(hard) = test_audio_decode(TestSinkCtl.payload_at(1u64).view_of(), 960u32) else { assert false; return }
+        assert hard[960u64] >= 31500i16 && hard[960u64] <= 32767i16
+        let _ = ph.tick(40u64)
+        let _ = ph.tick(60u64)
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+
+        // Repeat-one overlaps into a fresh instance of the same track and keeps resources bounded.
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        let cfg_one = MusicPlayerConfig {
+            audio: AudioPlayerConfig { max_frames_per_pump: 1u64, max_catchup_ms: 200u64 },
+            repeat_mode: RepeatMode.One,
+            processing: AudioProcessingConfig { enabled: true, crossfade_ms: 20u64, overlap_crossfade: true, clipping_prevention: true },
+        }
+        let pr = MusicPlayer.new(cfg_one, "964")
+        let .Some(rep) = overlap_constant_track("repeat-overlap", 2u64, 4000i16) else { assert false; return }
+        let .Ok(rep_stored) = pr.play(rep, 0u64) else { assert false; return }
+        assert pr.tick(0u64).frames_sent == 1u64
+        assert pr.tick(20u64).frames_sent == 1u64 && pr.current_id() == rep_stored.id && pr.snapshot().crossfade_transitions == 1u64
+        assert pr.stop(40u64) is .Ok(_)
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+    }
+}
+
+test "v0.21 F4 overlap crossfade stop skip seek cleanup during fade" {
+    provide { std.sys.SystemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Stop during fade closes both lanes.
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        let p = MusicPlayer.new(overlap_cfg(40u64, true, 1u64), "965")
+        let .Some(o) = overlap_constant_track("o", 3u64, 4000i16) else { assert false; return }
+        let .Some(i) = overlap_constant_track("i", 3u64, 8000i16) else { assert false; return }
+        let .Some(f) = overlap_constant_track("f", 2u64, 6000i16) else { assert false; return }
+        assert p.play(o, 0u64) is .Ok(_)
+        assert p.enqueue(i) is .Ok(_)
+        assert p.enqueue(f) is .Ok(_)
+        assert p.tick(0u64).frames_sent == 1u64
+        assert p.tick(20u64).frames_sent == 1u64 && p.engine.in_crossfade()
+        assert p.stop(30u64) is .Ok(_)
+        assert !p.engine.in_crossfade() && p.queue_len() == 0u64 && p.state() == PlaybackState.Stopped
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+
+        // Skip during fade advances from the incoming track to the following track.
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        let p2 = MusicPlayer.new(overlap_cfg(40u64, true, 1u64), "966")
+        let .Some(o2) = overlap_constant_track("o2", 3u64, 4000i16) else { assert false; return }
+        let .Some(i2) = overlap_constant_track("i2", 3u64, 8000i16) else { assert false; return }
+        let .Some(f2) = overlap_constant_track("f2", 2u64, 6000i16) else { assert false; return }
+        assert p2.play(o2, 0u64) is .Ok(_)
+        assert p2.enqueue(i2) is .Ok(_)
+        let .Ok(fstored) = p2.enqueue(f2) else { assert false; return }
+        assert p2.tick(0u64).frames_sent == 1u64
+        assert p2.tick(20u64).frames_sent == 1u64 && p2.engine.in_crossfade()
+        let .Ok(skipped) = p2.skip(30u64) else { assert false; return }
+        assert skipped.id == fstored.id
+        assert p2.current_id() == fstored.id && !p2.engine.in_crossfade()
+        assert p2.stop(40u64) is .Ok(_)
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+
+        // Seek during fade promotes the incoming track and seeks it cleanly.
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        let p3 = MusicPlayer.new(overlap_cfg(40u64, true, 1u64), "967")
+        let .Some(o3) = overlap_constant_track("o3", 3u64, 4000i16) else { assert false; return }
+        let .Some(i3) = overlap_constant_track("i3", 3u64, 8000i16) else { assert false; return }
+        assert p3.play(o3, 0u64) is .Ok(_)
+        let .Ok(istored) = p3.enqueue(i3) else { assert false; return }
+        assert p3.tick(0u64).frames_sent == 1u64
+        assert p3.tick(20u64).frames_sent == 1u64 && p3.engine.in_crossfade()
+        assert p3.seek(0u64, 30u64) is .Ok(_)
+        assert !p3.engine.in_crossfade() && p3.current_id() == istored.id
+        assert p3.position_samples() == 0u64
+        assert p3.tick(30u64).frames_sent == 1u64
+        assert p3.stop(40u64) is .Ok(_)
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+    }
+}
+
+test "v0.21 F4 overlap crossfade survives voice reconnect pause and resumes cleanly" {
+    provide { std.sys.SystemFs, FakeVoiceTransport, FakeVoiceUdp, bdiscord_voice.DaveProvider.Unavailable, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        let vm = VoiceManager.new(VoiceConfig { media_transport_enabled: true, reconnect_base_ms: 10u64, reconnect_max_ms: 50u64 })
+        connect_ready_plain(mut vm, "968", "9680", 968u32, "aead_aes256_gcm_rtpsize", 0u16, 0u64)
+        assert vm.set_audio_ready("968", true) is .Ok(_)
+        let pm = PlayerManager.new(overlap_cfg(40u64, true, 2u64))
+        let .Some(out) = overlap_constant_track("voice-out", 3u64, 4000i16) else { assert false; return }
+        let .Some(inc) = overlap_constant_track("voice-in", 3u64, 8000i16) else { assert false; return }
+        let .Ok(out_s) = pm.play("968", out, 0u64) else { assert false; return }
+        assert pm.enqueue("968", inc) is .Ok(_)
+        pm.tick_voice(mut vm, 0u64)
+        assert vm.diagnostics().media_frames_sent >= 1u64
+        pm.tick_voice(mut vm, 20u64)
+        // Voice interruption pauses without dropping crossfade state.
+        FakeVoiceCtl.push_transport_error()
+        vm.pump_at_with_dave(25u64)
+        pm.tick_voice(mut vm, 30u64)
+        assert pm.player_snapshot("968") is .Some(s) && s.state == PlaybackState.Paused
+        // Same-generation handshake restores voice and playback; fade finishes and incoming completes.
+        vm.pump_at_with_dave(35u64)
+        FakeVoiceCtl.push_text(hello_text(1_000u64))
+        vm.pump_at_with_dave(36u64)
+        FakeVoiceCtl.push_text("{\"op\":9,\"d\":null}")
+        vm.pump_at_with_dave(37u64)
+        assert vm.status("968") is .Some(s) && s.phase == .Ready
+        pm.tick_voice(mut vm, 40u64)
+        let .Some(s40) = pm.player_snapshot("968") else { assert false; return }
+        assert s40.state == PlaybackState.Playing || s40.state == PlaybackState.Completed
+        pm.tick_voice(mut vm, 60u64)
+        pm.tick_voice(mut vm, 80u64)
+        let .Some(done) = pm.player_snapshot("968") else { assert false; return }
+        assert done.state == PlaybackState.Completed && done.crossfade_transitions == 1u64
+        let evs = pm.take_events()
+        let resumed = false
+        let started_in = false
+        for e in evs.view_of() {
+            if PlayerEvent.kind(e) == "playback_resumed" { resumed = true }
+            if PlayerEvent.kind(e) == "track_started" {
+                match e { .TrackStarted { title, .. } => if title == "voice-in" { started_in = true }, _ => () }
+            }
+        }
+        assert resumed && started_in
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+        pm.shutdown_voice(mut vm, 100u64)
+        let _ = vm.shutdown_with_dave(110u64)
+        assert FakeUdpCtl.active() == 0u64
+        let _ = out_s
+    }
+}
+
+test "v0.21 F4 overlap crossfade preserves state across temporary DAVE transition" {
+    provide { std.sys.SystemFs, FakeVoiceTransport, FakeVoiceUdp, MockDaveProvider, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        MockDaveCtl.reset()
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        let m = VoiceManager.new(VoiceConfig { media_transport_enabled: true, reconnect_base_ms: 10u64, reconnect_max_ms: 20u64 })
+        connect_ready_dave(mut m, "969", "9690", 969u32, 0u64)
+        establish_mock_dave(mut m, "969", 30u64)
+        assert m.set_audio_ready("969", true) is .Ok(_)
+        let pm = PlayerManager.new(overlap_cfg(40u64, true, 2u64))
+        let .Some(out) = overlap_constant_track("dave-out", 2u64, 4000i16) else { assert false; return }
+        let .Some(inc) = overlap_constant_track("dave-in", 2u64, 8000i16) else { assert false; return }
+        assert pm.play("969", out, 40u64) is .Ok(_)
+        assert pm.enqueue("969", inc) is .Ok(_)
+        // Exactly one crossfade chunk is delivered, leaving the second chunk for after the DAVE transition.
+        pm.tick_voice(mut m, 40u64)
+        let .Some(s40) = pm.player_snapshot("969") else { assert false; return }
+        assert s40.state == PlaybackState.Playing && s40.crossfade_transitions == 1u64 && s40.position_ms == 20u64
+        FakeVoiceCtl.push_text("{\"op\":21,\"d\":{\"protocol_version\":1,\"transition_id\":9}}")
+        m.pump_at_with_dave(45u64)
+        assert m.status("969") is .Some(st) && st.readiness.dave_required && !st.readiness.dave_ready
+        pm.tick_voice(mut m, 60u64)
+        assert pm.player_snapshot("969") is .Some(st) && st.state == PlaybackState.Playing && st.position_ms == 20u64
+        FakeVoiceCtl.push_text("{\"op\":22,\"d\":{\"transition_id\":9}}")
+        m.pump_at_with_dave(65u64)
+        assert m.status("969") is .Some(st) && st.readiness.dave_ready && st.readiness.media_ready
+        pm.tick_voice(mut m, 70u64)
+        let .Some(done) = pm.player_snapshot("969") else { assert false; return }
+        assert done.state == PlaybackState.Completed && done.crossfade_transitions == 1u64
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+        pm.shutdown_voice(mut m, 90u64)
+        let _ = m.shutdown_with_dave(100u64)
+        assert FakeUdpCtl.active() == 0u64
+    }
+}
+
+test "v0.21 per-guild processing settings and boundary crossfade envelope" {
+    provide { std.sys.SystemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        let cfg = MusicPlayerConfig { audio: AudioPlayerConfig { max_frames_per_pump: 1u64 } }
+        let pm = PlayerManager.new(cfg)
+        assert pm.create_player("920") is .Ok(_) && pm.create_player("921") is .Ok(_)
+        let cross = AudioProcessingConfig { enabled: true, crossfade_ms: 20u64, clipping_prevention: true }
+        assert pm.set_processing("920", cross) is .Ok(_)
+        assert pm.set_processing("999", cross) is .Err(PlayerError.NotFound)
+        let .Some(pa) = pm.processing_config("920") else { assert false; return }
+        let .Some(pb) = pm.processing_config("921") else { assert false; return }
+        assert pa.enabled && pa.crossfade_ms == 20u64 && !pb.enabled
+        assert pm.set_processing("920", AudioProcessingConfig { gain_db: 99.0f32 }) is .Err(PlayerError.InvalidState)
+        let .Some(still) = pm.processing_config("920") else { assert false; return }
+        assert still.enabled && still.crossfade_ms == 20u64
+        // Guild 920: two queued tracks so crossfade applies fade-out to the tail and fade-in to
+        // the next head. Guild 921 remains on the disabled fast path.
+        assert pm.play("920", music_test_track("g920-a", 1920u64), 0u64) is .Ok(_)
+        assert pm.enqueue("920", music_test_track("g920-b", 1920u64)) is .Ok(_)
+        assert pm.play("921", music_test_track("g921", 1920u64), 0u64) is .Ok(_)
+        pm.tick(0u64)
+        assert TestSinkCtl.payload_count() == 2u64
+        let .Ok(p920_0) = test_audio_decode(TestSinkCtl.payload_at(0u64).view_of(), 960u32) else { assert false; return }
+        let .Ok(p921_0) = test_audio_decode(TestSinkCtl.payload_at(1u64).view_of(), 960u32) else { assert false; return }
+        assert p920_0[0u64] == 6000i16 && p920_0[1u64] == 3000i16
+        assert p921_0[0u64] == 6000i16 && p921_0[1u64] == 3000i16
+        let .Some(s920) = pm.player_snapshot("920") else { assert false; return }
+        let .Some(s921) = pm.player_snapshot("921") else { assert false; return }
+        assert s920.processing.enabled && s920.processing_stats.blocks_processed == 1u64
+        assert !s921.processing.enabled && s921.processing_stats.blocks_processed == 0u64
+
+        pm.tick(20u64)
+        assert TestSinkCtl.payload_count() == 4u64
+        // Last sample of the outgoing track reaches zero through the crossfade envelope.
+        let .Ok(tail_pcm) = test_audio_decode(TestSinkCtl.payload_at(2u64).view_of(), 960u32) else { assert false; return }
+        assert tail_pcm[1918u64] == 0i16 && tail_pcm[1919u64] == 0i16
+        let .Some(s920b) = pm.player_snapshot("920") else { assert false; return }
+        assert s920b.current is .Some(t) && t.title == "g920-b" && s920b.state == PlaybackState.Playing
+        pm.tick(20u64) // no duplicate frame at the same boundary
+        assert TestSinkCtl.payload_count() == 4u64
+        pm.tick(40u64)
+        assert TestSinkCtl.payload_count() == 5u64
+        // Incoming track starts at zero through the crossfade fade-in.
+        let .Ok(head_pcm) = test_audio_decode(TestSinkCtl.payload_at(4u64).view_of(), 960u32) else { assert false; return }
+        assert head_pcm[0u64] == 0i16 && head_pcm[1u64] == 0i16
+        let .Some(s920c) = pm.player_snapshot("920") else { assert false; return }
+        assert s920c.processing_stats.blocks_processed == 1u64
+        let .Some(s921b) = pm.player_snapshot("921") else { assert false; return }
+        assert !s921b.processing.enabled && s921b.processing_stats.blocks_processed == 0u64
+        pm.tick(60u64)
+        let .Some(s920done) = pm.player_snapshot("920") else { assert false; return }
+        assert s920done.state == PlaybackState.Completed && s920done.processing_stats.blocks_processed == 2u64
+        pm.shutdown(80u64)
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+    }
+}

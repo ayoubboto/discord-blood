@@ -20,6 +20,8 @@ pub struct MusicPlayerConfig {
     pub max_consecutive_failures: u64 = DEFAULT_MUSIC_MAX_FAILURES,
     /// Keep automatic track transitions aligned to the prior track's exact end boundary.
     pub gapless_transitions: bool = true,
+    /// Per-guild audio processing pipeline (disabled by default to preserve fast paths).
+    pub processing: AudioProcessingConfig = AudioProcessingConfig {},
 }
 
 pub fn MusicPlayerConfig.default() -> MusicPlayerConfig { MusicPlayerConfig {} }
@@ -32,6 +34,10 @@ pub fn MusicPlayerConfig.validate(c: MusicPlayerConfig) -> Result<(), PlayerErro
     if c.event_history_limit == 0u64 || c.event_history_limit > 1024u64 { return .Err(.InvalidState) }
     if c.idle_timeout_ms > 86_400_000u64 { return .Err(.InvalidState) }
     if c.max_consecutive_failures == 0u64 || c.max_consecutive_failures > 32u64 { return .Err(.InvalidState) }
+    match AudioProcessingConfig.validate(c.processing) {
+        .Ok(_) => (),
+        .Err(_) => return .Err(.InvalidState),
+    }
     match AudioPlayerConfig.validate(c.audio) {
         .Ok(_) => (),
         .Err(e) => {
@@ -60,6 +66,9 @@ pub struct PlaybackSnapshot {
     pub error: str = "",
     pub metrics: PlaybackMetrics = PlaybackMetrics {},
     pub lifetime: PlaybackLifetimeMetrics = PlaybackLifetimeMetrics {},
+    pub processing: AudioProcessingConfig = AudioProcessingConfig {},
+    pub processing_stats: AudioProcessingStats = AudioProcessingStats {},
+    pub crossfade_transitions: u64 = 0u64,
 }
 
 pub fn PlaybackSnapshot.json(s: PlaybackSnapshot) -> str {
@@ -71,7 +80,7 @@ pub fn PlaybackSnapshot.json(s: PlaybackSnapshot) -> str {
     }
     out.push(",\"position_ms\":${s.position_ms},\"duration_ms\":${s.duration_ms},\"volume\":${s.volume},\"repeat\":${bdiscord.json_string(s.repeat_mode.name())}")
     out.push(",\"queue_len\":${s.queue_len},\"upcoming_len\":${s.upcoming_len},\"history_len\":${s.history_len}")
-    out.push(",\"connected\":${if s.connected { "true" } else { "false" }},\"session_generation\":${s.session_generation},\"idle\":${if s.idle { "true" } else { "false" }},\"error\":${bdiscord.json_string(s.error)},\"metrics\":${PlaybackMetrics.json(s.metrics)},\"lifetime\":${PlaybackLifetimeMetrics.json(s.lifetime)}}")
+    out.push(",\"connected\":${if s.connected { "true" } else { "false" }},\"session_generation\":${s.session_generation},\"idle\":${if s.idle { "true" } else { "false" }},\"crossfade_transitions\":${s.crossfade_transitions},\"error\":${bdiscord.json_string(s.error)},\"metrics\":${PlaybackMetrics.json(s.metrics)},\"lifetime\":${PlaybackLifetimeMetrics.json(s.lifetime)},\"processing\":${AudioProcessingConfig.json(s.processing)},\"processing_stats\":${AudioProcessingStats.json(s.processing_stats)}}")
     out
 }
 
@@ -95,6 +104,12 @@ pub struct MusicPlayer {
     priv voice_lost_at_ms: Option<u64> = .None,
     priv pending_gapless_due_ms: Option<u64> = .None,
     priv gapless_transitions: u64 = 0u64,
+    priv crossfade_transitions: u64 = 0u64,
+    priv overlap_skip_next_id: str = "",
+    priv processing: AudioProcessingConfig = AudioProcessingConfig {},
+    priv applied_processing: AudioProcessingConfig = AudioProcessingConfig {},
+    priv processing_dirty: bool = true,
+    priv arrived_via_gapless_crossfade: bool = false,
     priv events: Vec<PlayerEvent> = [],
 }
 
@@ -149,9 +164,11 @@ pub fn MusicPlayer.new(config: MusicPlayerConfig, guild_id: str) -> MusicPlayer 
     let engine = StreamingAudioPlayer.new(engine_cfg)
     let initial_volume = cfg.volume
     let initial_repeat = cfg.repeat_mode
+    let initial_processing = cfg.processing.clone()
     MusicPlayer {
         config: cfg, guild_id: guild_id.clone(), queue: q, engine,
         volume: initial_volume, repeat_mode: initial_repeat, state: .Idle,
+        processing: initial_processing,
         idle_since_ms: .None,
     }
 }
@@ -182,6 +199,81 @@ pub fn MusicPlayer.duration_ms(p: MusicPlayer) -> u64 {
 pub fn MusicPlayer.position_ms(p: MusicPlayer) -> u64 { p.engine.position_ms() }
 pub fn MusicPlayer.position_samples(p: MusicPlayer) -> u64 { p.engine.position_samples() }
 pub fn MusicPlayer.gapless_transition_count(p: MusicPlayer) -> u64 { p.gapless_transitions }
+pub fn MusicPlayer.processing_config(p: MusicPlayer) -> AudioProcessingConfig { p.processing.clone() }
+pub fn MusicPlayer.processing_stats(p: MusicPlayer) -> AudioProcessingStats { p.engine.processing_stats() }
+
+priv fn music_effective_processing(p: MusicPlayer) -> AudioProcessingConfig {
+    let eff = p.processing.clone()
+    // Genuine overlapping crossfade is driven by the dual-lane mixer instead of non-overlapping
+    // boundary fades; the legacy boundary envelope stays the default behavior.
+    if eff.enabled && eff.crossfade_ms > 0u64 && !eff.overlap_crossfade {
+        if p.arrived_via_gapless_crossfade && eff.crossfade_ms > eff.fade_in_ms {
+            eff.fade_in_ms = eff.crossfade_ms
+        }
+        let has_next = p.queue.upcoming_len() > 0u64 || (!(p.repeat_mode is .Off) && p.queue.total_len() > 0u64)
+        if has_next && eff.crossfade_ms > eff.fade_out_ms {
+            eff.fade_out_ms = eff.crossfade_ms
+        }
+    }
+    eff
+}
+
+priv fn music_overlap_enabled(p: MusicPlayer) -> bool {
+    p.processing.enabled && p.processing.overlap_crossfade && p.processing.crossfade_ms > 0u64
+}
+
+priv fn music_overlap_next_candidate(p: MusicPlayer) -> Option<MusicTrack> {
+    match p.repeat_mode {
+        .One => p.queue.current(),
+        .All => {
+            if p.queue.upcoming_len() > 0u64 { return p.queue.upcoming_at(0u64) }
+            p.queue.current()
+        },
+        .Off => {
+            if p.queue.upcoming_len() > 0u64 { return p.queue.upcoming_at(0u64) }
+            .None
+        },
+    }
+}
+
+priv fn music_overlap_advance_queue(mut p: MusicPlayer) -> Option<MusicTrack> {
+    match p.repeat_mode {
+        .One => p.queue.current(),
+        .All => {
+            let _ = p.queue.rotate()
+            p.queue.current()
+        },
+        .Off => {
+            let _ = p.queue.advance()
+            p.queue.current()
+        },
+    }
+}
+
+priv fn music_refresh_processing(mut p: MusicPlayer) -> Result<(), PlayerError> needs { AudioCodecContexts } {
+    let eff = music_effective_processing(p)
+    if !p.processing_dirty && p.applied_processing == eff { return .Ok(()) }
+    match p.engine.set_processing(eff.clone()) {
+        .Ok(_) => (),
+        .Err(_) => return .Err(.InvalidState),
+    }
+    p.applied_processing = eff
+    p.processing_dirty = false
+    .Ok(())
+}
+
+/// Replace this guild player's processing pipeline. Validated settings apply immediately to the
+/// active engine without requiring a reconnect; disabled config restores the original fast paths.
+pub fn MusicPlayer.set_processing(mut p: MusicPlayer, config: AudioProcessingConfig) -> Result<(), PlayerError> needs { AudioCodecContexts } {
+    if p.destroyed { return .Err(.InvalidState) }
+    if AudioProcessingConfig.validate(config) is .Err(_) { return .Err(.InvalidState) }
+    p.processing = config.clone()
+    p.processing_dirty = true
+    if p.engine.loaded() {
+        music_refresh_processing(mut p)?
+    }
+    .Ok(())
+}
 
 pub fn MusicPlayer.take_events(mut p: MusicPlayer) -> Vec<PlayerEvent> {
     let old = std.mem.replace(mut p.events, [])
@@ -210,6 +302,9 @@ pub fn MusicPlayer.snapshot(p: MusicPlayer) -> PlaybackSnapshot {
         error: p.last_error.clone(),
         metrics: p.engine.metrics(),
         lifetime: p.engine.lifetime_metrics(),
+        processing: p.processing.clone(),
+        processing_stats: p.engine.processing_stats(),
+        crossfade_transitions: p.crossfade_transitions,
     }
 }
 
@@ -328,6 +423,7 @@ priv fn music_map_audio_error(e: PlaybackError) -> PlayerError {
 
 priv fn music_start_current(mut p: MusicPlayer, now_ms: u64) -> Result<MusicTrack, PlayerError> needs { AudioStreamProvider, AudioCodecContexts } {
     let transition_due = std.mem.take(mut p.pending_gapless_due_ms)
+    p.overlap_skip_next_id = ""
     let .Some(track) = p.queue.current() else { return .Err(.QueueEmpty) }
     if MusicTrack.validate(track) is .Err(_) {
         p.last_error = PlayerError.name(.InvalidTrack)
@@ -351,6 +447,19 @@ priv fn music_start_current(mut p: MusicPlayer, now_ms: u64) -> Result<MusicTrac
         },
     }
     let _ = p.engine.set_volume(p.volume)
+    p.arrived_via_gapless_crossfade = transition_due is .Some(_)
+    match music_refresh_processing(mut p) {
+        .Ok(_) => (),
+        .Err(e) => {
+            p.engine.destroy()
+            p.last_error = PlayerError.name(e)
+            p.state = .Failed
+            music_emit(mut p, PlayerEvent.TrackFailed {
+                guild_id: p.guild_id.clone(), track_id: track.id.clone(), title: track.title.clone(), error: p.last_error.clone(),
+            })
+            return .Err(e)
+        },
+    }
     match p.engine.play(now_ms) {
         .Ok(_) => (),
         .Err(e) => {
@@ -645,6 +754,8 @@ pub fn MusicPlayer.tick(mut p: MusicPlayer, now_ms: u64) -> PlaybackPumpReport n
     if p.queue.current() is .None || p.state is .Paused || p.state is .Stopped || p.state is .Idle || p.state is .Completed || p.state is .Failed {
         return PlaybackPumpReport { state: p.state, underruns: p.engine.metrics().underruns, overruns: p.engine.metrics().overruns }
     }
+    let _ = music_refresh_processing(mut p)
+    let _ = music_maybe_begin_overlap(mut p, now_ms)
     let report = p.engine.pump(now_ms, .None)
     let es = p.engine.state()
     if es is .Completed {
@@ -655,6 +766,69 @@ pub fn MusicPlayer.tick(mut p: MusicPlayer, now_ms: u64) -> PlaybackPumpReport n
         p.state = es
     }
     report
+}
+
+priv fn music_maybe_begin_overlap(mut p: MusicPlayer, now_ms: u64) -> bool needs { AudioStreamProvider, AudioCodecContexts } {
+    if p.destroyed || p.state != .Playing || !p.engine.loaded() || p.queue.current() is .None {
+        p.engine.set_pump_frame_limit(0u64)
+        return false
+    }
+    if !music_overlap_enabled(p) {
+        p.engine.set_pump_frame_limit(0u64)
+        return false
+    }
+    if p.engine.in_crossfade() {
+        p.engine.set_pump_frame_limit(0u64)
+        return false
+    }
+    let fade_ms = p.processing.crossfade_ms
+    let fade_samples = fade_ms * 48u64
+    let remaining = p.engine.remaining_samples()
+    if remaining == 0u64 {
+        p.engine.set_pump_frame_limit(0u64)
+        return false
+    }
+    if remaining > fade_samples {
+        // Avoid overshooting the transition window within one pump; limit only near the end.
+        let lead = remaining - fade_samples
+        let worst_frame = MAX_OPUS_FRAME_SAMPLES.to_u64()
+        let frames = lead / worst_frame
+        let configured = p.config.audio.max_frames_per_pump
+        if frames >= configured { p.engine.set_pump_frame_limit(0u64) }
+        else if frames <= 1u64 { p.engine.set_pump_frame_limit(1u64) }
+        else { p.engine.set_pump_frame_limit(frames) }
+        return false
+    }
+    p.engine.set_pump_frame_limit(0u64)
+    let .Some(next_track) = music_overlap_next_candidate(p) else { return false }
+    if p.overlap_skip_next_id.len() > 0u64 && p.overlap_skip_next_id == next_track.id { return false }
+    if MusicTrack.validate(next_track) is .Err(_) {
+        p.overlap_skip_next_id = next_track.id.clone()
+        return false
+    }
+    let .Some(old_track) = p.queue.current() else { return false }
+    match p.engine.begin_crossfade(next_track.source.clone(), fade_ms) {
+        .Ok(_) => (),
+        .Err(_) => {
+            p.overlap_skip_next_id = next_track.id.clone()
+            return false
+        },
+    }
+    let _ = music_overlap_advance_queue(mut p)
+    p.overlap_skip_next_id = ""
+    p.crossfade_transitions += 1u64
+    p.state = .Playing
+    p.consecutive_failures = 0u64
+    p.idle_since_ms = .None
+    p.resume_after_reconnect = false
+    p.voice_lost_at_ms = .None
+    p.pending_gapless_due_ms = .None
+    p.last_error = ""
+    p.arrived_via_gapless_crossfade = false
+    music_emit(mut p, PlayerEvent.TrackEnded { guild_id: p.guild_id.clone(), track_id: old_track.id.clone(), title: old_track.title.clone() })
+    music_emit(mut p, PlayerEvent.TrackStarted { guild_id: p.guild_id.clone(), track_id: next_track.id.clone(), title: next_track.title.clone(), duration_ms: p.duration_ms() })
+    let _ = now_ms
+    true
 }
 
 pub fn MusicPlayer.tick_voice(mut p: MusicPlayer, mut manager: VoiceManager, now_ms: u64) -> PlaybackPumpReport needs { VoiceTransport, VoiceUdp, DaveProvider, AudioStreamProvider, AudioCodecContexts, std.tasks.Tasks } {
@@ -770,6 +944,10 @@ pub fn MusicPlayer.tick_voice(mut p: MusicPlayer, mut manager: VoiceManager, now
         p.voice_lost_at_ms = .None
     }
     if p.queue.current() is .Some(_) && p.state is .Playing {
+        let _ = music_refresh_processing(mut p)
+        if music_voice_readiness_ready(manager, p.guild_id) {
+            let _ = music_maybe_begin_overlap(mut p, now_ms)
+        }
         let report = p.engine.pump_voice(mut manager, now_ms, .None)
         let es = p.engine.state()
         if es is .Completed {

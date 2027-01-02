@@ -548,7 +548,7 @@ test "v0.21 F1 Ogg file seek preserves bounded pre-skip priming for stateful dec
     }
 }
 
-test "v0.21 F2 mid-repack volume changes preserve samples and apply new config" {
+test "v0.21 F2 mid-repack volume and processing changes preserve samples and apply new config" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
         let ogg = v021_make_ogg_trimmed_value(4000i16, 74u32)
         std.test.with_temp_dir("bdiscord-v021-f2-", |dir| {
@@ -569,11 +569,33 @@ test "v0.21 F2 mid-repack volume changes preserve samples and apply new config" 
             assert sp.position_samples() == 960u64
             let r = sp.pump(20u64, .None)
             assert r.state == PlaybackState.Completed && r.frames_sent == 1u64
-            assert sp.position_samples() == 1700u64
-            assert sp.metrics().frames_played == 2u64 && sp.metrics().frames_dropped == 0u64
+            assert sp.position_samples() == 1700u64 && sp.metrics().frames_played == 2u64 && sp.metrics().frames_dropped == 0u64
             let .Ok(second) = test_audio_decode(TestSinkCtl.payload_at(1u64).view_of(), 740u32) else { assert false; return }
             assert second.len() == 1480u64 && second[0u64] == 4000i16 && second[1u64] == 4000i16
             assert TestSinkCtl.samples_at(0u64) == 960u32 && TestSinkCtl.samples_at(1u64) == 740u32
+            assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+
+            // Processing change mid-repack: remaining raw PCM reprocessed under new gain.
+            TestCodecCtl.reset()
+            TestSinkCtl.reset()
+            let base_cfg = AudioProcessingConfig { enabled: true, gain_db: 0.0f32, clipping_prevention: true }
+            let sp2 = StreamingAudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64, max_catchup_ms: 200u64 })
+            assert sp2.set_processing(base_cfg) is .Ok(_)
+            assert sp2.load_source(AudioSourceSpec.ogg_opus_file(path)) is .Ok(_)
+            assert sp2.play(0u64) is .Ok(_)
+            assert sp2.pump(0u64, .None).frames_sent == 1u64
+            assert sp2.position_samples() == 960u64
+            let .Ok(first_proc) = test_audio_decode(TestSinkCtl.payload_at(0u64).view_of(), 960u32) else { assert false; return }
+            assert first_proc[0u64] == 4000i16 && first_proc[1u64] == 4000i16
+            let boosted = AudioProcessingConfig { enabled: true, gain_db: 6.0f32, clipping_prevention: true }
+            assert sp2.set_processing(boosted) is .Ok(_)
+            assert sp2.position_samples() == 960u64
+            let done = sp2.pump(20u64, .None)
+            assert done.state == PlaybackState.Completed && done.frames_sent == 1u64
+            assert sp2.position_samples() == 1700u64 && sp2.metrics().frames_dropped == 0u64
+            let .Ok(second_proc) = test_audio_decode(TestSinkCtl.payload_at(1u64).view_of(), 740u32) else { assert false; return }
+            assert second_proc[0u64] >= 7900i16 && second_proc[0u64] <= 8050i16
+            assert sp2.processing_stats().blocks_processed == 2u64 && sp2.processing_stats().samples_processed == 1700u64
             assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
             let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => { assert false } }
         })?;

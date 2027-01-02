@@ -16,15 +16,16 @@ zero-copy fast paths when processing and volume are at defaults.
 - The previous M5.7 fail-closed partial-boundary test was replaced with regression coverage proving
   both final-granule and pre-skip boundaries play successfully at non-unity volume in
   `StreamingAudioPlayer` and `MusicPlayer`.
-- The repack pipeline decodes source packets into a bounded **raw** PCM carry and applies volume
-  conversion only when a reference chunk is built. A mid-repack `set_volume` change requeues any
-  prepared output chunks into the raw carry and reprocesses all remaining audio under the new
-  volume; no decoded samples are silently dropped and the active source decoder state is kept.
-  Regression tests cover mid-repack volume changes with monotonic positions.
-- Returning `StreamingAudioPlayer.set_volume` to unity closes the player codec immediately and
-  restores the zero-copy fast path (`codec_active()` regression). High-level `MusicPlayer`/
-  manager setting setters use a deferred-close path that releases the codec on the next pump while
-  preserving the same raw-carry rules.
+- The repack pipeline decodes source packets into a bounded **raw** PCM carry and applies volume/
+  processing only when a reference chunk is built. Mid-repack `set_volume` or `set_processing`
+  changes requeue any prepared output chunks into the raw carry, roll back the processing cursor/
+  filter state to the earliest retained sample and reprocess all remaining audio under the new
+  settings; no decoded samples are silently dropped and the active source decoder state is kept.
+  Regression tests cover both mid-repack volume and processing changes with monotonic positions.
+- Returning `StreamingAudioPlayer.set_volume` to unity with processing disabled closes the player
+  codec immediately and restores the zero-copy fast path (`codec_active()` regression). High-level
+  `MusicPlayer`/manager setting setters use a deferred-close path that releases the codec on the
+  next pump while preserving the same raw-carry rules.
 - In-memory `AudioTrack.apply_volume` now primes stateful decoders with leading packets just like
   `apply_volume_with_context`, and both paths preserve exact playable duration metadata when fixed
   frame encoders pad the final frame.

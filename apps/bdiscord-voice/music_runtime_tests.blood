@@ -74,6 +74,11 @@ test "M5 MusicRuntime joins plays controls snapshots events diagnostics and shut
             let _ = MusicRuntime.set_volume("700", 0.75f32)
             assert MusicRuntime.snapshot("700") is .Some(s) && s.volume == 0.75f32 && s.repeat_mode is .All
             assert MusicRuntime.set_repeat("700", RepeatMode.Off) is .Ok(_)
+            assert MusicRuntime.set_processing("700", AudioProcessingConfig { enabled: true, gain_db: 2.0f32, fade_in_ms: 10u64, clipping_prevention: true }) is .Ok(_)
+            assert MusicRuntime.processing_config("700") is .Some(c) && c.enabled && c.gain_db == 2.0f32
+            assert MusicRuntime.set_processing("700", AudioProcessingConfig { gain_db: 99.0f32 }) is .Err(PlayerError.InvalidState)
+            assert MusicRuntime.processing_config("700") is .Some(c) && c.enabled && c.gain_db == 2.0f32
+            assert MusicRuntime.processing_config("999") is .None
             let .Ok(track) = MusicRuntime.play("700", MusicTrack.synthetic("runtime-song", 1920u64, 440u32, 6000i16), 30u64, .None) else { assert false; return }
             assert track.title == "runtime-song"
             let d0 = MusicRuntime.pump(30u64)

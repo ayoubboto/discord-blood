@@ -2,8 +2,13 @@
 namespace bdiscord_voice;
 
 /// Worst-case explicit codec contexts held by one active music player: one for the streaming
-/// player's volume conversion and one for its active stream slot (WAV/synthetic encoding).
+/// player's volume/processing/repack codec and one for its active stream slot (WAV/synthetic
+/// encoding). Used by the default conservative provider-aware player limit.
 pub const MUSIC_PLAYER_WORST_CASE_CONTEXTS: u64 = 2u64;
+/// Worst-case explicit contexts while an opt-in overlapping crossfade is active: outgoing stream
+/// slot, outgoing player codec, incoming stream slot and incoming lane decoder context (mix
+/// encoding reuses the outgoing player codec). Default/disabled paths remain at two.
+pub const MUSIC_PLAYER_OVERLAP_WORST_CASE_CONTEXTS: u64 = 4u64;
 
 @derive(Eq, Show)
 pub struct MusicRuntimeConfig {
@@ -26,11 +31,23 @@ pub fn MusicRuntimeConfig.validate(c: MusicRuntimeConfig) -> Result<(), PlayerEr
 /// (libopus: 63 explicit contexts -> at most 31 players). A provider that reports 0 capacity is
 /// unavailable and left uncapped here; operations fail predictably with MissingDependency.
 pub fn music_effective_max_players(configured: u64, contexts_capacity: u64) -> u64 {
+    music_effective_max_players_for_contexts(configured, contexts_capacity, MUSIC_PLAYER_WORST_CASE_CONTEXTS)
+}
+
+pub fn music_effective_max_players_for_contexts(configured: u64, contexts_capacity: u64, worst_case_contexts: u64) -> u64 {
     let lim = if configured == 0u64 || configured > MAX_MUSIC_PLAYERS_LIMIT { DEFAULT_MAX_MUSIC_PLAYERS } else { configured }
     if contexts_capacity == 0u64 { return lim }
-    let context_limit = contexts_capacity / MUSIC_PLAYER_WORST_CASE_CONTEXTS
+    let per_player = if worst_case_contexts == 0u64 { MUSIC_PLAYER_WORST_CASE_CONTEXTS } else { worst_case_contexts }
+    let context_limit = contexts_capacity / per_player
     let floor = if context_limit == 0u64 { 1u64 } else { context_limit }
     if lim > floor { floor } else { lim }
+}
+
+/// Provider-aware limit honoring opt-in overlapping crossfade context budget (4 contexts vs 2).
+pub fn music_effective_max_players_for_config(configured: u64, contexts_capacity: u64, player: MusicPlayerConfig) -> u64 {
+    let overlap = player.processing.enabled && player.processing.overlap_crossfade && player.processing.crossfade_ms > 0u64
+    let worst = if overlap { MUSIC_PLAYER_OVERLAP_WORST_CASE_CONTEXTS } else { MUSIC_PLAYER_WORST_CASE_CONTEXTS }
+    music_effective_max_players_for_contexts(configured, contexts_capacity, worst)
 }
 
 @derive(Eq, Show)
@@ -65,6 +82,8 @@ pub service MusicRuntime {
     fn stop(guild_id: str, now_ms: u64) -> Result<(), PlayerError>;
     fn seek(guild_id: str, position_ms: u64, now_ms: u64) -> Result<(), PlayerError>;
     fn set_volume(guild_id: str, volume: f32) -> Result<(), PlayerError>;
+    fn set_processing(guild_id: str, config: AudioProcessingConfig) -> Result<(), PlayerError>;
+    fn processing_config(guild_id: str) -> Option<AudioProcessingConfig>;
     fn shuffle(guild_id: str) -> Result<(), PlayerError>;
     fn set_repeat(guild_id: str, mode: RepeatMode) -> Result<(), PlayerError>;
     fn cycle_repeat(guild_id: str) -> Result<RepeatMode, PlayerError>;
@@ -111,7 +130,7 @@ priv fn music_runtime_shutdown_state(move state: std.sync.Mutex<MusicRuntimeStat
 
 priv fn music_runtime_state_new(move manager: VoiceManager, config: MusicRuntimeConfig) -> std.sync.Mutex<MusicRuntimeState> needs { AudioCodecContexts } {
     let validated: MusicRuntimeConfig = if MusicRuntimeConfig.validate(config) is .Ok(_) { config } else { MusicRuntimeConfig.default() }
-    let effective_max: u64 = music_effective_max_players(validated.max_players, AudioCodecContexts.contexts_capacity())
+    let effective_max: u64 = music_effective_max_players_for_config(validated.max_players, AudioCodecContexts.contexts_capacity(), validated.player)
     std.sync.Mutex.new(MusicRuntimeState {
         manager: move manager,
         players: PlayerManager.new_with_limit(validated.player, effective_max),
@@ -324,6 +343,19 @@ pub layer MusicRuntime.Live(move manager: VoiceManager, config: MusicRuntimeConf
         std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
             if s.closed { return .Err(.InvalidState) }
             s.players.set_volume(guild_id, volume)
+        })
+    }
+
+    fn set_processing(guild_id: str, config: AudioProcessingConfig) -> Result<(), PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            s.players.set_processing(guild_id, config)
+        })
+    }
+
+    fn processing_config(guild_id: str) -> Option<AudioProcessingConfig> {
+        std.sync.Mutex.with<MusicRuntimeState, Option<AudioProcessingConfig>>(state, |mut s: MusicRuntimeState| -> Option<AudioProcessingConfig> {
+            s.players.processing_config(guild_id)
         })
     }
 

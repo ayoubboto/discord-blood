@@ -1,0 +1,316 @@
+/// Blood-native 48 kHz stereo audio processing pipeline: master gain, optional shelving
+/// equalizer, bass/treble controls, fade envelopes, crossfade support and clipping prevention.
+///
+/// The pipeline is disabled by default. When disabled, playback keeps the zero-copy unity-volume
+/// fast path and the existing per-frame volume path without decoding or re-encoding extra frames.
+namespace bdiscord_voice;
+
+pub const MAX_AUDIO_EQ_BANDS: u64 = 16u64;
+pub const MAX_AUDIO_FADE_MS: u64 = 360_000u64;
+pub const MAX_AUDIO_GAIN_DB: f32 = 24.0f32;
+pub const MIN_AUDIO_GAIN_DB: f32 = -60.0f32;
+pub const AUDIO_SOFT_LIMIT_THRESHOLD: f32 = 26214.0f32;
+
+@derive(Copy, Eq, Show)
+pub enum EqBandKind { LowShelf, HighShelf }
+
+pub fn EqBandKind.name(k: EqBandKind) -> str {
+    match k {
+        .LowShelf => "low_shelf",
+        .HighShelf => "high_shelf",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AudioEqualizerBand {
+    pub frequency_hz: u32 = 1000u32,
+    pub gain_db: f32 = 0.0f32,
+    pub kind: EqBandKind = EqBandKind.LowShelf,
+}
+
+pub fn AudioEqualizerBand.low_shelf(frequency_hz: u32, gain_db: f32) -> AudioEqualizerBand {
+    AudioEqualizerBand { frequency_hz, gain_db, kind: EqBandKind.LowShelf }
+}
+
+pub fn AudioEqualizerBand.high_shelf(frequency_hz: u32, gain_db: f32) -> AudioEqualizerBand {
+    AudioEqualizerBand { frequency_hz, gain_db, kind: EqBandKind.HighShelf }
+}
+
+@derive(Eq, Show)
+pub struct AudioProcessingConfig {
+    /// Master opt-in. False preserves the original playback fast paths.
+    pub enabled: bool = false,
+    pub gain_db: f32 = 0.0f32,
+    pub fade_in_ms: u64 = 0u64,
+    pub fade_out_ms: u64 = 0u64,
+    /// Automatic music transition duration. With `overlap_crossfade = false` this is a
+    /// non-overlapping boundary fade envelope (outgoing tail fade-out + incoming head fade-in).
+    /// With `overlap_crossfade = true` it drives the dual-stream overlapping crossfade mixer.
+    pub crossfade_ms: u64 = 0u64,
+    /// Opt-in genuine overlapping crossfade for automatic music transitions (dual decoder lanes
+    /// mixed sample-aligned with linear gain envelopes and clipping prevention). Default false
+    /// preserves the non-overlapping boundary fade and original fast paths.
+    pub overlap_crossfade: bool = false,
+    pub bass_db: f32 = 0.0f32,
+    pub treble_db: f32 = 0.0f32,
+    pub bass_cutoff_hz: u32 = 200u32,
+    pub treble_cutoff_hz: u32 = 4000u32,
+    pub equalizer: Vec<AudioEqualizerBand> = [],
+    /// Smooth soft limiting for peaks above ~0.8 full scale; disabled falls back to hard clamp.
+    pub clipping_prevention: bool = true,
+}
+
+pub fn AudioProcessingConfig.default() -> AudioProcessingConfig { AudioProcessingConfig {} }
+
+pub fn AudioProcessingConfig.validate(c: AudioProcessingConfig) -> Result<(), PlaybackError> {
+    if !(c.gain_db >= MIN_AUDIO_GAIN_DB && c.gain_db <= MAX_AUDIO_GAIN_DB) { return .Err(.InvalidAudio) }
+    if !(c.bass_db >= -24.0f32 && c.bass_db <= 24.0f32) { return .Err(.InvalidAudio) }
+    if !(c.treble_db >= -24.0f32 && c.treble_db <= 24.0f32) { return .Err(.InvalidAudio) }
+    if c.fade_in_ms > MAX_AUDIO_FADE_MS || c.fade_out_ms > MAX_AUDIO_FADE_MS || c.crossfade_ms > MAX_AUDIO_FADE_MS { return .Err(.InvalidAudio) }
+    if c.bass_cutoff_hz < 20u32 || c.bass_cutoff_hz > 20000u32 { return .Err(.InvalidAudio) }
+    if c.treble_cutoff_hz < 20u32 || c.treble_cutoff_hz > 20000u32 { return .Err(.InvalidAudio) }
+    if c.equalizer.len() > MAX_AUDIO_EQ_BANDS { return .Err(.InvalidAudio) }
+    for b in c.equalizer.view_of() {
+        if b.frequency_hz < 20u32 || b.frequency_hz > 20000u32 { return .Err(.InvalidAudio) }
+        if !(b.gain_db >= -24.0f32 && b.gain_db <= 24.0f32) { return .Err(.InvalidAudio) }
+    }
+    .Ok(())
+}
+
+pub fn AudioProcessingConfig.active(c: AudioProcessingConfig) -> bool { c.enabled }
+
+pub fn AudioProcessingConfig.json(c: AudioProcessingConfig) -> str {
+    let out = std.text.with_capacity(192u64)
+    out.push("{\"enabled\":${if c.enabled { "true" } else { "false" }},\"gain_db\":${c.gain_db},\"fade_in_ms\":${c.fade_in_ms},\"fade_out_ms\":${c.fade_out_ms},\"crossfade_ms\":${c.crossfade_ms},\"overlap_crossfade\":${if c.overlap_crossfade { "true" } else { "false" }},\"bass_db\":${c.bass_db},\"treble_db\":${c.treble_db},\"bass_cutoff_hz\":${c.bass_cutoff_hz},\"treble_cutoff_hz\":${c.treble_cutoff_hz},\"clipping_prevention\":${if c.clipping_prevention { "true" } else { "false" }},\"equalizer\":[")
+    for i in 0..c.equalizer.len() {
+        if i > 0u64 { out.push(",") }
+        let b = c.equalizer[i]
+        out.push("{\"frequency_hz\":${b.frequency_hz},\"gain_db\":${b.gain_db},\"kind\":${bdiscord.json_string(b.kind.name())}}")
+    }
+    out.push("]}")
+    out
+}
+
+/// Convert decibels to a linear amplitude using a bounded range-reduced Taylor exponential
+/// (no external math dependency). Accurate to well under 1e-5 across [-60, +24] dB.
+pub fn audio_db_to_linear(db: f32) -> f32 {
+    if db == 0.0f32 { return 1.0f32 }
+    let x = db * 0.11512925465f32
+    let reduced = x
+    let steps = 0u64
+    while reduced > 0.34657359f32 {
+        reduced = reduced / 2.0f32
+        steps += 1u64
+    }
+    while reduced < -0.34657359f32 {
+        reduced = reduced / 2.0f32
+        steps += 1u64
+    }
+    let term = 1.0f32
+    let sum = 1.0f32
+    for n in 1..12u64 {
+        term = term * reduced / n.to_f32()
+        sum += term
+    }
+    for _ in 0..steps {
+        sum = sum * sum
+    }
+    sum
+}
+
+/// One-pole shelf blend coefficient derived from a cutoff frequency at 48 kHz.
+pub fn audio_shelf_alpha(frequency_hz: u32) -> f32 {
+    let hz = if frequency_hz == 0u32 { 1u32 } else { frequency_hz }
+    let w = 6.28318530718f32 * hz.to_f32() / 48000.0f32
+    w / (1.0f32 + w)
+}
+
+priv fn audio_shelf_apply(x: f32, alpha: f32, gain: f32, kind: EqBandKind, low_prev: f32) -> (f32, f32) {
+    let low = low_prev + alpha * (x - low_prev)
+    let high = x - low
+    let y = match kind {
+        .LowShelf => high + low * gain,
+        .HighShelf => low + high * gain,
+    }
+    (y, low)
+}
+
+priv fn audio_soft_limit(x: f32) -> f32 {
+    let sign = if x < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let abs = if x < 0.0f32 { -x } else { x }
+    let span = 32767.0f32 - AUDIO_SOFT_LIMIT_THRESHOLD
+    let excess = (abs - AUDIO_SOFT_LIMIT_THRESHOLD) / span
+    let compressed = AUDIO_SOFT_LIMIT_THRESHOLD + span * (1.0f32 - 1.0f32 / (1.0f32 + excess))
+    sign * compressed
+}
+
+priv fn audio_clamped_i16(x: f32) -> i16 {
+    if x > 32767.0f32 { 32767i16 } else if x < -32768.0f32 { -32768i16 } else { x.to_i16() }
+}
+
+/// Apply the configured clipping policy to a single mixed/output sample. Returns
+/// `(sample, peak_limited, clipped)` so the overlap mixer can account for protection decisions.
+pub fn audio_mix_limit_sample(value: f32, clipping_prevention: bool) -> (i16, bool, bool) {
+    let abs = if value < 0.0f32 { -value } else { value }
+    if clipping_prevention {
+        if abs > AUDIO_SOFT_LIMIT_THRESHOLD {
+            return (audio_clamped_i16(audio_soft_limit(value)), true, false)
+        }
+        return (audio_clamped_i16(value), false, false)
+    }
+    let clipped = value > 32767.0f32 || value < -32768.0f32
+    (audio_clamped_i16(value), false, clipped)
+}
+
+@derive(Copy, Eq, Show)
+pub struct AudioProcessingStats {
+    pub enabled: bool = false,
+    pub blocks_processed: u64 = 0u64,
+    pub samples_processed: u64 = 0u64,
+    pub peak_limited_samples: u64 = 0u64,
+    pub clipped_samples: u64 = 0u64,
+}
+
+pub fn AudioProcessingStats.json(s: AudioProcessingStats) -> str {
+    "{\"enabled\":${if s.enabled { "true" } else { "false" }},\"blocks_processed\":${s.blocks_processed},\"samples_processed\":${s.samples_processed},\"peak_limited_samples\":${s.peak_limited_samples},\"clipped_samples\":${s.clipped_samples}}"
+}
+
+/// Stateful configuration and filter memory for one player/track. Filter memory is bounded by
+/// the validated equalizer band count (16 + bass/treble = 18 shelves, two channels).
+pub struct AudioProcessor {
+    pub config: AudioProcessingConfig = AudioProcessingConfig {},
+    priv lp_left: Vec<f32> = [],
+    priv lp_right: Vec<f32> = [],
+    pub stats: AudioProcessingStats = AudioProcessingStats {},
+}
+
+pub fn AudioProcessor.new(config: AudioProcessingConfig) -> AudioProcessor {
+    let cfg = if AudioProcessingConfig.validate(config) is .Ok(_) { config.clone() } else { AudioProcessingConfig.default() }
+    let enabled = cfg.enabled
+    AudioProcessor { config: cfg, stats: AudioProcessingStats { enabled } }
+}
+
+pub fn AudioProcessor.reset(mut p: AudioProcessor) {
+    p.lp_left.clear()
+    p.lp_right.clear()
+    p.stats = AudioProcessingStats { enabled: p.config.enabled }
+}
+
+pub fn AudioProcessor.configure(mut p: AudioProcessor, config: AudioProcessingConfig) -> Result<(), PlaybackError> {
+    AudioProcessingConfig.validate(config)?
+    p.config = config.clone()
+    p.lp_left.clear()
+    p.lp_right.clear()
+    p.stats.enabled = config.enabled
+    .Ok(())
+}
+
+/// Process interleaved 48 kHz stereo PCM16 in place and return it. `start_sample` is the global
+/// frame index of this block for fade envelopes; `total_samples` is the track length (0 when
+/// unknown, in which case fade-out is skipped). Master volume is folded into the same gain stage
+/// before clipping prevention so boosting volume and gain together cannot clip unnoticed.
+pub fn AudioProcessor.process_pcm(
+    mut p: AudioProcessor,
+    mut pcm: Vec<i16>,
+    start_sample: u64,
+    total_samples: u64,
+    volume: f32,
+) {
+    if !p.config.enabled { return }
+    if pcm.len() < 2u64 { return }
+    let bands = p.config.equalizer.len()
+    let fcount = bands + 2u64
+    if p.lp_left.len() != fcount {
+        p.lp_left = Vec.filled(fcount, 0.0f32)
+        p.lp_right = Vec.filled(fcount, 0.0f32)
+    }
+    let alphas: Vec<f32> = []
+    let gains: Vec<f32> = []
+    let kinds: Vec<EqBandKind> = []
+    for i in 0..bands {
+        let b = p.config.equalizer[i]
+        alphas.push(audio_shelf_alpha(b.frequency_hz))
+        gains.push(audio_db_to_linear(b.gain_db))
+        kinds.push(b.kind)
+    }
+    alphas.push(audio_shelf_alpha(p.config.bass_cutoff_hz))
+    gains.push(audio_db_to_linear(p.config.bass_db))
+    kinds.push(EqBandKind.LowShelf)
+    alphas.push(audio_shelf_alpha(p.config.treble_cutoff_hz))
+    gains.push(audio_db_to_linear(p.config.treble_db))
+    kinds.push(EqBandKind.HighShelf)
+
+    let master = volume * audio_db_to_linear(p.config.gain_db)
+    let fade_in_samples = p.config.fade_in_ms * 48u64
+    let fade_out_samples = p.config.fade_out_ms * 48u64
+    let frame_count = pcm.len() / 2u64
+    let clip_prevent = p.config.clipping_prevention
+    for fi in 0..frame_count {
+        let pos = start_sample + fi
+        let left = pcm[fi * 2u64].to_f32()
+        let right = pcm[fi * 2u64 + 1u64].to_f32()
+        for bi in 0..fcount {
+            let (yl, nlp_l) = audio_shelf_apply(left, alphas[bi], gains[bi], kinds[bi], p.lp_left[bi])
+            let (yr, nlp_r) = audio_shelf_apply(right, alphas[bi], gains[bi], kinds[bi], p.lp_right[bi])
+            left = yl
+            right = yr
+            p.lp_left[bi] = nlp_l
+            p.lp_right[bi] = nlp_r
+        }
+        let fade = 1.0f32
+        if fade_in_samples > 0u64 && pos < fade_in_samples {
+            fade *= pos.to_f32() / fade_in_samples.to_f32()
+        }
+        if fade_out_samples > 0u64 && total_samples > 0u64 && pos + fade_out_samples > total_samples {
+            let remaining = if total_samples > pos { total_samples - pos } else { 0u64 }
+            let tail = if remaining == 0u64 { 0.0f32 } else { (remaining - 1u64).to_f32() / fade_out_samples.to_f32() }
+            fade *= if tail < 1.0f32 { tail } else { 1.0f32 }
+        }
+        left *= master * fade
+        right *= master * fade
+        if clip_prevent {
+            let abs_l = if left < 0.0f32 { -left } else { left }
+            let abs_r = if right < 0.0f32 { -right } else { right }
+            if abs_l > AUDIO_SOFT_LIMIT_THRESHOLD {
+                p.stats.peak_limited_samples += 1u64
+                left = audio_soft_limit(left)
+            }
+            if abs_r > AUDIO_SOFT_LIMIT_THRESHOLD {
+                p.stats.peak_limited_samples += 1u64
+                right = audio_soft_limit(right)
+            }
+        } else {
+            if left > 32767.0f32 || left < -32768.0f32 { p.stats.clipped_samples += 1u64 }
+            if right > 32767.0f32 || right < -32768.0f32 { p.stats.clipped_samples += 1u64 }
+        }
+        pcm[fi * 2u64] = audio_clamped_i16(left)
+        pcm[fi * 2u64 + 1u64] = audio_clamped_i16(right)
+    }
+    p.stats.blocks_processed += 1u64
+    p.stats.samples_processed += frame_count
+}
+
+/// One-shot helper for tests, offline processing and examples. Returns processed PCM and stats.
+pub fn audio_processing_apply_pcm(
+    config: AudioProcessingConfig,
+    pcm: Vec<i16>,
+    start_sample: u64,
+    total_samples: u64,
+) -> Result<(Vec<i16>, AudioProcessingStats), PlaybackError> {
+    AudioProcessingConfig.validate(config)?
+    let proc = AudioProcessor.new(config)
+    let out = pcm.clone()
+    proc.process_pcm(mut out, start_sample, total_samples, 1.0f32)
+    let stats = proc.stats
+    .Ok((out, stats))
+}
+
+/// Apply the pipeline to one complete track in memory. Keeps fade/crossfade timing exact and
+/// leaves the source unchanged when processing is disabled.
+pub fn audio_processing_apply_track(config: AudioProcessingConfig, pcm: Vec<i16>) -> Result<(Vec<i16>, AudioProcessingStats), PlaybackError> {
+    if !config.enabled {
+        return .Ok((pcm.clone(), AudioProcessingStats { enabled: false }))
+    }
+    let total = pcm.len() / 2u64
+    audio_processing_apply_pcm(config, pcm, 0u64, total)
+}
