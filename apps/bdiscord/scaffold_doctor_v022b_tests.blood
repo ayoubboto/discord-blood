@@ -1,0 +1,185 @@
+namespace bdiscord;
+
+// v0.22 second batch: scaffold templates and actionable doctor diagnostics.
+
+test "v022b scaffold templates validate and generate distinct starters" {
+    assert SCAFFOLD_DEFAULT_TEMPLATE == "minimal"
+    let names = scaffold_template_names()
+    assert names.len() == 4u64
+    assert names[0u64] == "minimal" && names[1u64] == "modular"
+    assert names[2u64] == "http-interactions" && names[3u64] == "voice-music"
+    assert scaffold_validate_template("minimal") is .Ok("minimal")
+    assert scaffold_validate_template("modular") is .Ok("modular")
+    assert scaffold_validate_template("http-interactions") is .Ok("http-interactions")
+    assert scaffold_validate_template("voice-music") is .Ok("voice-music")
+    assert scaffold_validate_template("") is .Err(_)
+    assert scaffold_validate_template("Minimal") is .Err(_)
+    assert scaffold_validate_template("unknown") is .Err(_)
+    assert scaffold_validate_template("../escape") is .Err(_)
+
+    let .Ok(default_files) = scaffold_files("my-bot", "v0.21.0-preview") else { assert false; return }
+    let .Ok(minimal_files) = scaffold_files_with_template("my-bot", "v0.21.0-preview", "minimal") else { assert false; return }
+    assert default_files.len() == 3u64 && minimal_files.len() == 3u64
+    assert minimal_files[0u64].content == default_files[0u64].content
+    assert minimal_files[1u64].content == default_files[1u64].content
+    assert minimal_files[2u64].content == default_files[2u64].content
+    assert !minimal_files[0u64].content.contains("bdiscord_voice")
+
+    let .Ok(modular) = scaffold_files_with_template("my-bot", "v0.21.0-preview", "modular") else { assert false; return }
+    assert modular.len() == 3u64
+    assert modular[0u64].path == "package.blood" && modular[1u64].path == "main.blood" && modular[2u64].path == "README.md"
+    assert modular[0u64].content.contains("name: \"my_bot\"") && modular[0u64].content.contains("tag: \"v0.21.0-preview\"")
+    assert modular[1u64].content.contains("CommandModule.new(\"core\")")
+    assert modular[1u64].content.contains("command_decl_policy<Ping>")
+    assert modular[1u64].content.contains("ComponentRoute.new(\"button\", \"panel:{action}\"")
+    assert modular[1u64].content.contains("module.on_load(module_ready)")
+    assert modular[1u64].content.contains("bot.mount(module)")
+    assert modular[2u64].content.contains("`bdiscord new --template modular`")
+    assert modular[2u64].content.contains("try panel")
+
+    let .Ok(http) = scaffold_files_with_template("my-bot", "v0.21.0-preview", "http-interactions") else { assert false; return }
+    assert http.len() == 3u64
+    assert !http[0u64].content.contains("bdiscord_voice")
+    assert http[1u64].content.contains("InteractionEndpointConfig.new(public_key)")
+    assert http[1u64].content.contains("InteractionHttpApp(app(), config)")
+    assert http[1u64].content.contains("http.serve(8080u16)?")
+    assert http[1u64].content.contains("DISCORD_PUBLIC_KEY")
+    assert !http[1u64].content.contains("client.start(86_400, false)")
+    assert http[2u64].content.contains("`bdiscord new --template http-interactions`")
+    assert http[2u64].content.contains("DISCORD_PUBLIC_KEY")
+
+    let .Ok(voice) = scaffold_files_with_template("my-bot", "v0.21.0-preview", "voice-music") else { assert false; return }
+    assert voice.len() == 3u64
+    assert voice[0u64].content.contains("name: \"bdiscord_voice\"")
+    assert voice[0u64].content.contains("path: \"apps/bdiscord-voice\"")
+    assert voice[0u64].content.contains("tag: \"v0.21.0-preview\"")
+    assert voice[1u64].content.contains("bdiscord_voice.MusicQueue.new(32u64, 16u64)")
+    assert voice[1u64].content.contains("bdiscord_voice.MusicTrack.synthetic(\"Demo tone\"")
+    assert voice[1u64].content.contains("MusicQueue.enqueue(mut queue, move track)")
+    assert voice[1u64].content.contains("Queued ")
+    assert voice[1u64].content.contains("item.title")
+    assert voice[1u64].content.contains("track(s) in queue")
+    assert voice[2u64].content.contains("`bdiscord new --template voice-music`")
+    assert voice[2u64].content.contains("try queue")
+    assert voice[2u64].content.contains("does not open a voice connection or send audio")
+
+    let .Ok(custom_tag) = scaffold_files_with_template("my-bot", "v0.20.0-rc.1", "modular") else { assert false; return }
+    assert custom_tag[0u64].content.contains("tag: \"v0.20.0-rc.1\"")
+    assert custom_tag[2u64].content.contains("requested Git tag `v0.20.0-rc.1`")
+
+    assert scaffold_files_with_template("my-bot", "v0.21.0-preview", "unknown").is_err()
+    assert scaffold_files_with_template("bad/name", "v0.21.0-preview", "modular").is_err()
+    assert scaffold_files_with_template("my-bot", "bad..tag", "modular").is_err()
+}
+
+test "v022b scaffold CLI accepts templates in help parsing dry-run and validation" {
+    let help_words: Vec<str> = ["--help"]
+    let parsed: Result<Cmd, cli.Usage> = try {
+        .Ok(parse_args(help_words)?)
+    } catch {
+        u => .Err(u),
+    }
+    match parsed {
+        .Ok(_) => assert false,
+        .Err(u) => {
+            assert u.kind is cli.UsageKind.Help
+            assert u.message.contains("new")
+            assert u.message.contains("Create a minimal Discord Blood bot project")
+        },
+    }
+    let sub_help_words: Vec<str> = ["new", "--help"]
+    let parsed_sub: Result<Cmd, cli.Usage> = try {
+        .Ok(parse_args(sub_help_words)?)
+    } catch {
+        u => .Err(u),
+    }
+    match parsed_sub {
+        .Ok(_) => assert false,
+        .Err(u) => {
+            assert u.kind is cli.UsageKind.Help
+            assert u.message.contains("--template")
+        },
+    }
+    let new_words: Vec<str> = ["new", "demo-bot", "--template", "modular", "--dry-run"]
+    let parsed_new: Result<Cmd, cli.Usage> = try {
+        .Ok(parse_args(new_words)?)
+    } catch {
+        u => .Err(u),
+    }
+    match parsed_new {
+        .Ok(Cmd.New { name, template, tag, dry_run }) => {
+            assert name == "demo-bot" && dry_run
+            assert template is .Some("modular") && tag is .None
+        },
+        _ => assert false,
+    }
+
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(move env), std.sys.Fs.Empty } {
+        std.sys.Stdio.Capture.clear_stdout()
+        assert scaffold_exec_words(["new", "demo-bot", "--template", "modular", "--dry-run"]) == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("--- demo-bot/main.blood ---")
+        assert out.contains("CommandModule.new(\"core\")")
+        assert out.contains("`bdiscord new --template modular`")
+        assert !out.contains("bdiscord_voice")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert scaffold_exec_words(["new", "demo-bot", "--template", "voice-music", "--dry-run"]) == 0u8
+        let voice_out = std.sys.Stdio.Capture.stdout_text()?
+        assert voice_out.contains("name: \"bdiscord_voice\"")
+        assert voice_out.contains("bdiscord_voice.MusicQueue.new")
+        assert voice_out.contains("try queue")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert scaffold_exec_words(["new", "demo-bot", "--help"]) == 0u8
+        let usage = std.sys.Stdio.Capture.stdout_text()?
+        assert usage.contains("--template minimal|modular|http-interactions|voice-music")
+        assert usage.contains("Templates: minimal (default), modular, http-interactions, voice-music.")
+
+        assert scaffold_exec_words(["new", "demo-bot", "--template"]) == 2u8
+        assert scaffold_exec_words(["new", "demo-bot", "--template", "unknown"]) == 2u8
+        assert scaffold_exec_words(["new", "demo-bot", "--template", "Minimal"]) == 2u8
+        assert scaffold_exec_words(["new", "bad/name", "--template", "modular"]) == 2u8
+    }
+}
+
+test "v022b doctor diagnostics expose actionable secret-free hints and config issues" {
+    let bot = Client.new(ClientConfig {
+        intents: 0u64,
+        shard_count: 2u64,
+        token_env: "MY_BOT_TOKEN",
+    })
+    let env = DoctorEnvironment { token_present: false, application_id_present: false, guild_id_present: true }
+    let hints = doctor_hints(bot, env)
+    let joined = std.text.with_capacity(512u64)
+    for h in hints.view_of() { joined.push("${h}\n") }
+    assert joined.contains("Set MY_BOT_TOKEN in the process environment before running the bot live.")
+    assert joined.contains("Fix config field intents (intents_zero): intents must not be zero")
+    assert joined.contains("Register a command with client.command_decl<T>() or a component with client.component_route(...).")
+    assert joined.contains("Sharding is single-process only")
+    assert joined.contains("Set DISCORD_APPLICATION_ID so bdiscord deploy can target your application.")
+    assert !joined.contains("DISCORD_GUILD_ID")
+    let doctor = doctor_json(bot, env)
+    assert doctor.contains("\"config_ok\":false") && doctor.contains("\"invalid_config\"")
+    assert doctor.contains("\"hints\":[") && doctor.contains("\"token_missing\"")
+    assert doctor.contains("Set MY_BOT_TOKEN in the process environment before running the bot live.")
+    assert !doctor.contains("super-secret-token")
+    let dtext = doctor_text(bot, env)
+    assert dtext.contains("config: invalid")
+    assert dtext.contains("config issue: intents (intents_zero): intents must not be zero")
+    assert dtext.contains("hint: Set MY_BOT_TOKEN in the process environment before running the bot live.")
+
+    let demo = simulator_demo_client()
+    let present = DoctorEnvironment { token_present: true, application_id_present: true, guild_id_present: true }
+    let ready_hints = doctor_hints(demo, present)
+    assert ready_hints.len() == 0u64
+    let missing = doctor_hints(demo, DoctorEnvironment.new())
+    let missing_joined = std.text.with_capacity(256u64)
+    for h in missing.view_of() { missing_joined.push("${h}\n") }
+    assert missing_joined.contains("DISCORD_BOT_TOKEN")
+    assert !missing_joined.contains("super-secret-token")
+    let ready_json = doctor_json(demo, present)
+    assert ready_json.contains("\"hints\":[]")
+    assert !ready_json.contains("token_missing")
+}

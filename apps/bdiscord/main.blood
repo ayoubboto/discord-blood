@@ -226,7 +226,9 @@ pub enum Cmd {
     New {
         @cli.Command(positional: true, value_name: "NAME", help: "Project directory name")
         name: str,
-        @cli.Command(long: "tag", value_name: "TAG", help: "Discord Blood release tag (default v0.19.0-preview)")
+        @cli.Command(long: "template", value_name: "NAME", help: "Template: minimal, modular, http-interactions or voice-music (default minimal)")
+        template: Option<str>,
+        @cli.Command(long: "tag", value_name: "TAG", help: "Discord Blood release tag (default v0.21.0-preview)")
         tag: Option<str>,
         @cli.Command(long: "dry-run", help: "Print generated files without writing them")
         dry_run: bool,
@@ -920,11 +922,18 @@ pub fn exec_words(words: Vec<str>) -> u8 needs {
                 },
             }
         },
-        Cmd.New { name, tag, dry_run } => {
+        Cmd.New { name, template, tag, dry_run } => {
             // Normally handled before the token check in `exec_words`; keep this arm functional
             // for callers that parse `Cmd` directly.
             let args: Vec<str> = ["new", name]
             if dry_run { args.push("--dry-run") }
+            match template {
+                Option.Some(t) => {
+                    args.push("--template")
+                    args.push(t)
+                },
+                Option.None => (),
+            }
             match tag {
                 Option.Some(t) => {
                     args.push("--tag")
