@@ -61,6 +61,23 @@ test "ffmpeg optional bridge fails closed when missing and validates configurati
         assert !is_local_audio_path("http://example.invalid/a.wav") && !is_local_audio_path("file:fixture.wav")
         assert !is_local_audio_path("pipe:0") && !is_local_audio_path("concat:a.wav|b.wav")
         assert Ffmpeg.decode_to_wav(FfmpegConfig.default(), "http://example.invalid/a.wav") is .Err(bdiscord_voice.PlaybackError.InvalidAudio)
+
+        // v0.21 metadata probe JSON parsing, validation, cancellation and missing program.
+        let probe_json = "{\"format\":{\"format_name\":\"wav\",\"duration\":\"1.250000\",\"size\":\"16044\",\"bit_rate\":\"128000\",\"tags\":{\"title\":\"Probe Title\",\"artist\":\"Probe Artist\",\"album\":\"Probe Album\"}},\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"pcm_s16le\",\"sample_rate\":\"48000\",\"channels\":2,\"bit_rate\":\"1536000\"}]}"
+        let .Ok(meta) = ffprobe_parse_metadata(probe_json) else { assert false; return }
+        assert meta.format_name == "wav" && meta.codec_name == "pcm_s16le" && meta.duration_ms == 1250u64 && meta.sample_rate == 48000u32 && meta.channels == 2u16 && meta.size_bytes == 16044u64 && meta.bit_rate_kbps == 1536u64
+        assert FfmpegMediaMetadata.json(meta).contains("pcm_s16le") && FfmpegMediaMetadata.json(meta).contains("\"duration_ms\":1250")
+        assert ffprobe_parse_metadata("not json") is .Err(bdiscord_voice.PlaybackError.DecoderFailed)
+        assert ffprobe_parse_metadata("{\"format\":{\"duration\":\"1.0\"},\"streams\":[]}") is .Err(bdiscord_voice.PlaybackError.DecoderFailed)
+        assert ffprobe_parse_metadata("{\"format\":{\"duration\":\"0\"},\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"pcm_s16le\"}]}") is .Err(bdiscord_voice.PlaybackError.DecoderFailed)
+        assert Ffmpeg.probe_metadata_with_program("", FfmpegConfig.default(), "x.wav", .None) is .Err(bdiscord_voice.PlaybackError.InvalidAudio)
+        assert Ffmpeg.probe_metadata(FfmpegConfig.default(), "http://example.invalid/a.wav", .None) is .Err(bdiscord_voice.PlaybackError.InvalidAudio)
+        assert Ffmpeg.probe_metadata_with_program("bdiscord-ffprobe-not-installed", FfmpegConfig.default(), "synthetic.wav", .None) is .Err(bdiscord_voice.PlaybackError.MissingDependency)
+        let cancel = std.tasks.CancelSource.new()
+        cancel.cancel()
+        let cancelled_probe = Ffmpeg.probe_metadata_with_program("bdiscord-ffprobe-not-installed", FfmpegConfig.default(), "synthetic.wav", .Some(cancel.token()))
+        std.tasks.CancelSource.close(move cancel)
+        assert cancelled_probe is .Err(bdiscord_voice.PlaybackError.Cancelled)
     }
 }
 

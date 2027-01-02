@@ -89,6 +89,7 @@ pub fn StreamingAudioPlayer.buffered_frames(p: StreamingAudioPlayer) -> u64 { p.
 pub fn StreamingAudioPlayer.guild_id(p: StreamingAudioPlayer) -> str { p.guild_id.clone() }
 pub fn StreamingAudioPlayer.loaded(p: StreamingAudioPlayer) -> bool { p.stream is .Some(_) }
 pub fn StreamingAudioPlayer.info(p: StreamingAudioPlayer) -> AudioStreamInfo { p.info.clone() }
+pub fn StreamingAudioPlayer.metadata(p: StreamingAudioPlayer) -> AudioMetadata { AudioMetadata.from_stream_info(p.info) }
 pub fn StreamingAudioPlayer.duration_ms(p: StreamingAudioPlayer) -> u64 { p.info.duration_ms }
 pub fn StreamingAudioPlayer.seekable(p: StreamingAudioPlayer) -> bool { p.info.seekable }
 pub fn StreamingAudioPlayer.position_ms(p: StreamingAudioPlayer) -> u64 { (p.played_samples * 1000u64 + 24000u64) / 48000u64 }

@@ -135,6 +135,9 @@ pub fn Ffmpeg.decode_to_wav_with_program(program: str, config: FfmpegConfig, inp
 
 
 priv fn ffmpeg_run_cancel(program: str, args: Vec<str>, timeout_ms: u64, max_output_bytes: u64, cancel: Option<std.tasks.CancelToken>) -> Result<Vec<u8>, bdiscord_voice.PlaybackError> needs { std.sys.Process, std.tasks.Tasks } {
+    if cancel is .Some(tok) {
+        if tok.is_cancelled() { return .Err(.Cancelled) }
+    }
     let cmd = ffmpeg_command(program, args, timeout_ms)
     let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: false, detached: false }
     let spawned = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => return .Err(.MissingDependency) }
@@ -201,6 +204,135 @@ pub fn Ffmpeg.decode_to_wav_with_program_cancel(program: str, config: FfmpegConf
     if bytes[0u64] != 0x52u8 || bytes[1u64] != 0x49u8 || bytes[2u64] != 0x46u8 || bytes[3u64] != 0x46u8 { return .Err(.DecoderFailed) }
     if bytes[8u64] != 0x57u8 || bytes[9u64] != 0x41u8 || bytes[10u64] != 0x56u8 || bytes[11u64] != 0x45u8 { return .Err(.DecoderFailed) }
     .Ok(bytes)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Optional metadata probe and bounded FFmpeg improvements (v0.21)
+// ---------------------------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct FfmpegMediaMetadata {
+    pub title: str = "",
+    pub artist: str = "",
+    pub album: str = "",
+    pub format_name: str = "",
+    pub codec_name: str = "",
+    pub duration_ms: u64 = 0u64,
+    pub sample_rate: u32 = 0u32,
+    pub channels: u16 = 0u16,
+    pub bit_rate_kbps: u64 = 0u64,
+    pub size_bytes: u64 = 0u64,
+}
+
+pub fn FfmpegMediaMetadata.json(m: FfmpegMediaMetadata) -> str {
+    "{\"title\":${bdiscord.json_string(m.title)},\"artist\":${bdiscord.json_string(m.artist)},\"album\":${bdiscord.json_string(m.album)},\"format_name\":${bdiscord.json_string(m.format_name)},\"codec_name\":${bdiscord.json_string(m.codec_name)},\"duration_ms\":${m.duration_ms},\"sample_rate\":${m.sample_rate},\"channels\":${m.channels},\"bit_rate_kbps\":${m.bit_rate_kbps},\"size_bytes\":${m.size_bytes}}"
+}
+
+priv fn ffprobe_parse_uint(text: str) -> u64 {
+    if text.len() == 0u64 { return 0u64 }
+    let n = 0u64
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return n }
+        let d = (c - 48u8).to_u64()
+        if n > (std.u64.MAX - d) / 10u64 { return n }
+        n = n * 10u64 + d
+    }
+    n
+}
+
+priv fn ffprobe_parse_duration_ms(text: str) -> u64 {
+    let trimmed = text.trim()
+    if trimmed.len() == 0u64 { return 0u64 }
+    let int_part = 0u64
+    let frac_part = 0u64
+    let frac_digits = 0u64
+    let after_dot = false
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i)
+        if c == '.' {
+            if after_dot { break }
+            after_dot = true
+            continue
+        }
+        if c < '0' || c > '9' { break }
+        let d = (c - 48u8).to_u64()
+        if !after_dot {
+            int_part = int_part * 10u64 + d
+        } else if frac_digits < 3u64 {
+            frac_part = frac_part * 10u64 + d
+            frac_digits += 1u64
+        }
+    }
+    while frac_digits < 3u64 {
+        frac_part *= 10u64
+        frac_digits += 1u64
+    }
+    int_part * 1000u64 + frac_part
+}
+
+priv fn ffprobe_value_text(v: std.json.Value, key: str) -> str {
+    let .Some(f) = bdiscord.json_field(v, key) else { return "" }
+    match f {
+        std.json.Value.Str { value } => value.clone(),
+        std.json.Value.Number { value } => value.text.clone(),
+        _ => "",
+    }
+}
+
+/// Parse `ffprobe -print_format json -show_format -show_streams` output into bounded metadata.
+/// Unknown or malformed output fails closed with DecoderFailed.
+pub fn ffprobe_parse_metadata(text: str) -> Result<FfmpegMediaMetadata, bdiscord_voice.PlaybackError> {
+    if text.len() == 0u64 || text.len() > 1_048_576u64 { return .Err(.DecoderFailed) }
+    let .Ok(v) = bdiscord.decode_json(text) else { return .Err(.DecoderFailed) }
+    let .Some(fmt_v) = bdiscord.json_field(v, "format") else { return .Err(.DecoderFailed) }
+    let meta = FfmpegMediaMetadata {}
+    meta.title = ffprobe_value_text(fmt_v, "title")
+    meta.artist = ffprobe_value_text(fmt_v, "artist")
+    meta.album = ffprobe_value_text(fmt_v, "album")
+    meta.format_name = ffprobe_value_text(fmt_v, "format_name")
+    meta.duration_ms = ffprobe_parse_duration_ms(ffprobe_value_text(fmt_v, "duration"))
+    meta.size_bytes = ffprobe_parse_uint(ffprobe_value_text(fmt_v, "size"))
+    let format_bitrate = ffprobe_parse_uint(ffprobe_value_text(fmt_v, "bit_rate"))
+    let .Some(streams_v) = bdiscord.json_field(v, "streams") else { return .Err(.DecoderFailed) }
+    let .List { items } = streams_v else { return .Err(.DecoderFailed) }
+    let found_audio = false
+    for i in 0..items.len() {
+        let sv = items.get(i).clone()
+        if !(sv is .Object) { continue }
+        if ffprobe_value_text(sv, "codec_type") == "audio" {
+            if !found_audio {
+                meta.codec_name = ffprobe_value_text(sv, "codec_name")
+                meta.sample_rate = ffprobe_parse_uint(ffprobe_value_text(sv, "sample_rate")).to_u32()
+                let ch = ffprobe_parse_uint(ffprobe_value_text(sv, "channels"))
+                meta.channels = if ch > 0u64 && ch <= 2u64 { ch.to_u16() } else { 0u16 }
+                if meta.duration_ms == 0u64 { meta.duration_ms = ffprobe_parse_duration_ms(ffprobe_value_text(sv, "duration")) }
+                let sr = ffprobe_parse_uint(ffprobe_value_text(sv, "bit_rate"))
+                meta.bit_rate_kbps = (if sr > 0u64 { sr } else { format_bitrate }) / 1000u64
+                found_audio = true
+            }
+        }
+    }
+    if !found_audio || meta.duration_ms == 0u64 { return .Err(.DecoderFailed) }
+    .Ok(meta)
+}
+
+/// Optional local metadata probe using ffprobe (never invoked automatically and never bundled).
+/// Local path validation, bounded output, timeout and cancellation match the decoder bridge.
+pub fn Ffmpeg.probe_metadata_with_program(program: str, config: FfmpegConfig, input_path: str, cancel: Option<std.tasks.CancelToken>) -> Result<FfmpegMediaMetadata, bdiscord_voice.PlaybackError> needs { std.sys.Process, std.tasks.Tasks } {
+    FfmpegConfig.validate(config)?
+    if program.len() == 0u64 || !is_local_audio_path(input_path) { return .Err(.InvalidAudio) }
+    let args: Vec<str> = [
+        "-v", "error", "-print_format", "json", "-show_format", "-show_streams",
+        "-protocol_whitelist", "file", input_path.clone(),
+    ]
+    let bytes = ffmpeg_run_cancel(program, args, config.timeout_ms, config.max_output_bytes, cancel)?
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    ffprobe_parse_metadata(text)
+}
+
+pub fn Ffmpeg.probe_metadata(config: FfmpegConfig, input_path: str, cancel: Option<std.tasks.CancelToken>) -> Result<FfmpegMediaMetadata, bdiscord_voice.PlaybackError> needs { std.sys.Process, std.tasks.Tasks } {
+    Ffmpeg.probe_metadata_with_program("ffprobe", config, input_path, cancel)
 }
 
 

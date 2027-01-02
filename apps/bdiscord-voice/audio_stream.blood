@@ -48,6 +48,11 @@ pub struct AudioStreamInfo {
     pub duration_ms: u64 = 0u64,
     pub seekable: bool = false,
     pub total_samples: u64 = 0u64,
+    pub codec: str = "",
+    pub title: str = "",
+    pub artist: str = "",
+    pub album: str = "",
+    pub size_bytes: u64 = 0u64,
 }
 
 @derive(Eq, Show)
@@ -145,6 +150,12 @@ priv struct StreamSlot {
     ogg_leading: Vec<OpusFrame> = [],
     ogg_leading_bytes: u64 = 0u64,
     ogg_metadata_ready: bool = false,
+    // metadata fields surfaced through AudioStreamInfo
+    meta_codec: str = "",
+    meta_title: str = "",
+    meta_artist: str = "",
+    meta_album: str = "",
+    meta_size_bytes: u64 = 0u64,
     // per-stream isolated codec context (WAV/PCM/synthetic encoding and volume conversion)
     codec: Option<u64> = .None,
 }
@@ -326,6 +337,8 @@ priv fn stream_prepare_wav_fd(mut slot: StreamSlot, fd: std.os.Fd, file_len: u64
     }
     if out_total == 0u64 || out_total > STREAM_MAX_SOURCE_FRAMES { return .Err(.InvalidAudio) }
     slot.kind = "wav_file"
+    slot.meta_codec = "pcm_wav"
+    slot.meta_size_bytes = file_len
     slot.wav_fmt_code = header.fmt_code
     slot.wav_channels = header.channels
     slot.wav_sample_rate = header.sample_rate
@@ -385,6 +398,11 @@ priv fn stream_open_ogg_file(mut slot: StreamSlot, path: str) -> Result<(), Play
     }
     slot.file_len = stat.len
     slot.kind = "ogg_opus_file"
+    slot.meta_codec = "opus"
+    slot.meta_size_bytes = stat.len
+    slot.meta_title = ""
+    slot.meta_artist = ""
+    slot.meta_album = ""
     slot.ogg_pos = 0u64
     slot.ogg_pages = 0u64
     slot.ogg_packet_index = 0u64
@@ -580,6 +598,10 @@ priv fn stream_ogg_next_frame(mut slot: StreamSlot) -> Result<Option<OpusFrame>,
                     if slot.ogg_pages != 1u64 { return .Err(.InvalidAudio) }
                 } else if slot.ogg_packet_index == 1u64 {
                     if !stream_parse_opus_tags(slot.ogg_current.view_of()) { return .Err(.InvalidAudio) }
+                    let (mtitle, martist, malbum, _mvendor, _mcount) = parse_opus_tags_metadata(slot.ogg_current.view_of(), AudioMetadataConfig.default())
+                    slot.meta_title = mtitle
+                    slot.meta_artist = martist
+                    slot.meta_album = malbum
                     slot.ogg_has_tags = true
                     slot.ogg_tags_page = slot.ogg_pages
                     slot.ogg_current.clear()
@@ -839,6 +861,11 @@ priv fn stream_slot_info(slot: StreamSlot) -> AudioStreamInfo {
         duration_ms: slot.duration_ms,
         seekable: slot.seekable,
         total_samples: total,
+        codec: slot.meta_codec.clone(),
+        title: slot.meta_title.clone(),
+        artist: slot.meta_artist.clone(),
+        album: slot.meta_album.clone(),
+        size_bytes: slot.meta_size_bytes,
     }
 }
 
@@ -866,6 +893,7 @@ priv fn stream_prepare_source(mut slot: StreamSlot, move spec: AudioSourceSpec) 
         .Synthetic { frames, tone_hz, amplitude } => {
             if frames == 0u64 || frames > STREAM_MAX_SOURCE_FRAMES { return .Err(.InvalidAudio) }
             slot.kind = "synthetic"
+            slot.meta_codec = "synthetic_opus"
             slot.synth_total_frames = frames
             slot.synth_tone_hz = tone_hz
             slot.synth_amplitude = amplitude
@@ -889,8 +917,11 @@ priv fn stream_prepare_source(mut slot: StreamSlot, move spec: AudioSourceSpec) 
             let dur = (total * 1000u64 + 24000u64) / 48000u64
             stream_prepare_opus_frames(mut slot, move frames, dur, total)?
             slot.kind = "opus_frames"
+            slot.meta_codec = "opus"
+            slot.meta_size_bytes = retained
         },
         .OggOpusBytes { bytes } => {
+            let (mtitle, martist, malbum, _mvendor, _mcount) = ogg_opus_tag_fields(bytes.view_of(), AudioMetadataConfig.default())
             let clip = match parse_ogg_opus(bytes.view_of()) {
                 .Ok(c) => c,
                 .Err(e) => return .Err(e),
@@ -901,18 +932,29 @@ priv fn stream_prepare_source(mut slot: StreamSlot, move spec: AudioSourceSpec) 
             let dur = (playable * 1000u64 + 24000u64) / 48000u64
             stream_prepare_opus_frames(mut slot, move clip.frames, dur, total)?
             slot.kind = "ogg_opus"
+            slot.meta_codec = "opus"
+            slot.meta_title = mtitle
+            slot.meta_artist = martist
+            slot.meta_album = malbum
+            slot.meta_size_bytes = bytes.len()
             slot.ogg_pre_skip = clip.pre_skip
             slot.ogg_channels = clip.channels
             slot.ogg_rate = clip.input_sample_rate
         },
         .WavBytes { bytes } => {
+            let size = bytes.len()
             stream_prepare_track(mut slot, move AudioSource.wav(bytes))?
             slot.kind = "wav"
+            slot.meta_codec = "pcm_wav"
+            slot.meta_size_bytes = size
         },
         .Pcm { format, samples } => {
             if format.bits_per_sample != 16u16 { return .Err(.UnsupportedFormat) }
+            let size = samples.len() * 2u64
             stream_prepare_track(mut slot, move AudioSource.pcm16(format.sample_rate, format.channels, samples))?
             slot.kind = "pcm"
+            slot.meta_codec = "pcm_s16le"
+            slot.meta_size_bytes = size
         },
         .Custom { provider: _, source_id: _ } => {
             return .Err(.UnsupportedFormat)
