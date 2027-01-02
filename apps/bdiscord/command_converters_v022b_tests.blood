@@ -1,0 +1,87 @@
+namespace bdiscord;
+
+// v0.22 second batch: helper-based custom option converters and reusable validation.
+
+priv fn v022b_parse_even(raw: str) -> Result<str, str> {
+    let n = strict_decimal(raw)
+    if raw.len() == 0u64 || "${n}" != raw || n % 2u64 != 0u64 {
+        return .Err("value must be an even whole number")
+    }
+    .Ok("even:${n}")
+}
+
+priv fn v022b_parse_leaky(raw: str) -> Result<str, str> {
+    let _ = raw
+    .Err("Bearer raw-secret-detail")
+}
+
+test "v022b command converters provide custom and built-in decoding with friendly errors" {
+    assert command_converter("Bad Name", v022b_parse_even).is_err()
+    assert command_converter("", v022b_parse_even).is_err()
+    let even = match command_converter("even", v022b_parse_even) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; return },
+    }
+    assert even.name == "even"
+    assert command_converter_trimmed().name == "trimmed"
+    assert command_converter_lowercase().name == "lowercase"
+    assert command_converter_snowflake().name == "snowflake"
+    assert command_converter_duration_ms().name == "duration_ms"
+    assert command_parse_trimmed("  hello  ") == .Ok("hello")
+    assert command_parse_lowercase("  MiXeD  ") == .Ok("mixed")
+    assert command_parse_snowflake(" 123456789012345678 ") == .Ok("123456789012345678")
+    assert command_parse_duration_ms("30s") == .Ok("30000")
+    assert command_parse_duration_ms("5m") == .Ok("300000")
+    assert command_parse_duration_ms("2h") == .Ok("7200000")
+    assert command_parse_duration_ms("1d") == .Ok("86400000")
+    assert command_parse_duration_ms("0s").is_err()
+    assert command_parse_duration_ms("3.5m").is_err()
+    assert command_parse_duration_ms("5w").is_err()
+    assert command_parse_duration_ms("").is_err()
+    assert command_parse_trimmed("   ").is_err()
+    assert command_parse_lowercase("").is_err()
+    assert command_parse_snowflake("bad").is_err()
+
+    let event = Event {
+        kind: "slash",
+        name: "convert",
+        keys: ["name", "id", "count", "bad"],
+        values: ["  HeLLo ", "123456789012345678", "4", "7"],
+    }
+    let options = CommandOptions { event: event.clone() }
+    assert options.converted("name", command_converter_lowercase()) == .Ok("hello")
+    assert options.converted("id", command_converter_snowflake()) == .Ok("123456789012345678")
+    assert options.converted("count", even) == .Ok("even:4")
+    assert options.optional_converted("missing", command_converter_trimmed()) == .Ok(.None)
+    assert options.optional_converted("name", command_converter_trimmed()) == .Ok(.Some("HeLLo"))
+    let .Err(bad) = options.converted("bad", even) else { assert false; return }
+    assert bad.kind is .Validation && bad.field == "bad"
+    assert bad.message.contains("Invalid option `bad`") && bad.message.contains("even whole number")
+    assert !bad.message.contains("7")
+    let direct = CommandConverter { name: "leaky", parse: v022b_parse_leaky }
+    let .Err(leaky) = options.converted("bad", direct) else { assert false; return }
+    assert leaky.kind is .Validation && !leaky.message.contains("raw-secret-detail")
+    assert leaky.message.contains("[redacted]")
+
+    let ctx = CommandContext { event: event.clone(), command: "convert", options: CommandOptions { event: event.clone() } }
+    assert ctx.option_converted("count", even) == .Ok("even:4")
+    assert ctx.option_opt_converted("missing", command_converter_trimmed()) == .Ok(.None)
+    assert ctx.option_opt_converted("name", command_converter_trimmed()) == .Ok(.Some("HeLLo"))
+    let missing_event = Event { kind: "slash", name: "convert", keys: [], values: [] }
+    let missing_options = CommandOptions { event: missing_event }
+    let .Err(missing) = missing_options.converted("absent", even) else { assert false; return }
+    assert missing.field == "absent" && missing.message.contains("Missing option")
+}
+
+test "v022b reusable numeric range validators return field-scoped errors" {
+    assert command_validate_range("count", 5i64, 1i64, 10i64) == .Ok(5i64)
+    let .Err(low) = command_validate_range("count", 0i64, 1i64, 10i64) else { assert false; return }
+    assert low.kind is .Validation && low.field == "count" && low.message.contains("at least 1")
+    let .Err(high) = command_validate_range("count", 11i64, 1i64, 10i64) else { assert false; return }
+    assert high.message.contains("at most 10")
+    assert command_validate_range("count", 5i64, 10i64, 1i64).is_err()
+    assert command_validate_u64_range("limit", 5u64, 1u64, 10u64) == .Ok(5u64)
+    assert command_validate_u64_range("limit", 0u64, 1u64, 10u64).is_err()
+    assert command_validate_u64_range("limit", 11u64, 1u64, 10u64).is_err()
+    assert command_validate_u64_range("limit", 0u64, 10u64, 1u64).is_err()
+}

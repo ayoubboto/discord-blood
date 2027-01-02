@@ -65,6 +65,16 @@ remain available with raw `data`. See [WEBHOOK-EVENTS.md](WEBHOOK-EVENTS.md).
 - **Subcommand ergonomics:** `CommandContext.subcommand_path()`, `subcommand_group()`,
   `subcommand_leaf()`, `in_subcommand_group(group)` and `subcommand_is(path)` normalize and
   inspect group/leaf paths.
+- **Custom option converters and reusable validation (v0.22 second-batch development, additive):**
+  `CommandConverter` with `command_converter(name, parse)` lets callers wrap manual options in
+  custom domain parsing; built-ins `command_converter_trimmed`, `command_converter_lowercase`,
+  `command_converter_snowflake` and `command_converter_duration_ms` cover common normalizations
+  (`command_parse_*` parsers). `CommandOptions.converted`/`optional_converted` and
+  `CommandContext.option_converted`/`option_opt_converted` provide required/optional decoding,
+  field-scoped bounded validation errors that redact and never echo raw option values, plus
+  `command_validate_range`/`command_validate_u64_range` for reusable numeric bounds. Existing
+  resolved entity and optional resolved entity helpers remain unchanged and composable with these
+  converters; Blood 0.0.30 derive attributes stay unchanged.
 
 See [M5.2-COMMAND-DECLARATIONS.md](M5.2-COMMAND-DECLARATIONS.md) for examples and type mapping.
 These additions are part of the published v0.19.0-preview release and do not alter existing command, context-menu, autocomplete or policy APIs.
