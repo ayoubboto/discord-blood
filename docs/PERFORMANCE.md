@@ -2,7 +2,22 @@
 
 This document records reproducible native Blood measurements for the SDK hot paths. It is a baseline, not a cross-machine comparison. Re-run on the same machine and compiler before comparing changes.
 
-## v0.19.0-preview verification note (Blood 0.0.30)
+## v0.20.0-preview verification note (Blood 0.0.30)
+
+The v0.20.0-preview release changes runtime scheduling, worker queues, rolling-restart
+coordination and diagnostics while preserving the existing 87 benchmarks. Release verification
+checked **87/87 benchmark availability** on Windows x86-64 with a single-sample availability run
+(`--samples 1 --min-ms 1 --json`, `ok=true`; 43 `bdiscord-bench` + 11 `bdiscord-bench-effect` + 3
+`bdiscord-bench-scheduler` = 57 core + 30 voice/DAVE/audio/music), **not** a comparative
+performance campaign. One focused synthetic Gateway/sharding stress run was justified by the
+scheduler/worker changes and completed offline; no unrelated voice soak campaign was run. No
+broad throughput, latency or distributed-scalability claim is made. The published historical
+baselines below remain reference records; the 22 strict native tests and fresh
+core/voice/Opus/DAVE/FFmpeg/legacy-`Command` consumers passed in an isolated environment
+(providers not bundled). See [release-notes-0.20.0-preview.md](release-notes-0.20.0-preview.md)
+and [TESTING.md](TESTING.md).
+
+## v0.19.0-preview verification note (Blood 0.0.30; previous published)
 
 The v0.19.0-preview release adds HTTP interaction/Webhook Events endpoints, OAuth2,
 role connections and REST additions, command-framework additions, Gateway cache consistency fixes,

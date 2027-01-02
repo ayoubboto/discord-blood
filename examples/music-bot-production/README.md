@@ -57,8 +57,8 @@ No Discord connection or real network traffic is made.
 ## Non-authenticated offline preflight
 
 `preflight` never reads `DISCORD_BOT_TOKEN` or other credentials and makes no Discord network
-request. It checks Blood 0.0.30 compatibility on the published v0.19.0-preview pre-release tree (previous published v0.18.0-preview remains on Blood 0.0.30),
-SDK package versions (`bdiscord` 0.19.0, voice/production 0.19.0), an explicitly supplied expected commit
+request. It checks Blood 0.0.30 compatibility on the published v0.20.0-preview pre-release tree (previous published v0.19.0-preview and v0.18.0-preview remain on Blood 0.0.30),
+SDK package versions (`bdiscord` 0.20.0, voice/production 0.20.0), an explicitly supplied expected commit
 (`M7_EXPECTED_SDK_COMMIT`), `blood check examples/music-bot-production`, required config schema
 using synthetic fixtures, generated synthetic audio, diagnostic redaction, emergency shutdown
 support, manifest format, and official libopus 1.6.1/libdave 1.3.0 availability and integrity:
@@ -68,7 +68,7 @@ M7_BLOOD_EXE=<path-to-blood-0.0.30> M7_EXPECTED_SDK_COMMIT=<candidate-commit> \
   blood run examples/music-bot-production -- preflight
 ```
 
-The published `v0.19.0-preview` pre-release and previous published `v0.18.0-preview` require Blood 0.0.30; the previous published `v0.17.0-preview` release remains built with Blood 0.0.29.
+The published `v0.20.0-preview` pre-release and previous published `v0.18.0-preview` require Blood 0.0.30; the previous published `v0.17.0-preview` release remains built with Blood 0.0.29.
 
 It prints one `PREFLIGHT <name> ok|FAILED: <actionable detail>` line per check and a
 `PREFLIGHT_RESULT {...}` JSON summary; exit 0 only when all checks pass.
@@ -297,12 +297,12 @@ first, and terminate only that verified process if it remains stuck. Never termi
 - The production example requires Node only for the offline native test fixture; live execution
   does not use Node.
 
-Verified offline on Windows x86-64 with Blood 0.0.30 for the published v0.19.0-preview pre-release
+Verified offline on Windows x86-64 with Blood 0.0.30 for the published v0.20.0-preview pre-release
 (see
 [`docs/release-notes-0.19.0-preview.md`](../../docs/release-notes-0.19.0-preview.md) and
 [`docs/MIGRATION.md`](../../docs/MIGRATION.md)): production **27 pure + 1 strict native**,
-**1011/1011 unique tests passed** = **989/989 pure/offline** + **22/22 strict native**
-(56 new pure/offline regression tests, 0 baseline tests removed), **87/87 benchmark availability**,
+**1098/1098 unique tests passed** = **1076/1076 pure/offline** + **22/22 strict native**
+(87 new pure/offline regression tests, 0 baseline tests removed), **87/87 benchmark availability**,
 CLI/showcase/tours/simulator, scaffold/deploy fixtures, fresh core/voice/Opus/DAVE/FFmpeg/legacy-Command
 consumers, currently available older private standalone bot checkout 67/67 bot-owned tests (historical 76 = 67 preserved + 6 M7-A + 3 M7-B; later nine-test branch unavailable), production preflight **11/11 positive**
 with fail-closed negatives using hash-verified official libdave 1.3.0 and libopus 1.6.1 in an

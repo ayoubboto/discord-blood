@@ -7,8 +7,8 @@ test "M7-A preflight checks validate versions commit compiler providers config a
     assert !production_preflight_blood_version_ok("blood 0.0.29")
     assert !production_preflight_blood_version_ok("blood 0.0.28")
     assert !production_preflight_blood_version_ok("blood 0.0.26")
-    assert production_preflight_version_ok("version: \"0.19.0\"", "version: \"0.19.0\"", "version: \"0.19.0\"")
-    assert !production_preflight_version_ok("version: \"0.18.0\"", "version: \"0.19.0\"", "version: \"0.19.0\"")
+    assert production_preflight_version_ok("version: \"0.20.0\"", "version: \"0.20.0\"", "version: \"0.20.0\"")
+    assert !production_preflight_version_ok("version: \"0.18.0\"", "version: \"0.20.0\"", "version: \"0.20.0\"")
     assert production_preflight_commit_ok("7b5eda6", "7b5eda6")
     assert production_preflight_commit_ok("7b5eda6abcdef", "7b5eda6")
     assert !production_preflight_commit_ok("7b5eda6", "deadbeef")
@@ -28,7 +28,7 @@ test "M7-A preflight checks validate versions commit compiler providers config a
     assert production_preflight_manifest_ok()
     let report = ProductionPreflightReport {
         ok: true,
-        checks: [ProductionPreflightCheck { name: "sdk_version", ok: true, detail: "core/voice/production 0.19.0" }],
+        checks: [ProductionPreflightCheck { name: "sdk_version", ok: true, detail: "core/voice/production 0.20.0" }],
     }
     let json = report.json()
     assert json.contains("\"ok\":true") && json.contains("\"name\":\"sdk_version\"")
