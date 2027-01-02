@@ -130,6 +130,19 @@ pub fn OAuth2Token.request_scoped(t: OAuth2Token, required: Vec<OAuth2Scope>, me
     }
 }
 
+/// Like [[OAuth2Token.request_scoped]], but non-2xx HTTP replies return a structured, redacted
+/// [[OAuth2Error]] preserving status, Discord code, OAuth error code, safe message and retry
+/// delay; transport failures return a sanitized `transport` error. Local expiry/refresh/scope
+/// checks still run before any HTTP request, and only 2xx replies return `.Ok`.
+pub fn OAuth2Token.request_scoped_checked(t: OAuth2Token, required: Vec<OAuth2Scope>, method: str, path: str, body: str, now_ms: u64, skew_ms: u64) -> Result<RestReply, OAuth2Error> needs { http.Client, std.sys.Clock } {
+    let reply = match t.request_scoped(required, method, path, body, now_ms, skew_ms) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    if reply.status >= 200u16 && reply.status < 300u16 { return .Ok(reply) }
+    .Err(oauth2_error_from_rest_reply(reply))
+}
+
 /// Absolute refresh time for a token with a refresh token, or `.None` when no refresh token is
 /// present or the token has no expiry. The result is clamped at 0 when `skew_ms` exceeds expiry.
 pub fn OAuth2Token.refresh_due_at_ms(t: OAuth2Token, skew_ms: u64) -> Option<u64> {

@@ -1,0 +1,165 @@
+namespace bdiscord;
+
+// v0.22 second batch: autocomplete filtering helpers, component ownership helper,
+// OAuth2 scoped REST error detail and first-batch follow-up evaluations.
+
+test "v022b autocomplete matching helpers filter plain and paired choices" {
+    let plain = suggestions_matching(["Alpha", "alpine", "Beta", "", std.text.repeat("x", 101u64)], " AL ")
+    assert plain.kind == 8u64
+    assert plain.data.contains("\"name\":\"Alpha\",\"value\":\"Alpha\"")
+    assert plain.data.contains("\"name\":\"alpine\",\"value\":\"alpine\"")
+    assert !plain.data.contains("Beta") && !plain.data.contains("xxxx")
+
+    let empty_query = suggestions_matching(["Alpha", "Beta"], "   ")
+    assert empty_query.data.contains("Alpha") && empty_query.data.contains("Beta")
+    let no_match = suggestions_matching(["Alpha", "Beta"], "zzz")
+    assert no_match.data == "{\"choices\":[]}"
+
+    let pairs = suggestions_pairs_matching([("Alpha", "a"), ("Beta", "b"), ("Gamma", "alpha-two"), ("", "skip")], "AL")
+    assert pairs.kind == 8u64
+    assert pairs.data.contains("\"name\":\"Alpha\",\"value\":\"a\"")
+    assert pairs.data.contains("\"name\":\"Gamma\",\"value\":\"alpha-two\"")
+    assert !pairs.data.contains("\"Beta\"") && !pairs.data.contains("skip")
+    let pairs_all = suggestions_pairs_matching([("Alpha", "a"), ("Beta", "b")], "")
+    assert pairs_all.data.contains("\"Alpha\",\"value\":\"a\"") && pairs_all.data.contains("\"Beta\",\"value\":\"b\"")
+
+    let many: Vec<str> = []
+    for i in 0..40u64 { many.push("item-${i}") }
+    let capped = suggestions_matching(many, "item")
+    let capped_pairs: Vec<(str, str)> = []
+    for i in 0..40u64 { capped_pairs.push(("item-${i}", "v-${i}")) }
+    let capped_paired = suggestions_pairs_matching(capped_pairs, "item")
+    let .Ok(cv) = decode_json(capped.data) else { assert false; return }
+    let .Ok(cpv) = decode_json(capped_paired.data) else { assert false; return }
+    assert cv is .Object && cpv is .Object
+    assert capped.data.contains("item-24") && !capped.data.contains("item-25")
+    assert capped_paired.data.contains("item-24") && !capped_paired.data.contains("item-25")
+
+    let event = Event { kind: "autocomplete", name: "search", focused: "query", keys: ["query"], values: ["al"] }
+    let ctx = event.context()
+    let ctx_plain = ctx.suggestions_matching(["Alpha", "Beta"])
+    assert ctx_plain.data.contains("Alpha") && !ctx_plain.data.contains("Beta")
+    let ctx_pairs = ctx.suggestions_pairs_matching([("Alpha", "a"), ("Beta", "b")])
+    assert ctx_pairs.data.contains("Alpha") && !ctx_pairs.data.contains("Beta")
+
+    let mine = ComponentContext { event: Event { kind: "button", user_id: "55" }, params: [("owner", "55"), ("ticket", "9")] }
+    assert mine.param_matches_actor("owner")
+    assert !mine.param_matches_actor("ticket")
+    assert !mine.param_matches_actor("missing")
+    let other = ComponentContext { event: Event { kind: "button", user_id: "56" }, params: [("owner", "55")] }
+    assert !other.param_matches_actor("owner")
+    let invalid = ComponentContext { event: Event { kind: "button", user_id: "" }, params: [("owner", "")] }
+    assert !invalid.param_matches_actor("owner")
+}
+
+test "v022b oauth2 checked scoped requests preserve structured http error detail" {
+    let json = "{\"access_token\":\"v022b-access-secret\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"scope\":\"identify guilds\"}"
+    let .Ok(token) = OAuth2Token.parse_response(json, 0u64) else { assert false; return }
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/api/v10/users/@me", 200, r#"{"id":"1"}"#)
+        http.ClientStubCtrl.on_post("/api/v10/oauth2/created", 201, r#"{"id":"1"}"#)
+        http.ClientStubCtrl.on_get("/api/v10/oauth2/scope-error", 403, r#"{"message":"Missing OAuth2 scope Bearer v022b-access-secret","code":50013}"#)
+        http.ClientStubCtrl.on_get("/api/v10/oauth2/oauth-error", 400, r#"{"error":"insufficient_scope","error_description":"needs guilds","code":50013}"#)
+        http.ClientStubCtrl.on_get("/api/v10/oauth2/non-json", 500, "upstream failure")
+
+        let .Ok(ok) = token.request_scoped_checked([OAuth2Scope.Identify], "GET", "/users/@me", "", 0u64, 60_000u64) else { assert false; return }
+        assert ok.status == 200u16 && ok.body.contains("\"id\":\"1\"")
+        let .Ok(created) = token.request_scoped_checked([OAuth2Scope.Identify], "POST", "/oauth2/created", "{}", 0u64, 60_000u64) else { assert false; return }
+        assert created.status == 201u16
+
+        let .Err(scope_err) = token.request_scoped_checked([OAuth2Scope.Identify], "GET", "/oauth2/scope-error", "", 0u64, 60_000u64) else { assert false; return }
+        assert scope_err.kind == "http" && scope_err.status == 403u16 && scope_err.code == 50013u64
+        assert scope_err.message.contains("Missing OAuth2 scope") && scope_err.message.contains("[redacted]")
+        assert !scope_err.message.contains("v022b-access-secret") && !OAuth2Error.is_transport(scope_err) && OAuth2Error.is_auth(scope_err)
+
+        let .Err(oauth_err) = token.request_scoped_checked([OAuth2Scope.Identify], "GET", "/oauth2/oauth-error", "", 0u64, 60_000u64) else { assert false; return }
+        assert oauth_err.kind == "oauth2" && oauth_err.status == 400u16 && oauth_err.code == 50013u64
+        assert oauth_err.error == "insufficient_scope" && oauth_err.message == "needs guilds"
+
+        let .Err(http_err) = token.request_scoped_checked([OAuth2Scope.Identify], "GET", "/oauth2/non-json", "", 0u64, 60_000u64) else { assert false; return }
+        assert http_err.kind == "http" && http_err.status == 500u16 && http_err.message == "OAuth2 request failed"
+        assert !http_err.message.contains("upstream failure")
+
+        let before = http.ClientStubCtrl.request_count()
+        let local = token.request_scoped_checked([OAuth2Scope.Email], "GET", "/users/@me", "", 0u64, 60_000u64)
+        assert local.is_err() && http.ClientStubCtrl.request_count() == before
+        let expired = token.request_scoped_checked([OAuth2Scope.Identify], "GET", "/users/@me", "", 3_600_000u64, 0u64)
+        assert expired.is_err() && http.ClientStubCtrl.request_count() == before
+    }
+    let rate = oauth2_error_from_rest_reply(RestReply { status: 429u16, body: r#"{"message":"slow down","retry_after":1.5}"#, retry_after_ms: 1_500u64 })
+    assert rate.kind == "http" && rate.status == 429u16 && rate.retry_ms == 1_500u64 && rate.message == "slow down" && OAuth2Error.is_rate_limit(rate)
+    let rate_body = oauth2_error_from_rest_reply(RestReply { status: 429u16, body: r#"{"message":"slow down","retry_after":1.5}"# })
+    assert rate_body.retry_ms == 1_500u64
+    let no_body = oauth2_error_from_rest_reply(RestReply { status: 410u16, body: "raw secret token=should-not-leak" })
+    assert no_body.kind == "http" && no_body.status == 410u16 && no_body.message == "OAuth2 request failed"
+    assert !no_body.message.contains("should-not-leak")
+}
+
+test "v022b opcode 8 guard remains an explicit admission gate before payload encoding" {
+    let guard = GuildMembersGuard.new()
+    let all = GuildMembersRequest.new("123")
+    let _ = all.nonce("n1")
+    let admission = guard.admit(all, 1_000u64)
+    assert admission.allowed && admission.all_members && admission.reason == "admitted"
+    let .Ok(payload) = guild_members_request_payload(all) else { assert false; return }
+    assert payload.contains("\"op\":8") && payload.contains("\"guild_id\":\"123\"") && payload.contains("\"nonce\":\"n1\"")
+    let blocked = guard.admit(all, 2_000u64)
+    assert !blocked.allowed && blocked.reason == "throttled" && blocked.wait_ms == 29_000u64
+    let partial = GuildMembersRequest.new("123")
+    let _ = partial.query("al", 5u64)
+    let partial_admission = guard.admit(partial, 2_000u64)
+    assert partial_admission.allowed && partial_admission.reason == "partial"
+    let .Ok(partial_payload) = guild_members_request_payload(partial) else { assert false; return }
+    assert partial_payload.contains("\"query\":\"al\"") && partial_payload.contains("\"limit\":5")
+    let invalid = GuildMembersRequest.new("bad")
+    assert !guard.admit(invalid, 2_000u64).allowed
+
+    let backoff = GuildMembersGuard.new()
+    let tracked = GuildMembersRequest.new("456")
+    let _ = tracked.nonce("n2")
+    assert backoff.admit(tracked, 1_000u64).allowed
+    let rl = RateLimited { opcode: 8u64, retry_after_ms: 60_000u64, guild: "", nonce: "n2" }
+    assert backoff.observe_rate_limited(rl, 2_000u64)
+    assert backoff.wait_ms(tracked, 2_000u64) == 60_000u64
+    let diag = backoff.diagnostics_json(2_000u64)
+    assert diag.contains("\"rate_limited\":1") && !diag.contains("456") && !diag.contains("n2")
+}
+
+test "v022b interaction callback rate limits stay isolated in their own book" {
+    assert rate_limit_category("/interactions/1/tok/callback") == "interaction"
+    assert rate_limit_category("/webhooks/1/tok/messages/@original") == "webhook"
+    assert rate_limit_category("/channels/1/messages") == "bot"
+    provide { RateLimits.Local } {
+        let inter = RateLimits.reserve("POST", "/interactions/1/tok1/callback", 0u64, 0u64)
+        assert inter.granted && inter.category == "interaction"
+        RateLimits.complete(inter, RestReply { status: 429u16, scope: "global", retry_after_ms: 1_000u64 }, 100u64)
+        assert RateLimits.wait("POST", "/interactions/2/tok2/callback", 100u64) == 1_000u64
+        assert RateLimits.wait("GET", "/channels/1/messages", 100u64) == 0u64
+        assert RateLimits.wait("PATCH", "/webhooks/1/tok/messages/@original", 100u64) == 0u64
+        assert RateLimits.global_waiting("/interactions/2/tok2/callback", 100u64)
+        assert !RateLimits.global_waiting("/channels/1/messages", 100u64)
+        assert !RateLimits.global_waiting("/webhooks/1/tok/messages/@original", 100u64)
+
+        let bot = RateLimits.reserve("GET", "/channels/1/messages", 1_200u64, 0u64)
+        assert bot.granted && bot.category == "bot"
+        RateLimits.complete(bot, RestReply { status: 429u16, global: true, retry_after_ms: 5_000u64 }, 1_200u64)
+        assert RateLimits.wait("GET", "/channels/2/messages", 1_200u64) == 5_000u64
+        let still_ok = RateLimits.reserve("POST", "/interactions/9/tok9/callback", 1_200u64, 0u64)
+        assert still_ok.granted && still_ok.category == "interaction"
+        RateLimits.complete(still_ok, RestReply { status: 204u16 }, 1_200u64)
+
+        let hook = RateLimits.reserve("PATCH", "/webhooks/2/tok/messages/@original", 1_200u64, 0u64)
+        assert hook.granted && hook.category == "webhook"
+        RateLimits.complete(hook, RestReply { status: 429u16, scope: "shared", retry_after_ms: 2_000u64 }, 1_200u64)
+        assert RateLimits.wait("PATCH", "/webhooks/2/other/messages/@original", 1_200u64) == 2_000u64
+        assert RateLimits.wait("POST", "/interactions/10/tok10/callback", 1_200u64) == 0u64
+        assert RateLimits.wait("GET", "/channels/2/messages", 1_200u64) == 5_000u64
+        let snap = RateLimits.snapshot()
+        assert snap.interactions.global_until == 1_100u64 && snap.bot.global_until == 6_200u64
+        assert snap.webhooks.deadlines.entries.len() > 0u64
+        assert snap.interactions.buckets.len() > 0u64 && snap.bot.buckets.len() > 0u64
+        let diag = snap.diagnostics_json(1_200u64)
+        assert !diag.contains("tok1") && !diag.contains("tok2") && !diag.contains("webhooks/") && !diag.contains("interactions/")
+    }
+}

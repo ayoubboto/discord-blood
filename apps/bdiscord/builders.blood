@@ -1328,6 +1328,37 @@ pub fn suggestions_pairs(items: Vec<(str, str)>) -> Reply {
     Reply { kind: 8, data: data }
 }
 
+/// Autocomplete plain items filtered case-insensitively by substring. A trimmed empty query keeps
+/// every valid item; order is preserved and at most 25 valid choices are emitted.
+pub fn suggestions_matching(items: Vec<str>, query: str) -> Reply {
+    let needle = std.text.lower(query.trim())
+    let matched: Vec<str> = []
+    for item in items.view_of() {
+        if matched.len() >= 25u64 { break }
+        if text_chars(item) == 0u64 || text_chars(item) > 100u64 { continue }
+        if needle.len() > 0u64 && !std.text.lower(item).contains(needle) { continue }
+        matched.push(item.clone())
+    }
+    suggestions(matched)
+}
+
+/// Distinct display-name/value autocomplete pairs filtered case-insensitively against either the
+/// display name or the value. A trimmed empty query keeps every valid pair; order is preserved
+/// and at most 25 valid choices are emitted.
+pub fn suggestions_pairs_matching(items: Vec<(str, str)>, query: str) -> Reply {
+    let needle = std.text.lower(query.trim())
+    let matched: Vec<(str, str)> = []
+    for pair in items.view_of() {
+        if matched.len() >= 25u64 { break }
+        let name = pair.0.clone()
+        let value = pair.1.clone()
+        if text_chars(name) == 0u64 || text_chars(name) > 100u64 || text_chars(value) == 0u64 || text_chars(value) > 100u64 { continue }
+        if needle.len() > 0u64 && !std.text.lower(name).contains(needle) && !std.text.lower(value).contains(needle) { continue }
+        matched.push((name.clone(), value.clone()))
+    }
+    suggestions_pairs(matched)
+}
+
 /// Discord group options contain one or more direct subcommands.
 pub fn SlashBuilder.group(mut root: SlashBuilder,group: SlashBuilder) {
     if !group.nested || group.invalid || group.permission != 0 || group.grouped || group.nsfw || group.contexts.len() > 0u64 || group.integration_types.len() > 0u64 {

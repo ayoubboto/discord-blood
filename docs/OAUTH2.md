@@ -69,8 +69,13 @@ bearer REST clients from user or application tokens. No bot token is read or sen
   missing. `OAuth2Token.check_request(required, now_ms, skew_ms)` additionally rejects expired or
   refresh-due tokens; `rest_for_scopes(...)` builds a bearer `Rest` client only after that guard
   passes, and `request_scoped(token, required, method, path, body, now_ms, skew_ms)` performs one
-  REST request after enforcing expiry/refresh/scope locally (no HTTP on failure). Callers supply
-  the scopes required by each request; these helpers never mix in bot-token clients.
+  REST request after enforcing expiry/refresh/scope locally (no HTTP on failure). Additive
+  `request_scoped_checked(...)` has the same local guard but returns structured redacted
+  `OAuth2Error` values for non-2xx HTTP replies, preserving HTTP status, Discord code, OAuth error
+  code, safe message and retry delay; transport failures stay sanitized `transport` errors, and
+  neither helper retains tokens or raw response bodies. `oauth2_error_from_rest_reply(reply)`
+  exposes the same reply-to-error conversion directly. Callers supply the scopes required by each
+  request; these helpers never mix in bot-token clients.
 - **Refresh scope sufficiency and scheduling:** `OAuth2Client.refresh_token_for_scopes(client,
   token, required)` refreshes and fails closed with `insufficient_scope` if the new token lacks
   any required scope; when Discord omits `scope` in a refresh response, `refresh_token(token)`
