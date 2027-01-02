@@ -1,0 +1,205 @@
+/// OAuth2 token lifecycle helpers: local per-request scope enforcement, refresh
+/// scope-sufficiency checks, bounded `StateBackend` persistence and refresh scheduling.
+///
+/// These helpers remain separate from bot-token `Client`/`Rest` configuration. Stored and
+/// returned tokens keep their redacted `Show`; store errors and diagnostics never include token
+/// values or stored payload text.
+namespace bdiscord;
+
+/// Version written into stored OAuth2 token records.
+pub const OAUTH2_TOKEN_STORE_VERSION: u64 = 1u64;
+/// Namespaced prefix for persisted OAuth2 token records.
+pub const OAUTH2_TOKEN_STORE_PREFIX: str = "oauth2:token:";
+/// Maximum session-key length; with the prefix the StateBackend key remains within defaults.
+pub const OAUTH2_TOKEN_STORE_MAX_KEY_CHARS: u64 = 96u64;
+/// Maximum serialized token record bytes accepted by the store helper.
+pub const OAUTH2_TOKEN_STORE_MAX_BYTES: u64 = 16_384u64;
+
+priv fn oauth2_store_error(e: StateError) -> OAuth2Error {
+    OAuth2Error { kind: "transport", message: oauth2_safe_small_text("OAuth2 token store unavailable: ${e.kind}", 128u64) }
+}
+
+/// Validate a caller-owned session key and return its namespaced StateBackend key. Keys are
+/// limited to ASCII letters/digits plus `.`, `_` and `-`; raw tokens are never used as keys.
+pub fn oauth2_token_store_key(session: str) -> Result<str, OAuth2Error> {
+    if session.len() == 0u64 || session.len() > OAUTH2_TOKEN_STORE_MAX_KEY_CHARS {
+        return .Err(OAuth2Error.validation("invalid OAuth2 token store key length"))
+    }
+    for i in 0..session.len() {
+        let c = session.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+        if !ok { return .Err(OAuth2Error.validation("invalid OAuth2 token store key character")) }
+    }
+    .Ok("${OAUTH2_TOKEN_STORE_PREFIX}${session}")
+}
+
+/// Persist one token under a bounded session key using versioned JSON. `ttl_ms` is forwarded
+/// to `StateBackend.put`; use 0 for persistent storage when a refresh token is present. Bounds
+/// are enforced before calling the backend and backend errors never include token text.
+pub fn oauth2_token_store_save(session: str, token: OAuth2Token, now_ms: u64, ttl_ms: u64) -> Result<(), OAuth2Error> needs { StateBackend } {
+    let key = match oauth2_token_store_key(session) {
+        .Ok(k) => k,
+        .Err(e) => return .Err(e),
+    }
+    let text = match oauth2_token_store_serialize(token) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    match StateBackend.put(key, text, now_ms, ttl_ms) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(oauth2_store_error(e)),
+    }
+}
+
+/// Load a token by session key. Missing/expired entries return `.Ok(.None)`. Versioned records
+/// are validated strictly; unversioned legacy Discord token-response JSON is accepted read-only
+/// and anchored at `now_ms` without overwriting the stored value.
+pub fn oauth2_token_store_load(session: str, now_ms: u64) -> Result<Option<OAuth2Token>, OAuth2Error> needs { StateBackend } {
+    let key = match oauth2_token_store_key(session) {
+        .Ok(k) => k,
+        .Err(e) => return .Err(e),
+    }
+    let stored = match StateBackend.get(key, now_ms) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(oauth2_store_error(e)),
+    }
+    match stored {
+        .None => .Ok(.None),
+        .Some(text) => match oauth2_token_store_parse(text, now_ms) {
+            .Ok(t) => .Ok(.Some(t)),
+            .Err(e) => .Err(e),
+        },
+    }
+}
+
+/// Remove one stored token by session key. Returns whether an entry was removed.
+pub fn oauth2_token_store_remove(session: str) -> Result<bool, OAuth2Error> needs { StateBackend } {
+    let key = match oauth2_token_store_key(session) {
+        .Ok(k) => k,
+        .Err(e) => return .Err(e),
+    }
+    match StateBackend.remove(key) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(oauth2_store_error(e)),
+    }
+}
+
+/// Local scope guard: require every listed scope to be present in the token's granted scope.
+/// Missing scopes fail closed with `insufficient_scope`; no network operation is performed.
+pub fn OAuth2Token.require_scopes(t: OAuth2Token, required: Vec<OAuth2Scope>) -> Result<(), OAuth2Error> {
+    for i in 0..required.len() {
+        if !t.has_scope(required[i]) {
+            return .Err(OAuth2Error {
+                kind: "oauth2",
+                error: "insufficient_scope",
+                message: "OAuth2 token lacks required scope: ${required[i].as_str()}",
+            })
+        }
+    }
+    .Ok(())
+}
+
+/// Local per-request guard: reject expired tokens, tokens that need refresh under `skew_ms`, and
+/// tokens missing any required scope before any HTTP request is made.
+pub fn OAuth2Token.check_request(t: OAuth2Token, required: Vec<OAuth2Scope>, now_ms: u64, skew_ms: u64) -> Result<(), OAuth2Error> {
+    if t.is_expired(now_ms) {
+        return .Err(OAuth2Error { kind: "oauth2", error: "invalid_token", message: "OAuth2 access token is expired" })
+    }
+    if t.needs_refresh(now_ms, skew_ms) {
+        return .Err(OAuth2Error { kind: "oauth2", error: "invalid_token", message: "OAuth2 access token needs refresh" })
+    }
+    t.require_scopes(required)
+}
+
+/// Build a bearer `Rest` client only after the local expiry/refresh/scope guard passes.
+pub fn OAuth2Token.rest_for_scopes(t: OAuth2Token, required: Vec<OAuth2Scope>, now_ms: u64, skew_ms: u64) -> Result<Rest, OAuth2Error> {
+    t.check_request(required, now_ms, skew_ms)?
+    .Ok(t.rest())
+}
+
+/// Perform one REST request after local expiry/refresh/scope enforcement. The caller supplies the
+/// scopes required by that request; no HTTP request is sent when the token or scope check fails.
+pub fn OAuth2Token.request_scoped(t: OAuth2Token, required: Vec<OAuth2Scope>, method: str, path: str, body: str, now_ms: u64, skew_ms: u64) -> Result<RestReply, OAuth2Error> needs { http.Client, std.sys.Clock } {
+    let api = match t.rest_for_scopes(required, now_ms, skew_ms) {
+        .Ok(a) => a,
+        .Err(e) => return .Err(e),
+    }
+    match api.request(method, path, body) {
+        .Ok(r) => .Ok(r),
+        .Err(m) => .Err(OAuth2Error { kind: "transport", message: oauth2_safe_small_text(m, 256u64) }),
+    }
+}
+
+/// Absolute refresh time for a token with a refresh token, or `.None` when no refresh token is
+/// present or the token has no expiry. The result is clamped at 0 when `skew_ms` exceeds expiry.
+pub fn OAuth2Token.refresh_due_at_ms(t: OAuth2Token, skew_ms: u64) -> Option<u64> {
+    if !t.has_refresh_token() || t.expires_at_ms == 0u64 { return .None }
+    if skew_ms >= t.expires_at_ms { return .Some(0u64) }
+    .Some(t.expires_at_ms - skew_ms)
+}
+
+/// Whether refresh is due at `now_ms`: true only when a refresh token exists and the token is
+/// within `skew_ms` of expiry or already expired.
+pub fn OAuth2Token.refresh_due(t: OAuth2Token, now_ms: u64, skew_ms: u64) -> bool {
+    if !t.has_refresh_token() { return false }
+    t.needs_refresh(now_ms, skew_ms)
+}
+
+/// Milliseconds until the scheduled refresh time, or 0 when refresh is already due or not
+/// schedulable (no refresh token / no expiry).
+pub fn OAuth2Token.refresh_delay_ms(t: OAuth2Token, now_ms: u64, skew_ms: u64) -> u64 {
+    match t.refresh_due_at_ms(skew_ms) {
+        .Some(due) => if due > now_ms { due - now_ms } else { 0u64 },
+        .None => 0u64,
+    }
+}
+
+/// Refresh a token and verify the refreshed token still grants every required scope. A
+/// downgraded refresh response fails closed; because callers replace stored state only after this
+/// returns success, the previous token record remains intact.
+pub fn OAuth2Client.refresh_token_for_scopes(c: OAuth2Client, token: OAuth2Token, required: Vec<OAuth2Scope>) -> Result<OAuth2Token, OAuth2Error> needs { http.Client, std.sys.Clock } {
+    let refreshed = match c.refresh_token(token) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    match refreshed.require_scopes(required) {
+        .Ok(_) => .Ok(refreshed),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Lifecycle helper around the token store: load a token, refresh it when due (checking required
+/// scopes), persist only the successful refresh result, and otherwise enforce the local
+/// expiry/refresh/scope guard. Returns `.Ok(.None)` for an unconfigured session.
+pub fn oauth2_token_lifecycle_ensure(
+    session: str,
+    c: OAuth2Client,
+    required: Vec<OAuth2Scope>,
+    now_ms: u64,
+    skew_ms: u64,
+    ttl_ms: u64,
+) -> Result<Option<OAuth2Token>, OAuth2Error> needs { StateBackend, http.Client, std.sys.Clock } {
+    let token = match oauth2_token_store_load(session, now_ms) {
+        .Ok(.Some(t)) => t,
+        .Ok(.None) => return .Ok(.None),
+        .Err(e) => return .Err(e),
+    }
+    if token.refresh_due(now_ms, skew_ms) {
+        let refreshed = match c.refresh_token_for_scopes(token, required) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        if refreshed.is_expired(refreshed.obtained_at_ms) {
+            return .Err(OAuth2Error { kind: "oauth2", error: "invalid_token", message: "refreshed OAuth2 access token is expired" })
+        }
+        match oauth2_token_store_save(session, refreshed, now_ms, ttl_ms) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(.Some(refreshed))
+    }
+    match token.check_request(required, now_ms, skew_ms) {
+        .Ok(_) => .Ok(.Some(token)),
+        .Err(e) => .Err(e),
+    }
+}
