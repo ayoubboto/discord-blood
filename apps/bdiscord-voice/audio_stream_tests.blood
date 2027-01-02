@@ -610,17 +610,17 @@ test "v0.21 F3 bounded Ogg metadata probe accepts bounded files and rejects byte
             std.sys.Fs.write(path, ogg.clone()) catch { std.sys.IoError { .. } => { assert false; return } }
             let open1: Result<std.os.Fd, PlaybackError> = try { .Ok(std.sys.Fs.open(path, .Read)?) } catch { std.sys.IoError { .. } => .Err(.Io) }
             let .Ok(fd1) = open1 else { assert false; return }
-            let slot1 = StreamSlot { fd: .Some(fd1), file_len: ogg.len(), file_path: path.clone(), kind: "ogg_opus_file" }
+            let slot1 = StreamSlot { fd: .Some(fd1), file_len: ogg.len(), file_path: path.clone(), kind: "ogg_opus_file", meta_codec: "opus", meta_size_bytes: ogg.len() }
             assert stream_ogg_ensure_metadata_bounded(mut slot1, ogg.len() - 1u64, 1_000u64) is .Err(PlaybackError.BufferFull)
             stream_dispose_slot(move slot1)
             let open2: Result<std.os.Fd, PlaybackError> = try { .Ok(std.sys.Fs.open(path, .Read)?) } catch { std.sys.IoError { .. } => .Err(.Io) }
             let .Ok(fd2) = open2 else { assert false; return }
-            let slot2 = StreamSlot { fd: .Some(fd2), file_len: ogg.len(), file_path: path.clone(), kind: "ogg_opus_file" }
+            let slot2 = StreamSlot { fd: .Some(fd2), file_len: ogg.len(), file_path: path.clone(), kind: "ogg_opus_file", meta_codec: "opus", meta_size_bytes: ogg.len() }
             assert stream_ogg_ensure_metadata_bounded(mut slot2, ogg.len(), 0u64) is .Err(PlaybackError.TimedOut)
             stream_dispose_slot(move slot2)
             let open3: Result<std.os.Fd, PlaybackError> = try { .Ok(std.sys.Fs.open(path, .Read)?) } catch { std.sys.IoError { .. } => .Err(.Io) }
             let .Ok(fd3) = open3 else { assert false; return }
-            let slot3 = StreamSlot { fd: .Some(fd3), file_len: ogg.len(), file_path: path.clone(), kind: "ogg_opus_file" }
+            let slot3 = StreamSlot { fd: .Some(fd3), file_len: ogg.len(), file_path: path.clone(), kind: "ogg_opus_file", meta_codec: "opus", meta_size_bytes: ogg.len() }
             assert stream_ogg_ensure_metadata_bounded(mut slot3, ogg.len(), 1_000u64) is .Ok(_)
             assert slot3.seekable && slot3.out_total_frames == 1700u64 && slot3.duration_ms == 35u64
             stream_dispose_slot(move slot3)

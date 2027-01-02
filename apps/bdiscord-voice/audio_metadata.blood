@@ -1,0 +1,482 @@
+/// Bounded audio metadata extraction for local/in-memory sources (WAV, Ogg Opus + OpusTags,
+/// synthetic, PCM and Opus frames) with cancellation and timeout handling.
+namespace bdiscord_voice;
+
+pub const AUDIO_METADATA_DEFAULT_MAX_FILE_BYTES: u64 = 32u64 * 1024u64 * 1024u64;
+pub const AUDIO_METADATA_MAX_FILE_BYTES_LIMIT: u64 = 128u64 * 1024u64 * 1024u64;
+pub const AUDIO_METADATA_MAX_TAG_BYTES_LIMIT: u64 = 16u64 * 1024u64;
+pub const AUDIO_METADATA_MAX_TIMEOUT_MS: u64 = 60_000u64;
+
+@derive(Copy, Eq, Show)
+pub struct AudioMetadataConfig {
+    pub max_file_bytes: u64 = AUDIO_METADATA_DEFAULT_MAX_FILE_BYTES,
+    pub max_tag_bytes: u64 = 2048u64,
+    pub max_comments: u64 = 64u64,
+    pub timeout_ms: u64 = 5_000u64,
+}
+
+pub fn AudioMetadataConfig.default() -> AudioMetadataConfig { AudioMetadataConfig {} }
+
+pub fn AudioMetadataConfig.validate(c: AudioMetadataConfig) -> Result<(), PlaybackError> {
+    if c.max_file_bytes == 0u64 || c.max_file_bytes > AUDIO_METADATA_MAX_FILE_BYTES_LIMIT { return .Err(.InvalidAudio) }
+    if c.max_tag_bytes == 0u64 || c.max_tag_bytes > AUDIO_METADATA_MAX_TAG_BYTES_LIMIT { return .Err(.InvalidAudio) }
+    if c.max_comments == 0u64 || c.max_comments > 1024u64 { return .Err(.InvalidAudio) }
+    if c.timeout_ms == 0u64 || c.timeout_ms > AUDIO_METADATA_MAX_TIMEOUT_MS { return .Err(.InvalidAudio) }
+    .Ok(())
+}
+
+@derive(Eq, Show)
+pub struct AudioMetadata {
+    pub source_kind: str = "",
+    pub codec: str = "",
+    pub title: str = "",
+    pub artist: str = "",
+    pub album: str = "",
+    pub vendor: str = "",
+    pub duration_ms: u64 = 0u64,
+    pub sample_rate: u32 = AUDIO_SAMPLE_RATE,
+    pub source_sample_rate: u32 = AUDIO_SAMPLE_RATE,
+    pub channels: u16 = 2u16,
+    pub bits_per_sample: u16 = 0u16,
+    pub total_samples: u64 = 0u64,
+    pub size_bytes: u64 = 0u64,
+    pub seekable: bool = false,
+    pub tag_count: u64 = 0u64,
+}
+
+pub fn AudioMetadata.json(m: AudioMetadata) -> str {
+    "{\"source_kind\":${bdiscord.json_string(m.source_kind)},\"codec\":${bdiscord.json_string(m.codec)},\"title\":${bdiscord.json_string(m.title)},\"artist\":${bdiscord.json_string(m.artist)},\"album\":${bdiscord.json_string(m.album)},\"vendor\":${bdiscord.json_string(m.vendor)},\"duration_ms\":${m.duration_ms},\"sample_rate\":${m.sample_rate},\"source_sample_rate\":${m.source_sample_rate},\"channels\":${m.channels},\"bits_per_sample\":${m.bits_per_sample},\"total_samples\":${m.total_samples},\"size_bytes\":${m.size_bytes},\"seekable\":${if m.seekable { "true" } else { "false" }},\"tag_count\":${m.tag_count}}"
+}
+
+pub fn AudioMetadata.from_stream_info(info: AudioStreamInfo) -> AudioMetadata {
+    AudioMetadata {
+        source_kind: info.kind.clone(),
+        codec: info.codec.clone(),
+        title: info.title.clone(),
+        artist: info.artist.clone(),
+        album: info.album.clone(),
+        duration_ms: info.duration_ms,
+        sample_rate: info.sample_rate,
+        channels: info.channels,
+        total_samples: info.total_samples,
+        size_bytes: info.size_bytes,
+        seekable: info.seekable,
+    }
+}
+
+priv fn meta_now_ns() -> u64 { std.perf.now_ns() }
+
+priv fn meta_cancelled(cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    match cancel {
+        .Some(t) => t.is_cancelled(),
+        .None => false,
+    }
+}
+
+priv fn meta_check_abort(start_ns: u64, config: AudioMetadataConfig, cancel: Option<std.tasks.CancelToken>) -> Result<(), PlaybackError> needs { std.tasks.Tasks } {
+    if meta_cancelled(cancel) { return .Err(.Cancelled) }
+    let elapsed = meta_now_ns() - start_ns
+    if elapsed > config.timeout_ms * 1_000_000u64 { return .Err(.TimedOut) }
+    .Ok(())
+}
+
+priv fn meta_clean_text(raw: str, max_len: u64) -> str {
+    let trimmed = raw.trim()
+    if trimmed.len() <= max_len { return trimmed.clone() }
+    trimmed[0u64..max_len].clone()
+}
+
+priv fn meta_ascii_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let xl = if x >= 'A' && x <= 'Z' { x + 32u8 } else { x }
+        let yl = if y >= 'A' && y <= 'Z' { y + 32u8 } else { y }
+        if xl != yl { return false }
+    }
+    true
+}
+
+pub fn is_local_audio_file_path(path: str) -> bool {
+    if path.len() == 0u64 || path.len() > 4096u64 { return false }
+    if path.starts_with("-") { return false }
+    if path.contains("://") { return false }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+        if b == 58u8 {
+            let drive = i == 1u64 && path.len() > 2u64 && (path.byte(2u64) == 92u8 || path.byte(2u64) == 47u8)
+            if !drive { return false }
+        }
+    }
+    true
+}
+
+pub fn is_local_audio_path(path: str) -> bool { is_local_audio_file_path(path) }
+
+priv struct MetaOggTags {
+    title: str = "",
+    artist: str = "",
+    album: str = "",
+    vendor: str = "",
+    count: u64 = 0u64,
+}
+
+priv fn meta_tags_sanitize(v: str, limit: u64) -> str {
+    let out: Vec<u8> = []
+    for i in 0..v.len() {
+        if out.len() >= limit { break }
+        let b = v.byte(i)
+        if b >= 32u8 && b != 127u8 { out.push_byte(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of()).trim().clone()
+}
+
+priv fn meta_parse_opus_tags_packet(packet: [u8], config: AudioMetadataConfig) -> MetaOggTags {
+    let tags = MetaOggTags {}
+    if packet.len() < 16u64 { return tags }
+    let tag_ok = packet[0u64] == 79u8 && packet[1u64] == 112u8 && packet[2u64] == 117u8 && packet[3u64] == 115u8 && packet[4u64] == 84u8 && packet[5u64] == 97u8 && packet[6u64] == 103u8 && packet[7u64] == 115u8
+    if !tag_ok { return tags }
+    let at = 8u64
+    let vendor_len = std.bytes.load_u32_le(packet, at).to_u64()
+    at += 4u64
+    if vendor_len > packet.len() - at || vendor_len > config.max_tag_bytes { return tags }
+    if vendor_len > 0u64 {
+        tags.vendor = meta_tags_sanitize(std.text.from_utf8_lossy(packet[at..(at + vendor_len)]), config.max_tag_bytes)
+    }
+    at += vendor_len
+    if packet.len() - at < 4u64 { return tags }
+    let count = std.bytes.load_u32_le(packet, at).to_u64()
+    at += 4u64
+    if count > 4096u64 { return tags }
+    let scanned = if count > config.max_comments { config.max_comments } else { count }
+    let i = 0u64
+    while i < count {
+        if packet.len() - at < 4u64 { break }
+        let len = std.bytes.load_u32_le(packet, at).to_u64()
+        at += 4u64
+        if len > packet.len() - at { break }
+        if i < scanned && len <= config.max_tag_bytes {
+            let comment = std.text.from_utf8_lossy(packet[at..(at + len)])
+            let eq_pos = 0u64
+            let has_eq = false
+            for j in 0..comment.len() {
+                if comment.byte(j) == 61u8 {
+                    has_eq = true
+                    eq_pos = j
+                    break
+                }
+            }
+            if has_eq && eq_pos > 0u64 && eq_pos < comment.len() {
+                let key = comment[0u64..eq_pos].clone()
+                let value = meta_tags_sanitize(comment[(eq_pos + 1u64)..comment.len()], config.max_tag_bytes)
+                if tags.title.len() == 0u64 && meta_ascii_eq_ci(key, "TITLE") { tags.title = value }
+                else if tags.artist.len() == 0u64 && meta_ascii_eq_ci(key, "ARTIST") { tags.artist = value }
+                else if tags.album.len() == 0u64 && meta_ascii_eq_ci(key, "ALBUM") { tags.album = value }
+                tags.count += 1u64
+            }
+        }
+        at += len
+        i += 1u64
+    }
+    tags
+}
+
+/// Extract bounded title/artist/album/vendor tags from an OpusTags packet. Public for providers
+/// that already demux the Ogg headers themselves.
+pub fn parse_opus_tags_metadata(packet: [u8], config: AudioMetadataConfig) -> (str, str, str, str, u64) {
+    let cfg = if AudioMetadataConfig.validate(config) is .Ok(_) { config } else { AudioMetadataConfig.default() }
+    let tags = meta_parse_opus_tags_packet(packet, cfg)
+    (tags.title.clone(), tags.artist.clone(), tags.album.clone(), tags.vendor.clone(), tags.count)
+}
+
+priv fn meta_ogg_tags_from_bytes(bytes: [u8], config: AudioMetadataConfig) -> MetaOggTags {
+    let result = MetaOggTags {}
+    let pos = 0u64
+    let packet_index = 0u64
+    let current: Vec<u8> = []
+    while pos + 27u64 <= bytes.len() {
+        if !(bytes[pos] == 79u8 && bytes[pos + 1u64] == 103u8 && bytes[pos + 2u64] == 103u8 && bytes[pos + 3u64] == 83u8) { return result }
+        let segments = bytes[pos + 26u64].to_u64()
+        if pos + 27u64 + segments > bytes.len() { return result }
+        let body_at_start = pos + 27u64 + segments
+        let body_len = 0u64
+        for i in 0..segments { body_len += bytes[pos + 27u64 + i].to_u64() }
+        if body_at_start + body_len > bytes.len() { return result }
+        let body = body_at_start
+        for i in 0..segments {
+            let seg_len = bytes[pos + 27u64 + i].to_u64()
+            for j in 0..seg_len { current.push_byte(bytes[body + j]) }
+            body += seg_len
+            if current.len() > STREAM_MAX_OGG_PACKET_BYTES { return result }
+            if seg_len < 255u64 {
+                if packet_index == 1u64 {
+                    return meta_parse_opus_tags_packet(current.view_of(), config)
+                }
+                current.clear()
+                packet_index += 1u64
+                if packet_index > 1u64 { return result }
+            }
+        }
+        pos = pos + 27u64 + segments + body_len
+    }
+    result
+}
+
+/// Parse bounded Ogg OpusTags title/artist/album/vendor fields from an Ogg Opus byte stream.
+pub fn ogg_opus_tag_fields(bytes: [u8], config: AudioMetadataConfig) -> (str, str, str, str, u64) {
+    let cfg = if AudioMetadataConfig.validate(config) is .Ok(_) { config } else { AudioMetadataConfig.default() }
+    let tags = meta_ogg_tags_from_bytes(bytes, cfg)
+    (tags.title.clone(), tags.artist.clone(), tags.album.clone(), tags.vendor.clone(), tags.count)
+}
+
+@derive(Copy, Eq, Show)
+priv struct MetaWavInfo {
+    channels: u16 = 0u16,
+    sample_rate: u32 = 0u32,
+    bits: u16 = 0u16,
+    data_len: u64 = 0u64,
+    fmt_code: u16 = 0u16,
+}
+
+priv fn meta_wav_tag(bytes: [u8], at: u64, tag: str) -> bool {
+    if at + 4u64 > bytes.len() { return false }
+    for i in 0..4u64 { if bytes[at + i] != tag.byte(i) { return false } }
+    true
+}
+
+priv fn meta_parse_wav(bytes: [u8]) -> Result<MetaWavInfo, PlaybackError> {
+    if bytes.len() < 44u64 || !meta_wav_tag(bytes, 0u64, "RIFF") || !meta_wav_tag(bytes, 8u64, "WAVE") { return .Err(.InvalidAudio) }
+    let riff_size = std.bytes.load_u32_le(bytes, 4u64).to_u64()
+    let riff_end = if riff_size == 0xffff_ffffu64 { bytes.len() } else { 8u64 + riff_size }
+    if riff_end < 12u64 || riff_end > bytes.len() { return .Err(.InvalidAudio) }
+    let info = MetaWavInfo {}
+    let has_fmt = false
+    let has_data = false
+    let pos = 12u64
+    while pos + 8u64 <= riff_end {
+        let size = std.bytes.load_u32_le(bytes, pos + 4u64).to_u64()
+        let body = pos + 8u64
+        if meta_wav_tag(bytes, pos, "fmt ") {
+            if size < 16u64 || body + 16u64 > bytes.len() { return .Err(.InvalidAudio) }
+            let raw_fmt = std.bytes.load_u16_le(bytes, body)
+            let channels = std.bytes.load_u16_le(bytes, body + 2u64)
+            let rate = std.bytes.load_u32_le(bytes, body + 4u64)
+            let block_align = std.bytes.load_u16_le(bytes, body + 12u64)
+            let bits = std.bytes.load_u16_le(bytes, body + 14u64)
+            let fmt = if raw_fmt == 0xfffeu16 {
+                if size < 40u64 || body + 40u64 > bytes.len() { return .Err(.InvalidAudio) }
+                std.bytes.load_u16_le(bytes, body + 24u64)
+            } else { raw_fmt }
+            if channels == 0u16 || channels > 2u16 || rate == 0u32 { return .Err(.UnsupportedFormat) }
+            if bits != 8u16 && bits != 16u16 && bits != 24u16 && bits != 32u16 { return .Err(.UnsupportedFormat) }
+            if fmt != 1u16 && fmt != 3u16 { return .Err(.UnsupportedFormat) }
+            if block_align.to_u64() != channels.to_u64() * (bits / 8u16).to_u64() { return .Err(.InvalidAudio) }
+            info.channels = channels
+            info.sample_rate = rate
+            info.bits = bits
+            info.fmt_code = fmt
+            has_fmt = true
+        } else if meta_wav_tag(bytes, pos, "data") {
+            if body > bytes.len() { return .Err(.InvalidAudio) }
+            if size == 0xffff_ffffu64 || body + size > bytes.len() { info.data_len = bytes.len() - body } else { info.data_len = size }
+            has_data = true
+            break
+        } else {
+            if size > riff_end - body { return .Err(.InvalidAudio) }
+        }
+        let step = size + (size & 1u64)
+        if step > riff_end - body { break }
+        pos = body + step
+    }
+    if !has_fmt || !has_data || info.data_len == 0u64 { return .Err(.InvalidAudio) }
+    .Ok(info)
+}
+
+priv fn meta_ogg_opus_from_bytes(bytes: [u8], config: AudioMetadataConfig, kind: str, seekable: bool) -> Result<AudioMetadata, PlaybackError> {
+    let clip = parse_ogg_opus(bytes)?
+    let tags = meta_ogg_tags_from_bytes(bytes, config)
+    .Ok(AudioMetadata {
+        source_kind: kind.clone(),
+        codec: "opus",
+        title: tags.title.clone(),
+        artist: tags.artist.clone(),
+        album: tags.album.clone(),
+        vendor: tags.vendor.clone(),
+        duration_ms: (clip.playable_samples * 1000u64 + 24000u64) / 48000u64,
+        sample_rate: AUDIO_SAMPLE_RATE,
+        source_sample_rate: clip.input_sample_rate,
+        channels: clip.channels.to_u16(),
+        bits_per_sample: 0u16,
+        total_samples: clip.playable_samples,
+        size_bytes: bytes.len(),
+        seekable,
+        tag_count: tags.count,
+    })
+}
+
+priv fn meta_wav_from_bytes(bytes: [u8], config: AudioMetadataConfig, kind: str, seekable: bool) -> Result<AudioMetadata, PlaybackError> {
+    let _ = config
+    let w = meta_parse_wav(bytes)?
+    let frame_bytes = w.channels.to_u64() * (w.bits / 8u16).to_u64()
+    if frame_bytes == 0u64 || w.data_len % frame_bytes != 0u64 { return .Err(.InvalidAudio) }
+    let frames = w.data_len / frame_bytes
+    let codec = if w.fmt_code == 3u16 {
+        "pcm_f32"
+    } else {
+        match w.bits {
+            8u16 => "pcm_u8",
+            16u16 => "pcm_s16",
+            24u16 => "pcm_s24",
+            32u16 => "pcm_s32",
+            _ => "pcm_s16",
+        }
+    }
+    .Ok(AudioMetadata {
+        source_kind: kind.clone(),
+        codec: codec.clone(),
+        duration_ms: (frames * 1000u64 + w.sample_rate.to_u64() / 2u64) / w.sample_rate.to_u64(),
+        sample_rate: AUDIO_SAMPLE_RATE,
+        source_sample_rate: w.sample_rate,
+        channels: w.channels,
+        bits_per_sample: w.bits,
+        total_samples: frames,
+        size_bytes: bytes.len(),
+        seekable,
+        ..AudioMetadata {}
+    })
+}
+
+/// Extract metadata for in-memory/synthetic sources without filesystem capabilities.
+pub fn extract_audio_metadata_memory(config: AudioMetadataConfig, spec: AudioSourceSpec, cancel: Option<std.tasks.CancelToken>) -> Result<AudioMetadata, PlaybackError> needs { std.tasks.Tasks } {
+    AudioMetadataConfig.validate(config)?
+    let start = meta_now_ns()
+    meta_check_abort(start, config, cancel)?
+    let meta = match spec {
+        .Synthetic { frames, tone_hz: _, amplitude: _ } => AudioMetadata {
+            source_kind: "synthetic", codec: "synthetic_opus",
+            duration_ms: (frames * 1000u64 + 24000u64) / 48000u64,
+            sample_rate: AUDIO_SAMPLE_RATE, source_sample_rate: AUDIO_SAMPLE_RATE, channels: 2u16, bits_per_sample: 16u16,
+            total_samples: frames, size_bytes: 0u64, seekable: true,
+        },
+        .Pcm { format, samples } => {
+            if format.channels == 0u16 || format.channels > 2u16 || format.sample_rate == 0u32 || format.bits_per_sample == 0u16 { return .Err(.InvalidAudio) }
+            if samples.len() % format.channels.to_u64() != 0u64 { return .Err(.InvalidAudio) }
+            let frames = samples.len() / format.channels.to_u64()
+            AudioMetadata {
+                source_kind: "pcm", codec: "pcm",
+                duration_ms: (frames * 1000u64 + format.sample_rate.to_u64() / 2u64) / format.sample_rate.to_u64(),
+                sample_rate: AUDIO_SAMPLE_RATE, source_sample_rate: format.sample_rate, channels: format.channels, bits_per_sample: format.bits_per_sample,
+                total_samples: frames, size_bytes: samples.len() * 2u64, seekable: true,
+            }
+        },
+        .OpusFrames { frames } => {
+            if frames.len() == 0u64 || frames.len() > MAX_IN_MEMORY_OPUS_FRAMES { return .Err(.InvalidAudio) }
+            let total = 0u64
+            let bytes = 0u64
+            for i in 0..frames.len() {
+                let f = frames[i]
+                if f.samples == 0u32 || f.samples > MAX_OPUS_FRAME_SAMPLES || f.bytes.len() == 0u64 || f.bytes.len() > 4096u64 { return .Err(.InvalidAudio) }
+                total += f.samples.to_u64()
+                bytes += f.bytes.len()
+            }
+            AudioMetadata {
+                source_kind: "opus_frames", codec: "opus",
+                duration_ms: (total * 1000u64 + 24000u64) / 48000u64,
+                sample_rate: AUDIO_SAMPLE_RATE, source_sample_rate: AUDIO_SAMPLE_RATE, channels: 2u16, bits_per_sample: 0u16,
+                total_samples: total, size_bytes: bytes, seekable: true,
+            }
+        },
+        .WavBytes { bytes } => {
+            if bytes.len() > config.max_file_bytes { return .Err(.BufferFull) }
+            meta_wav_from_bytes(bytes.view_of(), config, "wav", true)?
+        },
+        .OggOpusBytes { bytes } => {
+            if bytes.len() > config.max_file_bytes { return .Err(.BufferFull) }
+            meta_ogg_opus_from_bytes(bytes.view_of(), config, "ogg_opus", true)?
+        },
+        .WavFile { path: _ } | .OggOpusFile { path: _ } | .Custom { .. } => return .Err(.UnsupportedFormat),
+    }
+    meta_check_abort(start, config, cancel)?
+    .Ok(meta)
+}
+
+/// Read a local file in bounded chunks, checking cooperative timeout/cancellation between
+/// chunks. Memory is capped by config.max_file_bytes; descriptor cleanup happens on every path.
+priv fn meta_read_local_file_chunks(path: str, file_len: u64, start_ns: u64, config: AudioMetadataConfig, cancel: Option<std.tasks.CancelToken>) -> Result<Vec<u8>, PlaybackError> needs { std.sys.Fs, std.tasks.Tasks } {
+    let opened: Result<std.os.Fd, PlaybackError> = try { .Ok(std.sys.Fs.open(path, .Read)?) } catch { std.sys.IoError { .. } => .Err(.Io) }
+    let .Ok(fd) = opened else { return .Err(.Io) }
+    let out: Vec<u8> = []
+    let off = 0u64
+    let failed: Option<PlaybackError> = .None
+    let max_chunk = 262_144u64
+    while off < file_len && failed is .None {
+        match meta_check_abort(start_ns, config, cancel) {
+            .Ok(_) => (),
+            .Err(e) => { failed = .Some(e) },
+        }
+        if failed is .Some(_) { break }
+        let remaining = file_len - off
+        let want = if remaining < max_chunk { remaining } else { max_chunk }
+        let buf = std.bytes.Bytes.with_capacity(want)
+        let read_res: Result<u64, PlaybackError> = try { .Ok(std.sys.Fs.read_at(fd, off, want, mut buf)?) } catch { std.sys.IoError { .. } => .Err(.Io) }
+        let .Ok(n) = read_res else { failed = .Some(.Io); break }
+        if n != want { failed = .Some(.Io); break }
+        let part = std.bytes.Bytes.into_vec(move buf)
+        if part.len() != n { failed = .Some(.Io); break }
+        for i in 0..n { out.push(part[i]) }
+        if out.len() > config.max_file_bytes { failed = .Some(.BufferFull); break }
+        off += n
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match failed {
+        .Some(e) => .Err(e),
+        .None => {
+            if out.len() == 0u64 { return .Err(.InvalidAudio) }
+            .Ok(out)
+        },
+    }
+}
+
+/// Extract metadata for any local/in-memory source supported by the built-in extractor. Local
+/// files require a local filesystem path, are bounded by config.max_file_bytes and fail closed
+/// on URLs/protocols. Local file reads are chunked and cancellation/timeout are checked between
+/// chunks (cooperative: a single OS read/write/stat call cannot be preempted mid-call).
+pub fn extract_audio_metadata(config: AudioMetadataConfig, spec: AudioSourceSpec, cancel: Option<std.tasks.CancelToken>) -> Result<AudioMetadata, PlaybackError> needs { std.sys.Fs, std.tasks.Tasks } {
+    AudioMetadataConfig.validate(config)?
+    let start = meta_now_ns()
+    meta_check_abort(start, config, cancel)?
+    match spec {
+        .WavFile { path } => {
+            if !is_local_audio_file_path(path) { return .Err(.InvalidAudio) }
+            let stat_res: Result<std.sys.Stat, PlaybackError> = try { .Ok(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .Err(.Io) }
+            let stat = match stat_res { .Ok(s) => s, .Err(e) => return .Err(e) }
+            if stat.len == 0u64 { return .Err(.InvalidAudio) }
+            if stat.len > config.max_file_bytes { return .Err(.BufferFull) }
+            let bytes = meta_read_local_file_chunks(path, stat.len, start, config, cancel)?
+            meta_check_abort(start, config, cancel)?
+            let meta = meta_wav_from_bytes(bytes.view_of(), config, "wav_file", true)?
+            meta_check_abort(start, config, cancel)?
+            .Ok(meta)
+        },
+        .OggOpusFile { path } => {
+            if !is_local_audio_file_path(path) { return .Err(.InvalidAudio) }
+            let stat_res: Result<std.sys.Stat, PlaybackError> = try { .Ok(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .Err(.Io) }
+            let stat = match stat_res { .Ok(s) => s, .Err(e) => return .Err(e) }
+            if stat.len == 0u64 { return .Err(.InvalidAudio) }
+            if stat.len > config.max_file_bytes { return .Err(.BufferFull) }
+            let bytes = meta_read_local_file_chunks(path, stat.len, start, config, cancel)?
+            meta_check_abort(start, config, cancel)?
+            let meta = meta_ogg_opus_from_bytes(bytes.view_of(), config, "ogg_opus_file", true)?
+            meta_check_abort(start, config, cancel)?
+            .Ok(meta)
+        },
+        .Custom { .. } => .Err(.UnsupportedFormat),
+        other => {
+            let meta = extract_audio_metadata_memory(config, other, cancel)?
+            meta_check_abort(start, config, cancel)?
+            .Ok(meta)
+        },
+    }
+}

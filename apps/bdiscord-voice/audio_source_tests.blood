@@ -1,0 +1,334 @@
+/// v0.21 audio source architecture, metadata extraction, provider interface, cancellation and bounds.
+namespace bdiscord_voice;
+
+priv fn src_crc_byte(crc_in: u32, b: u8) -> u32 {
+    let crc = crc_in ^ (b.to_u32() << 24u32)
+    for _ in 0..8u64 {
+        if (crc & 0x8000_0000u32) != 0u32 { crc = (crc << 1u32) ^ 0x04c1_1db7u32 } else { crc = crc << 1u32 }
+    }
+    crc
+}
+
+priv fn src_push_tag8(mut out: Vec<u8>, tag: str) {
+    for i in 0..8u64 { out.push_byte(tag.byte(i)) }
+}
+
+priv fn src_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push_byte((v & 0xffu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xffu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xffu32).to_u8())
+    out.push_byte(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn src_push_u64(mut out: Vec<u8>, v: u64) {
+    for i in 0..8u64 { out.push_byte(((v >> (8u64 * i).to_u32()) & 0xffu64).to_u8()) }
+}
+
+priv fn src_opus_head(channels: u8, pre_skip: u16, rate: u32) -> Vec<u8> {
+    let p: Vec<u8> = []
+    src_push_tag8(mut p, "OpusHead")
+    p.push_byte(1u8)
+    p.push_byte(channels)
+    p.push_byte((pre_skip & 0xffu16).to_u8())
+    p.push_byte(((pre_skip >> 8u16) & 0xffu16).to_u8())
+    src_push_u32(mut p, rate)
+    p.push_byte(0u8); p.push_byte(0u8); p.push_byte(0u8)
+    p
+}
+
+priv fn src_opus_tags(vendor: str, comments: Vec<str>) -> Vec<u8> {
+    let p: Vec<u8> = []
+    src_push_tag8(mut p, "OpusTags")
+    src_push_u32(mut p, vendor.len().to_u32())
+    for i in 0..vendor.len() { p.push_byte(vendor.byte(i)) }
+    src_push_u32(mut p, comments.len().to_u32())
+    for c in comments {
+        src_push_u32(mut p, c.len().to_u32())
+        for i in 0..c.len() { p.push_byte(c.byte(i)) }
+    }
+    p
+}
+
+priv fn src_ogg_page(serial: u32, seq: u32, header_type: u8, granule: u64, packet: Vec<u8>) -> Vec<u8> {
+    let segs: Vec<u8> = []
+    let remaining = packet.len()
+    if remaining == 0u64 { segs.push_byte(0u8) } else {
+        let left = remaining
+        while left >= 255u64 { segs.push_byte(255u8); left -= 255u64 }
+        segs.push_byte(left.to_u8())
+    }
+    let page: Vec<u8> = []
+    for i in 0..4u64 { page.push_byte("OggS".byte(i)) }
+    page.push_byte(0u8)
+    page.push_byte(header_type)
+    src_push_u64(mut page, granule)
+    src_push_u32(mut page, serial)
+    src_push_u32(mut page, seq)
+    for _ in 0..4u64 { page.push_byte(0u8) }
+    page.push_byte(segs.len().to_u8())
+    page.push_bytes(segs.view_of())
+    page.push_bytes(packet.view_of())
+    let crc = 0u32
+    for b in page { crc = src_crc_byte(crc, b) }
+    page[22u64] = (crc & 0xffu32).to_u8()
+    page[23u64] = ((crc >> 8u32) & 0xffu32).to_u8()
+    page[24u64] = ((crc >> 16u32) & 0xffu32).to_u8()
+    page[25u64] = ((crc >> 24u32) & 0xffu32).to_u8()
+    page
+}
+
+priv fn src_tagged_ogg() -> Vec<u8> {
+    let comments: Vec<str> = ["TITLE=Tagged Track", "ARTIST=Fixture Artist", "ALBUM=Local Album", "UNKNOWN=ignored"]
+    let ogg: Vec<u8> = []
+    ogg.push_bytes(src_ogg_page(7u32, 0u32, 0x02u8, 0u64, src_opus_head(2u8, 312u16, 48000u32)).view_of())
+    ogg.push_bytes(src_ogg_page(7u32, 1u32, 0x00u8, 0u64, src_opus_tags("FixtureVendor", comments)).view_of())
+    ogg.push_bytes(src_ogg_page(7u32, 2u32, 0x00u8, 960u64, [0xF8u8, 1u8]).view_of())
+    ogg.push_bytes(src_ogg_page(7u32, 3u32, 0x04u8, 1920u64, [0xF8u8, 2u8]).view_of())
+    ogg
+}
+
+test "v0.21 audio metadata extraction for synthetic PCM WAV Ogg Opus tags and frames" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    let cfg = AudioMetadataConfig.default()
+    assert AudioMetadataConfig.validate(cfg) is .Ok(_)
+    assert AudioMetadataConfig.validate(AudioMetadataConfig { max_file_bytes: 0u64 }) is .Err(PlaybackError.InvalidAudio)
+    assert AudioMetadataConfig.validate(AudioMetadataConfig { max_tag_bytes: 0u64 }) is .Err(PlaybackError.InvalidAudio)
+    assert AudioMetadataConfig.validate(AudioMetadataConfig { max_comments: 0u64 }) is .Err(PlaybackError.InvalidAudio)
+    assert AudioMetadataConfig.validate(AudioMetadataConfig { timeout_ms: 0u64 }) is .Err(PlaybackError.InvalidAudio)
+    assert AudioMetadataConfig.validate(AudioMetadataConfig { max_file_bytes: AUDIO_METADATA_MAX_FILE_BYTES_LIMIT + 1u64 }) is .Err(PlaybackError.InvalidAudio)
+
+    let .Ok(ms) = extract_audio_metadata_memory(cfg, AudioSourceSpec.synthetic(1920u64, 440u32, 6000i16), .None) else { assert false; return }
+    assert ms.source_kind == "synthetic" && ms.codec == "synthetic_opus" && ms.duration_ms == 40u64 && ms.total_samples == 1920u64 && ms.sample_rate == 48000u32 && ms.channels == 2u16 && ms.seekable
+
+    let pcm = Vec.filled(4800u64, 1000i16)
+    let .Ok(mp) = extract_audio_metadata_memory(cfg, AudioSourceSpec.Pcm { format: PcmFormat { sample_rate: 48000u32, channels: 2u16, bits_per_sample: 16u16 }, samples: pcm }, .None) else { assert false; return }
+    assert mp.source_kind == "pcm" && mp.total_samples == 2400u64 && mp.duration_ms == 50u64 && mp.size_bytes == 9600u64 && mp.bits_per_sample == 16u16
+
+    let wav = wav_pcm16(48000u32, 2u16, stream_test_pcm_frames(4800u64))
+    let .Ok(mw) = extract_audio_metadata_memory(cfg, AudioSourceSpec.WavBytes { bytes: wav.clone() }, .None) else { assert false; return }
+    assert mw.source_kind == "wav" && mw.codec == "pcm_s16" && mw.duration_ms == 100u64 && mw.sample_rate == 48000u32 && mw.source_sample_rate == 48000u32 && mw.channels == 2u16 && mw.bits_per_sample == 16u16 && mw.size_bytes == wav.len()
+    // F10: WAV metadata reports the actual PCM bit-depth family.
+    let wav24 = build_wav(1u16, 2u16, 48000u32, 24u16, Vec.filled(600u64, 1u8), false)
+    let .Ok(m24) = extract_audio_metadata_memory(cfg, AudioSourceSpec.WavBytes { bytes: wav24 }, .None) else { assert false; return }
+    assert m24.codec == "pcm_s24" && m24.bits_per_sample == 24u16 && m24.total_samples == 100u64
+    let wav32 = build_wav(1u16, 2u16, 48000u32, 32u16, Vec.filled(800u64, 1u8), false)
+    let .Ok(m32) = extract_audio_metadata_memory(cfg, AudioSourceSpec.WavBytes { bytes: wav32 }, .None) else { assert false; return }
+    assert m32.codec == "pcm_s32" && m32.bits_per_sample == 32u16 && m32.total_samples == 100u64
+    let wav8 = build_wav(1u16, 2u16, 48000u32, 8u16, Vec.filled(200u64, 128u8), false)
+    let .Ok(m8) = extract_audio_metadata_memory(cfg, AudioSourceSpec.WavBytes { bytes: wav8 }, .None) else { assert false; return }
+    assert m8.codec == "pcm_u8" && m8.bits_per_sample == 8u16
+    let wavf = build_wav(3u16, 2u16, 48000u32, 32u16, Vec.filled(800u64, 0u8), false)
+    let .Ok(mf32) = extract_audio_metadata_memory(cfg, AudioSourceSpec.WavBytes { bytes: wavf }, .None) else { assert false; return }
+    assert mf32.codec == "pcm_f32" && mf32.bits_per_sample == 32u16
+
+    let ogg = src_tagged_ogg()
+    assert is_local_audio_path("fixture.wav") && !is_local_audio_path("http://example.invalid/a.wav") && !is_local_audio_path("file:fixture.wav") && !is_local_audio_path("-i") && !is_local_audio_path("concat:a|b")
+    let .Ok(mo) = extract_audio_metadata_memory(cfg, AudioSourceSpec.OggOpusBytes { bytes: ogg.clone() }, .None) else { assert false; return }
+    assert mo.source_kind == "ogg_opus" && mo.codec == "opus" && mo.title == "Tagged Track" && mo.artist == "Fixture Artist" && mo.album == "Local Album" && mo.vendor == "FixtureVendor"
+    assert mo.duration_ms == 34u64 && mo.total_samples == 1608u64 && mo.channels == 2u16 && mo.tag_count == 4u64 && mo.seekable && mo.size_bytes == ogg.len()
+    assert AudioMetadata.json(mo).contains("Tagged Track") && AudioMetadata.json(mo).contains("\"tag_count\":4")
+
+    let .Ok(f1) = OpusFrame.new([0xF8u8, 1u8], 960u32) else { assert false; return }
+    let .Ok(f2) = OpusFrame.new([0xF8u8, 2u8], 960u32) else { assert false; return }
+    let frames: Vec<OpusFrame> = [f1, f2]
+    let .Ok(mf) = extract_audio_metadata_memory(cfg, AudioSourceSpec.OpusFrames { frames }, .None) else { assert false; return }
+    assert mf.source_kind == "opus_frames" && mf.codec == "opus" && mf.total_samples == 1920u64 && mf.duration_ms == 40u64 && mf.seekable
+
+    // Custom/file sources are unsupported by the in-memory extractor; oversized bytes fail closed.
+    assert extract_audio_metadata_memory(cfg, AudioSourceSpec.Custom { provider: "x", source_id: "y" }, .None) is .Err(PlaybackError.UnsupportedFormat)
+    assert extract_audio_metadata_memory(AudioMetadataConfig { max_file_bytes: 16u64 }, AudioSourceSpec.WavBytes { bytes: wav }, .None) is .Err(PlaybackError.BufferFull)
+    let src = std.tasks.CancelSource.new()
+    src.cancel()
+    let cancelled = extract_audio_metadata_memory(cfg, AudioSourceSpec.synthetic(960u64, 440u32, 1000i16), .Some(src.token()))
+    std.tasks.CancelSource.close(move src)
+    assert cancelled is .Err(PlaybackError.Cancelled)
+    }
+}
+
+test "v0.21 metadata local files cancellation bounds and stream info integration" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, TestAudioEncoder, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let cfg = AudioMetadataConfig.default()
+        let wav = wav_pcm16(48000u32, 2u16, stream_test_pcm_frames(9600u64))
+        let ogg = src_tagged_ogg()
+        let big_wav = wav_pcm16(48000u32, 2u16, stream_test_pcm_frames(100_000u64))
+        assert big_wav.len() > 262_144u64
+        std.test.with_temp_dir("bdiscord-source-meta-", |dir| {
+            let wav_path = "${dir}/fixture.wav"
+            let ogg_path = "${dir}/tagged.ogg"
+            let big_path = "${dir}/chunked.wav"
+            std.sys.Fs.write(wav_path, wav.clone()) catch { std.sys.IoError { .. } => { assert false; return } }
+            std.sys.Fs.write(ogg_path, ogg.clone()) catch { std.sys.IoError { .. } => { assert false; return } }
+            std.sys.Fs.write(big_path, big_wav) catch { std.sys.IoError { .. } => { assert false; return } }
+            let .Ok(mw) = extract_audio_metadata(cfg, AudioSourceSpec.wav_file(wav_path), .None) else { assert false; return }
+            assert mw.source_kind == "wav_file" && mw.duration_ms == 200u64 && mw.channels == 2u16 && mw.seekable
+            // F9: multi-chunk local read works and descriptor cleanup is intact.
+            let .Ok(mbig) = extract_audio_metadata(cfg, AudioSourceSpec.wav_file(big_path), .None) else { assert false; return }
+            assert mbig.source_kind == "wav_file" && mbig.total_samples == 100_000u64 && mbig.duration_ms == 2083u64
+            let .Ok(mo) = extract_audio_metadata(cfg, AudioSourceSpec.ogg_opus_file(ogg_path), .None) else { assert false; return }
+            assert mo.source_kind == "ogg_opus_file" && mo.title == "Tagged Track" && mo.duration_ms == 34u64 && mo.seekable && mo.size_bytes == ogg.len()
+            assert extract_audio_metadata(cfg, AudioSourceSpec.wav_file("${dir}/missing.wav"), .None) is .Err(PlaybackError.Io)
+            assert extract_audio_metadata(cfg, AudioSourceSpec.wav_file("http://example.invalid/a.wav"), .None) is .Err(PlaybackError.InvalidAudio)
+            assert extract_audio_metadata(AudioMetadataConfig { max_file_bytes: 16u64 }, AudioSourceSpec.ogg_opus_file(ogg_path), .None) is .Err(PlaybackError.BufferFull)
+            let src = std.tasks.CancelSource.new()
+            src.cancel()
+            let cancelled = extract_audio_metadata(cfg, AudioSourceSpec.ogg_opus_file(ogg_path), .Some(src.token()))
+            std.tasks.CancelSource.close(move src)
+            assert cancelled is .Err(PlaybackError.Cancelled)
+
+            // Stream provider surfaces bounded metadata through AudioStreamInfo and StreamingAudioPlayer.
+            let .Ok(h) = AudioStreamProvider.open(AudioSourceSpec.ogg_opus_file(ogg_path)) else { assert false; return }
+            let .Ok(info) = AudioStreamProvider.info(h) else { assert false; return }
+            assert info.kind == "ogg_opus_file" && info.codec == "opus" && info.title == "Tagged Track" && info.artist == "Fixture Artist" && info.album == "Local Album" && info.size_bytes == ogg.len()
+            AudioStreamProvider.close(h)
+            let .Ok(hb) = AudioStreamProvider.open(AudioSourceSpec.OggOpusBytes { bytes: ogg.clone() }) else { assert false; return }
+            let .Ok(ib) = AudioStreamProvider.info(hb) else { assert false; return }
+            assert ib.codec == "opus" && ib.title == "Tagged Track" && ib.artist == "Fixture Artist" && ib.album == "Local Album" && ib.size_bytes == ogg.len()
+            AudioStreamProvider.close(hb)
+            let sp = StreamingAudioPlayer.new(AudioPlayerConfig { max_frames_per_pump: 1u64 })
+            assert sp.load_source(AudioSourceSpec.ogg_opus_file(ogg_path)) is .Ok(_)
+            let md = sp.metadata()
+            assert md.title == "Tagged Track" && md.artist == "Fixture Artist" && md.album == "Local Album" && md.codec == "opus" && md.duration_ms == 34u64
+            let _ = sp.stop(0u64)
+            let _ = std.sys.Fs.remove(wav_path) catch { std.sys.IoError { .. } => { assert false } }
+            let _ = std.sys.Fs.remove(ogg_path) catch { std.sys.IoError { .. } => { assert false } }
+            let _ = std.sys.Fs.remove(big_path) catch { std.sys.IoError { .. } => { assert false } }
+        })?;
+    }
+}
+
+test "v0.21 audio source provider local metadata bounded handles cancellation and summary" {
+    provide { std.sys.SystemFs, TestAudioEncoder, AudioStreamProvider.Builtin, AudioSourceProvider.Local(AudioSourceProviderConfig { max_handles: 2u64, timeout_ms: 500u64, max_frames_per_read: 2u64, max_metadata_file_bytes: 1_048_576u64 }), std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert AudioSourceProviderConfig.validate(AudioSourceProviderConfig { max_handles: 0u64 }) is .Err(PlaybackError.InvalidAudio)
+        assert AudioSourceProviderConfig.validate(AudioSourceProviderConfig { timeout_ms: 0u64 }) is .Err(PlaybackError.InvalidAudio)
+        assert AudioSourceProviderConfig.validate(AudioSourceProviderConfig { max_frames_per_read: 65u64 }) is .Err(PlaybackError.InvalidAudio)
+        let pinfo = AudioSourceProvider.info()
+        assert pinfo.name == "local" && pinfo.local_files && pinfo.in_memory && pinfo.metadata && pinfo.max_handles == 2u64
+        assert AudioSourceProviderInfo.json(pinfo).contains("\"max_handles\":2")
+        let .Ok(meta) = AudioSourceProvider.metadata(AudioSourceSpec.synthetic(1920u64, 440u32, 6000i16), AudioMetadataConfig.default(), .None) else { assert false; return }
+        assert meta.source_kind == "synthetic" && meta.duration_ms == 40u64
+
+        let .Ok(h1) = AudioSourceProvider.open(AudioSourceSpec.synthetic(5760u64, 440u32, 6000i16), AudioSourceOpenOptions.default(), .None) else { assert false; return }
+        let .Ok(h2) = AudioSourceProvider.open(AudioSourceSpec.synthetic(960u64, 440u32, 1000i16), AudioSourceOpenOptions.default(), .None) else { assert false; return }
+        // A pre-canceled open is rejected before allocating a slot.
+        let src = std.tasks.CancelSource.new()
+        src.cancel()
+        assert AudioSourceProvider.open(AudioSourceSpec.synthetic(960u64, 440u32, 1000i16), AudioSourceOpenOptions.default(), .Some(src.token())) is .Err(PlaybackError.Cancelled)
+        // Handle table bound is enforced.
+        assert AudioSourceProvider.open(AudioSourceSpec.synthetic(960u64, 440u32, 1000i16), AudioSourceOpenOptions.default(), .None) is .Err(PlaybackError.BufferFull)
+        let .Ok(si) = AudioSourceProvider.stream_info(h1, .None) else { assert false; return }
+        assert si.total_samples == 5760u64 && si.codec == "synthetic_opus"
+        // Request larger than configured max_frames_per_read is clamped to 2.
+        let .Ok(chunk) = AudioSourceProvider.next_frames(h1, 10u64, .None) else { assert false; return }
+        assert chunk.frames.len() == 2u64
+        let cancelled_next = AudioSourceProvider.next_frames(h1, 1u64, .Some(src.token()))
+        assert cancelled_next is .Err(PlaybackError.Cancelled)
+        assert AudioSourceProvider.seek(h1, 40u64, .Some(src.token())) is .Err(PlaybackError.Cancelled)
+        AudioSourceProvider.close(h1)
+        assert AudioSourceProvider.stream_info(h1, .None) is .Err(PlaybackError.InvalidState)
+        assert AudioSourceProvider.next_frames(h1, 1u64, .None) is .Err(PlaybackError.InvalidState)
+        AudioSourceProvider.close(h1) // idempotent
+        let .Ok(h3) = AudioSourceProvider.open(AudioSourceSpec.synthetic(960u64, 440u32, 1000i16), AudioSourceOpenOptions.default(), .None) else { assert false; return }
+        assert h3 > h2
+        AudioSourceProvider.close(h2)
+        AudioSourceProvider.close(h3)
+        std.tasks.CancelSource.close(move src)
+
+        let cfg = AudioSourceProviderConfig { max_handles: 2u64, timeout_ms: 500u64, max_frames_per_read: 2u64, max_metadata_file_bytes: 1_048_576u64 }
+        let .Ok(summary) = audio_source_read_bounded(AudioSourceSpec.synthetic(5760u64, 440u32, 6000i16), cfg, AudioMetadataConfig.default(), 4u64, .None) else { assert false; return }
+        assert summary.frames_read == 4u64 && summary.samples_read == 3840u64 && summary.bytes_read > 0u64 && summary.chunks == 2u64 && !summary.ended && summary.seekable
+        assert summary.metadata.source_kind == "synthetic" && AudioSourceReadSummary.json(summary).contains("\"frames_read\":4")
+        let .Ok(full) = audio_source_read_bounded(AudioSourceSpec.synthetic(5760u64, 440u32, 6000i16), cfg, AudioMetadataConfig.default(), 10u64, .None) else { assert false; return }
+        assert full.frames_read == 6u64 && full.samples_read == 5760u64 && full.ended && full.chunks == 3u64
+        let src2 = std.tasks.CancelSource.new()
+        src2.cancel()
+        let cancelled_summary = audio_source_read_bounded(AudioSourceSpec.synthetic(960u64, 440u32, 1000i16), cfg, AudioMetadataConfig.default(), 3u64, .Some(src2.token()))
+        std.tasks.CancelSource.close(move src2)
+        assert cancelled_summary is .Err(PlaybackError.Cancelled)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Extensible provider seam: an application-owned AudioStreamProvider layer handles Custom.
+// ---------------------------------------------------------------------------------------------
+
+priv struct TestCustomStreamState {
+    next: u64 = 1u64,
+    consumed: Vec<u64> = [],
+    closed: u64 = 0u64,
+}
+
+priv fn test_custom_stream_shutdown(move state: std.sync.Mutex<TestCustomStreamState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv layer TestCustomAudioStreamProvider: AudioStreamProvider {
+    let state: std.sync.Mutex<TestCustomStreamState> = std.sync.Mutex.new(TestCustomStreamState {})
+    defer test_custom_stream_shutdown(move state)
+
+    fn open(move spec: AudioSourceSpec) -> Result<u64, PlaybackError> {
+        match spec {
+            .Custom { provider, source_id } => {
+                if provider != "app-owned" || source_id != "clip-1" { return .Err(.InvalidAudio) }
+                std.sync.Mutex.with<TestCustomStreamState, Result<u64, PlaybackError>>(state, |mut s: TestCustomStreamState| -> Result<u64, PlaybackError> {
+                    let id = s.next
+                    s.next += 1u64
+                    .Ok(id)
+                })
+            },
+            _ => .Err(.UnsupportedFormat),
+        }
+    }
+    fn info(handle: u64) -> Result<AudioStreamInfo, PlaybackError> {
+        let known = std.sync.Mutex.with<TestCustomStreamState, bool>(state, |mut s: TestCustomStreamState| -> bool { s.next > 1u64 && handle < s.next })
+        if !known { return .Err(.InvalidState) }
+        .Ok(AudioStreamInfo { kind: "custom_test", duration_ms: 20u64, total_samples: 960u64, seekable: false, codec: "opus", size_bytes: 2u64 })
+    }
+    fn next_frames(handle: u64, max_frames: u64) -> Result<StreamChunk, PlaybackError> {
+        if max_frames == 0u64 || max_frames > 64u64 { return .Err(.InvalidAudio) }
+        let known = std.sync.Mutex.with<TestCustomStreamState, bool>(state, |mut s: TestCustomStreamState| -> bool { s.next > 1u64 && handle < s.next })
+        if !known { return .Err(.InvalidState) }
+        let already = std.sync.Mutex.with<TestCustomStreamState, bool>(state, |mut s: TestCustomStreamState| -> bool {
+            for c in s.consumed.view_of() { if c == handle { return true } }
+            false
+        })
+        if already { return .Ok(StreamChunk { ended: true, position_ms: 20u64, start_samples: 960u64 }) }
+        let .Ok(frame) = OpusFrame.new([0xF8u8, 7u8], 960u32) else { return .Err(.InvalidAudio) }
+        let chunk = StreamChunk { ended: true, position_ms: 20u64, start_samples: 0u64 }
+        chunk.frames.push(frame)
+        std.sync.Mutex.with<TestCustomStreamState, ()>(state, |mut s: TestCustomStreamState| { s.consumed.push(handle) })
+        .Ok(chunk)
+    }
+    fn seek(handle: u64, position_ms: u64) -> Result<(), PlaybackError> {
+        let _ = handle
+        if position_ms == 0u64 { return .Err(.UnsupportedFormat) }
+        .Err(.UnsupportedFormat)
+    }
+    fn close(handle: u64) {
+        let _ = handle
+        std.sync.Mutex.with<TestCustomStreamState, ()>(state, |mut s: TestCustomStreamState| { s.closed += 1u64 })
+    }
+}
+
+test "v0.21 extensible source provider forwards custom specs and cleans handles" {
+    provide { std.sys.SystemFs, TestCustomAudioStreamProvider, AudioSourceProvider.Local(AudioSourceProviderConfig { max_handles: 1u64, timeout_ms: 500u64, max_frames_per_read: 4u64 }), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let .Ok(h) = AudioSourceProvider.open(AudioSourceSpec.Custom { provider: "app-owned", source_id: "clip-1" }, AudioSourceOpenOptions.default(), .None) else { assert false; return }
+        let .Ok(info) = AudioSourceProvider.stream_info(h, .None) else { assert false; return }
+        assert info.kind == "custom_test" && info.codec == "opus" && info.total_samples == 960u64
+        let .Ok(chunk) = AudioSourceProvider.next_frames(h, 4u64, .None) else { assert false; return }
+        assert chunk.frames.len() == 1u64 && chunk.ended && chunk.position_ms == 20u64 && chunk.frames[0u64].samples == 960u32
+        assert AudioSourceProvider.open(AudioSourceSpec.Custom { provider: "app-owned", source_id: "clip-1" }, AudioSourceOpenOptions.default(), .None) is .Err(PlaybackError.BufferFull)
+        AudioSourceProvider.close(h)
+        assert AudioSourceProvider.stream_info(h, .None) is .Err(PlaybackError.InvalidState)
+        assert AudioSourceProvider.open(AudioSourceSpec.Custom { provider: "unknown", source_id: "clip-1" }, AudioSourceOpenOptions.default(), .None) is .Err(PlaybackError.InvalidAudio)
+        // Local metadata extraction remains fail-closed for application-owned custom sources.
+        assert AudioSourceProvider.metadata(AudioSourceSpec.Custom { provider: "app-owned", source_id: "clip-1" }, AudioMetadataConfig.default(), .None) is .Err(PlaybackError.UnsupportedFormat)
+        // F8: bounded end-to-end helper works for custom sources by deriving metadata from
+        // stream_info after open and always closes the provider handle.
+        let cfg = AudioSourceProviderConfig { max_handles: 1u64, timeout_ms: 500u64, max_frames_per_read: 4u64, max_metadata_file_bytes: 1_048_576u64 }
+        let .Ok(summary) = audio_source_read_bounded(AudioSourceSpec.Custom { provider: "app-owned", source_id: "clip-1" }, cfg, AudioMetadataConfig.default(), 4u64, .None) else { assert false; return }
+        assert summary.frames_read == 1u64 && summary.samples_read == 960u64 && summary.bytes_read == 2u64 && summary.ended && summary.chunks == 1u64 && !summary.seekable
+        assert summary.metadata.source_kind == "custom_test" && summary.metadata.codec == "opus" && summary.metadata.total_samples == 960u64 && summary.metadata.duration_ms == 20u64
+        let .Ok(h2) = AudioSourceProvider.open(AudioSourceSpec.Custom { provider: "app-owned", source_id: "clip-1" }, AudioSourceOpenOptions.default(), .None) else { assert false; return }
+        AudioSourceProvider.close(h2)
+    }
+}

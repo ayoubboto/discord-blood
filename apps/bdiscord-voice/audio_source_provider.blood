@@ -1,0 +1,330 @@
+/// Extensible audio-source provider seam over the bounded `AudioStreamProvider` transport.
+///
+/// `AudioSourceProvider.Local` wraps the built-in/injected stream provider with metadata
+/// extraction, cancellation, operation timeouts and a bounded handle table. Applications can
+/// replace the layer to serve application-owned remote/custom sources while keeping the same
+/// open/info/next/seek/close contract.
+namespace bdiscord_voice;
+
+pub const AUDIO_SOURCE_PROVIDER_MAX_HANDLES: u64 = 128u64;
+pub const AUDIO_SOURCE_PROVIDER_MAX_TIMEOUT_MS: u64 = 60_000u64;
+
+@derive(Copy, Eq, Show)
+pub struct AudioSourceProviderConfig {
+    pub max_handles: u64 = 32u64,
+    pub timeout_ms: u64 = 5_000u64,
+    pub max_frames_per_read: u64 = 64u64,
+    pub max_metadata_file_bytes: u64 = AUDIO_METADATA_DEFAULT_MAX_FILE_BYTES,
+}
+
+pub fn AudioSourceProviderConfig.default() -> AudioSourceProviderConfig { AudioSourceProviderConfig {} }
+
+pub fn AudioSourceProviderConfig.validate(c: AudioSourceProviderConfig) -> Result<(), PlaybackError> {
+    if c.max_handles == 0u64 || c.max_handles > AUDIO_SOURCE_PROVIDER_MAX_HANDLES { return .Err(.InvalidAudio) }
+    if c.timeout_ms == 0u64 || c.timeout_ms > AUDIO_SOURCE_PROVIDER_MAX_TIMEOUT_MS { return .Err(.InvalidAudio) }
+    if c.max_frames_per_read == 0u64 || c.max_frames_per_read > 64u64 { return .Err(.InvalidAudio) }
+    if c.max_metadata_file_bytes == 0u64 || c.max_metadata_file_bytes > AUDIO_METADATA_MAX_FILE_BYTES_LIMIT { return .Err(.InvalidAudio) }
+    .Ok(())
+}
+
+@derive(Copy, Eq, Show)
+pub struct AudioSourceOpenOptions {
+    pub timeout_ms: u64 = 5_000u64,
+    pub max_frames_per_read: u64 = 64u64,
+}
+
+pub fn AudioSourceOpenOptions.default() -> AudioSourceOpenOptions { AudioSourceOpenOptions {} }
+
+pub fn AudioSourceOpenOptions.validate(o: AudioSourceOpenOptions) -> Result<(), PlaybackError> {
+    if o.timeout_ms == 0u64 || o.timeout_ms > AUDIO_SOURCE_PROVIDER_MAX_TIMEOUT_MS { return .Err(.InvalidAudio) }
+    if o.max_frames_per_read == 0u64 || o.max_frames_per_read > 64u64 { return .Err(.InvalidAudio) }
+    .Ok(())
+}
+
+@derive(Eq, Show)
+pub struct AudioSourceProviderInfo {
+    pub name: str = "local",
+    pub local_files: bool = true,
+    pub in_memory: bool = true,
+    pub metadata: bool = true,
+    pub max_handles: u64 = 0u64,
+}
+
+pub fn AudioSourceProviderInfo.json(i: AudioSourceProviderInfo) -> str {
+    "{\"name\":${bdiscord.json_string(i.name)},\"local_files\":${if i.local_files { "true" } else { "false" }},\"in_memory\":${if i.in_memory { "true" } else { "false" }},\"metadata\":${if i.metadata { "true" } else { "false" }},\"max_handles\":${i.max_handles}}"
+}
+
+@derive(Eq, Show)
+pub struct AudioSourceReadSummary {
+    pub metadata: AudioMetadata = AudioMetadata {},
+    pub frames_read: u64 = 0u64,
+    pub samples_read: u64 = 0u64,
+    pub bytes_read: u64 = 0u64,
+    pub ended: bool = false,
+    pub chunks: u64 = 0u64,
+    pub seekable: bool = false,
+}
+
+pub fn AudioSourceReadSummary.json(s: AudioSourceReadSummary) -> str {
+    "{\"metadata\":${AudioMetadata.json(s.metadata)},\"frames_read\":${s.frames_read},\"samples_read\":${s.samples_read},\"bytes_read\":${s.bytes_read},\"ended\":${if s.ended { "true" } else { "false" }},\"chunks\":${s.chunks},\"seekable\":${if s.seekable { "true" } else { "false" }}}"
+}
+
+pub service AudioSourceProvider default AudioSourceProvider.Unavailable {
+    fn info() -> AudioSourceProviderInfo;
+    fn metadata(move spec: AudioSourceSpec, config: AudioMetadataConfig, cancel: Option<std.tasks.CancelToken>) -> Result<AudioMetadata, PlaybackError>;
+    fn open(move spec: AudioSourceSpec, options: AudioSourceOpenOptions, cancel: Option<std.tasks.CancelToken>) -> Result<u64, PlaybackError>;
+    fn stream_info(handle: u64, cancel: Option<std.tasks.CancelToken>) -> Result<AudioStreamInfo, PlaybackError>;
+    fn next_frames(handle: u64, max_frames: u64, cancel: Option<std.tasks.CancelToken>) -> Result<StreamChunk, PlaybackError>;
+    fn seek(handle: u64, position_ms: u64, cancel: Option<std.tasks.CancelToken>) -> Result<(), PlaybackError>;
+    fn close(handle: u64);
+}
+
+pub layer AudioSourceProvider.Unavailable: AudioSourceProvider {
+    fn info() -> AudioSourceProviderInfo { AudioSourceProviderInfo { name: "unavailable", local_files: false, in_memory: false, metadata: false, max_handles: 0u64 } }
+    fn metadata(move spec: AudioSourceSpec, config: AudioMetadataConfig, cancel: Option<std.tasks.CancelToken>) -> Result<AudioMetadata, PlaybackError> {
+        let _ = spec; let _ = config; let _ = cancel; .Err(.MissingDependency)
+    }
+    fn open(move spec: AudioSourceSpec, options: AudioSourceOpenOptions, cancel: Option<std.tasks.CancelToken>) -> Result<u64, PlaybackError> {
+        let _ = spec; let _ = options; let _ = cancel; .Err(.MissingDependency)
+    }
+    fn stream_info(handle: u64, cancel: Option<std.tasks.CancelToken>) -> Result<AudioStreamInfo, PlaybackError> {
+        let _ = handle; let _ = cancel; .Err(.MissingDependency)
+    }
+    fn next_frames(handle: u64, max_frames: u64, cancel: Option<std.tasks.CancelToken>) -> Result<StreamChunk, PlaybackError> {
+        let _ = handle; let _ = max_frames; let _ = cancel; .Err(.MissingDependency)
+    }
+    fn seek(handle: u64, position_ms: u64, cancel: Option<std.tasks.CancelToken>) -> Result<(), PlaybackError> {
+        let _ = handle; let _ = position_ms; let _ = cancel; .Err(.MissingDependency)
+    }
+    fn close(handle: u64) { let _ = handle }
+}
+
+@derive(Copy, Eq, Show)
+priv struct SourceProviderSlot {
+    id: u64 = 0u64,
+    upstream: u64 = 0u64,
+    timeout_ms: u64 = 5_000u64,
+    max_frames_per_read: u64 = 64u64,
+}
+
+priv struct SourceProviderState {
+    next_id: u64 = 1u64,
+    slots: Vec<SourceProviderSlot> = [],
+}
+
+priv fn source_provider_slot_index(state: SourceProviderState, handle: u64) -> Option<u64> {
+    for i in 0..state.slots.len() {
+        if state.slots[i].id == handle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn source_provider_cancelled(cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    match cancel {
+        .Some(t) => t.is_cancelled(),
+        .None => false,
+    }
+}
+
+priv fn source_provider_timed_out(start_ns: u64, timeout_ms: u64) -> bool {
+    let elapsed = std.perf.now_ns() - start_ns
+    elapsed > timeout_ms * 1_000_000u64
+}
+
+priv fn source_provider_shutdown(move state: std.sync.Mutex<SourceProviderState>) needs { AudioStreamProvider } {
+    let inner = std.sync.Mutex.into_inner(move state)
+    for i in 0..inner.slots.len() {
+        AudioStreamProvider.close(inner.slots[i].upstream)
+    }
+}
+
+priv fn source_provider_layer_config(config: AudioSourceProviderConfig) -> AudioSourceProviderConfig {
+    if AudioSourceProviderConfig.validate(config) is .Ok(_) { return config }
+    AudioSourceProviderConfig.default()
+}
+
+/// Local/memory provider layer backed by an `AudioStreamProvider` implementation (for example
+/// `AudioStreamProvider.Builtin`). Handles are provider-owned leases, never raw upstream ids, and
+/// stale/closed handles fail with InvalidState. Custom sources are forwarded to the underlying
+/// stream provider and metadata extraction is limited to built-in local/in-memory formats unless
+/// this layer is replaced.
+pub layer AudioSourceProvider.Local(config: AudioSourceProviderConfig): AudioSourceProvider needs { AudioStreamProvider, std.sys.Fs, std.tasks.Tasks } {
+    let cfg: AudioSourceProviderConfig = source_provider_layer_config(config)
+    let state: std.sync.Mutex<SourceProviderState> = std.sync.Mutex.new(SourceProviderState {})
+    defer source_provider_shutdown(move state)
+
+    fn info() -> AudioSourceProviderInfo {
+        AudioSourceProviderInfo { name: "local", local_files: true, in_memory: true, metadata: true, max_handles: cfg.max_handles }
+    }
+
+    fn metadata(move spec: AudioSourceSpec, config: AudioMetadataConfig, cancel: Option<std.tasks.CancelToken>) -> Result<AudioMetadata, PlaybackError> {
+        AudioMetadataConfig.validate(config)?
+        let max_file = if config.max_file_bytes < cfg.max_metadata_file_bytes { config.max_file_bytes } else { cfg.max_metadata_file_bytes }
+        let adjusted = AudioMetadataConfig { max_file_bytes: max_file, max_tag_bytes: config.max_tag_bytes, max_comments: config.max_comments, timeout_ms: config.timeout_ms }
+        extract_audio_metadata(adjusted, spec, cancel)
+    }
+
+    fn open(move spec: AudioSourceSpec, options: AudioSourceOpenOptions, cancel: Option<std.tasks.CancelToken>) -> Result<u64, PlaybackError> {
+        AudioSourceOpenOptions.validate(options)?
+        if source_provider_cancelled(cancel) { return .Err(.Cancelled) }
+        let timeout = if options.timeout_ms < cfg.timeout_ms { options.timeout_ms } else { cfg.timeout_ms }
+        let max_frames = if options.max_frames_per_read < cfg.max_frames_per_read { options.max_frames_per_read } else { cfg.max_frames_per_read }
+        let start = std.perf.now_ns()
+        let full = std.sync.Mutex.with<SourceProviderState, bool>(state, |mut s: SourceProviderState| -> bool { s.slots.len() >= cfg.max_handles })
+        if full { return .Err(.BufferFull) }
+        let upstream = AudioStreamProvider.open(move spec)?
+        if source_provider_timed_out(start, timeout) {
+            AudioStreamProvider.close(upstream)
+            return .Err(.TimedOut)
+        }
+        let handle = std.sync.Mutex.with<SourceProviderState, Result<u64, PlaybackError>>(state, |mut s: SourceProviderState| -> Result<u64, PlaybackError> {
+            if s.slots.len() >= cfg.max_handles { return .Err(.BufferFull) }
+            let id = s.next_id
+            s.next_id += 1u64
+            s.slots.push(SourceProviderSlot { id, upstream, timeout_ms: timeout, max_frames_per_read: max_frames })
+            .Ok(id)
+        })
+        match handle {
+            .Ok(h) => .Ok(h),
+            .Err(e) => { AudioStreamProvider.close(upstream); .Err(e) },
+        }
+    }
+
+    fn stream_info(handle: u64, cancel: Option<std.tasks.CancelToken>) -> Result<AudioStreamInfo, PlaybackError> {
+        if source_provider_cancelled(cancel) { return .Err(.Cancelled) }
+        let res = std.sync.Mutex.with<SourceProviderState, Result<(u64, u64), PlaybackError>>(state, |mut s: SourceProviderState| -> Result<(u64, u64), PlaybackError> {
+            match source_provider_slot_index(s, handle) {
+                .Some(i) => .Ok((s.slots[i].upstream, s.slots[i].timeout_ms)),
+                .None => .Err(.InvalidState),
+            }
+        })
+        let .Ok(pair) = res else { return .Err(.InvalidState) }
+        let start = std.perf.now_ns()
+        let info = AudioStreamProvider.info(pair.0)?
+        if source_provider_timed_out(start, pair.1) { return .Err(.TimedOut) }
+        if source_provider_cancelled(cancel) { return .Err(.Cancelled) }
+        .Ok(info)
+    }
+
+    fn next_frames(handle: u64, max_frames: u64, cancel: Option<std.tasks.CancelToken>) -> Result<StreamChunk, PlaybackError> {
+        if max_frames == 0u64 || max_frames > 64u64 { return .Err(.InvalidAudio) }
+        if source_provider_cancelled(cancel) { return .Err(.Cancelled) }
+        let res = std.sync.Mutex.with<SourceProviderState, Result<(u64, u64, u64), PlaybackError>>(state, |mut s: SourceProviderState| -> Result<(u64, u64, u64), PlaybackError> {
+            match source_provider_slot_index(s, handle) {
+                .Some(i) => .Ok((s.slots[i].upstream, s.slots[i].timeout_ms, s.slots[i].max_frames_per_read)),
+                .None => .Err(.InvalidState),
+            }
+        })
+        let .Ok(pair) = res else { return .Err(.InvalidState) }
+        let allowed = if max_frames < pair.2 { max_frames } else { pair.2 }
+        let start = std.perf.now_ns()
+        let chunk = AudioStreamProvider.next_frames(pair.0, allowed)?
+        if source_provider_timed_out(start, pair.1) { return .Err(.TimedOut) }
+        if source_provider_cancelled(cancel) { return .Err(.Cancelled) }
+        .Ok(chunk)
+    }
+
+    fn seek(handle: u64, position_ms: u64, cancel: Option<std.tasks.CancelToken>) -> Result<(), PlaybackError> {
+        if source_provider_cancelled(cancel) { return .Err(.Cancelled) }
+        let res = std.sync.Mutex.with<SourceProviderState, Result<(u64, u64), PlaybackError>>(state, |mut s: SourceProviderState| -> Result<(u64, u64), PlaybackError> {
+            match source_provider_slot_index(s, handle) {
+                .Some(i) => .Ok((s.slots[i].upstream, s.slots[i].timeout_ms)),
+                .None => .Err(.InvalidState),
+            }
+        })
+        let .Ok(pair) = res else { return .Err(.InvalidState) }
+        let start = std.perf.now_ns()
+        AudioStreamProvider.seek(pair.0, position_ms)?
+        if source_provider_timed_out(start, pair.1) { return .Err(.TimedOut) }
+        if source_provider_cancelled(cancel) { return .Err(.Cancelled) }
+        .Ok(())
+    }
+
+    fn close(handle: u64) {
+        let upstream = std.sync.Mutex.with<SourceProviderState, Option<u64>>(state, |mut s: SourceProviderState| -> Option<u64> {
+            match source_provider_slot_index(s, handle) {
+                .Some(i) => {
+                    let .Some(slot) = s.slots.try_remove(i) else { return .None }
+                    .Some(slot.upstream)
+                },
+                .None => .None,
+            }
+        })
+        match upstream {
+            .Some(u) => AudioStreamProvider.close(u),
+            .None => (),
+        }
+    }
+}
+
+/// Bounded end-to-end source read through the provider seam: opens with timeout/cancellation,
+/// derives metadata (for custom providers from `stream_info` when the layer has no local
+/// metadata extractor), pulls at most max_frames frames and always closes the handle on every
+/// exit. Timeout/cancellation on the underlying provider calls are cooperative: checked before
+/// and after each call (and between metadata file chunks), not preemptively mid-call.
+pub fn audio_source_read_bounded(move spec: AudioSourceSpec, config: AudioSourceProviderConfig, metadata_config: AudioMetadataConfig, max_frames: u64, cancel: Option<std.tasks.CancelToken>) -> Result<AudioSourceReadSummary, PlaybackError> needs { AudioSourceProvider, std.tasks.Tasks } {
+    AudioSourceProviderConfig.validate(config)?
+    AudioMetadataConfig.validate(metadata_config)?
+    if cancel is .Some(t) {
+        if t.is_cancelled() { return .Err(.Cancelled) }
+    }
+    let options = AudioSourceOpenOptions { timeout_ms: config.timeout_ms, max_frames_per_read: config.max_frames_per_read }
+    let handle = match AudioSourceProvider.open(move spec.clone(), options, cancel) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+    let summary = AudioSourceReadSummary { seekable: false }
+    let failed: Option<PlaybackError> = .None
+    let is_custom = spec is .Custom { .. }
+    if is_custom {
+        // Custom provider metadata is provider-owned: prefer an explicit provider metadata
+        // result, otherwise derive it from the opened stream info after open.
+        match AudioSourceProvider.metadata(move spec.clone(), metadata_config, cancel) {
+            .Ok(m) => { summary.metadata = m },
+            .Err(e) => {
+                if e is .UnsupportedFormat {
+                    match AudioSourceProvider.stream_info(handle, cancel) {
+                        .Ok(info) => { summary.metadata = AudioMetadata.from_stream_info(info) },
+                        .Err(e2) => { failed = .Some(e2) },
+                    }
+                } else { failed = .Some(e) }
+            },
+        }
+    } else {
+        match AudioSourceProvider.metadata(move spec.clone(), metadata_config, cancel) {
+            .Ok(m) => { summary.metadata = m },
+            .Err(e) => { failed = .Some(e) },
+        }
+    }
+    let ended = false
+    let guard = 0u64
+    while failed is .None && !ended && summary.frames_read < max_frames && guard < 100_000u64 {
+        let remaining = max_frames - summary.frames_read
+        let want = if remaining < config.max_frames_per_read { remaining } else { config.max_frames_per_read }
+        match AudioSourceProvider.next_frames(handle, want, cancel) {
+            .Ok(chunk) => {
+                summary.chunks += 1u64
+                summary.ended = chunk.ended
+                summary.frames_read += chunk.frames.len()
+                for i in 0..chunk.frames.len() {
+                    summary.samples_read += chunk.frames[i].samples.to_u64()
+                    summary.bytes_read += chunk.frames[i].bytes.len()
+                }
+                ended = chunk.ended || chunk.frames.len() == 0u64
+            },
+            .Err(e) => { failed = .Some(e) },
+        }
+        guard += 1u64
+    }
+    if failed is .None {
+        match AudioSourceProvider.stream_info(handle, cancel) {
+            .Ok(info) => { summary.seekable = info.seekable },
+            .Err(e) => { failed = .Some(e) },
+        }
+    }
+    AudioSourceProvider.close(handle)
+    match failed {
+        .Some(e) => .Err(e),
+        .None => .Ok(summary),
+    }
+}
