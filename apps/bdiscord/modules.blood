@@ -5,6 +5,9 @@ namespace bdiscord;
 pub struct Cooldown {
     pub ms: u64 = 0,
     pub scope: str = "user",
+    /// Optional custom bucket suffix (1-32 chars of `a-z0-9_-` plus `.`), isolated within the
+    /// selected scope/actor; empty preserves the historical slot key.
+    pub bucket: str = "",
 }
 
 /// Identifies one cooldown slot for introspection/reset without positional string arguments.
@@ -14,6 +17,26 @@ pub struct CooldownKey {
     pub scope: str = "",
     pub guild: str = "",
     pub actor: str = "",
+    pub bucket: str = "",
+}
+
+/// Whether a custom cooldown bucket name is valid (empty disables the custom suffix).
+pub fn cooldown_bucket_valid(bucket: str) -> bool {
+    if bucket.len() == 0u64 { return true }
+    if bucket.len() > 32u64 { return false }
+    for i in 0..bucket.len() {
+        let c = bucket.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validate a route cooldown: <= 24h, known scope and valid optional bucket.
+pub fn cooldown_valid(limit: Cooldown) -> bool {
+    if limit.ms > 86_400_000u64 { return false }
+    if limit.scope != "user" && limit.scope != "channel" && limit.scope != "guild" { return false }
+    cooldown_bucket_valid(limit.bucket)
 }
 
 @derive(Copy)
@@ -135,7 +158,7 @@ pub fn CommandModule.on_unload(mut m: CommandModule, handler: fn(ModuleEvent) ->
 
 /// Apply route-level checks, middleware and cooldown to one command in this module.
 pub fn CommandModule.policy(mut m: CommandModule, command: str, policy: CommandPolicy) -> Result<(), str> {
-    if policy.cooldown.ms > 86_400_000u64 || (policy.cooldown.scope != "user" && policy.cooldown.scope != "channel" && policy.cooldown.scope != "guild") {
+    if !cooldown_valid(policy.cooldown) {
         m.invalid = true
         return .Err("invalid cooldown")
     }
@@ -185,7 +208,7 @@ priv fn unavailable(e: Event) -> Reply { ephemeral("Command unavailable.") }
 
 /// Invalid declarations poison the entire module, even if the caller ignores an error.
 pub fn CommandModule.command(mut m: CommandModule,spec: SlashBuilder,limit: Cooldown,handler: fn(Event) -> Result<Reply,str>) -> Result<(),str> {
-    if limit.ms > 86_400_000 || (limit.scope != "user" && limit.scope != "channel" && limit.scope != "guild") {
+    if !cooldown_valid(limit) {
         m.invalid = true
         return .Err("invalid cooldown")
     }
@@ -200,7 +223,7 @@ pub fn CommandModule.command(mut m: CommandModule,spec: SlashBuilder,limit: Cool
 
 /// Register a typed CHAT_INPUT command spec directly on this module.
 pub fn CommandModule.command_spec(mut m: CommandModule, spec: ApplicationCommandSpec, limit: Cooldown, handler: fn(Event) -> Result<Reply,str>) -> Result<(),str> {
-    if limit.ms > 86_400_000u64 || (limit.scope != "user" && limit.scope != "channel" && limit.scope != "guild") {
+    if !cooldown_valid(limit) {
         m.invalid = true
         return .Err("invalid cooldown")
     }
@@ -226,7 +249,7 @@ pub fn CommandModule.command_spec(mut m: CommandModule, spec: ApplicationCommand
 /// Register a typed CHAT_INPUT spec directly on this module with route-level policy.
 pub fn CommandModule.command_spec_typed(mut m: CommandModule, spec: ApplicationCommandSpec, policy: CommandPolicy, handler: fn(CommandContext, StateStore) -> Result<Reply, CommandError>) -> Result<(),str> {
     if spec.kind != COMMAND_TYPE_CHAT_INPUT { m.invalid = true; return .Err("command_spec_typed requires CHAT_INPUT") }
-    if policy.cooldown.ms > 86_400_000u64 || (policy.cooldown.scope != "user" && policy.cooldown.scope != "channel" && policy.cooldown.scope != "guild") {
+    if !cooldown_valid(policy.cooldown) {
         m.invalid = true
         return .Err("invalid cooldown")
     }
@@ -291,7 +314,7 @@ pub fn CommandModule.context_menu(mut m: CommandModule, spec: ContextMenuBuilder
 /// Register a typed USER or MESSAGE context menu command with route-level checks, middleware
 /// and cooldown. Policy runs before the handler exactly like a typed slash command.
 pub fn CommandModule.context_menu_typed(mut m: CommandModule, spec: ContextMenuBuilder, policy: CommandPolicy, handler: fn(ContextMenuContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
-    if policy.cooldown.ms > 86_400_000u64 || (policy.cooldown.scope != "user" && policy.cooldown.scope != "channel" && policy.cooldown.scope != "guild") {
+    if !cooldown_valid(policy.cooldown) {
         m.invalid = true
         return .Err("invalid cooldown")
     }
@@ -323,7 +346,7 @@ pub fn CommandModule.context_menu_spec_typed(mut m: CommandModule, spec: Applica
         m.invalid = true
         return .Err("context_menu_spec_typed requires USER or MESSAGE")
     }
-    if policy.cooldown.ms > 86_400_000u64 || (policy.cooldown.scope != "user" && policy.cooldown.scope != "channel" && policy.cooldown.scope != "guild") {
+    if !cooldown_valid(policy.cooldown) {
         m.invalid = true
         return .Err("invalid cooldown")
     }
@@ -366,7 +389,7 @@ pub fn CommandModule.context_menu_spec_typed(mut m: CommandModule, spec: Applica
 /// Apply route-level checks, middleware and cooldown to an existing context menu route.
 /// `kind` accepts `user`/`user_command` or `message`/`message_command`.
 pub fn CommandModule.context_menu_policy(mut m: CommandModule, name: str, kind: str, policy: CommandPolicy) -> Result<(), str> {
-    if policy.cooldown.ms > 86_400_000u64 || (policy.cooldown.scope != "user" && policy.cooldown.scope != "channel" && policy.cooldown.scope != "guild") {
+    if !cooldown_valid(policy.cooldown) {
         m.invalid = true
         return .Err("invalid cooldown")
     }
@@ -518,14 +541,18 @@ priv fn dispatch_unlock(state: DispatchState) {
 
 priv fn cooldown_key_for(key: CooldownKey) -> str {
     if key.guild.len() > 0 && !valid_id(key.guild) { return "" }
+    if !cooldown_bucket_valid(key.bucket) { return "" }
     let id = if key.scope == "user" { key.actor.clone() } else if key.scope == "channel" { key.actor.clone() } else { key.guild.clone() }
     if !valid_id(id) { return "" }
+    if key.bucket.len() > 0u64 {
+        return "${key.command}/${key.scope}/${key.guild}/${id}/bucket:${key.bucket}"
+    }
     "${key.command}/${key.scope}/${key.guild}/${id}"
 }
 
-priv fn cooldown_key(e: Event,scope: str) -> str {
-    let actor = if scope == "channel" { e.channel.clone() } else { e.user_id.clone() }
-    cooldown_key_for(CooldownKey { command: e.name.clone(), scope: scope.clone(), guild: e.guild.clone(), actor: actor })
+priv fn cooldown_key(e: Event,limit: Cooldown) -> str {
+    let actor = if limit.scope == "channel" { e.channel.clone() } else { e.user_id.clone() }
+    cooldown_key_for(CooldownKey { command: e.name.clone(), scope: limit.scope.clone(), guild: e.guild.clone(), actor: actor, bucket: limit.bucket.clone() })
 }
 
 /// Remaining cooldown in milliseconds for one command/scope/actor. Returns 0 when free or busy.
@@ -1101,7 +1128,7 @@ priv fn Client.dispatch_inner(bot: Client,mut state: DispatchState,e: Event,now_
         let free = state.entries.len()
         let duration = r.cooldown.ms
         if duration > 0 {
-            key = cooldown_key(e,r.cooldown.scope)
+            key = cooldown_key(e,r.cooldown)
             if key.len() == 0 || now_ms > std.u64.MAX - duration { return rejected_with(bot,r.failure_handler,e,"context","",0) }
             if state.capacity == 0 { return rejected_with(bot,r.failure_handler,e,"state_required","",0) }
             // Reuse expired slots without rebuilding the entire table. A denied
@@ -1291,7 +1318,7 @@ priv fn effect_policy(bot: Client, mut state: DispatchState, e: Event, now_ms: u
     let key = ""
     let duration = cooldown.ms
     if duration > 0u64 {
-        key = cooldown_key(e, cooldown.scope)
+        key = cooldown_key(e, cooldown)
         if key.len() == 0u64 || now_ms > std.u64.MAX - duration {
             return EffectPolicyResult { allowed: false, reason: "context", reply: rejected_with(bot, failure_handler, e, "context", "", 0) }
         }

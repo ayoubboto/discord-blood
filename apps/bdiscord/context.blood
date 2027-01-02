@@ -463,6 +463,12 @@ pub fn CommandContext.focused_option(ctx: CommandContext) -> Option<str> {
     ctx.options.focused_key()
 }
 
+/// Ownership helper: whether option `name` is present and equals the invoking actor id.
+pub fn CommandContext.option_matches_actor(ctx: CommandContext, name: str) -> bool {
+    if !valid_id(ctx.event.user_id) || !ctx.options.has(name) { return false }
+    ctx.event.option(name) == ctx.event.user_id
+}
+
 /// Current partial text/value typed into the focused autocomplete option (empty when absent).
 pub fn CommandContext.focused_value(ctx: CommandContext) -> str {
     match ctx.options.focused_key() {
@@ -614,7 +620,7 @@ priv fn unavailable_event(e: Event) -> Reply { Reply {} }
 
 /// Register a typed slash command on a module.
 pub fn CommandModule.command_typed(mut m: CommandModule, spec: SlashBuilder, limit: Cooldown, handler: fn(CommandContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
-    if limit.ms > 86_400_000u64 || (limit.scope != "user" && limit.scope != "channel" && limit.scope != "guild") {
+    if !cooldown_valid(limit) {
         m.invalid = true
         return .Err("invalid cooldown")
     }
@@ -659,7 +665,7 @@ pub fn Client.slash_typed(mut bot: Client, spec: SlashBuilder, handler: fn(Comma
 /// Register a typed CHAT_INPUT spec directly with route-level policy and cooldown.
 pub fn Client.command_spec_typed(mut bot: Client, spec: ApplicationCommandSpec, policy: CommandPolicy, handler: fn(CommandContext, StateStore) -> Result<Reply, CommandError>) -> Result<(), str> {
     if spec.kind != COMMAND_TYPE_CHAT_INPUT { return .Err("command_spec_typed requires CHAT_INPUT") }
-    if policy.cooldown.ms > 86_400_000u64 || (policy.cooldown.scope != "user" && policy.cooldown.scope != "channel" && policy.cooldown.scope != "guild") {
+    if !cooldown_valid(policy.cooldown) {
         return .Err("invalid cooldown")
     }
     let schema = match spec.build() { .Ok(data) => data, .Err(reason) => return .Err(reason) }
@@ -701,7 +707,7 @@ pub fn Client.context_menu_spec_typed(mut bot: Client, spec: ApplicationCommandS
     if spec.kind != COMMAND_TYPE_USER && spec.kind != COMMAND_TYPE_MESSAGE {
         return .Err("context_menu_spec_typed requires USER or MESSAGE")
     }
-    if policy.cooldown.ms > 86_400_000u64 || (policy.cooldown.scope != "user" && policy.cooldown.scope != "channel" && policy.cooldown.scope != "guild") {
+    if !cooldown_valid(policy.cooldown) {
         return .Err("invalid cooldown")
     }
     let schema = match spec.build() {
@@ -756,6 +762,10 @@ pub struct Check {
     pub kind: str = "",
     pub mask: u64 = 0u64,
     pub custom: Option<fn(Event) -> bool> = .None,
+    /// Quoted option name for `owner_option` checks.
+    pub option: str = "",
+    /// Child checks for `all`/`any`/`not`; bounded to 16 at evaluation.
+    pub children: Vec<Check> = [],
 }
 
 pub fn Check.permission_all(mask: u64) -> Check {
@@ -785,7 +795,28 @@ pub fn Check.custom(check: fn(Event) -> bool) -> Check {
     Check { kind: "custom", custom: .Some(check) }
 }
 
-pub fn Check.evaluate(c: Check, e: Event) -> bool {
+/// Composable check requiring every child check to pass (empty `all` passes).
+pub fn Check.all(checks: Vec<Check>) -> Check {
+    Check { kind: "all", children: checks.clone() }
+}
+
+/// Composable check requiring at least one child check to pass (empty `any` fails).
+pub fn Check.any(checks: Vec<Check>) -> Check {
+    Check { kind: "any", children: checks.clone() }
+}
+
+/// Composable check negating one child check.
+pub fn Check.not(check: Check) -> Check {
+    Check { kind: "not", children: [check.clone()] }
+}
+
+/// Ownership check: the named option value must equal the invoking actor id.
+pub fn Check.owner_option(option: str) -> Check {
+    Check { kind: "owner_option", option: option.clone() }
+}
+
+priv fn check_evaluate_depth(c: Check, e: Event, depth: u64) -> bool {
+    if depth > 16u64 { return false }
     if c.kind == "permission_all" { return has_permission(e.permissions, c.mask) }
     if c.kind == "permission_any" {
         if c.mask == 0u64 { return true }
@@ -800,11 +831,37 @@ pub fn Check.evaluate(c: Check, e: Event) -> bool {
     }
     if c.kind == "guild_only" { return valid_id(e.guild) }
     if c.kind == "dm_only" { return e.guild.len() == 0u64 }
+    if c.kind == "owner_option" {
+        if c.option.len() == 0u64 || !valid_id(e.user_id) { return false }
+        return e.option(c.option) == e.user_id
+    }
+    if c.kind == "all" {
+        if c.children.len() > 16u64 { return false }
+        for i in 0..c.children.len() {
+            if !check_evaluate_depth(c.children[i].clone(), e, depth + 1u64) { return false }
+        }
+        return true
+    }
+    if c.kind == "any" {
+        if c.children.len() > 16u64 { return false }
+        for i in 0..c.children.len() {
+            if check_evaluate_depth(c.children[i].clone(), e, depth + 1u64) { return true }
+        }
+        return false
+    }
+    if c.kind == "not" {
+        if c.children.len() != 1u64 { return false }
+        return !check_evaluate_depth(c.children[0u64].clone(), e, depth + 1u64)
+    }
     if c.kind == "custom" {
         if c.custom is .Some(check) { return check(e) }
         return false
     }
     false
+}
+
+pub fn Check.evaluate(c: Check, e: Event) -> bool {
+    check_evaluate_depth(c, e, 0u64)
 }
 
 /// Pure middleware. It runs after checks/guards and before cooldown consumption; returning an
@@ -850,6 +907,26 @@ pub fn CommandPolicy.check(p: CommandPolicy, check: Check) -> CommandPolicy {
         ack: p.ack,
         defer_ephemeral: p.defer_ephemeral,
     }
+}
+
+pub fn CommandPolicy.checks(p: CommandPolicy, checks: Vec<Check>) -> CommandPolicy {
+    let out = p.clone()
+    for i in 0..checks.len() { out.checks.push(checks[i].clone()) }
+    out
+}
+
+pub fn CommandPolicy.permission_all(p: CommandPolicy, mask: u64) -> CommandPolicy { p.check(Check.permission_all(mask)) }
+pub fn CommandPolicy.permission_any(p: CommandPolicy, mask: u64) -> CommandPolicy { p.check(Check.permission_any(mask)) }
+pub fn CommandPolicy.app_permission_all(p: CommandPolicy, mask: u64) -> CommandPolicy { p.check(Check.app_permission_all(mask)) }
+pub fn CommandPolicy.app_permission_any(p: CommandPolicy, mask: u64) -> CommandPolicy { p.check(Check.app_permission_any(mask)) }
+pub fn CommandPolicy.guild_only(p: CommandPolicy) -> CommandPolicy { p.check(Check.guild_only()) }
+pub fn CommandPolicy.dm_only(p: CommandPolicy) -> CommandPolicy { p.check(Check.dm_only()) }
+pub fn CommandPolicy.owner_option(p: CommandPolicy, option: str) -> CommandPolicy { p.check(Check.owner_option(option)) }
+
+pub fn CommandPolicy.cooldown_bucket(p: CommandPolicy, bucket: str) -> CommandPolicy {
+    let out = p.clone()
+    out.cooldown.bucket = bucket.clone()
+    out
 }
 
 pub fn CommandPolicy.middleware(p: CommandPolicy, middleware: Middleware) -> CommandPolicy {
@@ -984,6 +1061,20 @@ pub fn ComponentPolicy.check(p: ComponentPolicy, check: Check) -> ComponentPolic
     out
 }
 
+pub fn ComponentPolicy.checks(p: ComponentPolicy, checks: Vec<Check>) -> ComponentPolicy {
+    let out = p.clone()
+    for i in 0..checks.len() { out.checks.push(checks[i].clone()) }
+    out
+}
+
+pub fn ComponentPolicy.permission_all(p: ComponentPolicy, mask: u64) -> ComponentPolicy { p.check(Check.permission_all(mask)) }
+pub fn ComponentPolicy.permission_any(p: ComponentPolicy, mask: u64) -> ComponentPolicy { p.check(Check.permission_any(mask)) }
+pub fn ComponentPolicy.app_permission_all(p: ComponentPolicy, mask: u64) -> ComponentPolicy { p.check(Check.app_permission_all(mask)) }
+pub fn ComponentPolicy.app_permission_any(p: ComponentPolicy, mask: u64) -> ComponentPolicy { p.check(Check.app_permission_any(mask)) }
+pub fn ComponentPolicy.guild_only(p: ComponentPolicy) -> ComponentPolicy { p.check(Check.guild_only()) }
+pub fn ComponentPolicy.dm_only(p: ComponentPolicy) -> ComponentPolicy { p.check(Check.dm_only()) }
+pub fn ComponentPolicy.owner_option(p: ComponentPolicy, option: str) -> ComponentPolicy { p.check(Check.owner_option(option)) }
+
 pub fn ComponentPolicy.guard(p: ComponentPolicy, guard: Guard) -> ComponentPolicy {
     let out = p.clone()
     out.guards.push(guard)
@@ -999,6 +1090,12 @@ pub fn ComponentPolicy.middleware(p: ComponentPolicy, middleware: Middleware) ->
 pub fn ComponentPolicy.cooldown(p: ComponentPolicy, ms: u64, scope: str) -> ComponentPolicy {
     let out = p.clone()
     out.cooldown = Cooldown { ms: ms, scope: scope.clone() }
+    out
+}
+
+pub fn ComponentPolicy.cooldown_bucket(p: ComponentPolicy, bucket: str) -> ComponentPolicy {
+    let out = p.clone()
+    out.cooldown.bucket = bucket.clone()
     out
 }
 
@@ -1020,7 +1117,7 @@ pub fn ComponentPolicy.defer_ephemeral(p: ComponentPolicy) -> ComponentPolicy {
 /// the 16-middleware bound are validated; ownership/pattern validity is still enforced when the
 /// route is registered. Existing route fields are replaced by the policy values.
 pub fn ComponentRoute.with_policy(r: ComponentRoute, policy: ComponentPolicy) -> Result<ComponentRoute, str> {
-    if policy.cooldown.ms > 86_400_000u64 || (policy.cooldown.scope != "user" && policy.cooldown.scope != "channel" && policy.cooldown.scope != "guild") {
+    if !cooldown_valid(policy.cooldown) {
         return .Err("invalid cooldown")
     }
     if policy.middleware.len() > 16u64 {
