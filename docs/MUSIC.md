@@ -1,6 +1,6 @@
 # Offline music player, queue and controls (0.17.0 M5 + M5.7 + 0.21.0)
 
-> **v0.21.0 release-candidate additions:** playlists, queue persistence over existing `StateBackend` with source validation and explicit restore authorization, queue search/history pagination, restoreable shuffle, per-guild settings, paused/alone inactivity policy, extended permissions, consolidated diagnostics and processing/overlapping-crossfade integration are documented in [V021-AUDIO-PROCESSING.md](V021-AUDIO-PROCESSING.md), [V021-MUSIC.md](V021-MUSIC.md) and [V021-AUDIO-SOURCES.md](V021-AUDIO-SOURCES.md). See [V021-AUDIO-ENGINE.md](V021-AUDIO-ENGINE.md) for streaming Ogg boundary correction, seek priming/bounds, mid-repack configuration changes, dynamic overlap capacity checks and gapless scheduling. Offline verification of the candidate passed **148/148** voice tests (including music framework/runtime suites) and the full **1133/1133** unique workspace suite; no live Discord operation was performed. Candidate awaits owner approval.
+> **v0.21.0 published additions (published pre-release 2027-01-02):** playlists, queue persistence over existing `StateBackend` with source validation and explicit restore authorization, queue search/history pagination, restoreable shuffle, per-guild settings, paused/alone inactivity policy, extended permissions, consolidated diagnostics and processing/overlapping-crossfade integration are documented in [V021-AUDIO-PROCESSING.md](V021-AUDIO-PROCESSING.md), [V021-MUSIC.md](V021-MUSIC.md) and [V021-AUDIO-SOURCES.md](V021-AUDIO-SOURCES.md). See [V021-AUDIO-ENGINE.md](V021-AUDIO-ENGINE.md) for streaming Ogg boundary correction, seek priming/bounds, mid-repack configuration changes, dynamic overlap capacity checks and gapless scheduling. Offline verification of the published release passed **148/148** voice tests (including music framework/runtime suites) and the full **1133/1133** unique workspace suite; no live Discord operation was performed. The original immutable tagged snapshot retains historical release-candidate wording in its files; current-main documentation records publication status.
 
 `bdiscord_voice` now includes a bounded, deterministic music layer built on the M4.1 streaming
 engine: `MusicQueue`, `MusicTrack`, `MusicPlayer`, `MusicPlayerConfig`, `PlaybackSnapshot`,
@@ -34,7 +34,7 @@ authorized**; see [M7C-OWNER-TESTING-CHECKLIST.md](M7C-OWNER-TESTING-CHECKLIST.m
 slash/panel control live behavior, reconnect/RESUME, second-participant/authorization cases,
 moderator/DJ roles, multi-guild live operation, audio receive/recording, Linux/macOS and GitHub
 Actions remain unverified; no cleanup/deletion occurred after the smoke test. Published
-`v0.17.0-preview` remains a published pre-release on Blood 0.0.29; `v0.16.0-preview` remains an earlier release on Blood 0.0.26 (current published/previous releases are `v0.20.0-preview`/`v0.19.0-preview`/`v0.18.0-preview`, with `v0.21.0-preview` awaiting approval).
+`v0.17.0-preview` remains a published pre-release on Blood 0.0.29; `v0.16.0-preview` remains an earlier release on Blood 0.0.26 (current/previous published releases are `v0.21.0-preview`/`v0.20.0-preview`/`v0.19.0-preview`/`v0.18.0-preview`).
 
 **Default synthetic catalog (M7-C preparation):** three quiet deterministic generated-tone
 fixtures, long enough to exercise controls in one bounded session: `demo`/Demo Tone 440 Hz
@@ -156,7 +156,7 @@ See [MIGRATION-0.0.29.md](MIGRATION-0.0.29.md) and [TESTING.md](TESTING.md).
 
 ### 1. Requirements
 
-- [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) for the `v0.21.0-preview` release candidate and previous published v0.20.0-preview/v0.19.0-preview/v0.18.0-preview pre-releases; the previous published v0.17.0-preview release used Blood 0.0.29 and the earlier `v0.16.0-preview` release used Blood 0.0.26 (see [MIGRATION-0.0.30.md](MIGRATION-0.0.30.md) and [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md))
+- [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) for the published `v0.21.0-preview` and previous published v0.20.0-preview/v0.19.0-preview/v0.18.0-preview pre-releases; the previous published v0.17.0-preview release used Blood 0.0.29 and the earlier `v0.16.0-preview` release used Blood 0.0.26 (see [MIGRATION-0.0.30.md](MIGRATION-0.0.30.md) and [MIGRATION-0.0.28.md](MIGRATION-0.0.28.md))
 - A native linker toolchain (MSVC on Windows, Clang/lld on Linux)
 - For the bundled offline example: **no native codec library is required**. The example uses a
   small deterministic PCM demo encoder and synthetic/pre-encoded sources so it runs anywhere the

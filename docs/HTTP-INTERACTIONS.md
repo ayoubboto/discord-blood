@@ -1,6 +1,6 @@
 # HTTP interactions endpoint
 
-> **Status:** included in the `v0.21.0-preview` release candidate and published `v0.20.0-preview` (introduced in `v0.19.0-preview`). Requires **Blood 0.0.30**.
+> **Status:** included in the published `v0.21.0-preview` and `v0.20.0-preview` pre-releases (introduced in `v0.19.0-preview`). Requires **Blood 0.0.30**.
 > The existing Gateway interaction loop is unchanged and remains supported.
 
 Discord can deliver interactions either over the Gateway (`INTERACTION_CREATE`) or to an HTTPS
