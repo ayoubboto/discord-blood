@@ -85,10 +85,14 @@ pub struct AudioPlayer {
     priv state: PlaybackState = .Idle,
     priv volume: f32 = 1.0f32,
     priv next_due_ms: u64 = 0u64,
+    priv schedule_base_ms: u64 = 0u64,
+    priv scheduled_samples: u64 = 0u64,
     priv last_now_ms: u64 = 0u64,
     priv total_scheduled_ms: u64 = 0u64,
+    priv scheduled_total_samples: u64 = 0u64,
     priv prev_drift_ms: i64 = 0i64,
     priv late_streak: u64 = 0u64,
+    priv played_samples: u64 = 0u64,
     priv metrics: PlaybackMetrics = PlaybackMetrics {},
     priv codec: Option<u64> = .None,
     priv recovery_started_ms: Option<u64> = .None,
@@ -222,6 +226,45 @@ pub fn AudioPlayer.metrics(p: AudioPlayer) -> PlaybackMetrics { p.metrics.clone(
 pub fn AudioPlayer.buffered_frames(p: AudioPlayer) -> u64 { p.queue.len() }
 pub fn AudioPlayer.track_loaded(p: AudioPlayer) -> bool { p.track is .Some(_) }
 pub fn AudioPlayer.guild_id(p: AudioPlayer) -> str { p.guild_id.clone() }
+pub fn AudioPlayer.position_samples(p: AudioPlayer) -> u64 { p.played_samples }
+pub fn AudioPlayer.position_ms(p: AudioPlayer) -> u64 { (p.played_samples * 1000u64 + 24000u64) / 48000u64 }
+
+priv fn audio_player_schedule_anchor(mut p: AudioPlayer, now_ms: u64) {
+    p.schedule_base_ms = now_ms
+    p.scheduled_samples = 0u64
+    p.next_due_ms = now_ms
+}
+
+/// Frame-aligned in-memory seek. The reported position reflects the actual frame boundary
+/// reached (at or after the requested position); returns InvalidAudio for out-of-range seeks.
+pub fn AudioPlayer.seek(mut p: AudioPlayer, position_ms: u64, now_ms: u64) -> Result<(), PlaybackError> {
+    let .Some(track) = p.track else { return .Err(.NotLoaded) }
+    let duration = track.duration_ms
+    if duration > 0u64 && position_ms > duration { return .Err(.InvalidAudio) }
+    let target_samples = position_ms * 48u64
+    let cursor = 0u64
+    let sum = 0u64
+    while cursor < track.frames.len() && sum < target_samples {
+        sum += track.frames[cursor].samples.to_u64()
+        cursor += 1u64
+    }
+    p.metrics.frames_skipped += p.queue.len()
+    p.queue.clear()
+    p.next_source_index = cursor
+    p.played_samples = sum
+    p.prev_drift_ms = 0i64
+    p.late_streak = 0u64
+    audio_player_schedule_anchor(mut p, now_ms)
+    p.last_now_ms = now_ms
+    if p.state is .Completed || p.state is .Failed || p.state is .Stopped { p.state = .Paused }
+    refill_queue(mut p)
+    if cursor >= track.frames.len() {
+        p.state = .Completed
+    } else if p.state is .Paused {
+        p.state = .Paused
+    }
+    .Ok(())
+}
 
 pub fn AudioPlayer.bind_guild(mut p: AudioPlayer, guild_id: str) {
     p.guild_id = guild_id.clone()
@@ -286,10 +329,14 @@ pub fn AudioPlayer.load(mut p: AudioPlayer, move track: AudioTrack) -> Result<()
     p.next_source_index = 0u64
     p.state = .Buffering
     p.next_due_ms = 0u64
+    p.schedule_base_ms = 0u64
+    p.scheduled_samples = 0u64
     p.last_now_ms = 0u64
     p.total_scheduled_ms = 0u64
+    p.scheduled_total_samples = 0u64
     p.prev_drift_ms = 0i64
     p.late_streak = 0u64
+    p.played_samples = 0u64
     p.recovery_started_ms = .None
     p.metrics = PlaybackMetrics {}
     p.metrics.frames_skipped = skipped_on_replace
@@ -345,7 +392,7 @@ pub fn AudioPlayer.play(mut p: AudioPlayer, now_ms: u64) -> Result<(), PlaybackE
             }
             if p.metrics.started_at_ms == 0u64 { p.metrics.started_at_ms = now_ms }
             p.state = .Playing
-            p.next_due_ms = now_ms
+            audio_player_schedule_anchor(mut p, now_ms)
             p.last_now_ms = now_ms
             p.recovery_started_ms = .None
             .Ok(())
@@ -438,7 +485,7 @@ pub fn AudioPlayer.pump(mut p: AudioPlayer, now_ms: u64, cancel: Option<std.task
         if p.queue.len() >= p.config.initial_buffer_frames || p.queue.len() == track_total_frames(p) {
             if p.metrics.started_at_ms == 0u64 { p.metrics.started_at_ms = now_ms }
             p.state = .Playing
-            p.next_due_ms = now_ms
+            audio_player_schedule_anchor(mut p, now_ms)
         }
     }
     p.last_now_ms = now_ms
@@ -460,7 +507,7 @@ pub fn AudioPlayer.pump(mut p: AudioPlayer, now_ms: u64, cancel: Option<std.task
             if now_ms > p.next_due_ms { pump_started_late = true }
             if now_ms > p.next_due_ms && now_ms - p.next_due_ms > p.config.max_catchup_ms {
                 p.metrics.overruns += 1u64
-                p.next_due_ms = now_ms
+                audio_player_schedule_anchor(mut p, now_ms)
             }
             let scheduled_due_ms = p.next_due_ms
             let bytes = p.queue[0u64].bytes.clone()
@@ -476,10 +523,13 @@ pub fn AudioPlayer.pump(mut p: AudioPlayer, now_ms: u64, cancel: Option<std.task
                     p.metrics.frames_played += 1u64
                     p.metrics.bytes_sent += bytes.len()
                     p.metrics.last_frame_at_ms = now_ms
+                    p.played_samples += samples.to_u64()
                     let dur = frame_duration_ms(samples)
                     p.total_scheduled_ms += dur
-                    p.metrics.scheduled_ms = p.total_scheduled_ms
-                    p.next_due_ms = scheduled_due_ms.wrapping_add(dur)
+                    p.scheduled_total_samples += samples.to_u64()
+                    p.metrics.scheduled_ms = (p.scheduled_total_samples * 1000u64 + 24000u64) / 48000u64
+                    p.scheduled_samples += samples.to_u64()
+                    p.next_due_ms = p.schedule_base_ms + (p.scheduled_samples * 1000u64 + 24000u64) / 48000u64
                     sent += 1u64
                 },
                 .Backpressure => {
@@ -535,7 +585,7 @@ pub fn AudioPlayer.pump_voice(mut p: AudioPlayer, mut manager: VoiceManager, now
         if p.queue.len() >= p.config.initial_buffer_frames || p.queue.len() == track_total_frames(p) {
             if p.metrics.started_at_ms == 0u64 { p.metrics.started_at_ms = now_ms }
             p.state = .Playing
-            p.next_due_ms = now_ms
+            audio_player_schedule_anchor(mut p, now_ms)
         }
     }
     p.last_now_ms = now_ms
@@ -557,13 +607,17 @@ pub fn AudioPlayer.pump_voice(mut p: AudioPlayer, mut manager: VoiceManager, now
             if now_ms > p.next_due_ms { pump_started_late = true }
             if now_ms > p.next_due_ms && now_ms - p.next_due_ms > p.config.max_catchup_ms {
                 p.metrics.overruns += 1u64
-                p.next_due_ms = now_ms
+                audio_player_schedule_anchor(mut p, now_ms)
             }
             let scheduled_due_ms = p.next_due_ms
             let gate = voice_send_gate(manager, p.guild_id)
             if gate is .Transient {
                 p.metrics.delayed_frames += 1u64
                 let _ = audio_player_recovery_wait(mut p, now_ms)
+                match VoiceManager.media_readiness(manager, p.guild_id) {
+                    .Ok(r) => if !r.transport_ready { let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms) },
+                    .Err(_) => { let _ = VoiceManager.set_speaking_at(mut manager, p.guild_id, false, now_ms) },
+                }
                 break
             }
             if gate is .Permanent {
@@ -584,10 +638,13 @@ pub fn AudioPlayer.pump_voice(mut p: AudioPlayer, mut manager: VoiceManager, now
                     p.metrics.frames_played += 1u64
                     p.metrics.bytes_sent += bytes.len()
                     p.metrics.last_frame_at_ms = now_ms
+                    p.played_samples += samples.to_u64()
                     let dur = frame_duration_ms(samples)
                     p.total_scheduled_ms += dur
-                    p.metrics.scheduled_ms = p.total_scheduled_ms
-                    p.next_due_ms = scheduled_due_ms.wrapping_add(dur)
+                    p.scheduled_total_samples += samples.to_u64()
+                    p.metrics.scheduled_ms = (p.scheduled_total_samples * 1000u64 + 24000u64) / 48000u64
+                    p.scheduled_samples += samples.to_u64()
+                    p.next_due_ms = p.schedule_base_ms + (p.scheduled_samples * 1000u64 + 24000u64) / 48000u64
                     sent += 1u64
                 },
                 .Err(e) => {

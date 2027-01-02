@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.21.0 (unreleased)
+
+- **Advanced Voice, Audio Streaming & Music Runtime:** four cohesive additions to optional `bdiscord_voice` and the isolated FFmpeg bridge, keeping Blood-only implementation, optional native providers, backward-compatible APIs and disabled fast paths.
+  - **Batch 1 — Audio Engine:** bounded streaming Ogg partial-boundary volume correction (`trimmed`/`trim_start`/`trim_end`/`leading_packets` + streaming repacker with bounded carry), seekable Ogg Opus files with exact metadata scan and packet-aligned `StreamChunk.start_samples`, sample-accurate seek/position in streaming and in-memory players, sample-anchored deadline scheduling eliminating fractional-frame drift, gapless `MusicPlayer` transitions on exact end boundaries, bounded prefetch/repack/codec cleanup, and transient voice recovery cleanup. See [docs/V021-AUDIO-ENGINE.md](docs/V021-AUDIO-ENGINE.md).
+- **Verification (focused, pre-consolidation):** offline focused suites passed for the audio engine changes; touched packages `blood check` passed. Full workspace/native/benchmark/soak verification and publication are deferred to milestone consolidation; no merge/tag/release publication or live Discord operation was performed.
+
 ## 0.20.0-preview (GitHub pre-release)
 
 - **Release scope:** Gateway reliability and failure classification, outbound priority/presence/application pacing, advanced sharding and cooperative shutdown accounting, pure and effectful rolling restarts, bounded backpressure/cache policies, handler isolation, opt-in session recovery, unified bounded runtime diagnostics, and opt-in shared-state/shared-rate-limit provider foundations. Documented with practical examples, migration guidance, scope classifications and verification evidence in [docs/release-notes-0.20.0-preview.md](docs/release-notes-0.20.0-preview.md). `v0.20.0-preview` is the current GitHub pre-release on Blood 0.0.30; previous published `v0.19.0-preview` and `v0.18.0-preview` remain on Blood 0.0.30, `v0.17.0-preview` on Blood 0.0.29 and `v0.16.0-preview` on Blood 0.0.26.
