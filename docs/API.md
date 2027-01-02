@@ -1305,7 +1305,7 @@ The public API is the set of Blood functions and types another app imports from 
 
 ## First run
 
-Open the directory containing workspace.blood. Install Blood 0.0.30 for the published `v0.19.0-preview` pre-release (previous published `v0.18.0-preview` also uses Blood 0.0.30; `v0.17.0-preview` remains on Blood 0.0.29; `v0.16.0-preview` remains an earlier release on Blood 0.0.26) and a compatible native linker. Start with apps/hello/package.blood for the dependency declaration (including direct `tls` and `source:` grants) and apps/hello/main.blood for the providers required by Client.start (including `tls.Unaudited`). Build the example using the README commands. Run the offline demo before using credentials.
+Open the directory containing workspace.blood. Install Blood 0.0.30 for the published `v0.20.0-preview` pre-release (previous published `v0.19.0-preview` and `v0.18.0-preview` also use Blood 0.0.30; `v0.17.0-preview` remains on Blood 0.0.29; `v0.16.0-preview` remains an earlier release on Blood 0.0.26) and a compatible native linker. Start with apps/hello/package.blood for the dependency declaration (including direct `tls` and `source:` grants) and apps/hello/main.blood for the providers required by Client.start (including `tls.Unaudited`). Build the example using the README commands. Run the offline demo before using credentials.
 
 ## Add a typed command
 
@@ -1343,7 +1343,7 @@ This preview has no hosted API, full object model, or guarantee of feature parit
 
 ## Preview features and live modes
 
-All SDK, application and test sources are Blood. Run from the workspace root with Blood 0.0.30 (for the published `v0.19.0-preview` or previous published `v0.18.0-preview`; `v0.17.0-preview` remains on Blood 0.0.29; `v0.16.0-preview` remains an earlier release on Blood 0.0.26) and a native linker. No external service is required for offline checks. See TESTING.md.
+All SDK, application and test sources are Blood. Run from the workspace root with Blood 0.0.30 (for the published `v0.20.0-preview` or previous published `v0.19.0-preview`/`v0.18.0-preview`; `v0.17.0-preview` remains on Blood 0.0.29; `v0.16.0-preview` remains an earlier release on Blood 0.0.26) and a native linker. No external service is required for offline checks. See TESTING.md.
 
 ## Run the example
 

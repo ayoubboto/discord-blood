@@ -46,7 +46,7 @@ Therefore Linux x86-64 offline verification could not be performed. Linux suppor
 Run on a real Linux x86-64 host or an authorized Linux VM/container. Do not run authenticated/live steps without separate authorization.
 
 1. Install Blood 0.0.30 for Linux x86-64 from the official release (`blood-0.0.30-linux-x86_64.tar.gz`, SHA-256 `634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab`) and verify its published SHA-256 checksum. Confirm `blood --version` reports `0.0.30`. (For historical `v0.17.0-preview`, Blood 0.0.29 remains the recorded requirement; `v0.16.0-preview` used Blood 0.0.26.)
-2. Obtain the published `v0.19.0-preview` release tag/archive (the previous published `v0.18.0-preview` also remains on Blood 0.0.30) and enter its root. Confirm `package.lock` pins the Blood 0.0.30 dependency graph (`c28f09053cb2`).
+2. Obtain the published `v0.20.0-preview` release tag/archive (the previous published `v0.19.0-preview` and `v0.18.0-preview` also remain on Blood 0.0.30) and enter its root. Confirm `package.lock` pins the Blood 0.0.30 dependency graph (`c28f09053cb2`).
 3. Run the offline gates:
 
    ```sh
@@ -57,7 +57,7 @@ Run on a real Linux x86-64 host or an authorized Linux VM/container. Do not run 
    blood test --engine native --skip-tag native apps/bdiscord apps/bdiscord-cli apps/hello apps/bdiscord-voice apps/bdiscord-voice-dave apps/bdiscord-voice-opus apps/bdiscord-voice-ffmpeg apps/bdiscord-voice-interop apps/bdiscord-voice-workload examples/m52-help examples/voice-commands examples/voice-recovery examples/voice-runtime examples/voice-audio examples/music-bot-core examples/music-bot examples/music-bot-production
    ```
 
-   Expected for the published `v0.19.0-preview` release on Windows x86-64 under Blood 0.0.30: `ok: check`, `0 lint findings`, pure/offline lane `picked=989 executed=989 passed=989 failed=0 skipped=0 refused=0`, and strict native `picked=22 executed=22 passed=22` when official libdave/libopus/FFmpeg providers are installed (verified 22/22 locally in an isolated temporary copy using hash-verified official libdave 1.3.0 and libopus 1.6.1 plus FFmpeg 9.0.1). These counts are **not yet verified on Linux**; record actual Linux counts/output when the procedure is executed. Also run `scripts/run-workload.ps1`/`.sh` (Windows PowerShell wrapper or direct `blood run apps/bdiscord-voice-workload`) and `scripts/test-native-providers.ps1`/`.sh` as applicable.
+   Expected for the published `v0.20.0-preview` release on Windows x86-64 under Blood 0.0.30: `ok: check`, `0 lint findings`, pure/offline lane `picked=1076 executed=1076 passed=1076 failed=0 skipped=0 refused=0`, and strict native `picked=22 executed=22 passed=22` when official libdave/libopus/FFmpeg providers are installed (verified 22/22 locally in an isolated temporary copy using hash-verified official libdave 1.3.0 and libopus 1.6.1 plus FFmpeg 9.0.1). These counts are **not yet verified on Linux**; record actual Linux counts/output when the procedure is executed. Also run `scripts/run-workload.ps1`/`.sh` (Windows PowerShell wrapper or direct `blood run apps/bdiscord-voice-workload`) and `scripts/test-native-providers.ps1`/`.sh` as applicable.
 
 4. Run the benchmark suite and preserve the raw JSON:
 
