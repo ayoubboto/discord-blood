@@ -3,7 +3,8 @@
 namespace bdiscord;
 
 /// Discord's documented rate-limit facts carried by a reply's headers (`X-RateLimit-Bucket`,
-/// `X-RateLimit-Remaining`, `X-RateLimit-Reset-After`, `Retry-After`, `X-RateLimit-Global`).
+/// `X-RateLimit-Remaining`, `X-RateLimit-Reset-After`, `Retry-After`, `X-RateLimit-Global`,
+/// `X-RateLimit-Scope`).
 @derive(std.Eq, std.Show)
 pub struct RateLimit {
     pub bucket: str = "",

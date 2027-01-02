@@ -72,16 +72,42 @@ pub const RATE_IN_FLIGHT_CAP: u64 = 1_024u64;
 pub const RATE_GLOBAL_WINDOW_MS: u64 = 1_000u64;
 pub const RATE_PROBE_WAIT_MS: u64 = 1u64;
 
+/// True when a 429 is Discord's global limit: `X-RateLimit-Scope: global`, `X-RateLimit-Global`,
+/// or a JSON body with `"global": true`.
+priv fn rate_limit_is_global(r: RestReply) -> bool {
+    if r.scope == "global" || r.global { return true }
+    if r.status != 429u16 { return false }
+    if decode_json(r.body) is .Ok(d) { return json_bool(d, "global") }
+    false
+}
+
+/// True when a 429 is a per-resource shared limit. Shared 429s do not consume the bot bucket.
+priv fn rate_limit_is_shared(r: RestReply) -> bool {
+    r.status == 429u16 && r.scope == "shared" && !rate_limit_is_global(r)
+}
+
 priv fn route_key(method: str,path: str) -> str {
     let parts = path.split("?")
     let clean = parts.get(0) ?? ""
     let pieces = clean.split("/")
     let key = method.clone()
     let position: u64 = 0
+    let webhook_route = false
     for p in pieces.view_of() {
         if p.len() == 0 { continue }
         position += 1
-        if position == 1 && (p == "interactions" || p == "webhooks") { return "${method}/callback" }
+        if position == 1 && p == "interactions" { return "${method}/callback" }
+        if position == 1 && p == "webhooks" {
+            webhook_route = true
+            key.push("/webhooks")
+            continue
+        }
+        if webhook_route {
+            // Discord keys webhook limits by webhook id; never store the token.
+            key.push("/")
+            if valid_id(p) { key.push(p) } else { key.push(":id") }
+            return key
+        }
         if p == "reactions" { key.push("/reactions"); break }
         key.push("/")
         if valid_id(p) && position > 2 { key.push(":id") } else { key.push(p) }
@@ -92,7 +118,7 @@ priv fn route_key(method: str,path: str) -> str {
 priv fn major_key(path: str) -> str {
     let fields = path.split("/")
     if fields.len() < 3 { return "" }
-    if fields[1] != "guilds" && fields[1] != "channels" { return "" }
+    if fields[1] != "guilds" && fields[1] != "channels" && fields[1] != "webhooks" { return "" }
     let id = fields[2].split("?")
     if id.len() == 0 || !valid_id(id[0]) { return "" }
     "${fields[1]}/${id[0]}"
@@ -120,11 +146,7 @@ pub fn RateBook.observe(mut book: RateBook,method: str,path: str,r: RestReply,no
     let delay = if limited { rate_limit_wait_ms(r) } else { r.reset_after_ms }
     if delay == 0 { return }
     let until = if delay > std.u64.MAX - now { std.u64.MAX } else { now + delay }
-    let global_limit = r.global
-    if limited {
-        if decode_json(r.body) is .Ok(d) { global_limit = global_limit || json_bool(d,"global") }
-    }
-    if global_limit {
+    if limited && rate_limit_is_global(r) {
         if until > book.global_until { book.global_until = until }
         return
     }
@@ -358,9 +380,10 @@ pub fn RateBook.reserve(mut book: RateBook, method: str, path: str, now: u64, de
     }
 }
 
-/// Complete a granted reservation with a confirmed HTTP reply. Capacity is never refunded here:
-/// the request may already have been sent. Out-of-order replies are reconciled with `min` and the
-/// bucket epoch so a late older reply cannot increase capacity.
+/// Complete a granted reservation with a confirmed HTTP reply. Capacity is never refunded here
+/// except for a shared 429, which Discord does not count against the bot: that path refunds at
+/// most the reserved unit, and only when the reservation epoch still matches. Out-of-order replies
+/// are reconciled with `min` and the bucket epoch so a late older reply cannot increase capacity.
 pub fn RateBook.complete(mut book: RateBook, reservation: RateReservation, reply: RestReply, now: u64) {
     let entry = in_flight_remove(mut book, reservation.id)
     let .Some(flight) = entry else { return }
@@ -375,6 +398,8 @@ pub fn RateBook.complete(mut book: RateBook, reservation: RateReservation, reply
         book.routes.put(route, new_bucket_key, now)
     }
     let limited = reply.status == 429u16
+    let shared_limit = limited && rate_limit_is_shared(reply)
+    let global_limit = limited && rate_limit_is_global(reply)
     let delay = if limited {
         rate_limit_wait_ms(reply)
     } else if reply.remaining == 0i64 {
@@ -382,10 +407,6 @@ pub fn RateBook.complete(mut book: RateBook, reservation: RateReservation, reply
     } else { 0u64 }
     if delay > 0u64 {
         let until = if delay > std.u64.MAX - now { std.u64.MAX } else { now + delay }
-        let global_limit = reply.global
-        if limited {
-            if decode_json(reply.body) is .Ok(d) { global_limit = global_limit || json_bool(d, "global") }
-        }
         if global_limit {
             if until > book.global_until { book.global_until = until }
         } else if until > strict_decimal(book.deadlines.get(new_bucket_key, now) ?? "0") {
@@ -393,13 +414,45 @@ pub fn RateBook.complete(mut book: RateBook, reservation: RateReservation, reply
         }
     }
     let .Some(idx) = bucket_ensure(mut book, new_bucket_key, now) else { return }
-    if limited {
+    if limited && !shared_limit && !global_limit {
+        // `user` 429s and 429s with no scope exhaust this bot's bucket.
         book.buckets[idx].known = true
         if book.buckets[idx].limit == 0u64 { book.buckets[idx].limit = 1u64 }
         book.buckets[idx].remaining = 0u64
         book.buckets[idx].reset_at_ms = if delay > std.u64.MAX - now { std.u64.MAX } else { now + delay }
         return
     }
+    if shared_limit {
+        // Discord does not count a shared 429 against the bot. Refund at most the unit this
+        // reservation consumed, and only while the charged bucket is still in the same epoch.
+        if bucket_find(book, flight.bucket_key) is .Some(charged) {
+            if book.buckets[charged].known && reservation.epoch == book.buckets[charged].epoch && book.buckets[charged].limit > 0u64 && book.buckets[charged].remaining < book.buckets[charged].limit {
+                book.buckets[charged].remaining += 1u64
+            }
+        }
+        if !book.buckets[idx].known {
+            if reply.remaining >= 0i64 {
+                let header_remaining = reply.remaining.to_u64()
+                let header_limit = if reply.limit > 0i64 { reply.limit.to_u64() } else { 0u64 }
+                book.buckets[idx].known = true
+                book.buckets[idx].limit = if header_limit > 0u64 { header_limit } else { header_remaining + 1u64 }
+                book.buckets[idx].remaining = if book.buckets[idx].limit > 0u64 && header_remaining > book.buckets[idx].limit { book.buckets[idx].limit } else { header_remaining }
+            }
+            return
+        }
+        if reservation.epoch == book.buckets[idx].epoch {
+            if reply.limit > 0i64 { book.buckets[idx].limit = reply.limit.to_u64() }
+            if reply.remaining >= 0i64 {
+                let header_remaining = reply.remaining.to_u64()
+                if header_remaining < book.buckets[idx].remaining { book.buckets[idx].remaining = header_remaining }
+            }
+            if book.buckets[idx].limit > 0u64 && book.buckets[idx].remaining > book.buckets[idx].limit {
+                book.buckets[idx].remaining = book.buckets[idx].limit
+            }
+        }
+        return
+    }
+    if global_limit && reply.remaining < 0i64 { return }
     let reset_at = if reply.reset_after_ms > 0u64 {
         if reply.reset_after_ms > std.u64.MAX - now { std.u64.MAX } else { now + reply.reset_after_ms }
     } else { 0u64 }
