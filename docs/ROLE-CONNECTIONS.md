@@ -1,6 +1,6 @@
 # Role connections and linked-role metadata
 
-> **Status:** v0.19.0-preview published pre-release. Requires **Blood 0.0.30**.
+> **Status:** v0.20.0-preview published pre-release (introduced in v0.19.0-preview). Requires **Blood 0.0.30**.
 > No live OAuth2 or Discord operation was performed for this work.
 
 Discord linked roles use two related APIs:

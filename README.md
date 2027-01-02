@@ -12,8 +12,8 @@
 <p align="center">
   <a href="LICENSE"><img src="docs/assets/badges/license-mit.svg" alt="License: MIT"></a>
   <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.30"><img src="docs/assets/badges/blood-0.0.30.svg" alt="Blood 0.0.30"></a>
-  <a href="docs/release-notes-0.19.0-preview.md"><img src="docs/assets/badges/version-v0.19.0-preview.svg" alt="Version v0.19.0-preview"></a>
-  <a href="docs/TESTING.md"><img src="docs/assets/badges/offline-tests-989.svg" alt="989 of 989 pure/offline tests passing; 1011/1011 unique tests passed including 22 strict native for v0.19.0-preview"></a>
+  <a href="docs/release-notes-0.20.0-preview.md"><img src="docs/assets/badges/version-v0.20.0-preview.svg" alt="Version v0.20.0-preview"></a>
+  <a href="docs/TESTING.md"><img src="docs/assets/badges/offline-tests-1078.svg" alt="1078 of 1078 pure/offline tests passing; 1100/1100 unique tests passed including 22 strict native for v0.20.0-preview"></a>
   <a href="docs/PLATFORM-SUPPORT.md"><img src="docs/assets/badges/verified-windows-x86-64.svg" alt="Verified on Windows x86-64"></a>
 </p>
 
@@ -29,13 +29,13 @@
 </p>
 
 > [!IMPORTANT]
-> **`v0.19.0-preview` published pre-release:** `v0.19.0-preview` is the current GitHub pre-release on **Blood 0.0.30**. The previous published `v0.18.0-preview` remains on Blood 0.0.30 (its release notes and published evidence are preserved); `v0.17.0-preview` remains on Blood 0.0.29 and `v0.16.0-preview` remains on Blood 0.0.26. See the [v0.19.0-preview release notes](docs/release-notes-0.19.0-preview.md) and [docs/MIGRATION-0.0.30.md](docs/MIGRATION-0.0.30.md).
+> **`v0.20.0-preview` pre-release:** `v0.20.0-preview` is the current GitHub pre-release on **Blood 0.0.30**. The previous published `v0.19.0-preview` remains on Blood 0.0.30 (its release notes and published evidence are preserved); `v0.18.0-preview` remains on Blood 0.0.30, `v0.17.0-preview` remains on Blood 0.0.29 and `v0.16.0-preview` remains on Blood 0.0.26. See the [v0.20.0-preview release notes](docs/release-notes-0.20.0-preview.md) and [docs/MIGRATION-0.0.30.md](docs/MIGRATION-0.0.30.md).
 
 > [!NOTE]
-> **Release verification:** `v0.19.0-preview` requires **Blood 0.0.30** and is verified offline on Windows x86-64: **1011/1011 unique tests passing** (**989/989 pure/offline** + **22/22 strict native**) across **38 packages** with **0 lint findings**. Strict native tests used verified official libdave 1.3.0 and libopus 1.6.1 in an isolated environment (not committed or bundled) with FFmpeg 9.0.1. No live Discord, OAuth2 or endpoint-delivery operation has been performed under Blood 0.0.29 or Blood 0.0.30. See [Performance and verification](#performance-and-verification) and the [release notes](docs/release-notes-0.19.0-preview.md).
+> **Release verification:** `v0.20.0-preview` requires **Blood 0.0.30** and is verified offline on Windows x86-64: **1100/1100 unique tests passing** (**1078/1078 pure/offline** + **22/22 strict native**) across **38 packages** with **0 lint findings**. Strict native tests used verified official libdave 1.3.0 and libopus 1.6.1 in an isolated environment (not committed or bundled) with FFmpeg 9.0.1. No live Discord, OAuth2 or endpoint-delivery operation has been performed under Blood 0.0.29 or Blood 0.0.30. See [Performance and verification](#performance-and-verification) and the [release notes](docs/release-notes-0.20.0-preview.md).
 
 > [!NOTE]
-> **New in v0.19.0-preview:** verified HTTP interactions and signed Webhook Events endpoints, OAuth2 authorization/PKCE/token framework, role-connection endpoints, bounded pagination collectors, structured error diagnostics, derived context menus and resolved entities, scoped autocomplete reliability, Gateway cache consistency fixes and release-quality documentation. The previous published `v0.18.0-preview` release notes and evidence remain preserved in [docs/release-notes-0.18.0-preview.md](docs/release-notes-0.18.0-preview.md).
+> **New in v0.20.0-preview:** Gateway reliability and failure classification, advanced sharding with rolling restarts and graceful shutdown, bounded backpressure/cache policies, handler isolation, outbound pacing, opt-in session recovery and unified runtime diagnostics, plus opt-in shared-state coordination and shared rate-limit provider foundations. Shared-state and rate-limit reference providers are single-process in-memory simulations; cross-process infrastructure, effectful shared runtime coordination and shared Gateway IDENTIFY permit wiring remain deferred. See [What's new in v0.20.0-preview](#whats-new-in-v0200-preview) and the [v0.20.0-preview release notes](docs/release-notes-0.20.0-preview.md).
 
 Discord Blood is a Blood-native SDK and CLI for building Discord bots and tools. It is designed for Blood developers who want typed APIs, deterministic offline testing and an offline-first workflow, with optional native-backed voice and audio when needed. The core SDK provides REST and Gateway clients, typed slash commands, Components V2, modals, interaction collectors, permission checks, bounded state, scheduled tasks, structured logging, diagnostics and moderation helpers. Ordinary bots need no voice stack: encrypted voice, Opus audio, FFmpeg conversion and music controls live in optional packages that isolate native providers.
 
@@ -54,7 +54,7 @@ cd mybot
 
 ### 3. Add Discord Blood from the published tag
 
-Replace `package.blood` with this complete manifest. It pins the published `v0.19.0-preview` tag and declares the `source:` and explicit `tls` grants required for Blood 0.0.30.
+Replace `package.blood` with this complete manifest. It pins the published `v0.20.0-preview` tag and declares the `source:` and explicit `tls` grants required for Blood 0.0.30.
 
 ```blood
 Package {
@@ -68,7 +68,7 @@ Package {
             name: "bdiscord"
             source: .Git {
                 url: "https://github.com/ayoubboto/discord-blood.git"
-                tag: "v0.19.0-preview"
+                tag: "v0.20.0-preview"
                 path: "apps/bdiscord"
             }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
@@ -171,53 +171,22 @@ With a valid token, the process stays connected until stopped; the default log l
 
 ## Installation
 
-The manifest above is a complete core-only install: `blood pkg lock` resolves 6 verified dependencies, and `blood check`/`blood build` require no native voice library or FFI. The published `v0.19.0-preview` release targets Blood 0.0.30; do not use `v0.17.0-preview` or older tags with Blood 0.0.30. The previous published `v0.18.0-preview` tag also remains valid on Blood 0.0.30.
+The manifest above is a complete core-only install: `blood pkg lock` resolves 6 verified dependencies, and `blood check`/`blood build` require no native voice library or FFI. The published `v0.20.0-preview` release targets Blood 0.0.30; do not use `v0.17.0-preview` or older tags with Blood 0.0.30. The previous published `v0.19.0-preview` and `v0.18.0-preview` tags also remain valid on Blood 0.0.30.
 
-Voice and audio packages (`bdiscord_voice`, `bdiscord_voice_opus`, `bdiscord_voice_dave`, `bdiscord_voice_ffmpeg`) are optional additions pinned to the same `v0.19.0-preview` tag. Release-facing SDK packages, CLI, showcase, core/voice benchmark packages, optional voice/audio/music packages and applicable release-facing examples (`examples/music-bot*`, `examples/voice-*`) use version `0.19.0`; independent helper/demo/benchmark manifests (`apps/bdiscord-bench-effect`, `apps/bdiscord-bench-scheduler`, `examples/commands-tour`, `examples/dx-tour`, `examples/feature-tour`, `examples/management-tour`, `examples/minimal-bot`, `examples/m52-*`, `examples/http-interactions`, `examples/oauth2-tour`) retain/new `0.1.0` versions. See [docs/INSTALL.md](docs/INSTALL.md) for optional manifests, provider setup, upgrades, CLI build instructions and historical release paths.
+Voice and audio packages (`bdiscord_voice`, `bdiscord_voice_opus`, `bdiscord_voice_dave`, `bdiscord_voice_ffmpeg`) are optional additions pinned to the same `v0.20.0-preview` tag. Release-facing SDK packages, CLI, showcase, core/voice benchmark packages, optional voice/audio/music packages and applicable release-facing examples (`examples/music-bot*`, `examples/voice-*`) use version `0.20.0`; independent helper/demo/benchmark manifests (`apps/bdiscord-bench-effect`, `apps/bdiscord-bench-scheduler`, `examples/commands-tour`, `examples/dx-tour`, `examples/feature-tour`, `examples/management-tour`, `examples/minimal-bot`, `examples/m52-*`, `examples/http-interactions`, `examples/oauth2-tour`) retain `0.1.0` versions. See [docs/INSTALL.md](docs/INSTALL.md) for optional manifests, provider setup, upgrades, CLI build instructions and historical release paths.
 
-## What's new in v0.19.0-preview
+## What's new in v0.20.0-preview
 
-- **HTTP interactions endpoint:** `bdiscord.InteractionHttpApp(bot, config)` mounts `POST /interactions` with official Blood Ed25519 verification over the signature timestamp and exact raw body, bounded timestamp skew and body size, PING/PONG, shared command/component/autocomplete/modal dispatch, and bounded replay/deduplication with explicit failure instead of empty `202` responses. See [docs/HTTP-INTERACTIONS.md](docs/HTTP-INTERACTIONS.md).
-- **Signed Webhook Events endpoint:** `WebhookEventHttpApp(config)` mounts `POST /webhook-events` with verified PING/event handling, typed authorized/deauthorized/entitlement/lobby/DM payload accessors, bounded delivery deduplication/retry semantics and documented idempotency boundaries. See [docs/WEBHOOK-EVENTS.md](docs/WEBHOOK-EVENTS.md).
-- **OAuth2 framework:** separate `OAuth2Client` with typed scopes, PKCE S256, authorization URL generation, callback query/issuer/state validation, code exchange, refresh, client credentials, revocation, redacted token errors and `/oauth2/@me` / `/oauth2/applications/@me` helpers. See [docs/OAUTH2.md](docs/OAUTH2.md) and [examples/oauth2-tour](examples/oauth2-tour/README.md).
-- **Role connections and REST additions:** typed linked-role metadata and user role-connection endpoints, unauthenticated widget PNG `BinaryReply`, and invite `target_users_file` multipart creation. See [docs/ROLE-CONNECTIONS.md](docs/ROLE-CONNECTIONS.md).
-- **Command framework:** `@derive(bdiscord.ContextMenu)` for USER/MESSAGE menus, resolved `User`/`Member`/`Channel` option decoding, subcommand path helpers and scoped autocomplete metadata/validation that keeps the original `Command` trait contract compatible. See [docs/M5.2-COMMAND-DECLARATIONS.md](docs/M5.2-COMMAND-DECLARATIONS.md) and [docs/SIMULATOR.md](docs/SIMULATOR.md).
-- **Gateway cache consistency:** partial update merges, scoped deletion/eviction cleanup and explicit unknown-event truncation flags. See [docs/GATEWAY-EVENT-COVERAGE.md](docs/GATEWAY-EVENT-COVERAGE.md).
-- **Bounded pagination collectors:** reusable `PaginationLimits`/`PageCollector<T>` plus 14 endpoint collectors with duplicate/stall/hard-limit checks, stop predicates and safe continuation cursors. See [docs/PAGINATION.md](docs/PAGINATION.md).
-- **Structured error diagnostics:** `ApiError.json()`, `FieldError.json()` and `ApiError.user_message()` with consistent credential redaction, redaction-before-truncation and bounded manual serialization. See [docs/API.md](docs/API.md).
+- **Gateway reliability and observability:** stable failure classification (`Fatal`, `InvalidSession`, `ServerReconnect`, `Heartbeat`, `Transport`, `Protocol`, `Timeout`, `Graceful`), heartbeat ACK/RTT and reconnect/backoff metrics, cache consistency, bounded queue accounting and unified secret-free runtime diagnostics (`RuntimeObservability`). See [docs/GATEWAY-RELIABILITY.md](docs/GATEWAY-RELIABILITY.md) and [docs/RUNTIME-DIAGNOSTICS.md](docs/RUNTIME-DIAGNOSTICS.md).
+- **Advanced sharding and rolling restarts:** shard lifecycle/health tracking, IDENTIFY budget snapshots, cooperative shutdown accounting, controlled rolling restart execution with readiness/max-unavailable/timeout rules, and additive effectful rolling restart entry points with per-generation worker cleanup. See [docs/SHARDING-SCALABILITY.md](docs/SHARDING-SCALABILITY.md) and [docs/ROLLING-RESTART-EXECUTION.md](docs/ROLLING-RESTART-EXECUTION.md).
+- **Backpressure, cache and handler isolation:** bounded cache eviction policies (`Oldest`, `ExpiringFirst`, `Lru`), cache/queue statistics, bounded handler queues with priority/overflow controls, slow-handler metrics and isolated effectful event workers. See [docs/BACKPRESSURE-CACHE.md](docs/BACKPRESSURE-CACHE.md) and [docs/HANDLER-ISOLATION.md](docs/HANDLER-ISOLATION.md).
+- **Outbound pacing and session recovery:** critical-control priority for heartbeats/IDENTIFY/RESUME, coalesced presence updates, bounded application/bridge frame slices and partial-failure accounting; opt-in credential-safe Gateway session checkpoints over `StateBackend` with explicit capture/save/load/apply helpers. See [docs/GATEWAY-OUTBOUND-PACING.md](docs/GATEWAY-OUTBOUND-PACING.md) and [docs/SESSION-RECOVERY.md](docs/SESSION-RECOVERY.md).
+- **Opt-in shared-state coordination:** fenced leases with explicit coordinator/shard roles and shard assignments, shared IDENTIFY budget provider contract, coordinator-fenced rolling-restart issuance, lease-gated shared supervisor/rolling APIs, safe-until renewal retries and lease-loss socket abort/local session invalidation. `SharedStateStore`/`SharedStateProvider.Memory` is a single-process in-memory reference implementation only. See [docs/SHARED-STATE-FOUNDATION.md](docs/SHARED-STATE-FOUNDATION.md) and [docs/SHARED-STATE-RUNTIME.md](docs/SHARED-STATE-RUNTIME.md).
+- **Opt-in shared rate-limit foundation:** `RateLimitProvider`, bounded in-memory `SharedRateLimitStore`/`RateLimitProvider.Memory`, `RateLimits.Provider`, atomic reserve/reconcile/cancel semantics, fail-closed provider faults and bounded `shared_rate_limit_acquire`. See [docs/SHARED-RATE-LIMITS.md](docs/SHARED-RATE-LIMITS.md).
 
-Practical examples:
+**Scope boundaries to review:** the shared-state and rate-limit reference providers coordinate tasks within one process only; no network/durable cross-process provider or production distributed coordination is bundled. Shared runtime integration covers the pure/non-effectful supervisor and rolling path; effectful shared runtime coordination and shared Gateway IDENTIFY permit enforcement remain deferred (the runtime still uses process-local `StartGate` for IDENTIFY permits). Lease loss aborts the socket and clears local session credentials rather than transferring resume credentials. Shutdown remains cooperative and bounded; it does not claim forced termination of all tasks.
 
-```blood
-// HTTP interactions: mount POST /interactions behind a TLS-terminating proxy.
-let bot = bdiscord.Client {}
-bot.on("slash", "echo", echo_handler)
-let config = bdiscord.InteractionEndpointConfig.new(public_key_hex)?
-provide { bdiscord.InteractionHttpApp(bot, config) } {
-    http.serve(8080u16)?
-}
-```
-
-```blood
-// OAuth2: generate PKCE/state values per authorization request.
-let .Ok(pkce) = bdiscord.OAuth2Pkce.generate() else { return 1u8 }
-let .Ok(state) = bdiscord.oauth2_generate_state() else { return 1u8 }
-let .Ok(client) = bdiscord.OAuth2Client.new_public("332269999912132097", "https://example.com/callback") else { return 1u8 }
-let options = bdiscord.OAuth2AuthorizeOptions.new()
-    .with_scopes([bdiscord.OAuth2Scope.Identify, bdiscord.OAuth2Scope.GuildsJoin])
-    .with_state(state)
-    .with_pkce(pkce)
-let .Ok(url) = client.authorization_url(options) else { return 1u8 }
-```
-
-```blood
-// Bounded pagination: defaults are 1,000 items / 10 pages; hard caps are 10,000 / 1,000.
-let .Ok(page) = api.collect_messages(channel_id, 100u64, "", "", bdiscord.PaginationLimits.new(500u64, 5u64), .None) else {
-    return 1u8
-}
-```
-
-**Migrating from `v0.18.0-preview`:** Blood 0.0.30 remains required and no compiler migration or lockfile update is needed. Update your Discord Blood dependency and optional `bdiscord_*` packages to the `v0.19.0-preview` tag, then run `blood pkg update`, `blood pkg lock`, `blood check`, `blood lint` and `blood test --engine native --skip-tag native`. The SDK API is additive and source-compatible; review HTTP interactions/Webhook Events synchronous-callback and process-local dedupe limits, OAuth2 scope/storage boundaries, and pagination timestamp-tie fail-closed behavior when adopting the new features. `bdiscord new` now defaults to `v0.19.0-preview` and maps historical `v0.18.0-preview` to Blood 0.0.30. See [docs/MIGRATION.md](docs/MIGRATION.md), [docs/INSTALL.md](docs/INSTALL.md) and [docs/release-notes-0.19.0-preview.md](docs/release-notes-0.19.0-preview.md).
+**Migrating from `v0.19.0-preview`:** Blood 0.0.30 remains required and no compiler migration or lockfile change is needed. Update `bdiscord` and any optional `bdiscord_*` packages to `v0.20.0-preview`, then run `blood pkg update`, `blood pkg lock`, `blood check`, `blood lint` and `blood test --engine native --skip-tag native`. Existing public APIs remain source-compatible; `bdiscord new` defaults to `v0.20.0-preview`, and historical `v0.19.0-preview`/`v0.18.0-preview` map to Blood 0.0.30. See [docs/MIGRATION.md](docs/MIGRATION.md), [docs/INSTALL.md](docs/INSTALL.md) and [docs/release-notes-0.20.0-preview.md](docs/release-notes-0.20.0-preview.md).
 
 ## Examples
 
@@ -334,7 +303,7 @@ The example also includes `/leave`, `/shuffle`, `/repeat`, `/remove`, `/move`, `
 | Status | Scope |
 | --- | --- |
 | **Implemented** | Voice lifecycle and transport, DAVE provider integration and frame encryption, Opus/FFmpeg provider packages, media transport, bounded audio playback, music queue/player/policy/runtime, 17-command example and Components V2 panel. |
-| **Offline-tested** | `v0.19.0-preview` verification: Windows x86-64 under Blood 0.0.30 **1011/1011 unique tests passed** (989 pure/offline + 22 strict native), including voice 115/115, music-bot 7/7, production 27 pure + 1 native and provider/voice example source tests; fresh Opus/DAVE/FFmpeg consumers passed with active resources 0; production preflight 11/11 positive with verified official libdave 1.3.0 and libopus 1.6.1 in an isolated environment; all 20 music simulator scenarios true; 87/87 benchmark availability verified. Per-package source reconciliation and previous published `v0.18.0-preview` evidence are in the release notes and [docs/TESTING.md](docs/TESTING.md). |
+| **Offline-tested** | `v0.20.0-preview` verification: Windows x86-64 under Blood 0.0.30 **1100/1100 unique tests passed** (1078 pure/offline + 22 strict native), including voice 115/115, music-bot 7/7, production 27 pure + 1 native and provider/voice example source tests; fresh Opus/DAVE/FFmpeg/legacy-Command consumers passed with active resources 0; production preflight 11/11 positive with verified official libdave 1.3.0 and libopus 1.6.1 in an isolated environment; focused synthetic Gateway/sharding stress completed offline; 87/87 benchmark availability verified. Reference providers are single-process in-memory simulations only; shared runtime is pure/non-effectful; Gateway IDENTIFY remains local `StartGate`; effectful shared runtime coordination deferred; shutdown cooperative. Per-package source reconciliation and previous published evidence are in the release notes and [docs/TESTING.md](docs/TESTING.md). |
 | **Historical live evidence** | M7-B minimal live verification (Blood 0.0.26): DAVE protocol 1 handshake, encrypted generated-tone playback confirmed audible by the operator, clean bounded shutdown and guarded cleanup. M7-C Phase C short encrypted playback smoke (Blood 0.0.28): DAVE protocol 1, `aead_aes256_gcm_rtpsize`, audible synthetic Demo Tone, 938 equal frames played/encrypted/sent and clean bounded shutdown. **No live Discord, OAuth2 or endpoint-delivery operation was performed under Blood 0.0.29 or Blood 0.0.30.** |
 | **Unverified / not implemented** | Broader live slash/panel controls, live reconnect/RESUME, second-participant/authorization cases, moderator/DJ roles, multi-guild live playback and extended live playback; audio receive/recording; streaming-service or external URL playback; Linux and macOS. Blood TLS/crypto remain unaudited, and no independent security audit or production certification is claimed. |
 
@@ -381,6 +350,11 @@ Start with the [API Reference](docs/API.md) for the complete public API and [Qui
 | Area | Entry points | More |
 | --- | --- | --- |
 | Client and runtime | `bdiscord.Client`, `ClientConfig`, `Client.start`, `RunControl`, `StateStore`, `StateBackend`, `TaskSpec` | [API](docs/API.md) · [Architecture](docs/ARCHITECTURE.md) |
+| Gateway reliability and diagnostics | failure classification, heartbeat/reconnect metrics, `RuntimeObservability`, `RunReport.diagnostics_json()` | [Gateway reliability](docs/GATEWAY-RELIABILITY.md) · [Runtime diagnostics](docs/RUNTIME-DIAGNOSTICS.md) |
+| Sharding and rolling restarts | shard lifecycle/health, IDENTIFY budget snapshots, controlled rolling restart, effectful rolling entry points, cooperative shutdown accounting | [Sharding](docs/SHARDING-SCALABILITY.md) · [Rolling restarts](docs/ROLLING-RESTART-EXECUTION.md) |
+| Backpressure, cache and handlers | `CachePolicy`, cache/queue stats, bounded handler queue, overflow/priority policies, slow-handler metrics | [Backpressure and cache](docs/BACKPRESSURE-CACHE.md) · [Handler isolation](docs/HANDLER-ISOLATION.md) |
+| Outbound pacing and session recovery | critical-control priority, presence coalescing, application/bridge pacing, opt-in `SessionCheckpoint` helpers | [Outbound pacing](docs/GATEWAY-OUTBOUND-PACING.md) · [Session recovery](docs/SESSION-RECOVERY.md) |
+| Shared-state and rate-limit foundations | `SharedStateProvider`, fenced role leases, shared IDENTIFY budget contract, rolling issuance, `RateLimitProvider`, `RateLimits.Provider` | [Shared state](docs/SHARED-STATE-FOUNDATION.md) · [Shared runtime](docs/SHARED-STATE-RUNTIME.md) · [Shared rate limits](docs/SHARED-RATE-LIMITS.md) |
 | Commands and interactions | `@derive(bdiscord.Command)`, `@derive(bdiscord.ContextMenu)`, resolved entities, `Mentionable`, named `permissions`, `CommandPolicy`, `ComponentPolicy`, scoped autocomplete, `command_help`, `ComponentRoute` | [Command declarations](docs/M5.2-COMMAND-DECLARATIONS.md) · [Command help](docs/COMMAND-HELP.md) · [Quickstart](docs/QUICKSTART.md) |
 | REST, Gateway and models | `Rest`, `GatewayTransport`, intents/events/cache, `ApiError.json()`/`user_message()`, role connections, widget PNG, bounded pagination collectors, guild and moderation helpers | [Endpoint coverage](docs/ENDPOINT-COVERAGE.md) · [Gateway coverage](docs/GATEWAY-EVENT-COVERAGE.md) · [Pagination](docs/PAGINATION.md) |
 | HTTP endpoints and OAuth2 | `InteractionHttpApp`, `WebhookEventHttpApp`, `OAuth2Client`/`OAuth2Pkce`/`OAuth2Callback`/`OAuth2Token`, `Rest.oauth2_authorization`/`oauth2_application` | [HTTP interactions](docs/HTTP-INTERACTIONS.md) · [Webhook Events](docs/WEBHOOK-EVENTS.md) · [OAuth2](docs/OAUTH2.md) · [Role connections](docs/ROLE-CONNECTIONS.md) |
@@ -397,13 +371,14 @@ blood build --dev apps/bdiscord-cli -o bdiscord
 ./bdiscord --help
 ```
 
-On Windows, run `.\bdiscord.exe`. The CLI reports `bdiscord 0.19.0` and provides REST management commands for bot identity, guilds, channels, messages, roles, members, moderation and generic `call`, plus offline `new`, `deploy`, `try`/`--autocomplete`, `inspect` and `doctor`, `register-commands` and Gateway `listen`. It is not required to use the SDK. Build notes and historical CLI behavior are in [docs/INSTALL.md](docs/INSTALL.md#cli).
+On Windows, run `.\bdiscord.exe`. The CLI reports `bdiscord 0.20.0` and provides REST management commands for bot identity, guilds, channels, messages, roles, members, moderation and generic `call`, plus offline `new`, `deploy`, `try`/`--autocomplete`, `inspect` and `doctor`, `register-commands` and Gateway `listen`. It is not required to use the SDK. Build notes and historical CLI behavior are in [docs/INSTALL.md](docs/INSTALL.md#cli).
 
 ## Documentation
 
 | Topic | Guides |
 | --- | --- |
-| **Getting started** | [Installation](docs/INSTALL.md) · [Quickstart](docs/QUICKSTART.md) · [v0.19.0-preview release notes](docs/release-notes-0.19.0-preview.md) · [v0.18.0-preview release notes](docs/release-notes-0.18.0-preview.md) · [Changelog](CHANGELOG.md) |
+| **Getting started** | [Installation](docs/INSTALL.md) · [Quickstart](docs/QUICKSTART.md) · [v0.20.0-preview release notes](docs/release-notes-0.20.0-preview.md) · [v0.19.0-preview release notes](docs/release-notes-0.19.0-preview.md) · [Changelog](CHANGELOG.md) |
+| **Runtime and coordination** | [Gateway reliability](docs/GATEWAY-RELIABILITY.md) · [Sharding](docs/SHARDING-SCALABILITY.md) · [Rolling restarts](docs/ROLLING-RESTART-EXECUTION.md) · [Backpressure and cache](docs/BACKPRESSURE-CACHE.md) · [Handler isolation](docs/HANDLER-ISOLATION.md) · [Outbound pacing](docs/GATEWAY-OUTBOUND-PACING.md) · [Session recovery](docs/SESSION-RECOVERY.md) · [Runtime diagnostics](docs/RUNTIME-DIAGNOSTICS.md) · [Shared state](docs/SHARED-STATE-FOUNDATION.md) · [Shared runtime](docs/SHARED-STATE-RUNTIME.md) · [Shared rate limits](docs/SHARED-RATE-LIMITS.md) |
 | **API and architecture** | [API Reference](docs/API.md) · [Architecture](docs/ARCHITECTURE.md) · [Endpoint coverage](docs/ENDPOINT-COVERAGE.md) · [Gateway event coverage](docs/GATEWAY-EVENT-COVERAGE.md) |
 | **Commands and interactions** | [Command declarations](docs/M5.2-COMMAND-DECLARATIONS.md) · [Command help](docs/COMMAND-HELP.md) · [Simulator diagnostics](docs/SIMULATOR.md) · [Studio guide](docs/STUDIO.md) · [Workshop guide](docs/WORKSHOP.md) · [Quickstart](docs/QUICKSTART.md) |
 | **HTTP, OAuth2 and events** | [HTTP interactions](docs/HTTP-INTERACTIONS.md) · [Webhook Events](docs/WEBHOOK-EVENTS.md) · [OAuth2](docs/OAUTH2.md) · [Role connections](docs/ROLE-CONNECTIONS.md) · [Pagination](docs/PAGINATION.md) |
@@ -415,35 +390,35 @@ On Windows, run `.\bdiscord.exe`. The CLI reports `bdiscord 0.19.0` and provides
 
 ## Performance and verification
 
-### `v0.19.0-preview` release verification
+### `v0.20.0-preview` release verification
 
 | Check | Result |
 | --- | --- |
 | Workspace checks | `blood check` ok and `blood lint` **0 findings** across **38 packages** |
-| Automated tests | **1011/1011 unique tests passing**: **989/989 pure/offline** + **22/22 strict native**; **56** new pure/offline regression tests over the 955-test v0.18 baseline, **0** baseline tests removed |
+| Automated tests | **1100/1100 unique tests passing**: **1078/1078 pure/offline** + **22/22 strict native**; **89** new pure/offline regression tests over the 989-pure/1011-unique v0.19 baseline, **0** baseline tests removed |
 | Native providers | **22/22 strict native tests passed** with verified official libdave 1.3.0 (`1764d01a...`) and libopus 1.6.1 (`00fdbcf1...`) in an isolated environment plus FFmpeg 9.0.1; fresh Opus/DAVE/FFmpeg consumers passed with active resources 0; production preflight **11/11** positive and wrong-compiler/missing-commit negatives fail closed |
 | Benchmarks | **87/87 available** (`ok=true`; 57 core + 30 voice/DAVE/audio/music; single-sample availability run, not a performance campaign) |
-| CLI / examples / simulator | `bdiscord --version` = `bdiscord 0.19.0`; `showcase --demo` exit 0; commands/dx/feature/management tours exit 0; music-bot simulator all 20 flags true; OAuth2 tour exit 0; HTTP interactions missing-key exit 2; scaffold/deploy fixtures and m52 simulator checks pass |
-| Fresh consumers / standalone bot | Isolated local-snapshot core, voice, Opus, DAVE, FFmpeg and legacy manual `Command` consumers passed lock/check/lint/test (**1/1** each)/build/run; the currently available older private standalone bot checkout passed **67/67** bot-owned tests with check/lint/build/demo pass (historical 76 = 67 preserved + 6 M7-A + 3 M7-B; the later branch with those nine extra bot-owned tests was unavailable for this verification and is not included in the SDK 1011-test count; private source not included in release archives) |
+| CLI / examples / simulator | `bdiscord --version` = `bdiscord 0.20.0`; `showcase --demo` exit 0; commands/dx/feature/management tours exit 0; music-bot simulator all 20 flags true; OAuth2 tour exit 0; HTTP interactions missing-key exit 2; scaffold/deploy fixtures and m52 simulator checks pass |
+| Fresh consumers / standalone bot | Isolated local-snapshot core, voice, Opus, DAVE, FFmpeg and legacy manual `Command` consumers passed lock/check/lint/test (**1/1** each)/build/run; the currently available older private standalone bot checkout passed **67/67** bot-owned tests with check/lint/build/demo pass (historical 76 = 67 preserved + 6 M7-A + 3 M7-B; the later branch with those nine extra bot-owned tests was unavailable for this verification and is not included in the SDK 1100-test count; private source not included in release archives) |
 | Compiler and platform | **Blood 0.0.30**, **Windows x86-64** |
-| Scope | HTTP interactions/Webhook Events endpoints, OAuth2 framework, role connections and REST additions, derived context menus/resolved entities, scoped autocomplete reliability/legacy `Command` compatibility, Gateway cache consistency, bounded pagination collectors, structured error diagnostics and release-quality documentation |
+| Scope | Gateway reliability/failure classification and outbound pacing, advanced sharding and rolling restarts (including effectful rolling entry points), bounded backpressure/cache policies, handler isolation, opt-in session recovery, unified runtime diagnostics, opt-in shared-state and shared rate-limit provider foundations; shared runtime is pure/non-effectful and reference providers are single-process in-memory simulations |
 
-Details, artifact verification and limitations are recorded in [docs/release-notes-0.19.0-preview.md](docs/release-notes-0.19.0-preview.md), [docs/TESTING.md](docs/TESTING.md) and [docs/PERFORMANCE.md](docs/PERFORMANCE.md). Published `v0.18.0-preview` verification evidence remains preserved in [docs/release-notes-0.18.0-preview.md](docs/release-notes-0.18.0-preview.md) and earlier testing records.
+Details, artifact verification and limitations are recorded in [docs/release-notes-0.20.0-preview.md](docs/release-notes-0.20.0-preview.md), [docs/TESTING.md](docs/TESTING.md) and [docs/PERFORMANCE.md](docs/PERFORMANCE.md). Published `v0.19.0-preview` verification evidence remains preserved in [docs/release-notes-0.19.0-preview.md](docs/release-notes-0.19.0-preview.md) and earlier testing records.
 
 ## Compatibility and roadmap
 
 | Item | Status |
 | --- | --- |
-| **Blood compiler** | Blood **0.0.30** is required for `v0.19.0-preview`. The previous published `v0.18.0-preview` remains on Blood 0.0.30; `v0.17.0-preview` remains on Blood 0.0.29; `v0.16.0-preview` remains on Blood 0.0.26. |
-| **Windows x86-64** | Offline verified under Blood 0.0.30 for `v0.19.0-preview` (**1011/1011 unique tests passing**, including 22/22 strict native; 87 benchmark availability, 0 lint findings, 67/67 bot-owned standalone bot tests in an isolated copy of the currently available older checkout; later nine-test branch unavailable). Historical live evidence is limited to the checks described above. |
-| **Linux x86-64** | Not verified for `v0.19.0-preview`; the reproducible procedure is in [docs/PLATFORM-SUPPORT.md](docs/PLATFORM-SUPPORT.md). No support claim is made. |
+| **Blood compiler** | Blood **0.0.30** is required for `v0.20.0-preview`. The previous published `v0.19.0-preview` and `v0.18.0-preview` remain on Blood 0.0.30; `v0.17.0-preview` remains on Blood 0.0.29; `v0.16.0-preview` remains on Blood 0.0.26. |
+| **Windows x86-64** | Offline verified under Blood 0.0.30 for `v0.20.0-preview` (**1100/1100 unique tests passing**, including 22/22 strict native; 87 benchmark availability, 0 lint findings, 67/67 bot-owned standalone bot tests in an isolated copy of the currently available older checkout; later nine-test branch unavailable). Historical live evidence is limited to the checks described above. |
+| **Linux x86-64** | Not verified for `v0.20.0-preview`; the reproducible procedure is in [docs/PLATFORM-SUPPORT.md](docs/PLATFORM-SUPPORT.md). No support claim is made. |
 | **macOS x86-64 / arm64** | Not verified; no support claim is made. |
 | **Other architectures** | Not verified; not claimed. Non-Windows AArch64 requires Clang 18+ / Apple Clang 17+ with Blood 0.0.30. |
 | **Optional native dependencies** | Official `discord/libdave` v1.3.0, Xiph.Org libopus 1.6.1 and a user-installed FFmpeg CLI are needed only by the optional provider packages. Core `bdiscord` and pure `bdiscord_voice` require no native library or FFI. |
 | **TLS provider** | Blood 0.0.30 requires an explicit `tls.Tls` provider: pure-Blood `tls.Unaudited` is used in examples/CLI, with optional `tls.awslc`/`crypto.awslc`. Blood TLS/crypto remain unaudited. |
-| **Known limitations** | No audio receive/recording; no streaming-service or external URL playback; broader live voice/panel controls, live reconnect/RESUME, multi-guild live playback, live OAuth2/HTTP-interaction/webhook delivery and Linux/macOS remain unverified; HTTP interaction/Webhook Events handlers must be synchronous; bounded dedupe is process-local and not a distributed lock; OAuth2 has no per-request local scope verification and token storage is application-owned; pagination fails closed on timestamp ties; automatic command discovery is static and inline function-valued autocomplete callbacks remain unsupported by Blood 0.0.30 attrs; shard coordination is single-process; shutdown is cooperative; `v0.19.0-preview` remains a pre-release. |
+| **Known limitations** | Shared-state and shared rate-limit providers are single-process in-memory reference implementations only; no real cross-process provider/network infrastructure or production distributed scalability is claimed. Shared runtime coordination covers the pure/non-effectful supervisor and rolling path; effectful shared runtime wiring and shared Gateway IDENTIFY permit enforcement are deferred (the runtime still uses local `StartGate`). Lease loss aborts and clears local session credentials rather than transferring them; shutdown is cooperative and bounded, not forced termination. No audio receive/recording; no streaming-service or external URL playback; broader live voice/panel controls, live reconnect/RESUME, multi-guild live playback, live OAuth2/HTTP-interaction/webhook delivery and Linux/macOS remain unverified; HTTP interaction/Webhook Events handlers must be synchronous and dedupe is process-local; OAuth2 has no per-request local scope verification and token storage is application-owned; pagination fails closed on timestamp ties; automatic command discovery is static and inline function-valued autocomplete callbacks remain unsupported by Blood 0.0.30 attrs; `v0.20.0-preview` remains a pre-release. |
 
-`v0.19.0-preview` is the current GitHub pre-release on Blood 0.0.30. The previous published `v0.18.0-preview` remains on Blood 0.0.30; `v0.17.0-preview` remains on Blood 0.0.29, and `v0.16.0-preview` remains an earlier pre-release on Blood 0.0.26. Future work is tracked in [docs/ROADMAP.md](docs/ROADMAP.md); roadmap items do not imply release dates or commitments. The next validation steps are broader authorized live voice/control, OAuth2 and endpoint coverage plus Linux/macOS verification.
+`v0.20.0-preview` is the current GitHub pre-release on Blood 0.0.30. The previous published `v0.19.0-preview` and `v0.18.0-preview` remain on Blood 0.0.30; `v0.17.0-preview` remains on Blood 0.0.29, and `v0.16.0-preview` remains an earlier pre-release on Blood 0.0.26. Future work is tracked in [docs/ROADMAP.md](docs/ROADMAP.md); roadmap items do not imply release dates or commitments. The next validation steps are broader authorized live coverage, cross-process provider work under separate approval and Linux/macOS verification.
 
 ## Contributing and community
 

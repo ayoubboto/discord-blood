@@ -1,6 +1,26 @@
 # Migration guide
 
-## Migrating to v0.19.0-preview (Blood 0.0.30)
+## Migrating to v0.20.0-preview (Blood 0.0.30)
+
+The **`v0.20.0-preview`** pre-release requires **Blood 0.0.30**; the previous published `v0.19.0-preview` and `v0.18.0-preview` remain on Blood 0.0.30 and `v0.17.0-preview` remains on Blood 0.0.29. Release features, examples, verification and limitations: [release-notes-0.20.0-preview.md](release-notes-0.20.0-preview.md).
+
+- **Toolchain and lockfile:** keep verified official **Blood 0.0.30** and the existing `package.lock` (`c28f09053cb2` / Blood 0.0.30 official `.Blood` packages). No compiler migration, `std/`/`pkg/` API migration, lockfile change or automatic symbol rewrite is required.
+- **Consumer upgrade steps:**
+  1. Change your `bdiscord` dependency and any optional `bdiscord_*` packages to the same published `v0.20.0-preview` tag.
+  2. Refresh the lockfile with `blood pkg update` and `blood pkg lock`.
+  3. Run `blood check`, `blood lint`, `blood test --engine native --skip-tag native` and `blood build --dev`.
+- **Source compatibility (additive):** existing REST, Gateway, command/deployment, voice/DAVE/audio/music, CLI, simulator, HTTP interactions/Webhook Events, OAuth2, pagination, cache and rate-limit public APIs remain source-compatible. Existing single-process supervisor, Gateway, rolling-restart and `RateLimits.Local`/`RateLimits.Shared` defaults are preserved. New runtime features are additive: Gateway failure classification/pacing/reliability accounting, unified `RuntimeObservability`, shard lifecycle/health and shutdown accounting, controlled and effectful rolling restarts, cache policies/stats, bounded handler queues, opt-in session recovery, and shared-state/shared-rate-limit provider foundations.
+- **Behavior and scope boundaries to review:**
+  - Shared-state and shared rate-limit reference providers (`SharedStateStore`/`SharedStateProvider.Memory`, `SharedRateLimitStore`/`RateLimitProvider.Memory`) coordinate tasks within one process only. No real cross-process provider, durable/network store or production distributed-scalability claim is bundled; use external provider packages under separate design/verification for multi-process deployment.
+  - Shared-state runtime integration covers the pure/non-effectful supervisor and rolling path. Effectful shared runtime coordination remains deferred, and Gateway IDENTIFY permits still use the local `StartGate` path (the shared IDENTIFY provider contract is not wired into Gateway runtime).
+  - Shared runtime lease loss aborts the socket and clears local session credentials rather than transferring resume credentials. Renewals use a 250 ms local safe-until margin, retry transient failures only within that deadline, and immediately lose ownership on stale/expired/invalid fencing or role rejection.
+  - Persistent Gateway session recovery is opt-in and stores credential-like resume material only in a caller-selected private `StateBackend`.
+  - Shutdown is cooperative and bounded; unfinished work and worker failures are reported, but forced termination of arbitrary blocked tasks is not claimed.
+  - Handler queues/workers and rolling restarts remain bounded; default `RuntimeConfig`/`ClientConfig` behavior is preserved.
+  - `bdiscord new` now defaults to `v0.20.0-preview` and documents Blood 0.0.30 or newer for the default; historical `v0.19.0-preview` and `v0.18.0-preview` map to Blood 0.0.30.
+- **Verification:** Windows x86-64 offline under Blood 0.0.30: **38-package** check ok, 0 lint findings, **1100/1100 unique tests passed** (**1078/1078 pure/offline** + **22/22 strict native**; **89** new pure/offline regression tests over the 989-pure/1011-unique v0.19 baseline, **0** removed), **87/87 benchmark availability**, CLI/showcase/tours/simulator, scaffold/deploy fixtures, fresh core/voice/Opus/DAVE/FFmpeg/legacy-`Command` consumers, production preflight **11/11 positive** with fail-closed negatives, currently available older private standalone bot checkout **67/67** bot-owned tests (historical 76 = 67 preserved + 6 M7-A + 3 M7-B; later nine-test branch unavailable), focused synthetic Gateway/sharding stress, archive extraction/smoke, documentation and hygiene checks pass. Strict native tests and provider consumers ran in an isolated temporary copy with hash-verified official libdave 1.3.0 and libopus 1.6.1 plus FFmpeg 9.0.1 (providers not bundled). No live Discord operation was performed under Blood 0.0.29 or Blood 0.0.30; Linux/macOS and GitHub Actions remain unverified.
+
+## Migrating to v0.19.0-preview (Blood 0.0.30; previous published, historical)
 
 The published **`v0.19.0-preview`** pre-release requires **Blood 0.0.30**; the previous published `v0.18.0-preview` remains on Blood 0.0.30 and `v0.17.0-preview` remains on Blood 0.0.29. Release features, examples, verification and limitations: [release-notes-0.19.0-preview.md](release-notes-0.19.0-preview.md).
 

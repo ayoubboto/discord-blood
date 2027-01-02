@@ -154,3 +154,52 @@ test "v020 effectful rolling restart keeps shard-0 scheduler single and cleans b
         }
     }
 }
+
+test "v020 effectful rolling restart batch four restarts every shard once with constrained identify concurrency" {
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    let runtime = RuntimeConfig { application_id: "9", guild_id: "7" }
+    provide { std.sim.SimClockStore, std.sim.SimClock, RollingTestGateway(50_000_000u64, 0u64, 0u64), RateLimits.Local, http.Client.Stub(move cfg), http.LiteralLookup, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, std.tasks.Tasks = std.tasks.PoolTasks, RollingEffectApp, HandlerRuntime.Live("fixture", runtime), std.Log.Null } {
+        http.ClientStubCtrl.on_get("/api/v10/gateway/bot", 200, m5v15_discovery(8u64, 16u64, 2u64))
+        std.sim.ClockCtrl.advance(10_000_000_000u64)
+        let bot = Client { intents: 1u64 }
+        let control = RunControl.new()
+        let rolling = RollingRestartExecutionConfig { batch_size: 4u64, max_unavailable: 4u64, readiness_timeout_ms: 9_000u64, operation_timeout_ms: 60_000u64, max_restart_failures: 1u64 }
+        let report = bot.run_shards_rolling_restart_controlled_effectful_with_transport("fixture", 60u64, ShardSupervisorConfig {}, rolling, control)
+        assert report.rolling.ok && !report.rolling.failed && !report.rolling.cancelled && !report.rolling.timed_out
+        assert report.rolling.error == "" && report.ok && report.shard_count == 8u64 && report.completed == 8u64
+        assert report.rolling.batches_planned == 2u64 && report.rolling.batches_completed == 2u64
+        assert report.rolling.restarts_requested == 8u64 && report.rolling.restarts_ready == 8u64
+        assert report.rolling.readiness_timeouts == 0u64 && report.rolling.restart_failures == 0u64
+        assert report.rolling.max_unavailable_observed == 4u64 && report.restarts == 8u64
+        assert report.health.len() == 8u64 && report.shards.len() == 8u64
+        for i in 0..8u64 {
+            assert report.shards[i].shard_id == i && report.shards[i].attempts == 2u64
+            assert report.health[i].healthy && report.health[i].attempts == 2u64 && report.health[i].restarts == 1u64
+            assert report.health[i].state is ShardLifecycleState.Ready
+            assert !report.shards[i].report.worker_failed
+            assert report.shards[i].report.unfinished_jobs == 0u64
+            assert report.shards[i].report.unfinished_acks == 0u64
+            assert report.shards[i].report.unfinished_effect_jobs == 0u64
+            assert report.shards[i].report.unfinished_background_jobs == 0u64
+        }
+        assert RtCtrl.connects() == 16u64 && RtCtrl.ready_emitted() == 16u64
+        let sent = RtCtrl.sent()
+        for i in 0..8u64 {
+            let identifies = 0u64
+            let marker = "\"shard\":[${i},8]"
+            for f in sent.view_of() {
+                if f.contains("\"op\":2") && f.contains(marker) { identifies += 1u64 }
+            }
+            assert identifies == 2u64
+        }
+        assert report.identify_budget.remaining == 12u64
+        assert report.identify_budget.generation == 18u64
+        assert report.identify_budget.max_concurrency == 2u64 && !report.identify_budget.exhausted
+        let diag = report.diagnostics_json()
+        let .Ok(v) = decode_json(diag) else { assert false; return }
+        let .Some(rv) = json_field(v, "rolling") else { assert false; return }
+        assert json_bool(rv, "ok") && json_number(rv, "batches_completed") == "2" && json_number(rv, "restarts_ready") == "8"
+        assert !diag.contains("transcript") && !diag.contains("token")
+    }
+}
