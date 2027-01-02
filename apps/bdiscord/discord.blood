@@ -394,6 +394,21 @@ pub fn parse_hex_color(s: str) -> u64 {
     v
 }
 
+/// Parses a hex colour (`RRGGBB` or `#RRGGBB`) into its integer.
+/// Leading and trailing whitespace is ignored. Returns `.None` unless the value is
+/// exactly six hex digits, with an optional single leading `#`.
+pub fn try_parse_hex_color(s: str) -> Option<u64> {
+    let text: str = s.trim().clone()
+    let start: u64 = if text.starts_with("#") { 1u64 } else { 0u64 }
+    if text.len() != start + 6u64 { return .None }
+    for i in start..text.len() {
+        let c: u8 = text.byte(i)
+        let hex: bool = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !hex { return .None }
+    }
+    .Some(parse_hex_color(text))
+}
+
 /// The ASCII code of the upper-case hex digit `n` (0..15).
 priv fn hex_code(n: u64) -> u32 {
     if n < 10u64 { 48u32 + n.to_u32() } else { 55u32 + n.to_u32() }

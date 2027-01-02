@@ -783,7 +783,13 @@ pub fn exec_words(words: Vec<str>) -> u8 needs {
         },
         Cmd.RoleCreate { guild, name, color } => {
             let c: u64 = match color {
-                Option.Some(h) => parse_hex_color(h),
+                Option.Some(h) => match try_parse_hex_color(h) {
+                    .Some(v) => v,
+                    .None => {
+                        std.sys.Stdio.eprintln("invalid color (expected RRGGBB or #RRGGBB)")
+                        return 2
+                    },
+                },
                 Option.None => 0u64,
             }
             let body: str = "{\"name\":${json_string(name)},\"color\":${c}}"

@@ -210,6 +210,62 @@ test "parse_u64 reads decimal digits" {
     assert parse_u64("0") == 0u64
 }
 
+test "parse_hex_color keeps the original lenient integer parse" {
+    assert parse_hex_color("#FF0000") == 0xFF0000u64
+    assert parse_hex_color("ff0000") == 0xFF0000u64
+    assert parse_hex_color("red") == 0u64
+    assert parse_hex_color("12g34") == 18u64
+    assert parse_hex_color("#abc") == 2748u64
+}
+
+test "try_parse_hex_color accepts RRGGBB and rejects malformed colours" {
+    assert try_parse_hex_color("#FF0000") == .Some(0xFF0000u64)
+    assert try_parse_hex_color("ff0000") == .Some(0xFF0000u64)
+    assert try_parse_hex_color("  #00ff00 ") == .Some(0x00FF00u64)
+    assert try_parse_hex_color("000000") == .Some(0u64)
+    assert try_parse_hex_color("#000000") == .Some(0u64)
+    assert try_parse_hex_color("FFFFFF") == .Some(0xFFFFFFu64)
+    assert try_parse_hex_color("#FFFFFF") == .Some(0xFFFFFFu64)
+    assert try_parse_hex_color("Ff00aA") == .Some(0xFF00AAu64)
+    assert try_parse_hex_color("red") is .None
+    assert try_parse_hex_color("#abc") is .None
+    assert try_parse_hex_color("abc") is .None
+    assert try_parse_hex_color("12345") is .None
+    assert try_parse_hex_color("12g34") is .None
+    assert try_parse_hex_color("12g345") is .None
+    assert try_parse_hex_color("1000000") is .None
+    assert try_parse_hex_color("fffffff") is .None
+    assert try_parse_hex_color("") is .None
+    assert try_parse_hex_color("   ") is .None
+    assert try_parse_hex_color("#") is .None
+    assert try_parse_hex_color("##FF0000") is .None
+    assert try_parse_hex_color("ffffffffffffffff") is .None
+}
+
+test "role-create rejects an invalid colour without a REST call" {
+    let cfg = http.ClientStubConfig.empty()
+    let env = std.sys.EnvMap.from_in(.Exact, [("DISCORD_BOT_TOKEN", "stub")])?
+    provide {
+        http.Client.Stub(move cfg),
+        http.LiteralLookup,
+        std.sys.Clock.Fixed,
+        std.sys.Env.Fixed(move env),
+        std.sys.Stdio.Capture,
+        std.sys.Fs.Empty,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Fixed,
+        std.sys.TlsRoots.Empty,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let code = exec_words(["role-create", "1", "mods", "--color", "red"])
+        assert code == 2u8
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("invalid color (expected RRGGBB or #RRGGBB)")
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
 test "json helpers read fields of a decoded object" {
     let dec: Result<std.json.Value, str> = decode_json("{\"id\":\"123\",\"n\":5,\"b\":true,\"o\":{\"name\":\"x\"},\"list\":[1,2]}")
     let v: std.json.Value = match dec {
