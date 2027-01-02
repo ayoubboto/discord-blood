@@ -3,12 +3,16 @@
  * Release-preparation documentation validation.
  *
  * Usage:
- *   node scripts/release-docs-check.mjs --check [--root DIR] [--json]
+ *   node scripts/release-docs-check.mjs --check [--release-prep] [--root DIR] [--json]
  *   node scripts/release-docs-check.mjs --help
  *
- * The check is read-only and is intended to run in CI during release preparation. It validates:
+ * The check is read-only. Default development mode validates that current-facing docs and the
+ * README badge agree with the documented published baseline from docs/TESTING.md and that source
+ * test declarations are not below that baseline (development branches may carry additional tests).
+ * --release-prep requires source declarations to exactly match the documented counts so stale
+ * release-preparation totals fail. Both modes validate:
  *   - current-facing publication status wording and publication date;
- *   - test totals computed from actual Blood test declarations and README badge reconciliation;
+ *   - documented published baseline totals/badge/docs consistency;
  *   - immediate previous published version references and scaffold/history mapping;
  *   - current API documentation stability/deprecation posture and stale limitation totals;
  *   - release-notes Markdown links (existence and link-text/target version agreement).
@@ -368,10 +372,50 @@ function checkPreviousVersion(root, identity, errors) {
   }
 }
 
-function checkCountsAndBadge(root, identity, errors) {
-  const counts = countTests(root);
-  const { total, pure, native } = counts;
+function formatTestCounts(c) {
+  return `${c.total} total = ${c.pure} pure/offline + ${c.native} strict native`;
+}
+
+function parsePublishedBaselineCounts(root, identity, errors) {
+  const testing = readText(root, 'docs/TESTING.md');
+  if (testing === null) {
+    errors.push('published baseline: missing docs/TESTING.md');
+    return null;
+  }
+  const row = new RegExp(
+    `\\| Published \\\`${escapeRegExp(identity.tag)}\\\` \\| \\*\\*(\\d+)\\*\\* \\| \\*\\*(\\d+)\\*\\* \\| \\*\\*(\\d+)\\*\\* \\|`,
+  ).exec(testing);
+  if (!row) {
+    errors.push(
+      `published baseline: docs/TESTING.md release table row must record Published \`${identity.tag}\` counts (total, pure/offline, strict native)`,
+    );
+    return null;
+  }
+  const baseline = { total: Number(row[1]), pure: Number(row[2]), native: Number(row[3]) };
+  if (baseline.pure + baseline.native !== baseline.total) {
+    errors.push(
+      `published baseline: docs/TESTING.md row for ${identity.tag} has inconsistent totals (${baseline.total} total != ${baseline.pure} pure/offline + ${baseline.native} strict native)`,
+    );
+    return null;
+  }
+  return baseline;
+}
+
+function checkCountsAndBadge(root, identity, baseline, source, releasePrep, errors) {
+  const { total, pure, native } = baseline;
   const { tag, currentNotesRel } = identity;
+
+  if (releasePrep) {
+    if (source.total !== total || source.pure !== pure || source.native !== native) {
+      errors.push(
+        `test totals (release-prep): source declarations ${formatTestCounts(source)} do not match documented counts ${formatTestCounts(baseline)}`,
+      );
+    }
+  } else if (source.total < total || source.pure < pure || source.native < native) {
+    errors.push(
+      `test inventory: source declarations ${formatTestCounts(source)} are below published baseline ${formatTestCounts(baseline)} (baseline tests may have been removed)`,
+    );
+  }
 
   const countDocs = [
     'README.md',
@@ -392,14 +436,16 @@ function checkCountsAndBadge(root, identity, errors) {
       continue;
     }
     if (!text.includes(`${total}/${total}`)) {
-      errors.push(`test totals: ${rel} must state the current unique total ${total}/${total} (source declarations: ${total} total = ${pure} pure/offline + ${native} strict native)`);
+      errors.push(
+        `test totals: ${rel} must state the documented published baseline total ${total}/${total} (documented: ${formatTestCounts(baseline)}; source: ${formatTestCounts(source)})`,
+      );
     }
   }
   const mustShowBreakdown = ['README.md', currentNotesRel, 'docs/TESTING.md'];
   for (const rel of mustShowBreakdown) {
     const text = readText(root, rel) ?? '';
     if (!text.includes(`${pure}/${pure}`) || !text.includes(`${native}/${native}`)) {
-      errors.push(`test totals: ${rel} must state ${pure}/${pure} pure/offline and ${native}/${native} strict native`);
+      errors.push(`test totals: ${rel} must state ${pure}/${pure} pure/offline and ${native}/${native} strict native for the documented baseline`);
     }
   }
   const testing = readText(root, 'docs/TESTING.md') ?? '';
@@ -478,8 +524,6 @@ function checkCountsAndBadge(root, identity, errors) {
   } else if (!versionSvg.includes(`VERSION: ${tag.toUpperCase()}`)) {
     errors.push(`badge reconciliation: ${versionBadge} content must report VERSION: ${tag.toUpperCase()}`);
   }
-
-  return counts;
 }
 
 function extractMarkdownSection(text, heading) {
@@ -514,7 +558,7 @@ function checkApiDocsPosture(root, counts, errors) {
     return;
   }
   if (!limits.includes(`${counts.total}/${counts.total} unique tests`)) {
-    errors.push(`api docs: current limitations must state the current unique total ${counts.total}/${counts.total}`);
+    errors.push(`api docs: current limitations must state the documented published baseline unique total ${counts.total}/${counts.total}`);
   }
   if (!limits.includes(`${counts.pure}/${counts.pure} pure/offline`) || !limits.includes(`${counts.native}/${counts.native} strict native`)) {
     errors.push(
@@ -597,6 +641,7 @@ function checkReleaseNoteLinks(root, identity, errors) {
 export function validateReleaseDocs(root = ROOT, options = {}) {
   const errors = [];
   const warnings = [];
+  const releasePrep = Boolean(options.releasePrep);
   let identity;
   try {
     identity = parseReleaseIdentity(root, options);
@@ -606,8 +651,11 @@ export function validateReleaseDocs(root = ROOT, options = {}) {
 
   const { publishedDate } = checkPublicationStatus(root, identity, errors, warnings);
   checkPreviousVersion(root, identity, errors);
-  const counts = checkCountsAndBadge(root, identity, errors);
-  checkApiDocsPosture(root, counts, errors);
+  const sourceCounts = countTests(root);
+  const baselineCounts = parsePublishedBaselineCounts(root, identity, errors);
+  const documented = baselineCounts ?? sourceCounts;
+  checkCountsAndBadge(root, identity, documented, sourceCounts, releasePrep, errors);
+  checkApiDocsPosture(root, documented, errors);
   checkReleaseNoteLinks(root, identity, errors);
 
   const summary = {
@@ -615,8 +663,11 @@ export function validateReleaseDocs(root = ROOT, options = {}) {
     version: identity.version,
     previousTag: identity.previousTag,
     publishedDate,
-    tests: counts,
-    badge: `offline-tests-${counts.pure}.svg`,
+    tests: documented,
+    sourceTests: sourceCounts,
+    badge: `offline-tests-${documented.pure}.svg`,
+    releasePrep,
+    mode: releasePrep ? 'release-prep' : 'development',
   };
   return { errors, warnings, summary };
 }
@@ -627,11 +678,15 @@ function printHelp() {
       'Release-preparation documentation validator',
       '',
       'Usage:',
-      '  node scripts/release-docs-check.mjs --check [--root DIR] [--json]',
+      '  node scripts/release-docs-check.mjs --check [--release-prep] [--root DIR] [--json]',
       '  node scripts/release-docs-check.mjs --help',
       '',
-      'Detects stale publication status, stale/incorrect test totals, incorrect previous versions,',
-      'API documentation/stability posture drift and incorrect or missing release-note links. Read-only.',
+      'Default development mode validates that the current-facing docs and badge agree with the',
+      'documented published baseline and that source test declarations are not below that baseline.',
+      '--release-prep additionally requires source test declarations to exactly match the documented',
+      'counts (fail on stale release-preparation totals). Also detects stale publication status,',
+      'incorrect previous versions, API documentation/stability posture drift and incorrect or missing',
+      'release-note links. Read-only.',
     ].join('\n'),
   );
 }
@@ -639,6 +694,7 @@ function printHelp() {
 function runCli(argv) {
   let checkFlag = false;
   let json = false;
+  let releasePrep = false;
   let root = ROOT;
   let releaseTag = null;
   let previousTag = null;
@@ -650,6 +706,8 @@ function runCli(argv) {
     }
     if (arg === '--check') {
       checkFlag = true;
+    } else if (arg === '--release-prep') {
+      releasePrep = true;
     } else if (arg === '--json') {
       json = true;
     } else if (arg === '--root') {
@@ -667,7 +725,7 @@ function runCli(argv) {
     printHelp();
     return 2;
   }
-  const result = validateReleaseDocs(root, { releaseTag, previousTag });
+  const result = validateReleaseDocs(root, { releaseTag, previousTag, releasePrep });
   if (json) {
     console.log(JSON.stringify(result, null, 2));
   } else if (result.errors.length > 0) {
@@ -676,7 +734,7 @@ function runCli(argv) {
   } else {
     const s = result.summary;
     console.log(
-      `release-docs-check: ok (${s.tag} published ${s.publishedDate}; ${s.tests.total} unique = ${s.tests.pure} pure/offline + ${s.tests.native} strict native; badge ${s.badge}; previous ${s.previousTag})`,
+      `release-docs-check: ok (${s.tag} published ${s.publishedDate}; documented baseline ${s.tests.total} unique = ${s.tests.pure} pure/offline + ${s.tests.native} strict native; source ${s.sourceTests.total} unique = ${s.sourceTests.pure} pure/offline + ${s.sourceTests.native} strict native; badge ${s.badge}; previous ${s.previousTag}; mode ${s.mode})`,
     );
   }
   return result.errors.length === 0 ? 0 : 1;

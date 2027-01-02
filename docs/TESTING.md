@@ -7,6 +7,8 @@
 | Published `v0.20.0-preview` (baseline) | **1100** | **1078** | **22** | 89 new pure/offline tests over the 1011-test v0.19 baseline; 87 benchmarks preserved |
 | Published `v0.21.0-preview` | **1133** | **1111** | **22** | **33** new pure/offline tests over the 1100-test v0.20 baseline; **0** baseline tests removed; **87** benchmarks preserved; **1133/1133 unique tests passed** = **1111/1111 pure/offline** + **22/22 strict native** |
 
+> **Release documentation validation modes:** `node scripts/release-docs-check.mjs --check` validates development branches against this documented published baseline: docs/badge consistency must match the baseline and source test declarations may exceed it but must not fall below it (no baseline tests removed). Final release preparation uses `node scripts/release-docs-check.mjs --check --release-prep`, which additionally requires source test declarations to exactly match documented counts so stale release-preparation totals fail.
+
 ### Source inventory and accounting
 
 - **Inventory method:** listed the same CI package selectors and reconciled direct `test` declarations on the release tree: **1111 pure/offline + 22 strict native = 1133 unique tests**. The 33 new pure/offline tests cover streaming Ogg boundary repack/seek/cleanup, sample-accurate scheduling/gapless transitions, processing/crossfade paths, metadata extraction, bounded `AudioSourceProvider` handles/custom forwarding, playlists/queue persistence/restore authorization/search/history/shuffle/settings/inactivity/diagnostics, runtime overlap capacity, and release stress/cleanup cycles. No baseline tests were removed.
