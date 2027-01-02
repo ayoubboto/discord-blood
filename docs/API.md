@@ -20,7 +20,7 @@
 - **Session recovery (opt-in):** `SessionCheckpoint`, `session_checkpoint_from_session`, `GatewaySession.apply_checkpoint`, `save_session_checkpoint`/`load_session_checkpoint`/`clear_session_checkpoint` over `StateBackend`; default runs do not require a backend. See [SESSION-RECOVERY.md](SESSION-RECOVERY.md).
 - **Shared-state provider foundation and runtime (opt-in):** `SharedStateProvider`, `SharedStateStore`, `SharedStateProvider.Memory`, role-specific `lease_acquire_coordinator`/`lease_acquire_shard`, lease-gated `identify_configure`/`identify_refresh`/`identify_reserve`, coordinator-fenced `rolling_restart_issue`, `RunControl` lease-loss bits, `GatewaySession.invalidate_local_session`, `SharedRuntimeConfig`, `SharedShardOwnership`, `SharedRollingCoordinatorState`, `RollingIssuanceGate.{Local,Shared}`, `SharedRuntimeReport`, `Client.run_shards_shared_state_controlled_with_transport` and `Client.run_shards_rolling_restart_shared_state_with_transport`. Reference providers are single-process in-memory simulations; shared runtime covers the pure/non-effectful supervisor/rolling path and still uses local `StartGate` for Gateway IDENTIFY permits. See [SHARED-STATE-FOUNDATION.md](SHARED-STATE-FOUNDATION.md) and [SHARED-STATE-RUNTIME.md](SHARED-STATE-RUNTIME.md).
 - **Shared rate-limit foundation (opt-in):** `RateLimitProvider`, `SharedRateLimitStore`, `RateLimitProvider.Memory`, `RateLimits.Provider`, `RateReservation.provider_failed` and `shared_rate_limit_acquire`. Existing `RateLimits.Local`/`RateLimits.Shared` and `RateBook` semantics are unchanged; reference store is single-process only. See [SHARED-RATE-LIMITS.md](SHARED-RATE-LIMITS.md).
-- **Compatibility and limits:** default single-process entry points remain source-compatible; `RateReservation.provider_failed` and new report/config fields are additive with defaults. Shared-state/rate-limit providers do not supply cross-process infrastructure; effectful shared runtime coordination is deferred; shutdown is cooperative and bounded; full `X-RateLimit-Scope` book behavior and per-webhook-ID route keys remain deferred. Existing v0.19 HTTP interactions, Webhook Events, OAuth2, role connections, pagination and error APIs below remain preserved.
+- **Compatibility and limits:** default single-process entry points remain source-compatible; `RateReservation.provider_failed` and new report/config fields are additive with defaults. Shared-state/rate-limit providers do not supply cross-process infrastructure; effectful shared runtime coordination is deferred; shutdown is cooperative and bounded. v0.22 core development PRs add full `X-RateLimit-Scope` book behavior and per-webhook-ID route keys, the Gateway opcode-8 all-members guard and OAuth2 local scope/lifecycle/token-store helpers (not part of the published `v0.21.0-preview` tag until separately released). Existing v0.19 HTTP interactions, Webhook Events, OAuth2, role connections, pagination and error APIs below remain preserved.
 
 ## HTTP interactions (v0.19.0-preview feature, preserved; additive)
 
@@ -406,7 +406,7 @@ See [MUSIC.md](MUSIC.md) for the full music API, commands, queue semantics, pane
 All additions are additive and source-compatible. `CommandPolicy.defer_ephemeral` and `ComponentRoute.defer_ephemeral` request private deferred acknowledgements without changing the `AckStrategy` enum. See [release-notes-0.16.0-preview.md](release-notes-0.16.0-preview.md), [LIVE-VERIFICATION-0.16.0.md](LIVE-VERIFICATION-0.16.0.md) and [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md).
 
 - **REST path consistency:** `valid_rest_path` applies `..`/`//` and percent-encoded traversal/separator checks only to the path component; legitimate encoded query parameters (`...`, `%2F`, `%2E`, `%25`) remain accepted. `%00` remains rejected everywhere.
-- **Command-permission scope clarity:** `Rest.guild_command_permissions`/`command_permissions` read guild command permissions; `Rest.edit_command_permissions` PUT requires a caller-supplied Bearer token and documents `applications.commands.permissions.update`. At the v0.16.0 checkpoint OAuth2 authorization flows, token acquisition/refresh and local scope verification were not implemented; the published v0.19.0-preview release adds the OAuth2 framework (authorization URL/PKCE, code exchange, refresh, client credentials, revocation, callback validation and `/oauth2/@me` / `/oauth2/applications/@me` helpers), while per-request local scope verification remains absent. The batch edit endpoint is disabled by Discord and not implemented.
+- **Command-permission scope clarity:** `Rest.guild_command_permissions`/`command_permissions` read guild command permissions; `Rest.edit_command_permissions` PUT requires a caller-supplied Bearer token and documents `applications.commands.permissions.update`. At the v0.16.0 checkpoint OAuth2 authorization flows, token acquisition/refresh and local scope verification were not implemented; the published v0.19.0-preview release adds the OAuth2 framework (authorization URL/PKCE, code exchange, refresh, client credentials, revocation, callback validation and `/oauth2/@me` / `/oauth2/applications/@me` helpers), and v0.22 core development adds local per-request scope/refresh guards, refresh scope-sufficiency checks and bounded `StateBackend` token-store/lifecycle helpers (see [OAUTH2.md](OAUTH2.md)). The batch edit endpoint is disabled by Discord and not implemented.
 - **M7-A/M7-B tests/benchmarks:** 729 M7-A tests preserved + 7 M7-B privacy/reply regressions (**736** total) and all 57 benchmarks preserved. Final baseline remains `docs/performance-baseline-0.16.0-m6.json` (no performance change claimed).
 
 ## 0.16.0 M6 additions (in v0.16.0-preview)
@@ -528,7 +528,7 @@ All additions are additive; existing public APIs and the 635 M5 baseline tests a
 - **Async logging accounting:** `LogControl` gained default `attempted()`, `filtered()`, `enqueued()`, `in_flight()`, `rejected()` and `failed()` counters. `Log.AsyncFile` implements all of them; `Log.File`/`Log.Stdio` implement `attempted()`, `filtered()` and `failed()` (async-only counters return 0). General identity: `attempted == filtered + written + rejected + failed + queued + in_flight`; `dropped == rejected + failed`; `enqueued == written + failed + queued + in_flight`. `rejected` counts pre-enqueue drops (invalid config, oversized record, closed logger or full queue); `failed` counts post-enqueue write/rotation failures. Queue-overload behavior: when the bounded queue is full, `emit` increments `rejected` and `dropped`, does not block and does not set `last_error`; the record is not enqueued. The async worker now merges per-record deltas into shared counters instead of publishing a stale local snapshot, so concurrent `emit` drops and errors are preserved.
 - **Standalone bot M6 composition:** the separate standalone bot project composes `http.Client.Reactor` + `HttpPoolMetrics.Reactor`, `StateBackend.Journal`, `Log.AsyncFile` with a forked worker and shutdown/join, and `RateLimits.Shared` together in its live path. Its configuration adds `BOT_LOG_ASYNC_QUEUE_CAPACITY` (1..=65536, default 1024) and `log_file_config`/`state_backend_config` helpers. The SDK remains general-purpose; no bot-specific APIs were added.
 - **Sharding and coordination boundaries:** the supervisor accepts at most 64 shards (`ShardSupervisorConfig.max_shards` 1..=64); discovery rejects counts outside that bound and explicit counts below Discord's recommendation. Background scheduling and background workers run only on shard zero; reminders and scheduled tasks remain shard-zero-only. All coordination is single-process only: separate processes have independent IDENTIFY gates, rate-limit books, presence pacing and scheduler state, with no cross-process lock, leader election, shared IDENTIFY budget or exactly-once scheduled-job guarantee. Persistent scheduler state may duplicate jobs across processes; manual shard processes must coordinate IDENTIFY externally.
-- **M6 limitations:** POSIX mode tightening is a no-op on Windows; no cross-process state/log lock is provided; no audited TLS/crypto, HTTP interaction signature verification or voice/DAVE support is claimed at the v0.16.0 checkpoint. Per-command guild application-command permission REST endpoints (`Rest.guild_command_permissions`, `Rest.command_permissions`, `Rest.edit_command_permissions`) are implemented and offline-tested; the PUT requires a caller-supplied Bearer token with documented `applications.commands.permissions.update` scope. At that checkpoint OAuth2 authorization flows, token acquisition/refresh and local scope verification were not implemented; the published v0.19.0-preview release adds the OAuth2 framework (including callback validation and `/oauth2/@me` helpers) and verified inbound HTTP interactions/Webhook Events, while per-request local scope verification remains absent; the batch edit-permissions endpoint is disabled by Discord and not implemented. No authenticated live verification or publication was performed for v0.15.0-preview.
+- **M6 limitations:** POSIX mode tightening is a no-op on Windows; no cross-process state/log lock is provided; no audited TLS/crypto, HTTP interaction signature verification or voice/DAVE support is claimed at the v0.16.0 checkpoint. Per-command guild application-command permission REST endpoints (`Rest.guild_command_permissions`, `Rest.command_permissions`, `Rest.edit_command_permissions`) are implemented and offline-tested; the PUT requires a caller-supplied Bearer token with documented `applications.commands.permissions.update` scope. At that checkpoint OAuth2 authorization flows, token acquisition/refresh and local scope verification were not implemented; the published v0.19.0-preview release adds the OAuth2 framework (including callback validation and `/oauth2/@me` helpers) and verified inbound HTTP interactions/Webhook Events, and v0.22 core development adds local per-request scope/refresh guards and bounded token-store/lifecycle helpers (see [OAUTH2.md](OAUTH2.md)); the batch edit-permissions endpoint is disabled by Discord and not implemented. No authenticated live verification or publication was performed for v0.15.0-preview.
 
 ## 0.15.0 M5 additions
 
@@ -1386,35 +1386,107 @@ Use a private test guild. Confirm a private Verify acknowledgement without roles
 
 References: [Gateway](https://docs.discord.com/developers/events/gateway), [interactions](https://docs.discord.com/developers/interactions/receiving-and-responding), [application commands](https://docs.discord.com/developers/interactions/application-commands), [messages](https://docs.discord.com/developers/resources/message).
 
-## Implemented and known limitations
+## Public API stability and deprecation policy
 
-Implemented and covered by offline tests: REST calls with typed errors (`Rest.checked`, `transport_stage`
-stage labels), REST rate-limit retry with a 30 s ceiling and a nowait path for the Gateway loop,
-interaction acknowledgement and deferred-edit workers with bounded FIFO queues, Gateway
-heartbeat/identify/resume payloads with a missing-ACK guard, session-start planning
-(`SessionStartLimit`, `session_start_plan`), typed models (guild, channel with overwrites, member,
-role, message, permissions and role hierarchy), structured bounded errors (`FieldError`,
-`parse_api_error_body`, `Rest.checked_json`), cursor pagination (`Channel.history`,
-`Page.next_before`, `CursorPage` and the 0.16.0 M1 page helpers), collectors with cancel/complete/sweep, display-name stream cache with a
-`rest_epoch` bridge to the REST cache (`READY`, new messages, reactions, member joins and the
-structural events bump it; the clear is local and happens only when `Rest.sync_epoch` sees a changed
-epoch), slash/autocomplete builders and subcommands, and purge
-planning.
+The public API is the set of public (`pub`) declarations exported by `apps/bdiscord` under the
+`bdiscord` namespace. Private helpers, module layout, internal test names, benchmark harnesses,
+repository tooling and generated/historical records are not part of the public API. Optional
+packages (`bdiscord_voice`, `bdiscord_voice_dave`, `bdiscord_voice_opus`,
+`bdiscord_voice_ffmpeg` and other optional packages) are versioned and documented separately and
+keep their optional-provider isolation from core `bdiscord`.
 
-Known limitations:
+### Stability tiers
 
-- No live Discord credentials are used in the test suite: Gateway sessions, command registration
-  and moderation actions are covered by offline fixtures and HTTP stubs only.
-- The Gateway loop is exercised through the injectable `GatewayTransport` service and deterministic scripted transports; worker functions are also covered by offline tests.
-- The automatic launcher and M5 supervisor coordinate one process. They report aggregate success after all workers finish. Cross-process shard coordination (shared IDENTIFY budget, rate-limit books, presence pacing or scheduler leadership) is not provided; separate processes must coordinate externally. Live multi-shard operation remains unverified.
-- `Rest.sync_epoch` requires the caller to pass the stream epoch; collectors release their retained
-  data on `StreamState.sweep` but keep their entry.
-- `pkg/tls` is unaudited.
-- The WebSocket close handshake is unverified: `http.WsConn.close` returns no status, so a graceful run records only that a 1000 close frame was requested.
-- The current suite passes **736/736** native tests on Windows x86-64 (all 729 M7-A tests preserved + 7 M7-B privacy/reply tests). Discord text limits count Unicode characters; explicit byte budgets (`TextForm`/`Event.required_text` input, upload filenames, URLs and truncation) remain bytes.
-- The 0.16.0 M3/M3.1 checkpoint adds typed application command CRUD and permissions, Bearer-token REST auth, hardened read-only-by-default safe deployment with explicit write/prune/bulk-replace opt-ins, interaction metadata/resolved data, autocomplete/deferred/follow-up/modal helpers and modern Components V2 builders/validation. It does not implement the batch edit command permissions endpoint (disabled by Discord), OAuth2 role connections, guild widget PNG, outgoing webhook events, Create Channel Invite `target_users_file` multipart, authenticated live operations or publication. Bearer scopes are documented constants but not verified locally; concurrent command registration is not prevented; component validation is structural only.
-- The 0.16.0 M5.2/M6 checkpoint adds opt-in `@derive(bdiscord.Command)` declarations, runtime enforcement of declared choices/length/numeric bounds, explicit duplicate module rejection and M6 log/CLI/REST-path hardening. Context-menu/entry-point derivation and nested attribute-list syntax are not implemented; `Mentionable` options and typed autocomplete registration are additive (inline attribute callback generation is deferred because Blood 0.0.30 rejects function-valued `attrs:` fields). Linux/macOS verification remains unavailable and no independent security audit or audited TLS/crypto is claimed. See [SECURITY.md](../SECURITY.md) and [THREAT-MODEL.md](THREAT-MODEL.md).
-- v0.15.0-preview is published after offline and focused live verification: the measured live REST median latency reduction was 29.7% (v0.14.0 median 276.5 ms vs v0.15.0 median 194.5 ms, n=40 each), while the 500 ms p95 target is not claimed achieved. No audited TLS/crypto, HTTP interaction signature verification or voice/DAVE support is claimed. Linux offline verification was not possible in this environment; live Linux networking remains unverified.
+- **Core additive API (source-compatible):** REST, Gateway, models, commands/interactions,
+  Components V2, policies/checks/middleware, bounded error diagnostics, pagination, state and rate
+  limiting, runtime observability and the OAuth2 framework keep their public names, signatures,
+  default behaviors and documented diagnostics keys. New public struct fields carry defaults so
+  existing struct literals remain source-compatible; new diagnostics keys are additive and
+  existing keys are not removed or renamed.
+- **Preview additions in published pre-releases:** features introduced in a published
+  `v0.x.0-preview` release are covered by the compatibility contract in
+  [COMPATIBILITY.md](COMPATIBILITY.md). Behavior changes and limits are recorded in release notes
+  and migration guidance before or with the change; existing pre-release APIs are not silently
+  removed or renamed.
+- **Optional packages/providers:** voice, audio, music and native provider APIs remain separate
+  optional packages. Native libraries stay isolated behind provider seams; no native provider
+  becomes a mandatory core dependency.
+- **Internal implementation:** `priv` declarations, source file layout, test helper names,
+  benchmark definitions and historical evidence are implementation details, not API promises.
+
+### Deprecation policy
+
+- Prefer additive replacements and explicit migration guidance over removal. Do not remove,
+  rename or narrow existing public functions, structs, fields, constants or enum variants without
+  a documented deprecation/migration note; security fixes that must fail closed are called out in
+  release notes and migration docs.
+- Keep legacy enum variants and struct literals source-compatible where the language allows;
+  defaulted fields, additive accessors and additive diagnostics keys are the standard extension
+  mechanism. Never delete baseline tests to accommodate a change.
+- Deprecated symbols remain available for at least one published pre-release cycle with their
+  replacement documented, unless an immediate security correction is separately approved and
+  documented. Published tags, release notes, checksums and assets are immutable; corrections are
+  delivered through new commits/releases rather than history rewrites.
+- The public API freeze audit records the current tiers and policy here; future API review must
+  check additive/source compatibility, defaulted fields, diagnostic-key stability and optional
+  provider isolation. No existing public symbol is removed or renamed by this audit.
+
+## Current status and known limitations
+
+The published `v0.21.0-preview` pre-release (2027-01-02, Blood 0.0.30) baseline suite passes
+**1133/1133 unique tests** (**1111/1111 pure/offline** + **22/22 strict native**) on Windows
+x86-64 with 38-package check/lint (0 findings) and 87/87 benchmark availability. v0.22 core
+development PRs add `X-RateLimit-Scope` book behavior and per-webhook-ID route keys, the Gateway
+opcode-8 all-members guard, OAuth2 local request-scope/refresh/token-store helpers and this API
+documentation/freeze audit; those development additions are not part of the published
+`v0.21.0-preview` tag until separately released.
+
+Implemented capabilities include typed REST errors and retries, atomic rate-limit reservations and
+shared in-process books, Gateway heartbeat/identify/resume/event/cache coverage, interaction and
+deferred-edit workers, typed models, structured bounded errors, cursor pagination and collectors,
+commands/autocomplete/policies, Components V2/modals, inbound HTTP interactions and signed
+Webhook Events, the separate OAuth2 framework with role-connection metadata, widget PNG
+`BinaryReply`, invite `target_users_file` multipart, bounded state backends, and the optional
+voice/audio/music stack. Earlier revisions of this section listed OAuth2 role connections, guild
+widget PNG, inbound Webhook Events and `target_users_file` as unimplemented; those were delivered
+in `v0.19.0-preview` and remain preserved.
+
+Known limitations at the current baseline:
+
+- No live Discord credentials are used in the test suite: Gateway sessions, command registration,
+  OAuth2 flows and moderation/voice actions are covered by offline fixtures, deterministic stubs
+  and preserved historical live records only. No live Discord or OAuth2 operation was performed
+  under Blood 0.0.29 or Blood 0.0.30.
+- The automatic launcher and supervisor coordinate one process. Cross-process shard
+  coordination, shared IDENTIFY budgets, rate-limit books, presence pacing and scheduler
+  leadership are not provided by core; reference shared-state/rate-limit providers are
+  single-process only. Live multi-shard operation remains unverified.
+- Gateway compression remains unsupported because `http.WsConn` exposes no compression
+  negotiation; effectful shared runtime coordination remains deferred; shutdown is cooperative and
+  bounded rather than forcibly preemptive.
+- `Rest.sync_epoch` requires the caller to pass the stream epoch; collectors release retained data
+  on `StreamState.sweep` but keep their entry.
+- `pkg/tls` is unaudited; no independent security audit or audited TLS/crypto is claimed. The
+  WebSocket close handshake is unverified: `http.WsConn.close` returns no status, so a graceful
+  run records only that a 1000 close frame was requested.
+- Discord text limits count Unicode characters; explicit byte budgets (`TextForm`/
+  `Event.required_text` input, upload filenames, URLs and truncation) remain bytes.
+- The batch edit command-permissions endpoint is disabled by Discord and not implemented; the
+  deprecated `PATCH /guilds/{guild.id}/members/@me/nick` endpoint is deferred in favor of Modify
+  Current Member; Social SDK Application Identity Profile and Lobby resources are deferred/out of
+  scope for the v1.0 bot SDK.
+- Component validation is structural and does not replace server-side authorization/content
+  validation; concurrent command registration is not prevented (Discord registration is an
+  upsert); Linux/macOS and hosted GitHub Actions remain unverified, with GitHub Actions currently
+  blocked by the repository billing restriction.
+- Blood 0.0.30 rejects function-valued `attrs:` fields, so inline derived autocomplete callback
+  generation remains unsupported; callbacks are supplied through explicit typed registration.
+  Broader live controls, native-provider live verification and optional-package deferred work
+  remain tracked in [V1-BACKLOG.md](V1-BACKLOG.md), [COMPATIBILITY.md](COMPATIBILITY.md) and the
+  preserved release/history records.
+
+Historical checkpoint limitations for v0.15/v0.16 and earlier are superseded and remain in the
+historical sections above and in the preserved release notes; they are not current limitations.
 
 ## Historical verification records
 

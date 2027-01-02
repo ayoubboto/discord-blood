@@ -118,6 +118,35 @@ test('detects incorrect previous published versions', (t) => {
   assert.ok(result.errors.some((error) => /previous versions: apps\/bdiscord\/scaffold\.blood must map historical tag v0\.20\.0-preview/i.test(error)));
 });
 
+test('detects stale API current-limitations totals and deferred-feature claims', (t) => {
+  const root = createFixture(t);
+  replaceIn(
+    root,
+    'docs/API.md',
+    'The published `v0.21.0-preview` pre-release (2027-01-02, Blood 0.0.30) baseline suite passes',
+    'The current suite passes **736/736** for the published `v0.21.0-preview` baseline',
+  );
+  replaceIn(
+    root,
+    'docs/API.md',
+    'Component validation is structural and does not replace server-side',
+    'It does not implement OAuth2 role connections, guild widget PNG, outgoing webhook events or target_users_file multipart; component validation is structural and does not replace server-side',
+  );
+  const result = validateReleaseDocs(root);
+  assert.ok(result.errors.length > 0);
+  assert.ok(result.errors.some((error) => /api docs: stale current-suite total 736\/736/i.test(error)));
+  assert.ok(result.errors.some((error) => /api docs: stale v0\.16-era 736\/736/i.test(error)));
+  assert.ok(result.errors.some((error) => /api docs: current limitations still claim deferred\/unimplemented feature/i.test(error)));
+});
+
+test('detects missing API stability and deprecation posture', (t) => {
+  const root = createFixture(t);
+  replaceIn(root, 'docs/API.md', '## Public API stability and deprecation policy', '## API notes');
+  const result = validateReleaseDocs(root);
+  assert.ok(result.errors.length > 0);
+  assert.ok(result.errors.some((error) => /api docs: docs\/API\.md must include "## Public API stability and deprecation policy"/i.test(error)));
+});
+
 test('detects incorrect and missing release-note links', (t) => {
   const root = createFixture(t);
   replaceIn(

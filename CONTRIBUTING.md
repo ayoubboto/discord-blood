@@ -98,7 +98,7 @@ Use the [pull request template](.github/PULL_REQUEST_TEMPLATE.md) and check that
 
 Release preparation is a separate, reviewed step:
 
-1. Update versions, `CHANGELOG.md`, release notes and current-facing documentation. For Blood compiler version bumps, regenerate/check the README compiler badge with `node scripts/blood-badge.mjs` (CI runs `--check`). Run `node scripts/release-docs-check.mjs --check` and `node --test scripts/release-docs-check.test.mjs` to verify publication-status wording, test totals/badge reconciliation, previous-version references and release-note links.
+1. Update versions, `CHANGELOG.md`, release notes and current-facing documentation. For Blood compiler version bumps, regenerate/check the README compiler badge with `node scripts/blood-badge.mjs` (CI runs `--check`). Run `node scripts/release-docs-check.mjs --check` and `node --test scripts/release-docs-check.test.mjs` to verify publication-status wording, test totals/badge reconciliation, previous-version references, current API stability/deprecation posture and stale API limitation claims, and release-note links.
 2. Run check, lint, the full native test suite, builds and documentation checks.
 3. Prepare source and platform archives, `PACKAGE-README.txt` and `SHA256SUMS`. Public source archives can be generated with `pwsh tools/package-public.ps1` (which enforces `.releaseignore`) or `git archive` (which honors `.gitattributes export-ignore`). Private development records and internal live tooling must remain outside the public repository, not merely excluded from archives.
 4. Verify fresh extraction, checksums, binaries, archive contents and credential hygiene.
