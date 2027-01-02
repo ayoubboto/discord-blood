@@ -10,6 +10,8 @@ pub const SHARED_LEASE_MAX_OWNER_BYTES: u64 = 128u64;
 /// reclaimed before a new distinct lease is admitted.
 pub const SHARED_LEASE_MAX_RECORDS: u64 = 256u64;
 pub const SHARED_IDENTIFY_COOLDOWN_MS: u64 = 5_100u64;
+pub const SHARED_LEASE_ROLE_COORDINATOR: str = "coordinator";
+pub const SHARED_LEASE_ROLE_SHARD: str = "shard";
 pub const SHARED_STATE_MAX_ENTRIES: u64 = 256u64;
 pub const SHARED_STATE_MAX_KEY_BYTES: u64 = 128u64;
 pub const SHARED_STATE_MAX_VALUE_BYTES: u64 = 16_384u64;
@@ -33,6 +35,9 @@ pub struct LeaseView {
     pub owner: str = "",
     pub fence: u64 = 0u64,
     pub expires_ms: u64 = 0u64,
+    pub role: str = "",
+    pub shard_id: u64 = 0u64,
+    pub shard_count: u64 = 0u64,
 }
 
 @derive(std.Eq, std.Show)
@@ -95,6 +100,9 @@ priv struct SharedLeaseRecord {
     pub owner: str = "",
     pub fence: u64 = 0u64,
     pub expires_ms: u64 = 0u64,
+    pub role: str = "",
+    pub shard_id: u64 = 0u64,
+    pub shard_count: u64 = 0u64,
 }
 
 priv struct SharedIdentifyRecord {
@@ -127,6 +135,9 @@ priv struct SharedStateData {
     pub lease_stale_rejected: u64 = 0u64,
     pub identify_reserved: u64 = 0u64,
     pub identify_denied: u64 = 0u64,
+    pub identify_configured: u64 = 0u64,
+    pub identify_refreshed: u64 = 0u64,
+    pub identify_control_denied: u64 = 0u64,
     pub kv_puts: u64 = 0u64,
     pub kv_conflicts: u64 = 0u64,
 }
@@ -189,7 +200,11 @@ priv fn ss_lease_prune_expired(mut d: SharedStateData, now_ms: u64) -> u64 {
     removed
 }
 
-pub fn SharedStateStore.lease_acquire(s: SharedStateStore, name: str, owner: str, ttl_ms: u64, now_ms: u64) -> LeaseGrant {
+priv fn ss_shard_lease_name(shard_id: u64) -> str {
+    "shard:${shard_id}"
+}
+
+priv fn ss_lease_acquire_role(s: SharedStateStore, name: str, owner: str, role: str, shard_id: u64, shard_count: u64, ttl_ms: u64, now_ms: u64) -> LeaseGrant {
     if !ss_valid_name(name) || !ss_valid_owner(owner) || ttl_ms == 0u64 || ttl_ms > 3_600_000u64 {
         return LeaseGrant { acquired: false, reason: "invalid_lease" }
     }
@@ -202,10 +217,7 @@ pub fn SharedStateStore.lease_acquire(s: SharedStateStore, name: str, owner: str
             let rec = d.leases[idx].clone()
             if rec.expires_ms > now_ms {
                 d.lease_denied += 1u64
-                if rec.owner != owner || rec.fence == 0u64 {
-                    // Existing live owner keeps its lease; do not disclose another owner's token.
-                    return LeaseGrant { acquired: false, fence: rec.fence, expires_ms: rec.expires_ms, reason: "held" }
-                }
+                // Existing live owner keeps its lease; do not disclose another owner's token.
                 return LeaseGrant { acquired: false, fence: rec.fence, expires_ms: rec.expires_ms, reason: "held" }
             }
             d.lease_stale_rejected += 1u64
@@ -219,14 +231,37 @@ pub fn SharedStateStore.lease_acquire(s: SharedStateStore, name: str, owner: str
         let fence = d.next_fence
         d.next_fence += 1u64
         let expires = ss_expiry(now_ms, ttl_ms)
+        let rec = SharedLeaseRecord { name: name.clone(), owner: owner.clone(), fence: fence, expires_ms: expires, role: role.clone(), shard_id: shard_id, shard_count: shard_count }
         if existing is .Some(idx) {
-            d.leases[idx] = SharedLeaseRecord { name: name.clone(), owner: owner.clone(), fence: fence, expires_ms: expires }
+            d.leases[idx] = rec
         } else {
-            d.leases.push(SharedLeaseRecord { name: name.clone(), owner: owner.clone(), fence: fence, expires_ms: expires })
+            d.leases.push(rec)
         }
         d.lease_acquired += 1u64
         LeaseGrant { acquired: true, name: name.clone(), owner: owner.clone(), fence: fence, expires_ms: expires, reason: "acquired" }
     })
+}
+
+/// Generic untyped lease, used for scheduler leadership and generic test/coordination state.
+/// Typed coordinator and shard-ownership leases must use the role-specific acquisitions below.
+pub fn SharedStateStore.lease_acquire(s: SharedStateStore, name: str, owner: str, ttl_ms: u64, now_ms: u64) -> LeaseGrant {
+    ss_lease_acquire_role(s, name, owner, "", 0u64, 0u64, ttl_ms, now_ms)
+}
+
+/// Acquires an explicitly coordinator-role lease required by IDENTIFY configure/refresh and
+/// rolling-restart issuance operations.
+pub fn SharedStateStore.lease_acquire_coordinator(s: SharedStateStore, name: str, owner: str, ttl_ms: u64, now_ms: u64) -> LeaseGrant {
+    ss_lease_acquire_role(s, name, owner, SHARED_LEASE_ROLE_COORDINATOR, 0u64, 0u64, ttl_ms, now_ms)
+}
+
+/// Acquires a shard-role ownership lease bound to `(shard_id, shard_count)`. The reserved name is
+/// `shard:<shard_id>`; IDENTIFY reservations require a matching role and shard assignment.
+pub fn SharedStateStore.lease_acquire_shard(s: SharedStateStore, shard_id: u64, shard_count: u64, owner: str, ttl_ms: u64, now_ms: u64) -> LeaseGrant {
+    if shard_count == 0u64 || shard_count > 64u64 || shard_id >= shard_count {
+        return LeaseGrant { acquired: false, reason: "invalid_shard" }
+    }
+    let name = ss_shard_lease_name(shard_id)
+    ss_lease_acquire_role(s, name, owner, SHARED_LEASE_ROLE_SHARD, shard_id, shard_count, ttl_ms, now_ms)
 }
 
 pub fn SharedStateStore.lease_renew(s: SharedStateStore, name: str, owner: str, fence: u64, ttl_ms: u64, now_ms: u64) -> LeaseGrant {
@@ -284,7 +319,7 @@ pub fn SharedStateStore.lease_view(s: SharedStateStore, name: str, now_ms: u64) 
         let .Some(idx) = ss_lease_index(d, name) else { return .None }
         let rec = d.leases[idx].clone()
         if rec.expires_ms <= now_ms { return .None }
-        .Some(LeaseView { name: rec.name, owner: rec.owner, fence: rec.fence, expires_ms: rec.expires_ms })
+        .Some(LeaseView { name: rec.name, owner: rec.owner, fence: rec.fence, expires_ms: rec.expires_ms, role: rec.role, shard_id: rec.shard_id, shard_count: rec.shard_count })
     })
 }
 
@@ -302,8 +337,25 @@ priv fn ss_normalize_concurrency(v: u64) -> u64 {
     if v == 0u64 { 1u64 } else if v > 64u64 { 64u64 } else { v }
 }
 
+priv fn ss_identify_control_lease_live(d: SharedStateData, lease_name: str, owner: str, fence: u64, now_ms: u64) -> bool {
+    if !ss_valid_name(lease_name) || !ss_valid_owner(owner) || fence == 0u64 { return false }
+    let .Some(idx) = ss_lease_index(d, lease_name) else { return false }
+    let rec = d.leases[idx].clone()
+    rec.role == SHARED_LEASE_ROLE_COORDINATOR && rec.owner == owner && rec.fence == fence && rec.expires_ms > now_ms
+}
+
+/// Configures the shared IDENTIFY budget under a live coordinator-role lease. The caller must
+/// present a coordinator-role lease's current owner and fencing token plus the exact expected
+/// budget generation (0 for the initial configuration when no budget exists). Generic and shard
+/// leases are rejected. Faults, invalid inputs, stale generations, missing/stale/expired
+/// leases, cross-role leases and duplicate ownership attempts fail closed without mutating the
+/// budget, slots, generation or capacity.
 pub fn SharedStateStore.identify_configure(
     s: SharedStateStore,
+    lease_name: str,
+    owner: str,
+    fence: u64,
+    expected_generation: u64,
     shard_count: u64,
     max_concurrency: u64,
     remaining: u64,
@@ -311,11 +363,12 @@ pub fn SharedStateStore.identify_configure(
     now_ms: u64,
 ) -> IdentifyBudgetView {
     std.sync.Shared.with_mutex<SharedStateData, IdentifyBudgetView>(s.state, |mut d: SharedStateData| -> IdentifyBudgetView {
-        if d.fault.len() > 0u64 {
-            return IdentifyBudgetView { generation: d.identify.generation, remaining: d.identify.remaining, max_concurrency: d.identify.max_concurrency, configured: d.identify.active }
-        }
-        if shard_count == 0u64 || shard_count > 64u64 || remaining > 1_000_000u64 || reset_after_ms > 86_400_000u64 {
-            return IdentifyBudgetView { generation: d.identify.generation, remaining: d.identify.remaining, max_concurrency: d.identify.max_concurrency, configured: d.identify.active }
+        if d.fault.len() > 0u64 ||
+            !ss_identify_control_lease_live(d, lease_name, owner, fence, now_ms) ||
+            expected_generation != d.identify.generation ||
+            shard_count == 0u64 || shard_count > 64u64 || remaining > 1_000_000u64 || reset_after_ms > 86_400_000u64 {
+            if d.fault.len() == 0u64 { d.identify_control_denied += 1u64 }
+            return ss_identify_view(d.identify, now_ms)
         }
         let width = ss_normalize_concurrency(max_concurrency)
         let slots: Vec<u64> = []
@@ -331,6 +384,7 @@ pub fn SharedStateStore.identify_configure(
             generation: gen,
             slots: slots,
         }
+        d.identify_configured += 1u64
         ss_identify_view(d.identify, now_ms)
     })
 }
@@ -365,35 +419,49 @@ pub fn SharedStateStore.identify_view(s: SharedStateStore, now_ms: u64) -> Ident
     })
 }
 
-/// Applies a discovery-budget refresh with exact generation matching. A successful refresh
-/// increments the discovery/configuration generation; reservations do not change it.
+/// Applies a discovery-budget refresh under a live coordinator-role lease with exact generation
+/// matching. A successful refresh increments the discovery/configuration generation;
+/// reservations do not change it. Faults, missing/stale/expired/cross-role leases, stale
+/// generations and invalid bounds fail closed without changing budget, slots or generation.
 pub fn SharedStateStore.identify_refresh(
     s: SharedStateStore,
+    lease_name: str,
+    owner: str,
+    fence: u64,
     remaining: u64,
     reset_after_ms: u64,
     expected_generation: u64,
     now_ms: u64,
 ) -> bool {
     std.sync.Shared.with_mutex<SharedStateData, bool>(s.state, |mut d: SharedStateData| -> bool {
-        if d.fault.len() > 0u64 || !d.identify.active { return false }
-        if remaining > 1_000_000u64 || reset_after_ms > 86_400_000u64 { return false }
-        if expected_generation != d.identify.generation { return false }
+        if d.fault.len() > 0u64 ||
+            !d.identify.active ||
+            !ss_identify_control_lease_live(d, lease_name, owner, fence, now_ms) ||
+            remaining > 1_000_000u64 || reset_after_ms > 86_400_000u64 ||
+            expected_generation != d.identify.generation {
+            if d.fault.len() == 0u64 && d.identify.active { d.identify_control_denied += 1u64 }
+            return false
+        }
         d.identify.remaining = remaining
         d.identify.reset_after_ms = reset_after_ms
         d.identify.reset_at_ms = if reset_after_ms > 0u64 { ss_expiry(now_ms, reset_after_ms) } else { 0u64 }
         d.identify.generation += 1u64
+        d.identify_refreshed += 1u64
         true
     })
 }
 
 /// Reserves one IDENTIFY session-start permit for `shard_index`. The caller must present the
-/// live ownership lease `(lease_name, owner, fence)` whose owner/fence match the current lease.
-/// Missing, stale, expired or invalid-shard callers are rejected without consuming budget or
-/// changing the budget generation. `expected_generation` must exactly match the current
-/// discovery/configuration generation (0 is never a wildcard); successful reservations do not
-/// increment generation. When remaining reaches zero the budget stays exhausted until
-/// `identify_refresh` succeeds with the exact current generation; passing `reset_at_ms` alone
-/// does not automatically reset remaining.
+/// live shard-role ownership lease `(lease_name, owner, fence)` whose owner/fence match the
+/// current lease and whose recorded assignment matches `(shard_index, shard_count)`. Coordinator
+/// and generic leases are rejected as `wrong_role`; another shard's lease or a lease acquired
+/// for a different shard count is rejected as `wrong_shard`. Missing, stale, expired or
+/// invalid-shard callers are rejected without consuming budget or changing the budget
+/// generation. `expected_generation` must exactly match the current discovery/configuration
+/// generation (0 is never a wildcard); successful reservations do not increment generation.
+/// When remaining reaches zero the budget stays exhausted until `identify_refresh` succeeds
+/// with the exact current generation; passing `reset_at_ms` alone does not automatically reset
+/// remaining.
 pub fn SharedStateStore.identify_reserve(
     s: SharedStateStore,
     lease_name: str,
@@ -432,6 +500,14 @@ pub fn SharedStateStore.identify_reserve(
         if shard_index >= d.identify.shard_count {
             d.identify_denied += 1u64
             return IdentifyPermit { granted: false, shard_index: shard_index, generation: d.identify.generation, reason: "invalid_shard" }
+        }
+        if lease_rec.role != SHARED_LEASE_ROLE_SHARD {
+            d.identify_denied += 1u64
+            return IdentifyPermit { granted: false, shard_index: shard_index, generation: d.identify.generation, reason: "wrong_role" }
+        }
+        if lease_rec.shard_id != shard_index || lease_rec.shard_count != d.identify.shard_count {
+            d.identify_denied += 1u64
+            return IdentifyPermit { granted: false, shard_index: shard_index, generation: d.identify.generation, reason: "wrong_shard" }
         }
         if expected_generation != d.identify.generation {
             d.identify_denied += 1u64
@@ -600,7 +676,7 @@ pub fn SharedStateStore.diagnostics_json(s: SharedStateStore, now_ms: u64) -> st
         out.push("{\"provider\":\"in_memory_simulation\",\"fault\":${json_string(d.fault)},\"fencing_next\":${d.next_fence}")
         out.push(",\"leases\":{\"live\":${live_leases},\"max\":${SHARED_LEASE_MAX_RECORDS},\"acquired\":${d.lease_acquired},\"renewed\":${d.lease_renewed},\"denied\":${d.lease_denied},\"stale_rejected\":${d.lease_stale_rejected}}")
         out.push(",\"identify\":${ss_identify_view(d.identify, now_ms).json()}")
-        out.push(",\"identify_ops\":{\"reserved\":${d.identify_reserved},\"denied\":${d.identify_denied}}")
+        out.push(",\"identify_ops\":{\"reserved\":${d.identify_reserved},\"denied\":${d.identify_denied},\"configured\":${d.identify_configured},\"refreshed\":${d.identify_refreshed},\"control_denied\":${d.identify_control_denied}}")
         out.push(",\"kv\":{\"entries\":${d.kv.len()},\"puts\":${d.kv_puts},\"conflicts\":${d.kv_conflicts}}}")
         out
     })
@@ -610,11 +686,13 @@ pub fn SharedStateStore.diagnostics_json(s: SharedStateStore, now_ms: u64) -> st
 /// SDK paths do not require this service; the in-memory layer is deterministic simulation only.
 pub shareable service SharedStateProvider {
     fn lease_acquire(name: str, owner: str, ttl_ms: u64, now_ms: u64) -> LeaseGrant;
+    fn lease_acquire_coordinator(name: str, owner: str, ttl_ms: u64, now_ms: u64) -> LeaseGrant;
+    fn lease_acquire_shard(shard_id: u64, shard_count: u64, owner: str, ttl_ms: u64, now_ms: u64) -> LeaseGrant;
     fn lease_renew(name: str, owner: str, fence: u64, ttl_ms: u64, now_ms: u64) -> LeaseGrant;
     fn lease_release(name: str, owner: str, fence: u64) -> LeaseRelease;
     fn lease_view(name: str, now_ms: u64) -> Option<LeaseView>;
-    fn identify_configure(shard_count: u64, max_concurrency: u64, remaining: u64, reset_after_ms: u64, now_ms: u64) -> IdentifyBudgetView;
-    fn identify_refresh(remaining: u64, reset_after_ms: u64, expected_generation: u64, now_ms: u64) -> bool;
+    fn identify_configure(lease_name: str, owner: str, fence: u64, expected_generation: u64, shard_count: u64, max_concurrency: u64, remaining: u64, reset_after_ms: u64, now_ms: u64) -> IdentifyBudgetView;
+    fn identify_refresh(lease_name: str, owner: str, fence: u64, remaining: u64, reset_after_ms: u64, expected_generation: u64, now_ms: u64) -> bool;
     fn identify_reserve(lease_name: str, owner: str, fence: u64, shard_index: u64, expected_generation: u64, now_ms: u64) -> IdentifyPermit;
     fn identify_view(now_ms: u64) -> IdentifyBudgetView;
     fn scheduler_acquire(owner: str, ttl_ms: u64, now_ms: u64) -> LeaseGrant;
@@ -633,11 +711,13 @@ pub shareable service SharedStateProvider {
 pub layer SharedStateProvider.Memory(move store: SharedStateStore): SharedStateProvider {
     defer SharedStateStore.close(move store)
     fn lease_acquire(name: str, owner: str, ttl_ms: u64, now_ms: u64) -> LeaseGrant { store.lease_acquire(name, owner, ttl_ms, now_ms) }
+    fn lease_acquire_coordinator(name: str, owner: str, ttl_ms: u64, now_ms: u64) -> LeaseGrant { store.lease_acquire_coordinator(name, owner, ttl_ms, now_ms) }
+    fn lease_acquire_shard(shard_id: u64, shard_count: u64, owner: str, ttl_ms: u64, now_ms: u64) -> LeaseGrant { store.lease_acquire_shard(shard_id, shard_count, owner, ttl_ms, now_ms) }
     fn lease_renew(name: str, owner: str, fence: u64, ttl_ms: u64, now_ms: u64) -> LeaseGrant { store.lease_renew(name, owner, fence, ttl_ms, now_ms) }
     fn lease_release(name: str, owner: str, fence: u64) -> LeaseRelease { store.lease_release(name, owner, fence) }
     fn lease_view(name: str, now_ms: u64) -> Option<LeaseView> { store.lease_view(name, now_ms) }
-    fn identify_configure(shard_count: u64, max_concurrency: u64, remaining: u64, reset_after_ms: u64, now_ms: u64) -> IdentifyBudgetView { store.identify_configure(shard_count, max_concurrency, remaining, reset_after_ms, now_ms) }
-    fn identify_refresh(remaining: u64, reset_after_ms: u64, expected_generation: u64, now_ms: u64) -> bool { store.identify_refresh(remaining, reset_after_ms, expected_generation, now_ms) }
+    fn identify_configure(lease_name: str, owner: str, fence: u64, expected_generation: u64, shard_count: u64, max_concurrency: u64, remaining: u64, reset_after_ms: u64, now_ms: u64) -> IdentifyBudgetView { store.identify_configure(lease_name, owner, fence, expected_generation, shard_count, max_concurrency, remaining, reset_after_ms, now_ms) }
+    fn identify_refresh(lease_name: str, owner: str, fence: u64, remaining: u64, reset_after_ms: u64, expected_generation: u64, now_ms: u64) -> bool { store.identify_refresh(lease_name, owner, fence, remaining, reset_after_ms, expected_generation, now_ms) }
     fn identify_reserve(lease_name: str, owner: str, fence: u64, shard_index: u64, expected_generation: u64, now_ms: u64) -> IdentifyPermit { store.identify_reserve(lease_name, owner, fence, shard_index, expected_generation, now_ms) }
     fn identify_view(now_ms: u64) -> IdentifyBudgetView { store.identify_view(now_ms) }
     fn scheduler_acquire(owner: str, ttl_ms: u64, now_ms: u64) -> LeaseGrant { store.scheduler_acquire(owner, ttl_ms, now_ms) }

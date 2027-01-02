@@ -60,11 +60,56 @@ test "v020 shared state bounds lease records and reclaims expired entries" {
     SharedStateStore.close(move store)
 }
 
+test "v020 shared state identify configure and refresh are lease gated and generation safe" {
+    let store = SharedStateStore.new()
+    let coord = store.lease_acquire_coordinator("budget:coordinator", "coordinator-a", 100u64, 1_000u64)
+    assert coord.acquired && coord.fence == 1u64
+    let missing = store.identify_configure("missing", "coordinator-a", coord.fence, 0u64, 2u64, 1u64, 4u64, 60_000u64, 1_000u64)
+    assert !missing.configured && missing.generation == 0u64
+    let wrong_owner = store.identify_configure("budget:coordinator", "coordinator-b", coord.fence, 0u64, 2u64, 1u64, 4u64, 60_000u64, 1_000u64)
+    assert !wrong_owner.configured && wrong_owner.generation == 0u64
+    let invalid_lease = store.identify_configure("", "coordinator-a", 1u64, 0u64, 2u64, 1u64, 4u64, 60_000u64, 1_000u64)
+    assert !invalid_lease.configured && invalid_lease.generation == 0u64
+    let expired = store.identify_configure("budget:coordinator", "coordinator-a", coord.fence, 0u64, 2u64, 1u64, 4u64, 60_000u64, 1_100u64)
+    assert !expired.configured && expired.generation == 0u64
+    let cfg = store.identify_configure("budget:coordinator", "coordinator-a", coord.fence, 0u64, 2u64, 1u64, 4u64, 60_000u64, 1_000u64)
+    assert cfg.configured && cfg.generation == 1u64 && cfg.remaining == 4u64 && cfg.max_concurrency == 1u64
+    let stale_cfg = store.identify_configure("budget:coordinator", "coordinator-a", coord.fence, 0u64, 2u64, 2u64, 9u64, 1_000u64, 1_000u64)
+    assert stale_cfg.generation == 1u64 && stale_cfg.remaining == 4u64 && stale_cfg.max_concurrency == 1u64
+    let ahead_cfg = store.identify_configure("budget:coordinator", "coordinator-a", coord.fence, 2u64, 2u64, 2u64, 9u64, 1_000u64, 1_000u64)
+    assert ahead_cfg.generation == 1u64 && ahead_cfg.remaining == 4u64
+    assert !store.identify_refresh("missing", "coordinator-a", coord.fence, 5u64, 60_000u64, 1u64, 1_000u64)
+    assert !store.identify_refresh("budget:coordinator", "coordinator-b", coord.fence, 5u64, 60_000u64, 1u64, 1_000u64)
+    assert !store.identify_refresh("budget:coordinator", "coordinator-a", 99u64, 5u64, 60_000u64, 1u64, 1_000u64)
+    assert !store.identify_refresh("budget:coordinator", "coordinator-a", coord.fence, 5u64, 60_000u64, 0u64, 1_000u64)
+    assert !store.identify_refresh("budget:coordinator", "coordinator-a", coord.fence, 5u64, 60_000u64, 2u64, 1_000u64)
+    assert store.identify_view(1_000u64).remaining == 4u64 && store.identify_view(1_000u64).generation == 1u64
+    assert store.identify_refresh("budget:coordinator", "coordinator-a", coord.fence, 5u64, 60_000u64, 1u64, 1_000u64)
+    assert store.identify_view(1_000u64).remaining == 5u64 && store.identify_view(1_000u64).generation == 2u64
+    let new_coord = store.lease_acquire_coordinator("budget:coordinator", "coordinator-b", 100u64, 1_100u64)
+    assert new_coord.acquired && new_coord.fence == 2u64
+    assert !store.identify_refresh("budget:coordinator", "coordinator-a", coord.fence, 7u64, 60_000u64, 2u64, 1_100u64)
+    assert store.identify_view(1_100u64).remaining == 5u64 && store.identify_view(1_100u64).generation == 2u64
+    assert store.identify_refresh("budget:coordinator", "coordinator-b", new_coord.fence, 7u64, 60_000u64, 2u64, 1_100u64)
+    assert store.identify_view(1_100u64).remaining == 7u64 && store.identify_view(1_100u64).generation == 3u64
+    store.set_fault("unavailable")
+    let fault_cfg = store.identify_configure("budget:coordinator", "coordinator-b", new_coord.fence, 3u64, 2u64, 2u64, 9u64, 1_000u64, 1_100u64)
+    assert fault_cfg.generation == 3u64 && fault_cfg.remaining == 7u64 && fault_cfg.max_concurrency == 1u64
+    assert !store.identify_refresh("budget:coordinator", "coordinator-b", new_coord.fence, 9u64, 1_000u64, 3u64, 1_100u64)
+    store.set_fault("")
+    let after = store.identify_view(1_100u64)
+    assert after.generation == 3u64 && after.remaining == 7u64 && after.max_concurrency == 1u64
+    let diag = store.diagnostics_json(1_100u64)
+    assert diag.contains("\"configured\":1") && diag.contains("\"refreshed\":2") && diag.contains("\"control_denied\":")
+    SharedStateStore.close(move store)
+}
+
 test "v020 shared state identify reservations require live ownership and fencing" {
     let store = SharedStateStore.new()
-    let cfg = store.identify_configure(2u64, 1u64, 4u64, 60_000u64, 1_000u64)
-    let lease = store.lease_acquire("shard:0", "worker-a", 100u64, 1_000u64)
-    assert lease.acquired && lease.fence == 1u64
+    let coord = store.lease_acquire_coordinator("budget:coordinator", "coordinator-a", 60_000u64, 1_000u64)
+    let cfg = store.identify_configure("budget:coordinator", "coordinator-a", coord.fence, 0u64, 2u64, 1u64, 4u64, 60_000u64, 1_000u64)
+    let lease = store.lease_acquire_shard(0u64, 2u64, "worker-a", 100u64, 1_000u64)
+    assert lease.acquired && lease.fence == 2u64
     let missing = store.identify_reserve("shard:9", "worker-a", 1u64, 0u64, cfg.generation, 1_000u64)
     assert !missing.granted && missing.reason == "missing_lease"
     let wrong_owner = store.identify_reserve("shard:0", "worker-b", lease.fence, 0u64, cfg.generation, 1_000u64)
@@ -77,8 +122,8 @@ test "v020 shared state identify reservations require live ownership and fencing
     let expired = store.identify_reserve("shard:0", "worker-a", lease.fence, 0u64, cfg.generation, 1_100u64)
     assert !expired.granted && expired.reason == "expired"
     assert store.identify_view(1_100u64).remaining == 4u64
-    let new_lease = store.lease_acquire("shard:0", "worker-b", 100u64, 1_100u64)
-    assert new_lease.acquired && new_lease.fence == 2u64
+    let new_lease = store.lease_acquire_shard(0u64, 2u64, "worker-b", 100u64, 1_100u64)
+    assert new_lease.acquired && new_lease.fence == 3u64
     let stale_owner = store.identify_reserve("shard:0", "worker-a", lease.fence, 0u64, cfg.generation, 1_100u64)
     assert !stale_owner.granted && stale_owner.reason == "stale_owner"
     assert store.identify_view(1_100u64).remaining == 4u64
@@ -90,13 +135,14 @@ test "v020 shared state identify reservations require live ownership and fencing
 
 test "v020 shared state identify budget coordinates buckets budget generation and refresh" {
     let store = SharedStateStore.new()
-    let cfg = store.identify_configure(4u64, 2u64, 3u64, 60_000u64, 1_000u64)
+    let coord = store.lease_acquire_coordinator("budget:coordinator", "coordinator-a", 60_000u64, 1_000u64)
+    let cfg = store.identify_configure("budget:coordinator", "coordinator-a", coord.fence, 0u64, 4u64, 2u64, 3u64, 60_000u64, 1_000u64)
     assert cfg.configured && cfg.generation == 1u64 && cfg.remaining == 3u64 && cfg.max_concurrency == 2u64
     assert cfg.reset_at_ms == 61_000u64 && !cfg.exhausted
-    let l0 = store.lease_acquire("shard:0", "worker-a", 60_000u64, 1_000u64)
-    let l1 = store.lease_acquire("shard:1", "worker-a", 60_000u64, 1_000u64)
-    let l2 = store.lease_acquire("shard:2", "worker-a", 60_000u64, 1_000u64)
-    let l3 = store.lease_acquire("shard:3", "worker-a", 60_000u64, 1_000u64)
+    let l0 = store.lease_acquire_shard(0u64, 4u64, "worker-a", 60_000u64, 1_000u64)
+    let l1 = store.lease_acquire_shard(1u64, 4u64, "worker-a", 60_000u64, 1_000u64)
+    let l2 = store.lease_acquire_shard(2u64, 4u64, "worker-a", 60_000u64, 1_000u64)
+    let l3 = store.lease_acquire_shard(3u64, 4u64, "worker-a", 60_000u64, 1_000u64)
     assert l0.acquired && l1.acquired && l2.acquired && l3.acquired
     let p0 = store.identify_reserve("shard:0", "worker-a", l0.fence, 0u64, cfg.generation, 1_000u64)
     assert p0.granted && p0.bucket == 0u64 && p0.at_ms == 1_000u64 && p0.generation == 1u64
@@ -118,9 +164,9 @@ test "v020 shared state identify budget coordinates buckets budget generation an
     assert !exhausted.granted && exhausted.reason == "exhausted" && exhausted.wait_ms == 54_900u64
     let view = store.identify_view(6_100u64)
     assert view.exhausted && view.remaining == 0u64 && view.generation == 1u64
-    assert !store.identify_refresh(5u64, 60_000u64, 0u64, 7_000u64)
-    assert !store.identify_refresh(5u64, 60_000u64, 99u64, 7_000u64)
-    assert store.identify_refresh(5u64, 60_000u64, cfg.generation, 7_000u64)
+    assert !store.identify_refresh("budget:coordinator", "coordinator-a", coord.fence, 5u64, 60_000u64, 0u64, 7_000u64)
+    assert !store.identify_refresh("budget:coordinator", "coordinator-a", coord.fence, 5u64, 60_000u64, 99u64, 7_000u64)
+    assert store.identify_refresh("budget:coordinator", "coordinator-a", coord.fence, 5u64, 60_000u64, cfg.generation, 7_000u64)
     let refreshed = store.identify_view(7_000u64)
     assert refreshed.remaining == 5u64 && refreshed.generation == 2u64 && !refreshed.exhausted
     let old_gen = store.identify_reserve("shard:0", "worker-a", l0.fence, 0u64, cfg.generation, 7_000u64)
@@ -131,7 +177,7 @@ test "v020 shared state identify budget coordinates buckets budget generation an
     assert p4.granted && p4.bucket == 1u64 && p4.generation == 2u64
     let p5 = store.identify_reserve("shard:2", "worker-a", l2.fence, 2u64, refreshed.generation, 11_200u64)
     assert p5.granted && p5.bucket == 0u64 && p5.generation == 2u64
-    let invalid_cfg = store.identify_configure(65u64, 2u64, 1u64, 0u64, 11_200u64)
+    let invalid_cfg = store.identify_configure("budget:coordinator", "coordinator-a", coord.fence, refreshed.generation, 65u64, 2u64, 1u64, 0u64, 11_200u64)
     assert invalid_cfg.generation == 2u64 && invalid_cfg.remaining == 3u64
     let fresh = SharedStateStore.new()
     let unconfigured = fresh.identify_reserve("missing", "owner", 1u64, 0u64, 0u64, 0u64)
@@ -144,17 +190,63 @@ test "v020 shared state identify budget coordinates buckets budget generation an
 
     // After reset_at passes the exhausted budget still requires an explicit refresh.
     let reset = SharedStateStore.new()
-    let rcfg = reset.identify_configure(1u64, 1u64, 1u64, 1_000u64, 0u64)
-    let rl = reset.lease_acquire("shard:0", "worker-a", 60_000u64, 0u64)
+    let rcoord = reset.lease_acquire_coordinator("budget:coordinator", "coordinator-a", 60_000u64, 0u64)
+    let rcfg = reset.identify_configure("budget:coordinator", "coordinator-a", rcoord.fence, 0u64, 1u64, 1u64, 1u64, 1_000u64, 0u64)
+    let rl = reset.lease_acquire_shard(0u64, 1u64, "worker-a", 60_000u64, 0u64)
     assert reset.identify_reserve("shard:0", "worker-a", rl.fence, 0u64, rcfg.generation, 0u64).granted
     let stale_reset = reset.identify_reserve("shard:0", "worker-a", rl.fence, 0u64, rcfg.generation, 5_000u64)
     assert !stale_reset.granted && stale_reset.reason == "exhausted" && stale_reset.wait_ms == 0u64
     assert reset.identify_view(5_000u64).exhausted
-    assert reset.identify_refresh(2u64, 1_000u64, rcfg.generation, 5_000u64)
+    assert reset.identify_refresh("budget:coordinator", "coordinator-a", rcoord.fence, 2u64, 1_000u64, rcfg.generation, 5_000u64)
     assert reset.identify_view(5_000u64).remaining == 2u64 && !reset.identify_view(5_000u64).exhausted
     SharedStateStore.close(move reset)
     SharedStateStore.close(move store)
     SharedStateStore.close(move fresh)
+}
+
+test "v020 shared state identify lease roles and shard assignments are enforced" {
+    let store = SharedStateStore.new()
+    let generic = store.lease_acquire("budget:coordinator", "coordinator-a", 60_000u64, 1_000u64)
+    let shard0 = store.lease_acquire_shard(0u64, 2u64, "worker-a", 60_000u64, 1_000u64)
+    let shard1 = store.lease_acquire_shard(1u64, 2u64, "worker-a", 60_000u64, 1_000u64)
+    assert generic.acquired && shard0.acquired && shard1.acquired
+    let shard_view = store.lease_view("shard:0", 1_000u64)
+    let .Some(view0) = shard_view else { assert false; return }
+    assert view0.role == SHARED_LEASE_ROLE_SHARD && view0.shard_id == 0u64 && view0.shard_count == 2u64
+    let generic_cfg = store.identify_configure("budget:coordinator", "coordinator-a", generic.fence, 0u64, 2u64, 1u64, 4u64, 60_000u64, 1_000u64)
+    assert !generic_cfg.configured && generic_cfg.generation == 0u64
+    let shard_cfg = store.identify_configure("shard:0", "worker-a", shard0.fence, 0u64, 2u64, 1u64, 4u64, 60_000u64, 1_000u64)
+    assert !shard_cfg.configured && shard_cfg.generation == 0u64
+    let coord = store.lease_acquire_coordinator("rolling:coordinator", "coordinator-b", 60_000u64, 1_000u64)
+    assert coord.acquired
+    let cfg = store.identify_configure("rolling:coordinator", "coordinator-b", coord.fence, 0u64, 2u64, 1u64, 4u64, 60_000u64, 1_000u64)
+    assert cfg.configured && cfg.generation == 1u64 && cfg.remaining == 4u64
+    assert !store.identify_refresh("shard:0", "worker-a", shard0.fence, 9u64, 60_000u64, cfg.generation, 1_000u64)
+    assert !store.identify_refresh("budget:coordinator", "coordinator-a", generic.fence, 9u64, 60_000u64, cfg.generation, 1_000u64)
+    assert store.identify_view(1_000u64).remaining == 4u64 && store.identify_view(1_000u64).generation == cfg.generation
+    let coord_reserve = store.identify_reserve("rolling:coordinator", "coordinator-b", coord.fence, 0u64, cfg.generation, 1_000u64)
+    assert !coord_reserve.granted && coord_reserve.reason == "wrong_role"
+    let generic_reserve = store.identify_reserve("budget:coordinator", "coordinator-a", generic.fence, 0u64, cfg.generation, 1_000u64)
+    assert !generic_reserve.granted && generic_reserve.reason == "wrong_role"
+    let cross_shard = store.identify_reserve("shard:0", "worker-a", shard0.fence, 1u64, cfg.generation, 1_000u64)
+    assert !cross_shard.granted && cross_shard.reason == "wrong_shard"
+    let cross_shard2 = store.identify_reserve("shard:1", "worker-a", shard1.fence, 0u64, cfg.generation, 1_000u64)
+    assert !cross_shard2.granted && cross_shard2.reason == "wrong_shard"
+    assert store.identify_view(1_000u64).remaining == 4u64 && store.identify_view(1_000u64).generation == cfg.generation
+    let ok = store.identify_reserve("shard:0", "worker-a", shard0.fence, 0u64, cfg.generation, 1_000u64)
+    assert ok.granted && store.identify_view(1_000u64).remaining == 3u64
+
+    // A shard-role lease acquired for another shard count is rejected as a mismatched assignment.
+    let mismatch_store = SharedStateStore.new()
+    let mcoord = mismatch_store.lease_acquire_coordinator("rolling:coordinator", "coordinator-a", 60_000u64, 1_000u64)
+    let mcfg = mismatch_store.identify_configure("rolling:coordinator", "coordinator-a", mcoord.fence, 0u64, 3u64, 1u64, 2u64, 60_000u64, 1_000u64)
+    let mshard = mismatch_store.lease_acquire_shard(0u64, 2u64, "worker-a", 60_000u64, 1_000u64)
+    assert mcfg.configured && mshard.acquired
+    let mismatch = mismatch_store.identify_reserve("shard:0", "worker-a", mshard.fence, 0u64, mcfg.generation, 1_000u64)
+    assert !mismatch.granted && mismatch.reason == "wrong_shard"
+    assert mismatch_store.identify_view(1_000u64).remaining == 2u64 && mismatch_store.identify_view(1_000u64).generation == mcfg.generation
+    SharedStateStore.close(move mismatch_store)
+    SharedStateStore.close(move store)
 }
 
 test "v020 shared state scheduler leadership uses fenced lease semantics" {
@@ -213,7 +305,8 @@ test "v020 shared state fault injection fails closed without mutating state" {
     let store = SharedStateStore.new()
     let lease = store.lease_acquire("scheduler", "owner-a", 1_000u64, 10u64)
     assert lease.acquired && lease.fence == 1u64
-    let _ = store.identify_configure(2u64, 1u64, 2u64, 1_000u64, 10u64)
+    let coord = store.lease_acquire_coordinator("budget:coordinator", "owner-a", 1_000u64, 10u64)
+    let _ = store.identify_configure("budget:coordinator", "owner-a", coord.fence, 0u64, 2u64, 1u64, 2u64, 1_000u64, 10u64)
     let _ = store.state_put("k", "v1", 0u64, 10u64)
     store.set_fault("unavailable")
     assert store.fault() == "unavailable"
@@ -223,7 +316,9 @@ test "v020 shared state fault injection fails closed without mutating state" {
     assert !store.lease_release("scheduler", "owner-a", 1u64).released
     assert !store.identify_reserve("scheduler", "owner-a", 1u64, 0u64, 0u64, 20u64).granted
     assert store.identify_reserve("scheduler", "owner-a", 1u64, 0u64, 0u64, 20u64).reason == "unavailable"
-    assert !store.identify_refresh(5u64, 1_000u64, 1u64, 20u64)
+    assert !store.identify_refresh("budget:coordinator", "owner-a", coord.fence, 5u64, 1_000u64, 1u64, 20u64)
+    let fault_cfg = store.identify_configure("budget:coordinator", "owner-a", coord.fence, 1u64, 2u64, 2u64, 9u64, 1_000u64, 20u64)
+    assert fault_cfg.generation == 1u64 && fault_cfg.remaining == 2u64 && fault_cfg.max_concurrency == 1u64
     assert !store.state_put("k", "v2", 0u64, 20u64).ok
     assert store.state_get("k", 20u64) is .None
     assert !store.state_cas("k", 1u64, "v3", 0u64, 20u64).ok
@@ -244,12 +339,15 @@ test "v020 shared state provider service exposes the in-memory reference layer" 
         let lead = SharedStateProvider.scheduler_acquire("worker-1", 100u64, 50u64)
         assert lead.acquired && lead.fence == 1u64
         assert SharedStateProvider.scheduler_leader(60u64) is .Some(_)
-        let cfg = SharedStateProvider.identify_configure(2u64, 1u64, 2u64, 1_000u64, 50u64)
+        let coord = SharedStateProvider.lease_acquire_coordinator("budget:coordinator", "worker-1", 1_000u64, 50u64)
+        assert coord.acquired
+        let cfg = SharedStateProvider.identify_configure("budget:coordinator", "worker-1", coord.fence, 0u64, 2u64, 1u64, 2u64, 1_000u64, 50u64)
         assert cfg.configured && cfg.remaining == 2u64
-        let shard_lease = SharedStateProvider.lease_acquire("shard:0", "worker-1", 1_000u64, 50u64)
+        let shard_lease = SharedStateProvider.lease_acquire_shard(0u64, 2u64, "worker-1", 1_000u64, 50u64)
         assert shard_lease.acquired
         let permit = SharedStateProvider.identify_reserve("shard:0", "worker-1", shard_lease.fence, 0u64, cfg.generation, 50u64)
         assert permit.granted && permit.generation == cfg.generation
+        assert SharedStateProvider.identify_refresh("budget:coordinator", "worker-1", coord.fence, 3u64, 1_000u64, cfg.generation, 50u64)
         assert SharedStateProvider.state_cas("k", 0u64, "v", 0u64, 50u64).ok
         let got = SharedStateProvider.state_get("k", 50u64)
         assert got is .Some(_)
