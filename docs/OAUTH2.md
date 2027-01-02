@@ -1,6 +1,6 @@
 # OAuth2 framework
 
-> **Status:** v0.20.0-preview published pre-release (introduced in v0.19.0-preview). Requires **Blood 0.0.30**.
+> **Status:** included in the `v0.21.0-preview` release candidate and published `v0.20.0-preview` (introduced in `v0.19.0-preview`). Requires **Blood 0.0.30**.
 > No live Discord authentication, token exchange, revocation or OAuth2 provider operation was
 > performed for this work. Offline fixtures use Blood's deterministic `http.Client.Stub` and
 > `std.sys.Random.Fixed` providers.

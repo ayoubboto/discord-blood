@@ -2,7 +2,25 @@
 
 This document records reproducible native Blood measurements for the SDK hot paths. It is a baseline, not a cross-machine comparison. Re-run on the same machine and compiler before comparing changes.
 
-## v0.20.0-preview verification note (Blood 0.0.30)
+## v0.21.0-preview verification note (Blood 0.0.30; release candidate)
+
+The v0.21.0-preview release candidate changes optional voice/audio/music code paths
+(streaming/seek/gapless scheduling, processing and opt-in overlapping crossfade, music
+framework, metadata/source providers) and aligns package versions while preserving the existing
+**87** benchmarks. Release verification checked **87/87 benchmark availability** on Windows
+x86-64 with a single-sample availability run (`--samples 1 --min-ms 1 --json`, `ok=true`; 57
+core + 30 voice/DAVE/audio/music). A same-host measured comparison against the published
+v0.20.0-preview commit `f603192` used `--samples 3 --min-ms 20 --json` for all 87 benchmarks:
+median per-benchmark delta **-0.03%** (43 faster / 44 slower; host variance, no speedup claim),
+allocations unchanged in 84/87, with expected increases in three music snapshot/diagnostics/
+shuffle benchmarks from the new fields and unchanged opus-frames allocations/copies. This is a
+targeted comparison, not a broad performance campaign; no throughput, latency or
+distributed-scalability claim is made. The 22 strict native tests and fresh
+core/voice/legacy-`Command`/Opus/DAVE/FFmpeg consumers passed in an isolated environment
+(providers not bundled). See [release-notes-0.21.0-preview.md](release-notes-0.21.0-preview.md)
+and [TESTING.md](TESTING.md).
+
+## v0.20.0-preview verification note (Blood 0.0.30; previous published)
 
 The v0.20.0-preview release changes runtime scheduling, worker queues, rolling-restart
 coordination and diagnostics while preserving the existing 87 benchmarks. Release verification

@@ -1,6 +1,6 @@
 Package {
     name: "music_bot_example"
-    version: "0.20.0"
+    version: "0.21.0"
     entry: "music_bot_example.main"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

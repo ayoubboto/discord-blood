@@ -326,6 +326,49 @@ test "M5.7 music runtime capacity validation and provider-aware effective player
     }
 }
 
+test "v0.21 release runtime overlap capacity re-evaluation" {
+    provide { std.sys.SystemFs, FakeVoiceTransport, FakeVoiceUdp, bdiscord_voice.DaveProvider.Unavailable, TestAudioEncoder, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        FakeVoiceCtl.clear_logs()
+        FakeUdpCtl.clear_logs()
+        TestCodecCtl.reset()
+        TestCodecCtl.set_capacity(5u64)
+        let overlap = AudioProcessingConfig { enabled: true, crossfade_ms: 20u64, overlap_crossfade: true }
+        let plain = AudioProcessingConfig { enabled: false }
+        let vm = VoiceManager.new(VoiceConfig { media_transport_enabled: true })
+        provide { MusicRuntime.Live(move vm, MusicRuntimeConfig { max_players: 4u64 }) } {
+            assert MusicRuntime.diagnostics().players.max_players == 2u64
+            assert MusicRuntime.ensure_player("960") is .Ok(_)
+            // 5 contexts / 4 overlap contexts = 1 player; one active player can opt in.
+            assert MusicRuntime.set_processing("960", overlap) is .Ok(_)
+            assert MusicRuntime.diagnostics().players.max_players == 1u64
+            assert MusicRuntime.ensure_player("961") is .Err(PlayerError.Capacity)
+            // Disabling overlap restores the 2-player budget for future joins.
+            assert MusicRuntime.set_processing("960", plain) is .Ok(_)
+            assert MusicRuntime.diagnostics().players.max_players == 2u64
+            assert MusicRuntime.ensure_player("961") is .Ok(_)
+            // With two active players, enabling overlap would overcommit contexts: fail closed and
+            // leave the previous processing/settings unchanged.
+            assert MusicRuntime.set_processing("960", overlap) is .Err(PlayerError.Capacity)
+            assert MusicRuntime.processing_config("960") is .Some(c) && !c.enabled
+            assert MusicRuntime.set_guild_settings("961", GuildPlayerSettings { processing: overlap.clone() }) is .Err(PlayerError.Capacity)
+            assert MusicRuntime.guild_settings("961") is .Some(s) && !s.processing.enabled
+            let _ = MusicRuntime.shutdown(10u64)
+        }
+        // Initial overlap configuration reserves 4 contexts per player (5 / 4 = 1).
+        TestCodecCtl.reset()
+        TestCodecCtl.set_capacity(5u64)
+        let vm2 = VoiceManager.new(VoiceConfig { media_transport_enabled: true })
+        provide { MusicRuntime.Live(move vm2, MusicRuntimeConfig { max_players: 4u64, player: MusicPlayerConfig { processing: overlap.clone() } }) } {
+            assert MusicRuntime.diagnostics().players.max_players == 1u64
+            assert MusicRuntime.ensure_player("962") is .Ok(_)
+            assert MusicRuntime.ensure_player("963") is .Err(PlayerError.Capacity)
+            let _ = MusicRuntime.shutdown(20u64)
+        }
+        TestCodecCtl.reset()
+        assert FakeVoiceCtl.active() == 0u64 && FakeUdpCtl.active() == 0u64
+    }
+}
+
 test "M5.7 MusicRuntime full reconnect restores readiness and resumes exactly once" {
     provide { std.sys.SystemFs, FakeVoiceTransport, FakeVoiceUdp, bdiscord_voice.DaveProvider.Unavailable, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
         FakeVoiceCtl.clear_logs()

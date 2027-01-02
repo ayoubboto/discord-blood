@@ -34,9 +34,9 @@ pub fn production_preflight_blood_version_ok(output: str) -> bool {
 }
 
 pub fn production_preflight_version_ok(core_pkg: str, voice_pkg: str, prod_pkg: str) -> bool {
-    core_pkg.contains("version: \"0.20.0\"")
-        && voice_pkg.contains("version: \"0.20.0\"")
-        && prod_pkg.contains("version: \"0.20.0\"")
+    core_pkg.contains("version: \"0.21.0\"")
+        && voice_pkg.contains("version: \"0.21.0\"")
+        && prod_pkg.contains("version: \"0.21.0\"")
 }
 
 pub fn production_preflight_commit_ok(actual: str, expected: str) -> bool {
@@ -251,7 +251,7 @@ pub fn run_production_preflight_main() -> u8 needs {
     checks.push(ProductionPreflightCheck {
         name: "sdk_version",
         ok: versions_ok,
-        detail: if versions_ok { "core/voice/production 0.20.0" } else { "run from repository root; expected core/voice/production 0.20.0 package versions" },
+        detail: if versions_ok { "core/voice/production 0.21.0" } else { "run from repository root; expected core/voice/production 0.21.0 package versions" },
     })
 
     // 3. Expected SDK commit (must be supplied explicitly by the owner/candidate record).

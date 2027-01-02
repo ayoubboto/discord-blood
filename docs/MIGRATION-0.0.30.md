@@ -94,8 +94,8 @@ restriction.
 ## 5. Rollback and release status
 
 - Original migration based on `origin/main` `e02ec7f`; consolidated release based on final
-  integrated `main` `0630f6469d676a46366587f09b7a3202d166cae3`. `v0.18.0-preview` is published as the
-  current GitHub pre-release; `v0.17.0-preview` artifacts, tags and release notes are untouched.
+  integrated `main` `0630f6469d676a46366587f09b7a3202d166cae3`. `v0.18.0-preview` is a published
+  GitHub pre-release; `v0.17.0-preview` artifacts, tags and release notes are untouched.
 - Rollback: restore `package.lock` to `e81cbcb1b714` (`v0.0.29`) and use the preserved local
   Blood 0.0.29 toolchain; revert the migration changes. Published `v0.17.0-preview` artifacts,
   tags and release notes are untouched.

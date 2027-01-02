@@ -25,7 +25,7 @@ Thanks for helping improve Discord Blood. The SDK, examples and tests are Blood-
 
 Requirements:
 
-- [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) for the published `v0.20.0-preview` pre-release and the previous published `v0.19.0-preview`/`v0.18.0-preview` pre-releases. The earlier published `v0.17.0-preview` pre-release remains built with Blood 0.0.29; see [docs/MIGRATION.md](docs/MIGRATION.md), [docs/MIGRATION-0.0.30.md](docs/MIGRATION-0.0.30.md), [docs/release-notes-0.20.0-preview.md](docs/release-notes-0.20.0-preview.md), [docs/release-notes-0.19.0-preview.md](docs/release-notes-0.19.0-preview.md) and [docs/release-notes-0.18.0-preview.md](docs/release-notes-0.18.0-preview.md).
+- [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) for the `v0.21.0-preview` release candidate and the published `v0.20.0-preview`/`v0.19.0-preview`/`v0.18.0-preview` pre-releases. The earlier published `v0.17.0-preview` pre-release remains built with Blood 0.0.29; see [docs/MIGRATION.md](docs/MIGRATION.md), [docs/MIGRATION-0.0.30.md](docs/MIGRATION-0.0.30.md), [docs/release-notes-0.21.0-preview.md](docs/release-notes-0.21.0-preview.md), [docs/release-notes-0.20.0-preview.md](docs/release-notes-0.20.0-preview.md), [docs/release-notes-0.19.0-preview.md](docs/release-notes-0.19.0-preview.md) and [docs/release-notes-0.18.0-preview.md](docs/release-notes-0.18.0-preview.md).
 - A native linker toolchain (Clang/lld on Linux, MSVC on Windows)
 - Git
 

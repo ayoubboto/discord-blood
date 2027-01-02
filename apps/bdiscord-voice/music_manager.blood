@@ -70,6 +70,36 @@ pub fn PlayerManager.new_with_limit(config: MusicPlayerConfig, max_players: u64)
 pub fn PlayerManager.config(pm: PlayerManager) -> MusicPlayerConfig { pm.config.clone() }
 pub fn PlayerManager.player_count(pm: PlayerManager) -> u64 { pm.players.len() }
 pub fn PlayerManager.max_players(pm: PlayerManager) -> u64 { pm.max_players }
+
+/// Update the manager's bounded player capacity (used by runtime overlap-budget re-evaluation).
+/// Refuses to shrink below the number of active players so existing sessions are never orphaned.
+pub fn PlayerManager.set_max_players_limit(mut pm: PlayerManager, max_players: u64) -> Result<(), PlayerError> {
+    if max_players == 0u64 || max_players > MAX_MUSIC_PLAYERS_LIMIT { return .Err(.InvalidState) }
+    if pm.players.len() > max_players { return .Err(.Capacity) }
+    pm.max_players = max_players
+    pm.diagnostics.max_players = max_players
+    .Ok(())
+}
+
+/// True when the default config, any stored guild override, or any active player config enables
+/// the overlap crossfade context budget. When `ignore_guild_id` is non-empty that guild is ignored
+/// (used for prospective settings validation).
+pub fn PlayerManager.overlap_processing_active_excluding(pm: PlayerManager, ignore_guild_id: str) -> bool {
+    if audio_processing_overlap_active(pm.config.processing) { return true }
+    for i in 0..pm.guild_settings.len() {
+        if ignore_guild_id.len() > 0u64 && pm.guild_settings[i].guild_id == ignore_guild_id { continue }
+        if audio_processing_overlap_active(pm.guild_settings[i].settings.processing) { return true }
+    }
+    for i in 0..pm.players.len() {
+        if ignore_guild_id.len() > 0u64 && pm.players[i].guild_id() == ignore_guild_id { continue }
+        if audio_processing_overlap_active(pm.players[i].processing_config()) { return true }
+    }
+    false
+}
+
+pub fn PlayerManager.overlap_processing_active(pm: PlayerManager) -> bool {
+    pm.overlap_processing_active_excluding("")
+}
 pub fn PlayerManager.has_player(pm: PlayerManager, guild_id: str) -> bool { player_index(pm, guild_id) is .Some(_) }
 pub fn PlayerManager.events(pm: PlayerManager) -> Vec<PlayerEvent> { pm.events.clone() }
 pub fn PlayerManager.pending_events(pm: PlayerManager) -> u64 { pm.events.len() }

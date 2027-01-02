@@ -1,0 +1,92 @@
+/// v0.21.0 release-candidate stress regressions: multi-guild overlapping playback and
+/// repeated playback/seek/skip/cancellation resource cleanup.
+namespace bdiscord_voice;
+
+priv fn rel_synthetic_track(title: str, frames: u64, tone_hz: u32, amplitude: i16) -> MusicTrack {
+    MusicTrack.synthetic(title, frames, tone_hz, amplitude)
+}
+
+test "v0.21 release multi-guild overlapping audio stress preserves bounds and cleanup" {
+    provide { std.sys.MemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        let cfg = MusicPlayerConfig {
+            audio: AudioPlayerConfig { max_frames_per_pump: 1u64, max_catchup_ms: 200u64 },
+            event_history_limit: 32u64,
+            processing: AudioProcessingConfig { enabled: true, crossfade_ms: 20u64, overlap_crossfade: true, clipping_prevention: true },
+        }
+        let guilds = 6u64
+        let pm = PlayerManager.new_with_limit(cfg, guilds)
+        for g in 0..guilds {
+            let guild = "${1000u64 + g}"
+            let title_a = "guild-${g}-a"
+            let title_b = "guild-${g}-b"
+            let .Ok(_) = pm.play(guild, rel_synthetic_track(title_a, 2880u64, 440u32 + g.to_u32() * 20u32, 5000i16), 0u64) else { assert false; return }
+            let .Ok(_) = pm.enqueue(guild, rel_synthetic_track(title_b, 2880u64, 520u32 + g.to_u32() * 20u32, 4500i16)) else { assert false; return }
+        }
+        // 5 ticks at 20 ms deliver each guild's outgoing, mixed overlap and incoming frames.
+        for step in 0..12u64 { pm.tick(step * 20u64) }
+        let d = pm.diagnostics()
+        assert d.players == guilds && d.playing == 0u64 && d.paused == 0u64
+        assert d.tracks_started == guilds * 2u64 && d.tracks_ended == guilds * 2u64 && d.tracks_failed == 0u64
+        for g in 0..guilds {
+            let guild = "${1000u64 + g}"
+            let .Some(snap) = pm.player_snapshot(guild) else { assert false; return }
+            assert snap.state == PlaybackState.Completed && snap.queue_len == 0u64
+            assert snap.crossfade_transitions == 1u64 && snap.history_len == 2u64
+        }
+        // At most 4 contexts per guild during overlap, and zero leaked contexts after shutdown.
+        assert TestCodecCtl.max_active() <= guilds * 4u64
+        pm.shutdown(260u64)
+        assert pm.player_count() == 0u64
+        assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+    }
+}
+
+test "v0.21 release repeated playback seek skip and cancellation cycles clean up" {
+    provide { std.sys.MemFs, TestAudioEncoder, TestAudioSink, AudioStreamProvider.Builtin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        TestCodecCtl.reset()
+        TestSinkCtl.reset()
+        let p = MusicPlayer.new(MusicPlayerConfig {
+            volume: 0.5f32,
+            audio: AudioPlayerConfig { max_frames_per_pump: 1u64, max_catchup_ms: 200u64 },
+        }, "1099")
+        for i in 0..10u64 {
+            let now = i * 200u64
+            let .Ok(t1) = p.play(rel_synthetic_track("rel-a-${i}", 3840u64, 440u32 + i.to_u32() * 10u32, 6000i16), now) else { assert false; return }
+            let .Ok(t2) = p.enqueue(rel_synthetic_track("rel-b-${i}", 3840u64, 660u32 + i.to_u32() * 10u32, 5500i16)) else { assert false; return }
+            assert t1.title != t2.title
+            assert p.tick(now).frames_sent == 1u64
+            assert p.position_samples() == 960u64
+            assert p.seek(10u64, now) is .Ok(_)
+            assert p.position_samples() == 960u64
+            assert p.tick(now + 20u64).frames_sent == 1u64
+            assert p.position_samples() == 1920u64
+            let .Ok(next_track) = p.skip(now + 40u64) else { assert false; return }
+            assert next_track.title == t2.title && p.current_id() == t2.id
+            assert p.tick(now + 40u64).frames_sent == 1u64
+            assert p.stop(now + 60u64) is .Ok(_)
+            assert p.state() == PlaybackState.Stopped && p.queue_len() == 0u64
+            assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+            let _ = p.take_events()
+        }
+        p.destroy(2000u64)
+
+        // Streaming cancellation during active volume-converted playback closes provider/player contexts.
+        for i in 0..10u64 {
+            let now = 2100u64 + i * 40u64
+            let sp = StreamingAudioPlayer.new(AudioPlayerConfig { volume: 0.5f32, max_frames_per_pump: 1u64 })
+            assert sp.load_source(AudioSourceSpec.synthetic(3840u64, 440u32 + i.to_u32() * 10u32, 6000i16)) is .Ok(_)
+            assert sp.play(now) is .Ok(_)
+            assert sp.pump(now, .None).frames_sent == 1u64
+            assert TestCodecCtl.active() == 2u64
+            let src = std.tasks.CancelSource.new()
+            let tok = src.token()
+            src.cancel()
+            let stopped = sp.pump(now + 20u64, .Some(tok))
+            std.tasks.CancelSource.close(move src)
+            assert stopped.state == PlaybackState.Stopped && stopped.frames_sent == 0u64 && !sp.loaded()
+            assert TestCodecCtl.active() == 0u64 && TestCodecCtl.opened() == TestCodecCtl.closed()
+        }
+    }
+}
