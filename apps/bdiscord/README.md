@@ -6,7 +6,7 @@
 
 Made with ♥ by Ayouboto
 
-Use this package from a second Blood app with `blood pkg add github:ayoubboto/discord-blood@v0.20.0-preview --path apps/bdiscord` under **Blood 0.0.30** (see the [installation guide](../../docs/INSTALL.md) and [v0.20.0-preview release notes](../../docs/release-notes-0.20.0-preview.md)), or build the CLI from the repository workspace with `blood build --dev apps/bdiscord-cli -o bdiscord`. The previous published `v0.20.0-preview` and `v0.18.0-preview` tags remain available on Blood 0.0.30. The [example](../hello/main.blood) imports the library and defines a panel with a language menu, a private ID reply, and a feedback form. The feedback form previews input privately and stores nothing.
+Use this package from a second Blood app with `blood pkg add github:ayoubboto/discord-blood@v0.20.0-preview --path apps/bdiscord` under **Blood 0.0.30** (see the [installation guide](../../docs/INSTALL.md) and [v0.20.0-preview release notes](../../docs/release-notes-0.20.0-preview.md)), or build the CLI from the repository workspace with `blood build --dev apps/bdiscord-cli -o bdiscord`. The previous published `v0.19.0-preview` and `v0.18.0-preview` tags remain available on Blood 0.0.30. The [example](../hello/main.blood) imports the library and defines a panel with a language menu, a private ID reply, and a feedback form. The feedback form previews input privately and stores nothing.
 
 ## Preview a built-in locally
 

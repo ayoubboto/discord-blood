@@ -105,12 +105,12 @@ working encoder.
 
 Verified offline on Windows x86-64 with Blood 0.0.30 for the published v0.20.0-preview pre-release
 (music-bot example **7/7** tests; production **27 pure + 1 strict native**;
-**1098/1098 unique tests passed** = **1076/1076 pure/offline** + **22/22 strict native**;
-**87** new pure/offline regression tests and **87/87** benchmark availability; 0 lint findings;
+**1100/1100 unique tests passed** = **1078/1078 pure/offline** + **22/22 strict native**;
+**89** new pure/offline regression tests and **87/87** benchmark availability; 0 lint findings;
 currently available older private standalone bot checkout 67/67 bot-owned tests passes (historical 76 = 67 preserved + 6 M7-A + 3 M7-B; later nine-test branch unavailable); fresh Opus/DAVE/FFmpeg consumers and
 production preflight **11/11** pass with hash-verified official libdave 1.3.0 and libopus 1.6.1
 in an isolated temporary environment plus FFmpeg 9.0.1, providers not bundled). Previous published
-v0.18.0-preview evidence remains preserved in its release notes. Historical published
+v0.19.0-preview and v0.18.0-preview evidence remains preserved in its release notes. Historical published
 `v0.17.0-preview` on Blood 0.0.29 had **932 unique tests** (910 pure/offline + 22 strict native;
 historical reports of **942** executions included 10 repeated `music-bot-core` tests). M7-B
 minimal live verification passed at `ac2734b` under **Blood 0.0.26** (DAVE ready/encrypted
