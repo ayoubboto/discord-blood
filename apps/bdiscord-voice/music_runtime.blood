@@ -65,6 +65,8 @@ pub service MusicRuntime {
     fn stop(guild_id: str, now_ms: u64) -> Result<(), PlayerError>;
     fn seek(guild_id: str, position_ms: u64, now_ms: u64) -> Result<(), PlayerError>;
     fn set_volume(guild_id: str, volume: f32) -> Result<(), PlayerError>;
+    fn set_processing(guild_id: str, config: AudioProcessingConfig) -> Result<(), PlayerError>;
+    fn processing_config(guild_id: str) -> Option<AudioProcessingConfig>;
     fn shuffle(guild_id: str) -> Result<(), PlayerError>;
     fn set_repeat(guild_id: str, mode: RepeatMode) -> Result<(), PlayerError>;
     fn cycle_repeat(guild_id: str) -> Result<RepeatMode, PlayerError>;
@@ -324,6 +326,19 @@ pub layer MusicRuntime.Live(move manager: VoiceManager, config: MusicRuntimeConf
         std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
             if s.closed { return .Err(.InvalidState) }
             s.players.set_volume(guild_id, volume)
+        })
+    }
+
+    fn set_processing(guild_id: str, config: AudioProcessingConfig) -> Result<(), PlayerError> {
+        std.sync.Mutex.with<MusicRuntimeState, Result<(), PlayerError>>(state, |mut s: MusicRuntimeState| -> Result<(), PlayerError> {
+            if s.closed { return .Err(.InvalidState) }
+            s.players.set_processing(guild_id, config)
+        })
+    }
+
+    fn processing_config(guild_id: str) -> Option<AudioProcessingConfig> {
+        std.sync.Mutex.with<MusicRuntimeState, Option<AudioProcessingConfig>>(state, |mut s: MusicRuntimeState| -> Option<AudioProcessingConfig> {
+            s.players.processing_config(guild_id)
         })
     }
 

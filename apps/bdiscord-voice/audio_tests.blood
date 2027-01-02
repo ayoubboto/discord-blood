@@ -433,6 +433,8 @@ priv struct TestSinkState {
     fail_at: u64 = 0u64,
     states: Vec<PlaybackState> = [],
     due_times: Vec<u64> = [],
+    payloads: Vec<Vec<u8>> = [],
+    samples_seen: Vec<u32> = [],
 }
 
 priv service TestSinkCtl {
@@ -444,6 +446,9 @@ priv service TestSinkCtl {
     fn bytes() -> u64;
     fn state_count(state: PlaybackState) -> u64;
     fn due_times() -> Vec<u64>;
+    fn payload_at(index: u64) -> Vec<u8>;
+    fn samples_at(index: u64) -> u32;
+    fn payload_count() -> u64;
 }
 
 priv layer TestAudioSink: AudioSink, TestSinkCtl {
@@ -460,6 +465,10 @@ priv layer TestAudioSink: AudioSink, TestSinkCtl {
             s.accepted += 1u64
             s.bytes += frame.len()
             s.due_times.push(due_ms)
+            let copied: Vec<u8> = []
+            for b in frame { copied.push(b) }
+            s.payloads.push(copied)
+            s.samples_seen.push(samples)
             .Accepted
         })
     }
@@ -477,6 +486,8 @@ priv layer TestAudioSink: AudioSink, TestSinkCtl {
             s.fail_at = 0u64
             s.states.clear()
             s.due_times.clear()
+            s.payloads.clear()
+            s.samples_seen.clear()
         })
     }
     fn set_backpressure_every(n: u64) {
@@ -497,6 +508,21 @@ priv layer TestAudioSink: AudioSink, TestSinkCtl {
     }
     fn due_times() -> Vec<u64> {
         std.sync.Mutex.with<TestSinkState, Vec<u64>>(state, |mut s: TestSinkState| -> Vec<u64> { s.due_times.clone() })
+    }
+    fn payload_at(index: u64) -> Vec<u8> {
+        std.sync.Mutex.with<TestSinkState, Vec<u8>>(state, |mut s: TestSinkState| -> Vec<u8> {
+            if index >= s.payloads.len() { return [] }
+            s.payloads[index].clone()
+        })
+    }
+    fn samples_at(index: u64) -> u32 {
+        std.sync.Mutex.with<TestSinkState, u32>(state, |mut s: TestSinkState| -> u32 {
+            if index >= s.samples_seen.len() { return 0u32 }
+            s.samples_seen[index]
+        })
+    }
+    fn payload_count() -> u64 {
+        std.sync.Mutex.with<TestSinkState, u64>(state, |mut s: TestSinkState| -> u64 { s.payloads.len() })
     }
 }
 

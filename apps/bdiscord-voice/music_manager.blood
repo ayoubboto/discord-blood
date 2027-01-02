@@ -54,7 +54,7 @@ pub fn PlayerManager.new_with_limit(config: MusicPlayerConfig, max_players: u64)
     PlayerManager { config: cfg, max_players: lim, diagnostics: d }
 }
 
-pub fn PlayerManager.config(pm: PlayerManager) -> MusicPlayerConfig { pm.config }
+pub fn PlayerManager.config(pm: PlayerManager) -> MusicPlayerConfig { pm.config.clone() }
 pub fn PlayerManager.player_count(pm: PlayerManager) -> u64 { pm.players.len() }
 pub fn PlayerManager.max_players(pm: PlayerManager) -> u64 { pm.max_players }
 pub fn PlayerManager.has_player(pm: PlayerManager, guild_id: str) -> bool { player_index(pm, guild_id) is .Some(_) }
@@ -277,6 +277,16 @@ pub fn PlayerManager.seek(mut pm: PlayerManager, guild_id: str, position_ms: u64
 pub fn PlayerManager.set_volume(mut pm: PlayerManager, guild_id: str, volume: f32) -> Result<(), PlayerError> {
     let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
     pm.players[i].set_volume(volume)
+}
+
+pub fn PlayerManager.processing_config(pm: PlayerManager, guild_id: str) -> Option<AudioProcessingConfig> {
+    let .Some(i) = player_index(pm, guild_id) else { return .None }
+    .Some(pm.players[i].processing_config())
+}
+
+pub fn PlayerManager.set_processing(mut pm: PlayerManager, guild_id: str, config: AudioProcessingConfig) -> Result<(), PlayerError> needs { AudioCodecContexts } {
+    let .Some(i) = player_index(pm, guild_id) else { return .Err(.NotFound) }
+    pm.players[i].set_processing(config)
 }
 
 pub fn PlayerManager.set_repeat(mut pm: PlayerManager, guild_id: str, mode: RepeatMode) -> Result<(), PlayerError> {
