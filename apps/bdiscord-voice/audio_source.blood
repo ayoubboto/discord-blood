@@ -44,6 +44,7 @@ pub enum PlaybackError {
     TransportFailed,
     InvalidVolume,
     Io,
+    TimedOut,
 }
 
 pub fn PlaybackError.name(e: PlaybackError) -> str {
@@ -61,6 +62,7 @@ pub fn PlaybackError.name(e: PlaybackError) -> str {
         .TransportFailed => "transport_failed",
         .InvalidVolume => "invalid_volume",
         .Io => "io",
+        .TimedOut => "timed_out",
     }
 }
 
@@ -79,6 +81,7 @@ pub fn PlaybackError.message(e: PlaybackError) -> str {
         .TransportFailed => "voice media transport failed",
         .InvalidVolume => "volume must be between 0.0 and 2.0",
         .Io => "audio input/output failed",
+        .TimedOut => "audio source operation timed out",
     }
 }
 

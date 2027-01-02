@@ -289,6 +289,8 @@ priv struct TestCodecState {
     capacity: u64 = 63u64,
     fail_open: bool = false,
     fail_decode_at: u64 = 0u64,
+    stateful_priming: bool = false,
+    primed_handles: Vec<u64> = [],
 }
 
 priv fn test_codec_shutdown(move state: std.sync.Mutex<TestCodecState>) {
@@ -308,6 +310,8 @@ priv service TestCodecCtl {
     fn capacity() -> u64;
     fn fail_next_open();
     fn fail_decode_at(n: u64);
+    fn set_stateful_priming(on: bool);
+    fn primed_count() -> u64;
     fn opened() -> u64;
     fn closed() -> u64;
     fn active() -> u64;
@@ -344,6 +348,12 @@ priv layer TestAudioEncoder: AudioEncoder, AudioCodecContexts, TestCodecCtl {
     }
     fn contexts_close(handle: u64) {
         std.sync.Mutex.with<TestCodecState, ()>(state, |mut s: TestCodecState| {
+            for i in 0..s.primed_handles.len() {
+                if s.primed_handles[i] == handle {
+                    let _ = s.primed_handles.try_remove(i)
+                    break
+                }
+            }
             for i in 0..s.active.len() {
                 if s.active[i] == handle {
                     let _ = s.active.try_remove(i)
@@ -356,6 +366,12 @@ priv layer TestAudioEncoder: AudioEncoder, AudioCodecContexts, TestCodecCtl {
     fn contexts_reset(handle: u64) -> Result<(), PlaybackError> {
         std.sync.Mutex.with<TestCodecState, Result<(), PlaybackError>>(state, |mut s: TestCodecState| -> Result<(), PlaybackError> {
             if !test_codec_contains(s, handle) { return .Err(.InvalidState) }
+            for i in 0..s.primed_handles.len() {
+                if s.primed_handles[i] == handle {
+                    let _ = s.primed_handles.try_remove(i)
+                    break
+                }
+            }
             s.resets += 1u64
             .Ok(())
         })
@@ -372,7 +388,23 @@ priv layer TestAudioEncoder: AudioEncoder, AudioCodecContexts, TestCodecCtl {
             if !test_codec_contains(s, handle) { return .Err(.InvalidState) }
             s.decodes += 1u64
             if s.fail_decode_at != 0u64 && s.decodes == s.fail_decode_at { return .Err(.DecoderFailed) }
-            test_audio_decode(frame, frame_samples)
+            let pcm = match test_audio_decode(frame, frame_samples) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if s.stateful_priming {
+                // Deterministic stateful decoder model: a priming packet whose first PCM sample
+                // is marker 27499 arms the decoder handle; an unprimed target packet decodes to
+                // silence, so missing Ogg pre-skip/pre-roll priming is observable in output.
+                let marker = frame.len() >= 4u64 && std.bytes.load_i16_le(frame, 2u64) == 27499i16
+                let primed = false
+                for h in s.primed_handles.view_of() { if h == handle { primed = true } }
+                if marker {
+                    if !primed { s.primed_handles.push(handle) }
+                    return .Ok(pcm)
+                }
+                if !primed {
+                    for i in 0..pcm.len() { pcm[i] = 0i16 }
+                }
+            }
+            .Ok(pcm)
         })
     }
     fn name() -> str { "test-pcm" }
@@ -395,6 +427,8 @@ priv layer TestAudioEncoder: AudioEncoder, AudioCodecContexts, TestCodecCtl {
             s.capacity = 63u64
             s.fail_open = false
             s.fail_decode_at = 0u64
+            s.stateful_priming = false
+            s.primed_handles.clear()
         })
     }
     fn set_capacity(n: u64) {
@@ -409,6 +443,10 @@ priv layer TestAudioEncoder: AudioEncoder, AudioCodecContexts, TestCodecCtl {
     fn fail_decode_at(n: u64) {
         std.sync.Mutex.with<TestCodecState, ()>(state, |mut s: TestCodecState| { s.fail_decode_at = n })
     }
+    fn set_stateful_priming(on: bool) {
+        std.sync.Mutex.with<TestCodecState, ()>(state, |mut s: TestCodecState| { s.stateful_priming = on })
+    }
+    fn primed_count() -> u64 { std.sync.Mutex.with<TestCodecState, u64>(state, |mut s: TestCodecState| -> u64 { s.primed_handles.len() }) }
     fn opened() -> u64 { std.sync.Mutex.with<TestCodecState, u64>(state, |mut s: TestCodecState| -> u64 { s.opened }) }
     fn closed() -> u64 { std.sync.Mutex.with<TestCodecState, u64>(state, |mut s: TestCodecState| -> u64 { s.closed }) }
     fn active() -> u64 { std.sync.Mutex.with<TestCodecState, u64>(state, |mut s: TestCodecState| -> u64 { s.active.len() }) }
@@ -433,6 +471,8 @@ priv struct TestSinkState {
     fail_at: u64 = 0u64,
     states: Vec<PlaybackState> = [],
     due_times: Vec<u64> = [],
+    payloads: Vec<Vec<u8>> = [],
+    samples_seen: Vec<u32> = [],
 }
 
 priv service TestSinkCtl {
@@ -444,6 +484,9 @@ priv service TestSinkCtl {
     fn bytes() -> u64;
     fn state_count(state: PlaybackState) -> u64;
     fn due_times() -> Vec<u64>;
+    fn payload_at(index: u64) -> Vec<u8>;
+    fn samples_at(index: u64) -> u32;
+    fn payload_count() -> u64;
 }
 
 priv layer TestAudioSink: AudioSink, TestSinkCtl {
@@ -460,6 +503,10 @@ priv layer TestAudioSink: AudioSink, TestSinkCtl {
             s.accepted += 1u64
             s.bytes += frame.len()
             s.due_times.push(due_ms)
+            let copied: Vec<u8> = []
+            for b in frame { copied.push(b) }
+            s.payloads.push(copied)
+            s.samples_seen.push(samples)
             .Accepted
         })
     }
@@ -477,6 +524,8 @@ priv layer TestAudioSink: AudioSink, TestSinkCtl {
             s.fail_at = 0u64
             s.states.clear()
             s.due_times.clear()
+            s.payloads.clear()
+            s.samples_seen.clear()
         })
     }
     fn set_backpressure_every(n: u64) {
@@ -497,6 +546,21 @@ priv layer TestAudioSink: AudioSink, TestSinkCtl {
     }
     fn due_times() -> Vec<u64> {
         std.sync.Mutex.with<TestSinkState, Vec<u64>>(state, |mut s: TestSinkState| -> Vec<u64> { s.due_times.clone() })
+    }
+    fn payload_at(index: u64) -> Vec<u8> {
+        std.sync.Mutex.with<TestSinkState, Vec<u8>>(state, |mut s: TestSinkState| -> Vec<u8> {
+            if index >= s.payloads.len() { return [] }
+            s.payloads[index].clone()
+        })
+    }
+    fn samples_at(index: u64) -> u32 {
+        std.sync.Mutex.with<TestSinkState, u32>(state, |mut s: TestSinkState| -> u32 {
+            if index >= s.samples_seen.len() { return 0u32 }
+            s.samples_seen[index]
+        })
+    }
+    fn payload_count() -> u64 {
+        std.sync.Mutex.with<TestSinkState, u64>(state, |mut s: TestSinkState| -> u64 { s.payloads.len() })
     }
 }
 

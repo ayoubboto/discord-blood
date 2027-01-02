@@ -144,8 +144,9 @@ pub fn MusicPlayer.new(config: MusicPlayerConfig, guild_id: str) -> MusicPlayer 
     let q = MusicQueue.new(cfg.queue_limit, cfg.history_limit)
     q.set_source_limit(cfg.max_queue_source_bytes)
     q.set_shuffle_seed(cfg.shuffle_seed)
-    let engine = StreamingAudioPlayer.new(cfg.audio)
-    let _ = engine.set_volume(cfg.volume)
+    let engine_cfg = cfg.audio
+    engine_cfg.volume = cfg.volume
+    let engine = StreamingAudioPlayer.new(engine_cfg)
     let initial_volume = cfg.volume
     let initial_repeat = cfg.repeat_mode
     MusicPlayer {
@@ -295,7 +296,7 @@ pub fn MusicPlayer.clear_queue(mut p: MusicPlayer, now_ms: u64) -> u64 needs { A
 
 pub fn MusicPlayer.set_volume(mut p: MusicPlayer, volume: f32) -> Result<(), PlayerError> {
     if !(volume >= 0.0f32 && volume <= 2.0f32) { return .Err(.InvalidVolume) }
-    match p.engine.set_volume(volume) {
+    match p.engine.set_volume_deferred(volume) {
         .Ok(_) => (),
         .Err(_) => return .Err(.InvalidVolume),
     }
